@@ -39,8 +39,6 @@ jobs:
         runner: [ubuntu-24.04, macos-15]
         features: [minimal, no-audio, full]
     runs-on: ${{ matrix.runner }}
-    env:
-      A11_DEPS_BUILD_DIR: ${{ runner.temp }}/a11-dependency-build
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux tools
@@ -52,6 +50,8 @@ jobs:
           key: cpp-deps-${{ runner.os }}-${{ runner.arch }}-${{ matrix.features }}-${{ hashFiles('scripts/bootstrap_wheel_deps.sh', 'scripts/bootstrap_deps.cmake', 'scripts/relocate_cmake_prefix.cmake', 'scripts/patches/**') }}
       - name: Configure standalone C++
         shell: bash
+        env:
+          A11_DEPS_BUILD_DIR: ${{ runner.temp }}/a11-dependency-build
         run: |
           args=()
           if [[ "${{ matrix.features }}" == minimal ]]; then

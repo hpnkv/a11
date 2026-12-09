@@ -45,6 +45,7 @@
 #include "bridge_core.h"
 #include "native_objects.h"
 #include "sdk/flow/actions/time_actions.h"
+#include "a11/flow/interactive.h"
 #include "thread/wasm_system_actions.h"
 #include "thread/introspect.h"
 
@@ -64,6 +65,9 @@ absl::Status EnsureInitialized(
   }
   auto registry = std::make_shared<a11::actions::ActionRegistry>();
   graph->startup = a11::sdk::flow::RegisterTimeActions(*registry);
+  if (graph->startup.ok()) {
+    graph->startup = a11::flow::RegisterInteractiveAction(registry.get());
+  }
   if (graph->startup.ok()) {
     graph->startup = a11::wasm::RegisterSystemActions(
         *registry, graph->host_settings.environment,

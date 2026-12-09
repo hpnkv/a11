@@ -15,6 +15,7 @@
 #ifndef A11_FLOW_INTERNAL_EXECUTION_H_
 #define A11_FLOW_INTERNAL_EXECUTION_H_
 
+#include "a11/flow/internal/interactive.h"
 #include "a11/flow/internal/runtime_layout.h"
 
 namespace a11::flow::internal {
@@ -33,6 +34,15 @@ class Scope {
 
   ~Scope();
   absl::Status Run();
+  absl::Status Start(Group* absl_nonnull group);
+  absl::StatusOr<Value> ExportValue(RefId ref);
+  absl::StatusOr<NodePtr> ExportNode(RefId ref);
+  absl::StatusOr<ReaderPtr> ExportSource(RefId ref);
+  absl::StatusOr<std::shared_ptr<actions::Action>> ExportAction(StepId step);
+  absl::StatusOr<NodePtr> ExportPort(StepId step, std::string_view name,
+                                     syntax::PortDirection direction);
+  absl::Status ExportOutcome(StepId step);
+  absl::Status AwaitSubmission();
 
  private:
   friend class Runner;
@@ -223,6 +233,9 @@ class Scope {
   }
 
   absl::flat_hash_map<RefId, absl::StatusOr<NodePtr>> nodes_;
+  absl::flat_hash_map<RefId,
+                      std::shared_ptr<a11::Promise<std::shared_ptr<Buffer>>>>
+      exports_;
   absl::flat_hash_set<RefId> opening_;
   std::vector<RefId> unwritten_;
 
@@ -249,7 +262,8 @@ class Runner {
          std::shared_ptr<HostBridge> bridge,
          std::shared_ptr<net::WireStream> dispatch_stream,
          std::shared_ptr<ExecutionSnapshot> snapshot, FrameOptions frames,
-         std::shared_ptr<internal::FrameBudget> budget = nullptr)
+         std::shared_ptr<internal::FrameBudget> budget = nullptr,
+         std::shared_ptr<const PersistentEnvironment> environment = nullptr)
       : program_(std::move(program)),
         flow_(&flow),
         action_(std::move(action)),
@@ -261,7 +275,8 @@ class Runner {
         frame_budget_(budget == nullptr
                           ? std::make_shared<internal::FrameBudget>(frames)
                           : std::move(budget)),
-        frame_pool_(frame_budget_) {}
+        frame_pool_(frame_budget_),
+        environment_(std::move(environment)) {}
 
   absl::Status Run();
 
@@ -284,6 +299,13 @@ class Runner {
   const SingleItemAnalysis* absl_nullable SingleItems() const {
     return program_->SingleItems(graph().name);
   }
+
+  bool persistent() const {
+    return environment_ != nullptr && flow_->plan.entry;
+  }
+
+  absl::StatusOr<std::shared_ptr<const ExternalBinding>> External(
+      std::string_view identity) const;
 
   std::shared_ptr<TransportStats> transport_stats;
 
@@ -372,6 +394,7 @@ class Runner {
   const RuntimeLayouts::Flow* absl_nonnull layout_;
   std::shared_ptr<internal::FrameBudget> frame_budget_;
   internal::FramePool frame_pool_;
+  std::shared_ptr<const PersistentEnvironment> environment_;
   absl::flat_hash_map<std::string, std::unique_ptr<actions::ActionSchema>>
       schemas_;
   /// Bodies whose call ports have been checked; see [PortsChecked].

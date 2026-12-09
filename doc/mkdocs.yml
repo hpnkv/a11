@@ -232,4 +232,5 @@ nav:
       - Sessions and transports: guides/typescript-sessions.md
       - LLM client utilities: guides/typescript-llm.md
       - API reference: https://docs.a11.to/typescript/index.html
+  - Link C++ projects: guides/cpp-dependencies.md
   - C++ reference: cpp.md

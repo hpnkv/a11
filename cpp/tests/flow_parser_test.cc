@@ -670,6 +670,86 @@ TEST(FlowParser, ReportsEveryProblemRatherThanTheFirst) {
                                       "flow.form.unknown-stage"}));
 }
 
+TEST(FlowParser, ExplainsAnUngroupedStringPipelineInAnObjectField) {
+  const std::string source = R"(
+flow main {
+  in items: object stream
+  out c: object stream
+  items | map {name: it.name, desc: std::string(it.schema.description) | truncate 1500, props: it.schema.original_input_schema} -> c
+}
+)";
+  const ParseResult parsed = Parse(source);
+  ASSERT_EQ(parsed.diagnostics.size(), 1u)
+      << absl::StrJoin(Messages(parsed), "; ");
+  const Diagnostic& diagnostic = parsed.diagnostics.front();
+  EXPECT_EQ(diagnostic.code, "flow.syntax.ungrouped-pipeline");
+  EXPECT_NE(diagnostic.message.find("A unary string cannot start a pipeline "
+                                    "in an object field without parentheses"),
+            std::string::npos);
+  EXPECT_EQ(diagnostic.range.start.offset, source.find("| truncate 1500"));
+  ASSERT_EQ(diagnostic.fixes.size(), 1u);
+  const Fix& fix = diagnostic.fixes.front();
+  ASSERT_EQ(fix.edits.size(), 2u);
+  std::string repaired = source;
+  for (auto it = fix.edits.rbegin(); it != fix.edits.rend(); ++it) {
+    repaired.replace(it->start, it->end - it->start, it->text);
+  }
+  EXPECT_TRUE(Parse(repaired).diagnostics.empty()) << repaired;
+}
+
+TEST(FlowParser, ScalarStringPipelineAtStatementLevelStillParses) {
+  const ParseResult parsed = Parse(R"(
+flow main {
+  out c: string stream
+  "hello" | truncate 2 -> c
+}
+)");
+  EXPECT_TRUE(parsed.diagnostics.empty())
+      << absl::StrJoin(Messages(parsed), "; ");
+}
+
+TEST(FlowParser, UngroupedPipelinesNameTheValuePositionAndRepairIt) {
+  struct Case {
+    std::string_view statement;
+    std::string_view position;
+  };
+
+  const Case cases[] = {
+      {"v = [text | truncate 3, 1]", "a list element"},
+      {"v = [text where it != null, 1]", "a list element"},
+      {"v = {a: 1}[text | truncate 3]", "an index"},
+      {"if text | count > 0 { log text }", "a condition"},
+      {"repeat { log text } until text | count > 0", "a condition"},
+      {"repeat state = text | truncate 3 { log state }",
+       "a repeat initializer"},
+      {"for item in text parallel text | count { log item }",
+       "a parallel count"},
+      {"log text | truncate 3", "a statement value"},
+      {"logf \"%s\" text | truncate 3", "a statement value"},
+      {"fail invalid_argument text | truncate 3", "a statement value"},
+      {"abort text invalid_argument text | truncate 3", "a statement value"},
+  };
+  for (const Case& one : cases) {
+    const std::string source = absl::StrCat(
+        "flow main {\n in text: string stream\n ", one.statement, "\n}\n");
+    const ParseResult parsed = Parse(source);
+    ASSERT_EQ(parsed.diagnostics.size(), 1u)
+        << one.statement << ": " << absl::StrJoin(Messages(parsed), "; ");
+    const Diagnostic& diagnostic = parsed.diagnostics.front();
+    EXPECT_EQ(diagnostic.code, "flow.syntax.ungrouped-pipeline")
+        << one.statement;
+    EXPECT_NE(diagnostic.message.find(one.position), std::string::npos)
+        << one.statement;
+    ASSERT_EQ(diagnostic.fixes.size(), 1u) << one.statement;
+    std::string repaired = source;
+    for (auto it = diagnostic.fixes.front().edits.rbegin();
+         it != diagnostic.fixes.front().edits.rend(); ++it) {
+      repaired.replace(it->start, it->end - it->start, it->text);
+    }
+    EXPECT_TRUE(Parse(repaired).diagnostics.empty()) << repaired;
+  }
+}
+
 TEST(FlowParser, SaysWhatIsMissingInTheWordsThePythonCompilerUses) {
   struct Case {
     std::string_view source;
@@ -838,6 +918,66 @@ TEST(FlowParser, CallShorthandRequiresASourceName) {
   ASSERT_NE(call, nullptr);
   ASSERT_EQ(call->args.size(), 1u);
   EXPECT_NE(As<syntax::It>(call->args[0].pipeline->source.get()), nullptr);
+}
+
+TEST(FlowParser, PipelinesAreArgumentsWithoutExtraParentheses) {
+  const ParseResult parsed = Parse(R"(
+flow main {
+  in text: string stream
+  in other: string stream
+  value = std::startswith(text | truncate 3, "a")
+  streams = zip(text | truncate 3, other)
+  node-id = node("identifier" | truncate 3)
+  action = run target(text: text | truncate 3)
+}
+)");
+  ASSERT_TRUE(parsed.diagnostics.empty())
+      << absl::StrJoin(Messages(parsed), "; ");
+  const auto& body = parsed.flows.front()->body;
+  ASSERT_EQ(body.size(), 4u);
+  const auto* value = As<syntax::Bind>(body[0].get());
+  const auto* streams = As<syntax::Bind>(body[1].get());
+  const auto* node_id = As<syntax::Bind>(body[2].get());
+  const auto* action_bind = As<syntax::Bind>(body[3].get());
+  ASSERT_NE(value, nullptr);
+  ASSERT_NE(streams, nullptr);
+  ASSERT_NE(node_id, nullptr);
+  ASSERT_NE(action_bind, nullptr);
+  const auto* builtin = As<syntax::Builtin>(value->value.get());
+  ASSERT_NE(builtin, nullptr);
+  ASSERT_EQ(builtin->args.size(), 2u);
+  EXPECT_NE(As<syntax::PipelineValue>(builtin->args[0].get()), nullptr);
+  const auto* zip = As<syntax::Zip>(streams->value.get());
+  ASSERT_NE(zip, nullptr);
+  ASSERT_EQ(zip->sources.size(), 2u);
+  EXPECT_NE(As<syntax::PipelineValue>(zip->sources[0].get()), nullptr);
+  const auto* node = As<syntax::NodeExpression>(node_id->value.get());
+  ASSERT_NE(node, nullptr);
+  EXPECT_NE(As<syntax::PipelineValue>(node->id.get()), nullptr);
+  const auto* action = As<syntax::CallExpression>(action_bind->value.get());
+  ASSERT_NE(action, nullptr);
+  ASSERT_EQ(action->args.size(), 1u);
+  EXPECT_EQ(action->args[0].pipeline->stages.size(), 1u);
+}
+
+TEST(FlowParser, ActionShorthandRejectsAnythingButASingleName) {
+  for (const std::string_view expression :
+       {"text | truncate 3", "text.name", "text + \"x\""}) {
+    const std::string source = absl::StrCat(
+        "flow main {\n in text: string stream\n action = run target(",
+        expression, ")\n}\n");
+    const ParseResult parsed = Parse(source);
+    ASSERT_EQ(parsed.diagnostics.size(), 1u) << expression;
+    const Diagnostic& diagnostic = parsed.diagnostics.front();
+    EXPECT_EQ(diagnostic.code, "flow.syntax.shorthand-argument");
+    EXPECT_NE(diagnostic.message.find("must be a single name"),
+              std::string::npos);
+    ASSERT_EQ(diagnostic.fixes.size(), 1u);
+    const Edit& edit = diagnostic.fixes.front().edits.front();
+    std::string repaired = source;
+    repaired.insert(edit.start, edit.text);
+    EXPECT_TRUE(Parse(repaired).diagnostics.empty()) << repaired;
+  }
 }
 
 TEST(FlowParser, ALexProblemIsReportedAndParsingCarriesOn) {

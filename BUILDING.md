@@ -13,6 +13,12 @@ contains the native implementation, and `cpp/thread/` contains its cooperative
 fiber runtime. The optional-at-build-time audio SDK lives in `cpp/sdk/audio/`;
 it is enabled by default with `A11_BUILD_AUDIO=ON`.
 
+For installed and local-source C++ consumers, see the
+[C++ dependency guide](doc/docs/guides/cpp-dependencies.md). CMake manages pinned
+dependencies in its build directory by default. The reusable prefix below
+shares them across contributor builds and Python ABIs. Per-package
+`A11_USE_SYSTEM_*` switches select standard discovery.
+
 Run all commands from the repository root.
 
 ## Kotlin and IntelliJ IDEA
@@ -84,12 +90,11 @@ A11 builds its C++ libraries into a dedicated dependency prefix. Use Homebrew
 
 The C++ **libraries** — Boost.Context/Fiber/Thread, OpenSSL, libcurl, nghttp2,
 hiredis, nlohmann-json, uvw, PortAudio, and whisper.cpp — are built from source by
-`scripts/bootstrap_wheel_deps.sh` into a per-architecture prefix, and every A11
-build (editable, presets, and wheels) links that prefix exclusively. This is
-required on Linux **and** macOS: the build pins Boost to the prefix
-(`find_package(... NO_DEFAULT_PATH)`) and, on macOS, depends on the
+`scripts/bootstrap_wheel_deps.sh` into a per-architecture prefix, and contributor
+builds use `A11_DEPS_PREFIX` to share those artifacts. This is
+required on Linux **and** macOS: managed discovery restricts Boost to that prefix and, on macOS, uses the
 futex/memory-ordering patch the bootstrap applies to Boost.Fiber — a Homebrew
-Boost lacks it and is rejected. CMake additionally fetches pinned Abseil and RE2,
+Boost uses the plain TTAS spinlock with `A11_USE_SYSTEM_BOOST=ON`. CMake additionally fetches pinned Abseil and RE2,
 the pinned SQLite amalgamation (for `A11_BUILD_SQLITE`), and, for WebRTC,
 libdatachannel. SQLite is never taken from the system: it is compiled into the
 extension with hidden visibility so it cannot collide with the `libsqlite3`
@@ -161,16 +166,15 @@ uv venv --python 3.12
 # was built with. A lower target drops the futex spinlock and fails with
 # "futex not supported on this platform". Ignored on Linux.
 export CMAKE_ARGS="-DA11_REQUIRE_STATIC_DEPS=ON -DA11_FETCH_MISSING_DEPS=ON \
+  -DA11_DEPS_PREFIX=${A11_DEPS_PREFIX} \
   -DCMAKE_PREFIX_PATH=${A11_DEPS_PREFIX} -DOPENSSL_ROOT_DIR=${A11_DEPS_PREFIX} \
   -DCMAKE_OSX_DEPLOYMENT_TARGET=14.4"
 uv sync --locked --group dev
 ```
 
-`PKG_CONFIG_PATH` (exported in the Prerequisites block) is *not* overwritten by
-uv, so nghttp2, curl, and uvw are still discovered through it. Because Boost is
-pinned to the prefix (`NO_DEFAULT_PATH`), omitting the two `-D` flags above makes
-the configure fail loudly with "could not find Boost" rather than fall back to a
-system copy — keep them in `CMAKE_ARGS`.
+`A11_DEPS_PREFIX` selects the reusable managed prefix directly. Its explicit
+`-D` value survives uv's isolated build environment. Package discovery for
+managed libraries uses that prefix independently of system search paths.
 
 Any supported Python from 3.11 onward can replace 3.12. `uv sync` maps the
 Python modules directly to `a11/`, while scikit-build compiles and installs the
@@ -246,10 +250,11 @@ explicit rebuild above installs the current C++ output there.
 Build the native libraries and C++ tests through the CMake presets in
 `CMakePresets.json`. A preset encodes every discovery setting the static-deps
 build needs — the prefix on `CMAKE_PREFIX_PATH`/`OPENSSL_ROOT_DIR`,
-`PKG_CONFIG_PATH`, the macOS deployment target, and `A11_FIBER_SPINLOCK` — so the
-command line, CLion, and VS Code all share one configuration. The presets set
-`A11_BUILD_PYTHON=OFF`, keeping this build independent of the editable extension
-(the editable workflow above compiles and tests the binding layer separately).
+`PKG_CONFIG_PATH` and the macOS deployment target — so the
+command line, CLion, and VS Code share one configuration. The spinlock policy
+uses the platform default unless `A11_FIBER_SPINLOCK` is supplied. The presets enable `A11_BUILD_PYTHON` and native tests. Direct native
+configurations default Python bindings off; use `-DA11_BUILD_PYTHON=OFF` with a
+preset when only the C++ targets are needed.
 
 Export `A11_DEPS_PREFIX` first (see [Prerequisites](#prerequisites)); the presets
 read it from the environment.
@@ -333,13 +338,11 @@ CLion, VS Code, and the command line all use the same presets (see
    are `cmake --preset debug`, `cmake --build --preset debug`, and
    `ctest --preset debug`.
 
-The macOS deployment target and `A11_FIBER_SPINLOCK` baked into the presets
-(`14.4`/`BOOST_FIBERS_SPINLOCK_TTAS_ADAPTIVE_FUTEX`) must match the values the
-prefix was bootstrapped with — see [Prerequisites](#prerequisites). The presets
-build the C++ libraries and native test targets only; build the importable
-extension with `uv sync` (see [Editable Python build](#editable-python-build)).
-To compile the extension inside CLion too, set `A11_BUILD_PYTHON=ON` (it needs
-Homebrew's `pybind11` and a Python 3.11+ interpreter).
+The macOS deployment target in the presets is `14.4`. The spinlock defaults to
+adaptive TTAS futex on macOS and plain TTAS on Linux; an explicit
+`A11_FIBER_SPINLOCK` must match the dependency prefix. The presets enable native
+tests and Python bindings, using installed GoogleTest and pybind11 packages.
+`uv sync` maintains the separate editable extension build.
 
 ## Testing both layers
 
@@ -488,8 +491,8 @@ matrix on that architecture to audit those.
 | Symptom | Cause and fix |
 |---|---|
 | `Could NOT find Boost` (or another dep) at CMake configure | The deps prefix is missing or incomplete. Delete it (`rm -rf "$HOME/.cache/a11-deps/"*` for editable/macOS-wheel builds; Linux wheels rebuild `/opt/a11-deps-*` inside the container automatically) and rebuild; the bootstrap re-runs. Static builds are pinned to the prefix, so this fails loudly instead of silently using a system/Homebrew Boost. |
-| `symbol not found in flat namespace '_jump_fcontext'` at import/audit | A Boost.Context prefix built before the assembly-ABI fix. Delete the prefix and rebuild. The stamp file (`.a11-wheel-deps-v11-<arch>`, plus the deployment target and `A11_FIBER_SPINLOCK` on macOS) gates rebuilds; bumping the script's version forces one. |
+| `symbol not found in flat namespace '_jump_fcontext'` at import/audit | A Boost.Context prefix built before the assembly-ABI fix. Delete the prefix and rebuild. Per-package `.a11-dep-*` stamps record the architecture, deployment target, and Boost spinlock policy. |
 | `"futex not supported on this platform"` at CMake/compile on macOS | The macOS deployment target is below 14.4. Keep `MACOSX_DEPLOYMENT_TARGET=14.4` in both the bootstrap shell and the CMake build. |
-| Fiber crashes/corruption only in a hand-rolled build | The Boost.Fiber spinlock macro differs between the deps prefix and the A11 compile. Use the same `A11_FIBER_SPINLOCK` (default `BOOST_FIBERS_SPINLOCK_TTAS_ADAPTIVE_FUTEX`) for both, and rebuild the prefix if you change it. |
+| Fiber crashes/corruption only in a hand-rolled build | The Boost.Fiber spinlock macro differs between the deps prefix and the A11 compile. Use the same `A11_FIBER_SPINLOCK` (adaptive TTAS futex on macOS, plain TTAS on Linux) for both, and rebuild the prefix if you change it. |
 | Linux build stops immediately citing Docker | Start Docker (or Colima) and retry, or build Linux wheels on a Linux host. |
 | A macOS CPython version is skipped with a notice | Its python.org framework is not installed; install that version from python.org. |

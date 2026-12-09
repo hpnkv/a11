@@ -15,7 +15,10 @@
 #ifndef A11_FLOW_INTERNAL_CALL_HANDLE_H_
 #define A11_FLOW_INTERNAL_CALL_HANDLE_H_
 
+#include <functional>
 #include <string_view>
+
+#include <absl/container/flat_hash_map.h>
 
 #include "a11/flow/internal/runtime_monitor.h"
 
@@ -74,6 +77,11 @@ class CallHandle {
   /// The node of one of the call's ports, once the call has started.
   absl::StatusOr<NodePtr> Node(std::string_view name,
                                syntax::PortDirection direction);
+  using PortSource = std::function<absl::StatusOr<NodePtr>(
+      std::string_view, syntax::PortDirection)>;
+  void RetainPort(std::string name, syntax::PortDirection direction,
+                  NodePtr node);
+  void BorrowPorts(PortSource source);
 
   /// How the call went, once it has gone.
   ///
@@ -90,6 +98,11 @@ class CallHandle {
  private:
   Monitor* absl_nonnull monitor_;
   std::shared_ptr<actions::Action> action_;
+  absl::flat_hash_map<std::string, NodePtr> inputs_
+      ABSL_GUARDED_BY(monitor_->mu());
+  absl::flat_hash_map<std::string, NodePtr> outputs_
+      ABSL_GUARDED_BY(monitor_->mu());
+  PortSource port_source_ ABSL_GUARDED_BY(monitor_->mu());
   absl::Time deadline_ ABSL_GUARDED_BY(monitor_->mu()) = absl::InfiniteFuture();
   bool started_ = false;
   bool done_ = false;

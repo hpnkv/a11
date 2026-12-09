@@ -190,6 +190,7 @@ class Group {
 
   /// Wait for every fiber, giving up on the run as soon as one fails.
   absl::Status Join();
+  absl::Status WaitForFailure();
 
  private:
   absl::Status Cause() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(monitor_->mu());

@@ -149,6 +149,8 @@ call invokes a peer; run invokes a local handler. All outputs are read.
 An argument can omit `: source` when its port and source share a name:
 run local_action(input) means run local_action(input: input). Arguments may
 appear in any order or mix shorthand with explicit port: expression values.
+A shorthand argument is one name. Write input: input | stage to feed a
+pipeline; standard functions also accept pipelines as arguments.
 
 x = expression or T x = expression initializes once per scope, eagerly.
 const [T] kName = expression captures one scalar value when reached; the

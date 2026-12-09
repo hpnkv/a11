@@ -63,6 +63,7 @@ jobs:
         env:
           CMAKE_ARGS: >-
             -DA11_REQUIRE_STATIC_DEPS=ON -DA11_FETCH_MISSING_DEPS=ON
+            -DA11_DEPS_PREFIX=/tmp/a11-deps
             -DCMAKE_PREFIX_PATH=/tmp/a11-deps
             -DOPENSSL_ROOT_DIR=/tmp/a11-deps
         run: uv sync --locked --group dev

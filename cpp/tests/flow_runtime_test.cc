@@ -1125,6 +1125,22 @@ flow twice {
   EXPECT_EQ(seen, Values({"\"a\"", "\"b\""}));
 }
 
+TEST(FlowRuntimeTest, BarePipelinesInArgumentsKeepTheirCardinality) {
+  const Outcome outcome = RunFlow(R"(
+flow main {
+  out text: string stream
+  out sums: int stream
+  std::strformat("%s", "hello" | truncate 2) -> text
+  std::zip([1, 2] | flatten, [3, 4] | flatten)
+    | map it[0] + it[1] -> sums
+}
+)",
+                                  "main");
+  ASSERT_TRUE(outcome.status.ok()) << outcome.status;
+  EXPECT_EQ(outcome.outputs.at("text"), Values({"\"he\""}));
+  EXPECT_EQ(outcome.outputs.at("sums"), (Values{"4", "6"}));
+}
+
 TEST(FlowRuntimeTest, OneExpressionNamingAValueTwiceReadsItOnce) {
   // The turn is per ref per evaluation, not per mention: naming `word` twice in
   // one `strformat` must not take two values off the stream.

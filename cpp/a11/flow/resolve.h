@@ -23,6 +23,7 @@
 #include <vector>
 
 #include <absl/container/flat_hash_map.h>
+#include <absl/types/span.h>
 
 #include "a11/flow/diagnostic.h"
 #include "a11/flow/graph.h"
@@ -70,6 +71,8 @@ enum class SymbolKind {
 /// and an inspector that walked the tree again to find out would be a second
 /// implementation of name resolution.
 struct Symbol {
+  /// Stable identity of an imported interactive binding, independent of name.
+  std::string external;
   SymbolKind kind = SymbolKind::kInputPort;
   std::string name;
   syntax::Location location;
@@ -193,7 +196,8 @@ ResolveResult Resolve(std::string_view source, const ParseResult& parsed,
                       bool build_graph = false,
                       const Program* absl_nullable context = nullptr,
                       CompilationLimits limits = {},
-                      CompilationBudget* absl_nullable budget = nullptr);
+                      CompilationBudget* absl_nullable budget = nullptr,
+                      absl::Span<const Symbol> bindings = {});
 
 /// The name of a symbol kind, for a message and for the JSON.
 std::string_view SymbolKindName(SymbolKind kind);

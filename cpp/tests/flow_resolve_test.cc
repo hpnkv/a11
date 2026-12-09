@@ -69,6 +69,59 @@ flow main {
   EXPECT_EQ(result.FirstError(), nullptr) << Messages(result);
 }
 
+TEST(FlowResolve, InteractiveBindingsRetainIdentityAcrossRebinding) {
+  const std::string source = R"(
+flow worker {
+  in request: int
+  out answer: int
+}
+flow {
+  next = base + 1
+  next -> job.request
+  job = run worker(request: next)
+  wait job
+}
+)";
+  auto parsed = Parse(source);
+  Symbol base;
+  base.kind = SymbolKind::kValue;
+  base.name = "base";
+  base.external = "value-1";
+  base.shape = "int";
+  base.value_type = syntax::TypeExpression{.name = "int"};
+  Symbol job;
+  job.kind = SymbolKind::kCall;
+  job.name = "job";
+  job.action = "worker";
+  job.external = "call-2";
+  const std::vector<Symbol> bindings{base, job};
+  const auto resolved =
+      Resolve(source, parsed, true, nullptr, {}, nullptr, bindings);
+  ASSERT_EQ(resolved.FirstError(), nullptr) << Messages(resolved);
+  ASSERT_EQ(resolved.flows.size(), 2);
+  const auto& entry = resolved.flows.back();
+  const auto prior = std::ranges::find_if(entry.symbols, [](const Symbol& one) {
+    return one.external == "call-2";
+  });
+  const auto rebound =
+      std::ranges::find_if(entry.symbols, [](const Symbol& one) {
+        return one.name == "job" && one.external.empty();
+      });
+  ASSERT_NE(prior, entry.symbols.end());
+  ASSERT_NE(rebound, entry.symbols.end());
+  EXPECT_NE(prior->step, rebound->step);
+  EXPECT_EQ(entry.graph.steps[prior->step].external, "call-2");
+  EXPECT_TRUE(entry.graph.steps[rebound->step].external.empty());
+  EXPECT_TRUE(std::ranges::any_of(entry.graph.refs, [&](const graph::Ref& ref) {
+    return ref.kind == graph::RefKind::kCallPort && ref.call == prior->step &&
+           ref.name == "request";
+  }));
+  EXPECT_TRUE(std::ranges::any_of(entry.graph.refs, [](const graph::Ref& ref) {
+    return ref.external == "value-1";
+  }));
+  EXPECT_NE(Resolve(source, parsed, true).FirstError(), nullptr);
+}
+
 TEST(FlowResolve, ModuleConstantsValidateTypesAndCycles) {
   EXPECT_EQ(Check(R"(
 const list[int] kLimits = [1, 2]

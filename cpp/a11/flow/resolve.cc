@@ -940,14 +940,16 @@ class FlowResolver {
                const syntax::FlowDeclaration& declaration, const Program& known,
                ResolvedFlow& resolved, std::vector<Diagnostic>& diagnostics,
                CompilationBudget& budget,
-               graph::GraphBuilder* absl_nullable builder = nullptr)
+               graph::GraphBuilder* absl_nullable builder = nullptr,
+               absl::Span<const Symbol> bindings = {})
       : budget_(budget),
         lines_(lines),
         declaration_(declaration),
         known_(known),
         resolved_(resolved),
         diagnostics_(diagnostics),
-        builder_(builder) {
+        builder_(builder),
+        bindings_(bindings) {
     // The shapes are resolved before any flow is, so this is complete by the
     // time a port names one.
     for (const DtoPlan& dto : known.dtos) {
@@ -1120,12 +1122,59 @@ class FlowResolver {
         });
       }
     }
+    if (declaration_.entry) {
+      for (const auto& binding : bindings_) {
+        Symbol symbol = binding;
+        symbol.location = {};
+        symbol.visibility = {};
+        symbol.reads = symbol.writes = symbol.status_reads = 0;
+        symbol.ref = symbol.step = graph::kNone;
+        symbol.external =
+            binding.external.empty() ? binding.name : binding.external;
+        symbol.target =
+            symbol.kind == SymbolKind::kCall
+                ? (binding.target == nullptr ? known_.Flow(symbol.action)
+                                             : binding.target)
+                : nullptr;
+        if (builder_ != nullptr) {
+          if (symbol.kind == SymbolKind::kCall ||
+              symbol.kind == SymbolKind::kBarrier) {
+            symbol.step = NewStep(graph::StepKind::kCall, symbol.name, {});
+            auto& step = builder_->step(symbol.step);
+            step.external = symbol.external;
+            step.action = symbol.action;
+            step.mode = "external";
+            step.tolerant = true;
+          } else if (symbol.kind != SymbolKind::kNodeMap) {
+            graph::Ref ref;
+            ref.kind =
+                symbol.kind == SymbolKind::kValue  ? graph::RefKind::kBound
+                : symbol.kind == SymbolKind::kSink ? graph::RefKind::kSink
+                                                   : graph::RefKind::kNode;
+            ref.external = symbol.external;
+            ref.label = ref.name = symbol.name;
+            ref.owner = body_;
+            ref.writable = symbol.writable;
+            ref.unary = symbol.kind == SymbolKind::kValue;
+            ref.role = "external-value";
+            symbol.ref = builder_->AddRef(std::move(ref));
+          }
+        }
+        Define(root, std::move(symbol));
+      }
+    }
     for (const PortPlan& port : resolved_.plan.ports) {
       const bool input = port.direction == syntax::PortDirection::kInput;
       Symbol symbol;
       symbol.kind = input ? SymbolKind::kInputPort : SymbolKind::kOutputPort;
       symbol.name = port.name;
       symbol.location = port.location;
+      symbol.implicit = declaration_.entry &&
+                        std::any_of(vocabulary::EntryPorts().begin(),
+                                    vocabulary::EntryPorts().end(),
+                                    [&](const auto& argument) {
+                                      return argument.name == port.name;
+                                    });
       // An `in` port is read and an `out` port is written. Reading an `out`
       // port back is what a node of the flow's own is for, and the message for
       // it says so rather than leaving the author guessing.
@@ -2967,6 +3016,9 @@ class FlowResolver {
              name.location);
       return annotated;
     }
+    if (!symbol.external.empty()) {
+      return annotated;
+    }
     if (symbol.kind != SymbolKind::kValue) {
       Report("flow.name.taken",
              absl::StrCat(
@@ -3390,7 +3442,7 @@ class FlowResolver {
       symbol.value_type = assigned_type;
       symbol.pattern = PatternOfExpression(value);
       if (!symbol.value_type.has_value() && previous != kNoSymbol &&
-          !bind->constant) {
+          !bind->constant && resolved_.symbols[previous].external.empty()) {
         symbol.value_type = resolved_.symbols[previous].value_type;
       }
       if (!symbol.value_type.has_value() && scalar) {
@@ -6827,6 +6879,7 @@ class FlowResolver {
   std::vector<Diagnostic>& diagnostics_;
   /// Null on the editor path: no graph, and none of the work of building one.
   graph::GraphBuilder* absl_nullable builder_ = nullptr;
+  absl::Span<const Symbol> bindings_;
   /// The body statements are being read into, which is what a ref made here
   /// owns.
   graph::BodyId body_ = graph::kNone;
@@ -6997,7 +7050,8 @@ std::string_view SymbolKindName(SymbolKind kind) {
 
 ResolveResult Resolve(std::string_view source, const ParseResult& parsed,
                       bool build_graph, const Program* context,
-                      CompilationLimits limits, CompilationBudget* budget) {
+                      CompilationLimits limits, CompilationBudget* budget,
+                      absl::Span<const Symbol> bindings) {
   CompilationBudget local_budget(limits);
   if (budget == nullptr) {
     budget = &local_budget;
@@ -7367,7 +7421,7 @@ ResolveResult Resolve(std::string_view source, const ParseResult& parsed,
     }
     graph::GraphBuilder builder(result.flows[i].graph);
     FlowResolver(lines, *selected[i], result.program, result.flows[i],
-                 result.diagnostics, *budget, &builder)
+                 result.diagnostics, *budget, &builder, bindings)
         .ResolveBody();
     result.program.flows[i] = result.flows[i].plan;
     if (!build_graph) {

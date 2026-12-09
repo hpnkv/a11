@@ -77,10 +77,36 @@ absl::StatusOr<NodePtr> CallHandle::Node(std::string_view name,
                                          syntax::PortDirection direction) {
   ABSL_ASSIGN_OR_RETURN(const std::shared_ptr<actions::Action> action,
                         Action());
+  PortSource source;
+  {
+    thread::MutexLock lock(&monitor_->mu());
+    const auto& ports =
+        direction == syntax::PortDirection::kInput ? inputs_ : outputs_;
+    const auto found = ports.find(name);
+    if (found != ports.end()) {
+      return found->second;
+    }
+    source = port_source_;
+  }
+  if (source) {
+    return source(name, direction);
+  }
   if (direction == syntax::PortDirection::kInput) {
     return action->GetInput(name, std::nullopt);
   }
   return action->GetOutput(name, std::nullopt);
+}
+
+void CallHandle::RetainPort(std::string name, syntax::PortDirection direction,
+                            NodePtr node) {
+  thread::MutexLock lock(&monitor_->mu());
+  auto& ports = direction == syntax::PortDirection::kInput ? inputs_ : outputs_;
+  ports.emplace(std::move(name), std::move(node));
+}
+
+void CallHandle::BorrowPorts(PortSource source) {
+  thread::MutexLock lock(&monitor_->mu());
+  port_source_ = std::move(source);
 }
 
 absl::Status CallHandle::Outcome(absl::Status* absl_nonnull outcome) {
@@ -119,6 +145,12 @@ absl::Status Runner::Run() {
 
 absl::StatusOr<std::shared_ptr<nodes::NodeMap>> Runner::NodeMapNamed(
     const std::string& name) {
+  if (environment_ != nullptr) {
+    const auto found = environment_->maps.find(name);
+    if (found != environment_->maps.end()) {
+      return found->second->node_map();
+    }
+  }
   thread::MutexLock lock(&monitor_->mu());
   const auto found = node_maps_.find(name);
   if (found != node_maps_.end()) {
@@ -153,7 +185,10 @@ absl::StatusOr<std::string> Runner::FreshNodeId(const std::string& name) {
     }
     count = ++next;
   }
-  const std::string suffix = count == 1 ? name : absl::StrCat(name, "-", count);
+  std::string suffix = count == 1 ? name : absl::StrCat(name, "-", count);
+  if (persistent()) {
+    suffix = absl::StrCat(environment_->identity, "-", suffix);
+  }
   return actions::Action::MakeNodeId(action_->GetId(), suffix);
 }
 
@@ -198,6 +233,12 @@ data::ByteMap Runner::Forwarded(const graph::Step& step) const {
 absl::StatusOr<actions::ActionHandler> MakeRuntimeHandler(
     std::shared_ptr<const CompiledProgram> program, const ResolvedFlow& flow,
     RunOptions options, std::shared_ptr<internal::FrameBudget> budget) {
+  if (std::any_of(
+          flow.symbols.begin(), flow.symbols.end(),
+          [](const auto& symbol) { return !symbol.external.empty(); })) {
+    return absl::FailedPreconditionError(
+        "Persistent lexical bindings require an interactive session.");
+  }
   if (options.bridge == nullptr) {
     options.bridge = NativeHostBridge();
   }
@@ -245,9 +286,12 @@ absl::Status Runner::Resolve(const std::string& name,
     return absl::OkStatus();
   }
   const auto* declaration = program_->Flow(name);
+  const auto* interface = declaration == nullptr
+                              ? program_->program().Flow(name)
+                              : &declaration->plan;
   const std::string wire_name = absl::StrReplaceAll(
-      declaration != nullptr && !declaration->plan.binding_name.empty()
-          ? declaration->plan.binding_name
+      interface != nullptr && !interface->binding_name.empty()
+          ? interface->binding_name
           : name,
       {{"::", "#"}});
   if (const auto found = snapshot_->external.find(wire_name);
@@ -301,7 +345,7 @@ absl::Status Runner::Preflight() {
           "No unambiguous implementation for '", current->plan.name, "'."));
     }
     for (const graph::Step& step : current->graph.steps) {
-      if (step.kind != StepKind::kCall) {
+      if (step.kind != StepKind::kCall || !step.external.empty()) {
         continue;
       }
       actions::ActionSchema schema;
@@ -486,6 +530,31 @@ absl::Status Runner::Preflight() {
 
 absl::Status Runner::RunCall(Scope& scope, StepId step) {
   ABSL_ASSIGN_OR_RETURN(CallHandle * handle, scope.Call(step));
+  if (!graph().steps[step].external.empty()) {
+    const auto binding = External(graph().steps[step].external);
+    if (!binding.ok()) {
+      handle->NeverStarted(binding.status());
+      return binding.status();
+    }
+    absl::Status status;
+    if ((*binding)->action) {
+      const auto action = (*binding)->action();
+      if (!action.ok()) {
+        handle->NeverStarted(action.status());
+        return absl::OkStatus();
+      }
+      handle->BorrowPorts((*binding)->port);
+      handle->Started(*action);
+      status = AwaitCall(graph().steps[step], *handle);
+    } else {
+      handle->Started(nullptr);
+      status = (*binding)->outcome();
+      handle->SetError(status);
+    }
+    handle->Done();
+    scope.CallFinished(step, status);
+    return absl::OkStatus();
+  }
   if (const absl::Status started = StartCall(scope, step, *handle);
       !started.ok()) {
     // A step that never started still has to say so: everything wiring itself
@@ -603,7 +672,9 @@ absl::Status Runner::StartCall(Scope& scope, StepId step, CallHandle& handle) {
   for (const auto& [name, declared] : schema.inputs) {
     ABSL_ASSIGN_OR_RETURN(const NodePtr node,
                           nested->GetInput(name, std::nullopt));
-    if (!written.contains(name) && declared.autofills.empty()) {
+    handle.RetainPort(name, syntax::PortDirection::kInput, node);
+    if (!written.contains(name) && declared.autofills.empty() &&
+        !(persistent() && scope.body_ == graph().root)) {
       unclosed.push_back(node);
     }
   }
@@ -611,7 +682,9 @@ absl::Status Runner::StartCall(Scope& scope, StepId step, CallHandle& handle) {
   for (const auto& [name, declared] : schema.outputs) {
     ABSL_ASSIGN_OR_RETURN(const NodePtr node,
                           nested->GetOutput(name, std::nullopt));
-    if (!read.contains(name)) {
+    handle.RetainPort(name, syntax::PortDirection::kOutput, node);
+    if (!read.contains(name) &&
+        !(persistent() && scope.body_ == graph().root)) {
       undrained.push_back(node);
     }
   }

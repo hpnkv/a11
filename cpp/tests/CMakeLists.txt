@@ -90,6 +90,7 @@ add_test(NAME a11_flow_test COMMAND a11_flow_test)
 # The executing half, which does link the node and action layers. Kept out of
 # a11_flow_test: the language tests run without the executing half.
 add_executable(a11_flow_runtime_test
+  flow_interactive_test.cc
   flow_runtime_test.cc
   flow_frame_test.cc
   flow_shape_test.cc

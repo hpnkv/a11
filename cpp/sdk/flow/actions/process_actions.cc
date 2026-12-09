@@ -14,6 +14,7 @@
 
 #include "sdk/flow/actions/process_actions.h"
 
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <csignal>
@@ -28,6 +29,7 @@
 #include <utility>
 #include <vector>
 
+#include <absl/cleanup/cleanup.h>
 #include <absl/status/status.h>
 #include <absl/status/status_macros.h>
 #include <absl/status/statusor.h>
@@ -42,6 +44,10 @@
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <paths.h>
+#include <spawn.h>
+#endif
 
 #include "a11/actions/action.h"
 #include "a11/actions/registry.h"
@@ -414,13 +420,110 @@ class ChildPlan {
 };
 
 /**
- * Forks and execs, and reports why it could not.
+ * Launches a child and reports why execution could not start.
  *
- * The child writes errno to @p report before exiting when exec fails.
+ * On fork-based hosts the child writes errno to @p report when exec fails.
  */
 absl::StatusOr<pid_t> Spawn(const ChildPlan& plan, const Sandbox& sandbox,
                             int stdin_fd, int stdout_fd, int stderr_fd,
                             Pipe& report) {
+#if defined(__APPLE__)
+  // Darwin applies Seatbelt through the command prepared by WrapIn(). Launch
+  // directly through the kernel; allocator atfork callbacks cannot run from
+  // a worker fiber in the child of a multithreaded host.
+  (void)sandbox;
+  (void)report;
+  posix_spawn_file_actions_t files;
+  int error = posix_spawn_file_actions_init(&files);
+  if (error != 0) {
+    return ErrnoStatus(error, "cannot prepare process file actions");
+  }
+  const absl::Cleanup destroy_files = [&] {
+    (void)posix_spawn_file_actions_destroy(&files);
+  };
+  for (const auto& [source, destination] :
+       std::array<std::pair<int, int>, 3>{{{stdin_fd, STDIN_FILENO},
+                                           {stdout_fd, STDOUT_FILENO},
+                                           {stderr_fd, STDERR_FILENO}}}) {
+    error = posix_spawn_file_actions_adddup2(&files, source, destination);
+    if (error != 0) {
+      return ErrnoStatus(error, "cannot prepare a process pipe");
+    }
+  }
+  if (plan.cwd() != nullptr) {
+    error = posix_spawn_file_actions_addchdir_np(&files, plan.cwd());
+    if (error != 0) {
+      return ErrnoStatus(error, "cannot prepare the process directory");
+    }
+  }
+  posix_spawnattr_t attributes;
+  error = posix_spawnattr_init(&attributes);
+  if (error != 0) {
+    return ErrnoStatus(error, "cannot prepare process attributes");
+  }
+  const absl::Cleanup destroy_attributes = [&] {
+    (void)posix_spawnattr_destroy(&attributes);
+  };
+  error = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP);
+  if (error == 0) {
+    error = posix_spawnattr_setpgroup(&attributes, 0);
+  }
+  if (error != 0) {
+    return ErrnoStatus(error, "cannot prepare the process group");
+  }
+
+  // Search the child's PATH and cwd, including a deliberately empty PATH.
+  // posix_spawnp searches the parent's environment instead.
+  std::vector<std::string> candidates;
+  if (std::strchr(plan.program(), '/') != nullptr) {
+    candidates.emplace_back(plan.program());
+  } else {
+    std::string_view path = _PATH_DEFPATH;
+    for (auto* entry = plan.envp(); *entry != nullptr; ++entry) {
+      const std::string_view value(*entry);
+      if (absl::StartsWith(value, "PATH=")) {
+        path = value.substr(5);
+        break;
+      }
+    }
+    for (;;) {
+      const auto separator = path.find(':');
+      const auto directory = path.substr(0, separator);
+      candidates.push_back(absl::StrCat(directory.empty() ? "." : directory,
+                                        "/", plan.program()));
+      if (separator == std::string_view::npos) {
+        break;
+      }
+      path.remove_prefix(separator + 1);
+    }
+  }
+  bool denied = false;
+  for (auto& candidate : candidates) {
+    pid_t pid = -1;
+    error = posix_spawn(&pid, candidate.c_str(), &files, &attributes,
+                        plan.argv(), plan.envp());
+    if (error == ENOEXEC) {
+      // execvp accepts executable shell text without a shebang.
+      std::string shell = "/bin/sh";
+      std::vector<char*> arguments{shell.data(), candidate.data()};
+      for (auto* argument = plan.argv() + 1; *argument != nullptr; ++argument) {
+        arguments.push_back(*argument);
+      }
+      arguments.push_back(nullptr);
+      error = posix_spawn(&pid, shell.c_str(), &files, &attributes,
+                          arguments.data(), plan.envp());
+    }
+    if (error == 0) {
+      return pid;
+    }
+    denied |= error == EACCES;
+    if (error != ENOENT && error != ENOTDIR && error != EACCES) {
+      return ErrnoStatus(error, "cannot start the process");
+    }
+  }
+  return ErrnoStatus(denied ? EACCES : ENOENT,
+                     "cannot find the process program");
+#else
   const pid_t pid = ::fork();
   if (pid < 0) {
     return ErrnoStatus(errno, "cannot fork");
@@ -463,6 +566,7 @@ absl::StatusOr<pid_t> Spawn(const ChildPlan& plan, const Sandbox& sandbox,
     fail(errno);
   }
   return pid;
+#endif
 }
 
 /**

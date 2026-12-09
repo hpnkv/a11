@@ -1148,7 +1148,7 @@ const absl::flat_hash_map<std::string_view, WordDoc>& StatementDocs() {
         "step's nodes stay local. A bound step exposes outputs through "
         "`step.port` and its outcome through `status step`. Pipeline form "
         "requires one unbound input and one output. A bare argument `x` "
-        "feeds port `x` from source `x`.",
+        "feeds port `x` from source `x`; a pipeline needs `x: source | stage`.",
         "search = run web-search(query: question, limit: 3)"}},
       {"call",
        {"Dispatches an action to the connected peer.",
@@ -1156,7 +1156,8 @@ const absl::flat_hash_map<std::string_view, WordDoc>& StatementDocs() {
         "The peer resolves the action. Its nodes cross the transport unless a "
         "`nodes` block or `via` places them locally. Pipeline form requires a "
         "known interface with one unbound input and one output. A bare "
-        "argument `x` feeds port `x` from source `x`.",
+        "argument `x` feeds port `x` from source `x`; a pipeline needs "
+        "`x: source | stage`.",
         "said = call text-upper(text: words)"}},
       {"try",
        {"Contains a step or block failure.", "a `run`, a `call`, or a block",

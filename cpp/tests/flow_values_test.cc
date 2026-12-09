@@ -28,6 +28,7 @@
 #include "a11/flow/parser.h"
 #include "a11/flow/syntax.h"
 #include "a11/flow/values.h"
+#include "a11/json_codec.h"
 
 namespace a11::flow {
 namespace {
@@ -981,6 +982,28 @@ TEST(FlowValues, ChunksTravelWholeUntilSomethingLooksInside) {
   const absl::StatusOr<Value> read = bridge->FromChunk(*chunk);
   ASSERT_TRUE(read.ok());
   EXPECT_EQ(Lookup(*read, Value::String("a")).integer(), 1);
+}
+
+TEST(FlowValues, MessagePackChunksExposeFieldsAndBinaryValues) {
+  auto bridge = NativeHostBridge();
+  auto packed = a11::PackMsgpack(
+      nlohmann::json{{"width", 1280},
+                     {"height", 800},
+                     {"payload", nlohmann::json::binary({0, 255, 42})}},
+      "Flow MessagePack test");
+  ASSERT_TRUE(packed.ok()) << packed.status();
+  data::Chunk chunk{.data = *packed};
+  chunk.metadata = data::ChunkMetadata{
+      .mimetype = "application/x-msgpack;type=example.Settings"};
+  auto decoded = bridge->FromChunk(chunk);
+  ASSERT_TRUE(decoded.ok()) << decoded.status();
+  EXPECT_EQ(Lookup(*decoded, Value::String("width")).integer(), 1280);
+  EXPECT_EQ(Lookup(*decoded, Value::String("height")).integer(), 800);
+  const auto payload = Lookup(*decoded, Value::String("payload"));
+  EXPECT_EQ(payload.kind(), Value::Kind::kBytes);
+  EXPECT_EQ(payload.text(), std::string("\0\xff*", 3));
+  chunk.data.pop_back();
+  EXPECT_FALSE(bridge->FromChunk(chunk).ok());
 }
 
 TEST(FlowValues, JsonChunkPreservesNestedWideIntegers) {

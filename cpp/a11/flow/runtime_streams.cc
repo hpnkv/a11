@@ -182,6 +182,14 @@ absl::StatusOr<ItemPtr> Scope::BoundItem(RefId ref) {
     }
   };
   const auto& one = graph().refs[ref];
+  if (!one.external.empty()) {
+    ABSL_ASSIGN_OR_RETURN(const auto binding, runner_->External(one.external));
+    if (!binding->value) {
+      return Fail("The interactive binding is not a value.");
+    }
+    ABSL_ASSIGN_OR_RETURN(auto value, binding->value());
+    return Item::Of(std::move(value));
+  }
   if (one.role == "initialized-value") {
     ABSL_RETURN_IF_ERROR(StepDone(one.bound_by));
     Value value;
@@ -240,6 +248,20 @@ absl::Status Scope::Produce(RefId ref, const Sink& sink) {
   };
   const Sink skipping(pass);
   const Sink& onward = skip > 0 ? skipping : sink;
+  if (!one.external.empty() && one.kind != RefKind::kBound) {
+    ABSL_ASSIGN_OR_RETURN(const auto binding, runner_->External(one.external));
+    if (!binding->source) {
+      return Fail("The interactive binding is not readable.");
+    }
+    ABSL_ASSIGN_OR_RETURN(auto reader, binding->source());
+    while (true) {
+      ABSL_ASSIGN_OR_RETURN(auto item, reader->Next());
+      if (item == nullptr) {
+        return absl::OkStatus();
+      }
+      ABSL_RETURN_IF_ERROR(onward.One(std::move(item)));
+    }
+  }
   switch (one.kind) {
     case RefKind::kSink:
       return Fail("A continuation sink cannot be read as a stream.");

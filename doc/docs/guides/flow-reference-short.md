@@ -80,7 +80,7 @@ separator strings remain literal.
 | `x = e` again | Reassign in source order; child updates join back. Reject conflicting parallel updates. |
 | `s = source \| stage` | Lazy stream alias: unused pipelines do not execute. Readers share production. Nested scopes replay outer streams; explicit `take` uses a shared cursor. A list is one value; `flatten` expands it. |
 | `x = take s`; `x = try take s` | Successive reads: EOF errors / returns `{has_value:false}`. Present items have `value`, including null. Upstream errors propagate. |
-| `j = run action(port: s, ...)`; `j = call action(s, ...)` | Local handler / peer dispatch. A bare `s` feeds input `s` from source `s`; argument order is free. Calls execute even if unused. Read `j.output`; write `j.input`. Unused outputs drain; unfed inputs close immediately, fed inputs after their last writer. |
+| `j = run action(port: s \| stage, ...)`; `j = call action(s, ...)` | Local handler / peer dispatch. A bare `s` feeds input `s` from source `s`; a pipeline needs `port: source \| stage`. Argument order is free. Calls execute even if unused. Read `j.output`; write `j.input`. Unused outputs drain; unfed inputs close immediately, fed inputs after their last writer. |
 | `s \| run f(config: e)`; `s \| call m::f(...)` | Once per whole stream. Exactly one unsupplied input (optional inputs count) and one declared output. Interface required. |
 | `run f(input: s) \| packb -> out`; `call m::f(input: s) -> out` | Pipeline starter: every input supplied, including optional inputs, and exactly one declared output. A transfer reads and starts it; an unread pipeline alias does not. Bare calls remain eager. |
 | `s \| map (run f(input: it)).output` | Per-item invocation; distinct from whole-stream application. |
@@ -109,6 +109,11 @@ separator strings remain literal.
 | `v?.field`, `v?[key]`; `s \| present` | Safe projection returns `std::option[T]`: missing is absent, present null remains present. Safe chaining unwraps an option base. `present` drops absent options and emits present payloads. |
 | `T{field:e}`; `e as T`; `[e, ...]`; `{key:e, ...other}` | Typed record, cast, list, object/spread. Object fields omit absent options and unwrap present ones. Quote forms accept `b`, `r`, `br`, or `rb` prefixes. Literals: `true`, `false`, `null`. |
 | `+`, `-`, `*`, `/`, `%`; `== != < <= > >= in`; `not`, `and`, `or` | Checked numeric arithmetic, comparison/membership, short-circuit logic. `%` requires integers; strict integer `/` requires an exact quotient. Time ± duration, duration ± duration, time − time, unary duration minus, and duration × number in either order are supported. Space subtraction: `a-b` is a name. |
+
+A pipeline in a list element, record field, or index needs parentheses and reads
+one value. An empty stream supplies `null`; `take` fails on EOF, `collect`
+produces a list, and `consume` requires exactly one item. Function arguments
+accept pipelines directly; `zip` and `interleave` read their full sources.
 
 `fail` and `abort` accept these named failure codes: `CANCELLED`, `UNKNOWN`,
 `INVALID_ARGUMENT`, `DEADLINE_EXCEEDED`, `NOT_FOUND`, `ALREADY_EXISTS`,

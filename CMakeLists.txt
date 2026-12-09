@@ -16,6 +16,9 @@ cmake_minimum_required(VERSION 3.28)
 
 project(a11-superbuild LANGUAGES CXX)
 
-include(CTest)
+set(A11_IS_TOP_LEVEL ${PROJECT_IS_TOP_LEVEL})
+if(A11_IS_TOP_LEVEL)
+  include(CTest)
+endif()
 
 add_subdirectory(cpp)

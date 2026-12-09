@@ -715,6 +715,12 @@
       "summary": "A byte literal needs ASCII source characters."
     },
     {
+      "code": "flow.syntax.shorthand-argument",
+      "family": "syntax",
+      "severity": "error",
+      "summary": "An action argument shorthand requires a single name."
+    },
+    {
       "code": "flow.syntax.statement-end",
       "family": "syntax",
       "severity": "error",
@@ -743,6 +749,12 @@
       "family": "syntax",
       "severity": "error",
       "summary": "Invalid character in Flow source."
+    },
+    {
+      "code": "flow.syntax.ungrouped-pipeline",
+      "family": "syntax",
+      "severity": "error",
+      "summary": "A value position needs parentheses around a pipeline."
     },
     {
       "code": "flow.syntax.unsupported-operator",

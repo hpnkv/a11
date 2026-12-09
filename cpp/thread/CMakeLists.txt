@@ -108,7 +108,7 @@ target_compile_definitions(
   Thread PRIVATE
   THREAD_DEFAULT_FIBER_STACK_SIZE=${THREAD_DEFAULT_FIBER_STACK_SIZE})
 
-if(BUILD_TESTING)
+if(A11_BUILD_TESTING)
   add_executable(thread_test tests/thread_test.cc)
   target_link_libraries(thread_test PRIVATE Thread GTest::gtest_main)
   target_compile_options(

@@ -32,6 +32,9 @@ Scope::~Scope() {
   }
 
   for (auto& [step, handle] : calls_) {
+    if (!graph().steps[step].external.empty()) {
+      continue;
+    }
     const auto action = handle->action_now();
     if (action == nullptr || action->IsDone()) {
       continue;
@@ -60,6 +63,9 @@ Scope::~Scope() {
     owned.map->Discard(owned.id, owned.node).status().IgnoreError();
   }
   for (auto& [step, handle] : calls_) {
+    if (!graph().steps[step].external.empty()) {
+      continue;
+    }
     const auto action = handle->action_now();
     if (action == nullptr || graph().steps[step].action_id != kNone) {
       continue;
@@ -99,6 +105,7 @@ Scope::~Scope() {
   calls_.clear();
   destinations_.clear();
   writer_groups_.clear();
+  exports_.clear();
   buffers_.clear();
   lazies_.clear();
   single_slots_.clear();
@@ -134,7 +141,7 @@ absl::Status Scope::Prepare() {
     if (flow.steps[step].kind != StepKind::kCall) {
       continue;
     }
-    if (!check_ports) {
+    if (!check_ports || !flow.steps[step].external.empty()) {
       calls_.Construct(step, monitor());
       continue;
     }
@@ -235,6 +242,9 @@ absl::Status Scope::Prepare() {
   // A node of the flow's own that nothing writes still has to end, or a reader
   // of it would wait for a value that was never coming.
   for (const RefId ref : analysis_->nodes) {
+    if (runner_->persistent() && body_ == flow.root) {
+      continue;
+    }
     if (flow.refs[ref].id_expr != kNone) {
       continue;
     }
@@ -252,8 +262,26 @@ absl::Status Scope::Prepare() {
 
   for (const RefId ref : analysis_->destinations) {
     const auto writers = analysis_->writers.find(ref);
-    const int count = writers == analysis_->writers.end() ? 0 : writers->second;
+    int count = writers == analysis_->writers.end() ? 0 : writers->second;
     const graph::Ref& one = flow.refs[ref];
+    const bool closes = std::any_of(
+        flow.steps.begin(), flow.steps.end(), [&](const auto& step) {
+          return step.kind == StepKind::kClose && step.outcome != kNone &&
+                 flow.refs[step.outcome].subject == ref;
+        });
+    if (runner_->persistent() && body_ == flow.root && !closes && count > 0) {
+      if (one.kind == RefKind::kNode) {
+        ++count;
+      } else if (one.kind == RefKind::kCallPort && one.call != kNone &&
+                 !flow.steps[one.call].external.empty()) {
+        const auto* plan = runner_->shapes().Flow(flow.steps[one.call].action);
+        const auto* port =
+            plan == nullptr ? nullptr : plan->Port(one.name, one.direction);
+        if (port != nullptr && !port->unary) {
+          ++count;
+        }
+      }
+    }
     if (one.kind == RefKind::kSink) {
       writer_groups_.Construct(ref,
                                WriterGroup{count, absl::OkStatus(), nullptr});
@@ -413,6 +441,13 @@ absl::StatusOr<NodePtr> Scope::MakeLocalNode(RefId ref) {
     ABSL_RETURN_IF_ERROR(work_->CheckActive());
   }
   const graph::Ref& one = graph().refs[ref];
+  if (!one.external.empty()) {
+    ABSL_ASSIGN_OR_RETURN(const auto binding, runner_->External(one.external));
+    if (!binding->node) {
+      return Fail("The interactive binding is not a node.");
+    }
+    return binding->node();
+  }
   std::shared_ptr<nodes::NodeMap> map;
   if (one.node_map.empty()) {
     map = runner_->action()->GetNodeMap();
@@ -483,12 +518,24 @@ absl::StatusOr<NodePtr> Scope::ReadableNode(RefId ref) {
 
 absl::Status Scope::ReadNode(const NodePtr& node, const Sink& sink,
                              std::string_view port_type) {
+  std::shared_ptr<stores::ChunkStoreReader> reader;
+  if (runner_->persistent()) {
+    auto options = node->GetReaderOptions();
+    options.pop_chunks = false;
+    ABSL_ASSIGN_OR_RETURN(reader, node->OpenReader(options));
+  }
+  const absl::Cleanup cancel = [&] {
+    if (reader != nullptr) {
+      reader->Cancel();
+    }
+  };
   // Batched logical reads follow references without waiting to fill a batch.
   std::vector<ItemPtr> items;
   items.reserve(kQueueDepth);
   while (true) {
     absl::StatusOr<std::vector<std::optional<data::NodeFragment>>> batch =
-        node->NextLogicalFragments(kQueueDepth).Await();
+        reader != nullptr ? reader->NextLogicalMany(kQueueDepth).Await()
+                          : node->NextLogicalFragments(kQueueDepth).Await();
     if (!batch.ok()) {
       return batch.status();
     }
@@ -634,10 +681,9 @@ absl::Status Scope::EnsureStep(StepId step) {
   return absl::OkStatus();
 }
 
-absl::Status Scope::Run() {
+absl::Status Scope::Start(Group* absl_nonnull group) {
   ABSL_RETURN_IF_ERROR(Prepare());
-  Group group(monitor(), parent_ == nullptr ? nullptr : parent_->work_);
-  work_ = &group;
+  work_ = group;
   // A node of the flow's own that nothing writes is ended here, and without a
   // fiber each: `Finalize` hands the write and the close to the node's own
   // writer pump, so the awaitables are collected and waited on together.
@@ -656,7 +702,7 @@ absl::Status Scope::Run() {
     ABSL_RETURN_IF_ERROR(closed.status());
   }
   for (auto& [gate, refs] : gated_closing) {
-    group.Spawn([this, closing_refs = std::move(refs)]() -> absl::Status {
+    group->Spawn([this, closing_refs = std::move(refs)]() -> absl::Status {
       for (const auto ref : closing_refs) {
         ABSL_ASSIGN_OR_RETURN(const NodePtr node, LocalNode(ref));
         ABSL_RETURN_IF_ERROR(node->Finalize({.wait = true}).Await().status());
@@ -669,7 +715,7 @@ absl::Status Scope::Run() {
       slot->Wanted();
     }
     if (!slot->inline_producer()) {
-      group.Spawn([this, slot]() -> absl::Status {
+      group->Spawn([this, slot]() -> absl::Status {
         if (runner_->transport_stats != nullptr) {
           runner_->transport_stats->slot_pumps.fetch_add(
               1, std::memory_order_relaxed);
@@ -680,7 +726,7 @@ absl::Status Scope::Run() {
   }
   for (auto& [ref, bus] : buses_) {
     Bus* one = &*bus;
-    const auto task = group.Spawn(
+    const auto task = group->Spawn(
         [this, one]() -> absl::Status {
           if (runner_->transport_stats != nullptr) {
             runner_->transport_stats->bus_pumps.fetch_add(
@@ -698,7 +744,7 @@ absl::Status Scope::Run() {
   }
   for (auto& [ref, buffer] : buffers_) {
     Buffer* one = &*buffer;
-    group.Spawn([this, one]() -> absl::Status {
+    group->Spawn([this, one]() -> absl::Status {
       if (runner_->transport_stats != nullptr) {
         runner_->transport_stats->buffer_pumps.fetch_add(
             1, std::memory_order_relaxed);
@@ -711,6 +757,12 @@ absl::Status Scope::Run() {
       ABSL_RETURN_IF_ERROR(EnsureStep(step));
     }
   }
+  return absl::OkStatus();
+}
+
+absl::Status Scope::Run() {
+  Group group(monitor(), parent_ == nullptr ? nullptr : parent_->work_);
+  ABSL_RETURN_IF_ERROR(Start(&group));
   const absl::Status result = group.Join();
   if (!result.ok()) {
     const auto owner_step = graph().bodies[body_].owner_step;

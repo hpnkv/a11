@@ -76,6 +76,20 @@ struct RuntimeLayouts {
 };
 
 struct RuntimeAccess {
+  static absl::StatusOr<std::shared_ptr<CompiledProgram>> CompileCell(
+      std::string source, std::string source_name,
+      absl::Span<const Symbol> bindings, const ModuleSources& modules = {},
+      CompilationLimits limits = {},
+      const Program* absl_nullable context = nullptr) {
+    return CompiledProgram::CompileBound(
+        std::move(source), std::move(source_name), modules, {}, limits, false,
+        bindings, true, context);
+  }
+
+  static bool RetainsBindings(const CompiledProgram& program) {
+    return program.retain_bindings_;
+  }
+
   static const RuntimeLayouts::Flow& Layout(const CompiledProgram& program,
                                             std::string_view flow) {
     return program.layouts_->flows.at(std::string(flow));

@@ -210,6 +210,7 @@ absl::StatusOr<Value> CheckedInteger(const Value& value, IntegerSpec type) {
 }
 
 absl::StatusOr<Value> ReadJson(std::string_view text);
+absl::StatusOr<Value> ReadMsgpack(std::string_view bytes);
 
 // absl's predicates take an `unsigned char`; the casts are the conversion the
 // standard library asks for rather than anything about the character.
@@ -597,6 +598,9 @@ class NativeBridge final : public HostBridge {
       readable = &materialized;
     }
     const std::string mimetype = readable->GetMimetype();
+    if (absl::StartsWith(mimetype, data::kMsgpackMimetype)) {
+      return ReadMsgpack(readable->data);
+    }
     if (absl::StrContains(mimetype, "json") || mimetype.empty()) {
       auto parsed = ReadJson(readable->data);
       if (parsed.ok()) {
@@ -1966,8 +1970,8 @@ class ValueJsonSax final : public nlohmann::json_sax<nlohmann::json> {
     return Put(Value::String(std::move(value)));
   }
 
-  bool binary(binary_t& /*value*/) override {
-    return Fail(Invalid("Binary data is not JSON."));
+  bool binary(binary_t& value) override {
+    return Put(Value::Bytes(std::string(value.begin(), value.end())));
   }
 
   bool start_object(std::size_t /*elements*/) override {
@@ -2050,6 +2054,15 @@ absl::StatusOr<Value> ReadJson(std::string_view text) {
   ValueJsonSax sax;
   if (!nlohmann::json::sax_parse(text, &sax)) {
     return sax.error().ok() ? Invalid("Invalid JSON.") : sax.error();
+  }
+  return sax.Take();
+}
+
+absl::StatusOr<Value> ReadMsgpack(std::string_view bytes) {
+  ValueJsonSax sax;
+  if (!nlohmann::json::sax_parse(bytes, &sax,
+                                 nlohmann::json::input_format_t::msgpack)) {
+    return sax.error().ok() ? Invalid("Invalid MessagePack.") : sax.error();
   }
   return sax.Take();
 }

@@ -109,6 +109,11 @@ class CompiledProgram {
  private:
   friend struct RuntimeAccess;
   CompiledProgram() = default;
+  static absl::StatusOr<std::shared_ptr<CompiledProgram>> CompileBound(
+      std::string source, std::string source_name, const ModuleSources& modules,
+      ModuleResolver resolver, CompilationLimits limits, bool single_item_slots,
+      absl::Span<const Symbol> bindings, bool retain_bindings,
+      const Program* absl_nullable context = nullptr);
 
   std::shared_ptr<const RuntimeLayouts> layouts_;
 
@@ -120,6 +125,7 @@ class CompiledProgram {
   ResolveResult resolved_;
   PreparedExpressions prepared_;
   bool single_item_slots_ = false;
+  bool retain_bindings_ = false;
   absl::flat_hash_map<std::string, SingleItemAnalysis> single_items_;
 };
 

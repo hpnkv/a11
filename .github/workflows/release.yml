@@ -125,6 +125,7 @@ jobs:
           cmake -S cpp -B build-cpp -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/a11-sdk" \
+            -DA11_DEPS_PREFIX="$RUNNER_TEMP/a11-deps" \
             -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/a11-deps" \
             -DOPENSSL_ROOT_DIR="$RUNNER_TEMP/a11-deps" \
             -DA11_BUILD_PYTHON=OFF \
@@ -132,6 +133,7 @@ jobs:
             -DBUILD_TESTING=OFF ${{ matrix.cmake_arch_args }}
           cmake --build build-cpp --parallel 4
           cmake --install build-cpp
+          scripts/smoke_cmake_install.sh build-cpp
           tar -C "$RUNNER_TEMP/a11-sdk" -czf \
             "a11-cpp-${{ needs.validate.outputs.version }}-${{ matrix.platform }}-${{ matrix.arch }}.tar.gz" .
         env:

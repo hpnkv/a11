@@ -528,6 +528,21 @@ absl::StatusOr<absl::Time> Scope::DeadlineAt(const graph::Step& step) {
 
 absl::Status Scope::RunWait(StepId step) {
   const graph::Step& one = graph().steps[step];
+  if (one.kind == StepKind::kClose && runner_->persistent() &&
+      one.outcome != kNone) {
+    const auto subject = graph().refs[one.outcome].subject;
+    if (subject != kNone) {
+      if (auto* destination = FindDestination(subject);
+          destination != nullptr) {
+        if (destination->writers() <= 0) {
+          ABSL_RETURN_IF_ERROR(destination->End());
+        }
+      } else {
+        ABSL_ASSIGN_OR_RETURN(auto node, DestinationNode(subject));
+        ABSL_RETURN_IF_ERROR(CloseNode(node));
+      }
+    }
+  }
   ABSL_ASSIGN_OR_RETURN(const absl::Time deadline, DeadlineAt(one));
   if (!one.subjects.empty()) {
     return RunWaitMany(step);

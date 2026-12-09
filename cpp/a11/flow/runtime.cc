@@ -28,9 +28,20 @@ using internal::MakeRuntimeHandler;
 absl::StatusOr<std::shared_ptr<CompiledProgram>> CompiledProgram::Compile(
     std::string source, std::string source_name, const ModuleSources& modules,
     ModuleResolver resolver, CompilationLimits limits, bool single_item_slots) {
+  return CompileBound(std::move(source), std::move(source_name), modules,
+                      std::move(resolver), limits, single_item_slots, {},
+                      false);
+}
+
+absl::StatusOr<std::shared_ptr<CompiledProgram>> CompiledProgram::CompileBound(
+    std::string source, std::string source_name, const ModuleSources& modules,
+    ModuleResolver resolver, CompilationLimits limits, bool single_item_slots,
+    absl::Span<const Symbol> bindings, bool retain_bindings,
+    const Program* absl_nullable context) {
   CompilationBudget budget(limits);
   auto compiled = std::shared_ptr<CompiledProgram>(new CompiledProgram());
   compiled->source_ = std::move(source);
+  compiled->retain_bindings_ = retain_bindings;
   compiled->source_name_ = std::move(source_name);
   LinkedModule linked =
       LinkModules(compiled->source_, compiled->source_name_, modules,
@@ -38,8 +49,9 @@ absl::StatusOr<std::shared_ptr<CompiledProgram>> CompiledProgram::Compile(
   compiled->linked_source_ = linked.source;
   compiled->members_ = linked.members;
   compiled->parsed_ = std::move(linked.parsed);
-  compiled->resolved_ = Resolve(compiled->linked_source_, compiled->parsed_,
-                                /*build_graph=*/true, nullptr, limits, &budget);
+  compiled->resolved_ =
+      Resolve(compiled->linked_source_, compiled->parsed_,
+              /*build_graph=*/true, context, limits, &budget, bindings);
   linked.Locate(compiled->resolved_.diagnostics);
   compiled->resolved_.program.source_name = compiled->source_name_;
   if (const Diagnostic* first = compiled->resolved_.FirstError();

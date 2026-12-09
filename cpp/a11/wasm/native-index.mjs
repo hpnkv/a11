@@ -27,8 +27,11 @@ export { createHttpClient } from "./http-client.mjs";
 const DEFAULT_HOST_ACTION_TIMEOUT_MS = 30_000;
 
 export async function createA11WasmRuntime(options = {}) {
-  const WorkerClass = globalThis.Worker ??
-    (await import("node:worker_threads")).Worker;
+  const createWorker = options.createWorker ?? (async (url, settings) => {
+    const WorkerClass = globalThis.Worker ??
+      (await import("node:worker_threads")).Worker;
+    return new WorkerClass(url, settings);
+  });
   const workerUrl = new URL(options.workerUrl ?? "./native_worker.mjs", import.meta.url);
   const moduleUrl = String(options.moduleUrl ??
     new URL("./build/threaded/a11-native.mjs", import.meta.url));
@@ -123,9 +126,9 @@ export async function createA11WasmRuntime(options = {}) {
     }
   }
 
-  function spawn() {
+  async function spawn() {
+    const current = await createWorker(workerUrl, {type: "module"});
     return new Promise((resolve, reject) => {
-      const current = new WorkerClass(workerUrl, { type: "module" });
       worker = current;
       function message(value) {
         const data = value?.data ?? value;

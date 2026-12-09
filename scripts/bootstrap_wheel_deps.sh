@@ -17,6 +17,10 @@ set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
 prefix=${A11_DEPS_PREFIX:?A11_DEPS_PREFIX must name an installation prefix}
+if [[ "${A11_DEPS_LOCKED:-}" != 1 ]]; then
+  exec cmake -DA11_DEPS_PREFIX="${prefix}" \
+    -P "${script_dir}/bootstrap_deps.cmake"
+fi
 arch=${A11_WHEEL_ARCH:-$(uname -m)}
 host_os=$(uname -s)
 deployment_tag=
@@ -71,31 +75,99 @@ fi
 # prefixes that predate it need a rebuild for -- they carry mimalloc under lib64,
 # where its package config cannot find its own object file.
 stamp="${prefix}/.a11-wheel-deps-v13-${arch}${deployment_tag}${spinlock_tag}${sanitize_tag}"
-if [[ -f "${stamp}" ]]; then
+legacy_prefix=false
+if [[ -f "${stamp}" && ! -f "${prefix}/.a11-dep-stamps-v1" ]]; then
+  legacy_prefix=true
+fi
+
+components=" ${A11_DEPS_COMPONENTS:-openssl curl boost mimalloc json nghttp2 hiredis uvw alsa portaudio whisper} "
+component_stamp() {
+  local component=$1
+  local version
+  local extra=
+  case "${component}" in
+    openssl) version=3.5.2 ;;
+    curl) version=8.11.0 ;;
+    boost) version=1.90.0; extra="${spinlock_tag}${sanitize_tag}" ;;
+    mimalloc) version=2.1.7 ;;
+    json) version=3.12.0 ;;
+    nghttp2) version=1.69.0 ;;
+    hiredis) version=1.3.0 ;;
+    uvw) version=3.4.0-libuv-1.48 ;;
+    alsa) version=1.2.14 ;;
+    portaudio) version=19.7.0 ;;
+    whisper) version=1.9.2 ;;
+    *) echo "Unknown managed dependency: ${component}" >&2; return 2 ;;
+  esac
+  printf '%s' "${prefix}/.a11-dep-${component}-${version}-${arch}${deployment_tag}${extra}"
+}
+needs_component() {
+  [[ "${legacy_prefix}" == false && "${components}" == *" $1 "* \
+     && ! -f "$(component_stamp "$1")" ]]
+}
+finish_component() {
+  rm -f "${prefix}"/.a11-relocated-*
+  mkdir -p "${prefix}/share/licenses/a11"
+  cp "$2" "${prefix}/share/licenses/a11/$1.txt"
+  touch "$(component_stamp "$1")"
+}
+if [[ "${legacy_prefix}" == true ]]; then
+  for component in openssl curl boost mimalloc json nghttp2 hiredis uvw \
+      alsa portaudio whisper; do
+    touch "$(component_stamp "${component}")"
+  done
+  touch "${prefix}/.a11-dep-stamps-v1"
+  legacy_prefix=false
+fi
+read -r relocation_checksum _ < <(cksum "${script_dir}/relocate_cmake_prefix.cmake")
+relocation_stamp="${prefix}/.a11-relocated-${relocation_checksum}"
+ready=true
+for component in ${components}; do
+  component_stamp "${component}" > /dev/null
+  if [[ "${component}" == alsa && "${host_os}" != Linux ]]; then
+    continue
+  fi
+  if needs_component "${component}" \
+      || [[ ! -f "${prefix}/share/licenses/a11/${component}.txt" ]]; then
+    ready=false
+  fi
+done
+if [[ "${components}" == *" uvw "* \
+      && ! -f "${prefix}/share/licenses/a11/libuv.txt" ]]; then
+  ready=false
+fi
+if [[ "${ready}" == true && -f "${relocation_stamp}" ]]; then
   exit 0
 fi
 
-jobs=$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)
-work=$(mktemp -d "${TMPDIR:-/tmp}/a11-wheel-deps.XXXXXX")
-trap 'rm -rf "${work}"' EXIT
-mkdir -p "${prefix}"
+if [[ "${ready}" == false && "${A11_DEPS_NO_DOWNLOAD:-OFF}" == ON ]]; then
+  echo "Missing managed dependencies or licences in ${prefix}." >&2
+  echo "Prepopulate A11_DEPS_PREFIX or enable A11_FETCH_MISSING_DEPS." >&2
+  exit 2
+fi
+
+jobs=${A11_DEPS_JOBS:-${CMAKE_BUILD_PARALLEL_LEVEL:-8}}
+work=${A11_DEPS_BUILD_DIR:-"${prefix}/.a11-build"}
+mkdir -p "${prefix}" "${work}"
 
 download_and_extract() {
   local url=$1
   local archive=$2
   local attempt
-  # The failures that actually happen here are HTTP ones: GitHub's codeload
-  # endpoint rate-limits (429) a host that asks for several archives in a row,
-  # and curl's own --retry ignores a 4xx/5xx response. The flag that would fix
-  # that, --retry-all-errors, arrived in curl 7.71 and the manylinux_2_28 image
-  # ships an older one -- where an unknown option is a hard error, not a warning,
-  # so passing it fails every Linux wheel build. Retrying the whole request in
-  # the shell needs no flag at all and works on every curl: --fail turns an HTTP
-  # error into a non-zero exit, which is what this loop reacts to.
+  local cached_url=
+  if [[ -f "${work}/${archive}.url" ]]; then
+    cached_url=$(cat "${work}/${archive}.url")
+  fi
+  if [[ "${cached_url}" == "${url}" && -f "${work}/${archive}.extracted" ]]; then
+    return 0
+  fi
   for attempt in 1 2 3 4 5; do
     if curl --fail --location --retry 3 --connect-timeout 30 \
-        --output "${work}/${archive}" "${url}"; then
+        --output "${work}/${archive}.tmp" "${url}"; then
+      mv "${work}/${archive}.tmp" "${work}/${archive}"
       tar -xf "${work}/${archive}" -C "${work}"
+      printf '%s' "${url}" > "${work}/${archive}.url"
+      touch "${work}/${archive}.extracted"
       return 0
     fi
     if [[ "${attempt}" -lt 5 ]]; then
@@ -162,6 +234,8 @@ case "${host_os}:${arch}" in
     ;;
 esac
 
+cmake_arch_args+=(-DFETCHCONTENT_UPDATES_DISCONNECTED=ON)
+
 # Opt-in sanitizer support for the prefix's Boost. Set A11_DEPS_SANITIZE=address
 # (into a *separate* A11_DEPS_PREFIX from your normal one) to build Boost.Context
 # with BOOST_USE_ASAN, which emits __sanitizer_start/finish_switch_fiber around
@@ -189,7 +263,7 @@ install_linux_package() {
   fi
 }
 
-if [[ "${host_os}" == Linux ]]; then
+if [[ "${host_os}" == Linux && "${ready}" == false ]]; then
   # manylinux_2_28's perl-interpreter package omits core modules like
   # IPC::Cmd that OpenSSL's Configure requires; the full "perl" metapackage
   # isn't installed by default the way it was on older manylinux images.
@@ -203,6 +277,7 @@ if [[ "${host_os}" == Linux ]]; then
   fi
 fi
 
+if needs_component openssl; then
 download_and_extract \
   "https://github.com/openssl/openssl/releases/download/openssl-3.5.2/openssl-3.5.2.tar.gz" \
   openssl.tar.gz
@@ -213,7 +288,10 @@ download_and_extract \
   make -j "${jobs}"
   make install_sw
 )
+finish_component openssl "${work}/openssl-3.5.2/LICENSE.txt"
+fi
 
+if needs_component curl; then
 # libcurl backs the native OTLP/HTTP span exporter. Built static against the
 # OpenSSL above, with optional protocols disabled, so the wheel gains no new
 # dynamic dependency (verified by scripts/audit_wheel.py). HTTP/1.1 is
@@ -224,7 +302,11 @@ download_and_extract \
 cmake -S "${work}/curl-8.11.0" -B "${work}/curl-build" \
   -G Ninja -DBUILD_SHARED_LIBS=OFF -DBUILD_CURL_EXE=OFF \
   -DBUILD_TESTING=OFF -DCURL_USE_OPENSSL=ON \
-  -DOPENSSL_ROOT_DIR="${prefix}" -DCURL_ZLIB=OFF -DCURL_BROTLI=OFF \
+  -DOPENSSL_ROOT_DIR="${prefix}" \
+  ${A11_DEPS_OPENSSL_INCLUDE:+-DOPENSSL_INCLUDE_DIR="${A11_DEPS_OPENSSL_INCLUDE}"} \
+  ${A11_DEPS_OPENSSL_SSL:+-DOPENSSL_SSL_LIBRARY="${A11_DEPS_OPENSSL_SSL}"} \
+  ${A11_DEPS_OPENSSL_CRYPTO:+-DOPENSSL_CRYPTO_LIBRARY="${A11_DEPS_OPENSSL_CRYPTO}"} \
+  -DCURL_ZLIB=OFF -DCURL_BROTLI=OFF \
   -DCURL_ZSTD=OFF -DUSE_NGHTTP2=OFF -DUSE_LIBIDN2=OFF \
   -DCURL_USE_LIBPSL=OFF -DCURL_USE_LIBSSH2=OFF -DCURL_DISABLE_LDAP=ON \
   -DCURL_DISABLE_LDAPS=ON -DBUILD_LIBCURL_DOCS=OFF -DBUILD_MISC_DOCS=OFF \
@@ -233,7 +315,10 @@ cmake -S "${work}/curl-8.11.0" -B "${work}/curl-build" \
   -DCMAKE_INSTALL_PREFIX="${prefix}" -DCMAKE_INSTALL_LIBDIR=lib \
   ${cmake_arch_args[@]+"${cmake_arch_args[@]}"}
 cmake --build "${work}/curl-build" --target install -j "${jobs}"
+finish_component curl "${work}/curl-8.11.0/COPYING"
+fi
 
+if needs_component boost; then
 download_and_extract \
   "https://archives.boost.io/release/1.90.0/source/boost_1_90_0.tar.bz2" \
   boost.tar.bz2
@@ -243,13 +328,18 @@ download_and_extract \
   # added code is guarded by BOOST_OS_MACOS and a >=14.4 deployment target, so
   # applying it on every platform is harmless. Fail loudly if it no longer
   # applies (e.g. after a Boost bump) rather than silently building without it.
-  patch -p1 < "${script_dir}/patches/boost-fiber-macos-futex.patch"
+  patch -f -R -p1 --dry-run \
+    < "${script_dir}/patches/boost-fiber-macos-futex.patch" > /dev/null 2>&1 \
+    || patch -f -p1 < "${script_dir}/patches/boost-fiber-macos-futex.patch"
   ./bootstrap.sh --prefix="${prefix}" \
     --with-libraries=atomic,chrono,container,context,date_time,fiber,filesystem,thread
   ./b2 -j "${jobs}" "${boost_arch_args[@]}" cxxstd=20 variant=release \
     link=static runtime-link=shared threading=multi install
 )
+finish_component boost "${work}/boost_1_90_0/LICENSE_1_0.txt"
+fi
 
+if needs_component mimalloc; then
 # mimalloc replaces the C library's malloc in A11's native executables, which is
 # worth ~+25% throughput on the server benchmark (bench/PERF_PLAN.md).
 #
@@ -280,7 +370,10 @@ cmake -S "${work}/mimalloc-2.1.7" -B "${work}/mimalloc-build" \
   -DMI_BUILD_STATIC=ON -DMI_BUILD_OBJECT=ON \
   ${cmake_arch_args[@]+"${cmake_arch_args[@]}"}
 cmake --build "${work}/mimalloc-build" --target install -j "${jobs}"
+finish_component mimalloc "${work}/mimalloc-2.1.7/LICENSE"
+fi
 
+if needs_component json; then
 download_and_extract \
   "https://github.com/nlohmann/json/archive/refs/tags/v3.12.0.tar.gz" \
   nlohmann-json.tar.gz
@@ -288,7 +381,10 @@ cmake -S "${work}/json-3.12.0" -B "${work}/json-build" \
   -G Ninja -DJSON_BuildTests=OFF -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX="${prefix}" ${cmake_arch_args[@]+"${cmake_arch_args[@]}"}
 cmake --build "${work}/json-build" --target install -j "${jobs}"
+finish_component json "${work}/json-3.12.0/LICENSE.MIT"
+fi
 
+if needs_component nghttp2; then
 download_and_extract \
   "https://github.com/nghttp2/nghttp2/archive/refs/tags/v1.69.0.tar.gz" \
   nghttp2.tar.gz
@@ -299,7 +395,10 @@ cmake -S "${work}/nghttp2-1.69.0" -B "${work}/nghttp2-build" \
   -DCMAKE_INSTALL_PREFIX="${prefix}" -DCMAKE_INSTALL_LIBDIR=lib \
   ${cmake_arch_args[@]+"${cmake_arch_args[@]}"}
 cmake --build "${work}/nghttp2-build" --target install -j "${jobs}"
+finish_component nghttp2 "${work}/nghttp2-1.69.0/COPYING"
+fi
 
+if needs_component hiredis; then
 download_and_extract \
   "https://github.com/redis/hiredis/archive/refs/tags/v1.3.0.tar.gz" \
   hiredis.tar.gz
@@ -311,7 +410,10 @@ cmake -S "${work}/hiredis-1.3.0" -B "${work}/hiredis-build" \
   -DCMAKE_INSTALL_PREFIX="${prefix}" -DCMAKE_INSTALL_LIBDIR=lib \
   ${cmake_arch_args[@]+"${cmake_arch_args[@]}"}
 cmake --build "${work}/hiredis-build" --target install -j "${jobs}"
+finish_component hiredis "${work}/hiredis-1.3.0/COPYING"
+fi
 
+if needs_component uvw; then
 download_and_extract \
   "https://github.com/skypjack/uvw/archive/refs/tags/v3.4.0_libuv_v1.48.tar.gz" \
   uvw.tar.gz
@@ -332,6 +434,8 @@ uv_bundled_include="${prefix}/include/uvw/uv/include"
 if [[ -f "${uv_bundled_include}/uv.h" ]]; then
   cp -R "${uv_bundled_include}/." "${prefix}/include/"
 fi
+finish_component uvw "${work}/uvw-3.4.0_libuv_v1.48/LICENSE"
+fi
 
 # PortAudio's Linux backend uses ALSA. Build that system-facing library as a
 # static archive so the Python extension does not acquire a libasound.so loader
@@ -339,6 +443,7 @@ fi
 # built-in Core Audio frameworks and needs no corresponding dependency.
 alsa_cmake_args=()
 if [[ "${host_os}" == Linux ]]; then
+  if needs_component alsa; then
   download_and_extract \
     "https://www.alsa-project.org/files/pub/lib/alsa-lib-1.2.14.tar.bz2" \
     alsa-lib.tar.bz2
@@ -349,18 +454,23 @@ if [[ "${host_os}" == Linux ]]; then
     # null pointer: listing audio devices segfaults instead of returning a
     # status. Fail loudly if the patch stops applying rather than shipping a
     # build that crashes on the first Pa_Initialize().
-    patch -p1 < "${script_dir}/patches/alsa-lib-static-dlorigin.patch"
+    patch -f -R -p1 --dry-run \
+      < "${script_dir}/patches/alsa-lib-static-dlorigin.patch" > /dev/null 2>&1 \
+      || patch -f -p1 < "${script_dir}/patches/alsa-lib-static-dlorigin.patch"
     CFLAGS="-fPIC ${CFLAGS:-}" ./configure \
       --prefix="${prefix}" --libdir="${prefix}/lib" \
       --disable-shared --enable-static --disable-python
     make -j "${jobs}"
     make install
   )
+  finish_component alsa "${work}/alsa-lib-1.2.14/COPYING"
+  fi
   alsa_cmake_args=(
     -DALSA_LIBRARY="${prefix}/lib/libasound.a"
     -DALSA_INCLUDE_DIR="${prefix}/include")
 fi
 
+if needs_component portaudio; then
 # Capture and ASR are default SDK components, so build their native libraries
 # once per wheel architecture in the shared prefix instead of recompiling them
 # independently for CPython 3.11 through 3.14.
@@ -375,7 +485,10 @@ cmake -S "${work}/portaudio-19.7.0" -B "${work}/portaudio-build" \
   -DCMAKE_INSTALL_PREFIX="${prefix}" -DCMAKE_INSTALL_LIBDIR=lib \
   ${alsa_cmake_args[@]+"${alsa_cmake_args[@]}"} ${cmake_arch_args[@]+"${cmake_arch_args[@]}"}
 cmake --build "${work}/portaudio-build" --target install -j "${jobs}"
+finish_component portaudio "${work}/portaudio-19.7.0/LICENSE.txt"
+fi
 
+if needs_component whisper; then
 whisper_platform_args=(-DGGML_BLAS=OFF -DGGML_METAL=OFF)
 if [[ "${host_os}" == Darwin ]]; then
   whisper_platform_args=(
@@ -397,5 +510,42 @@ cmake -S "${work}/whisper.cpp-1.9.2" -B "${work}/whisper-build" \
   -DCMAKE_INSTALL_PREFIX="${prefix}" -DCMAKE_INSTALL_LIBDIR=lib \
   "${whisper_platform_args[@]}" ${cmake_arch_args[@]+"${cmake_arch_args[@]}"}
 cmake --build "${work}/whisper-build" --target install -j "${jobs}"
+finish_component whisper "${work}/whisper.cpp-1.9.2/LICENSE"
+fi
 
-touch "${stamp}"
+
+mkdir -p "${prefix}/share/licenses/a11"
+for entry in \
+  'openssl|openssl/openssl/openssl-3.5.2/LICENSE.txt' \
+  'curl|curl/curl/curl-8_11_0/COPYING' \
+  'boost|boostorg/boost/boost-1.90.0/LICENSE_1_0.txt' \
+  'mimalloc|microsoft/mimalloc/v2.1.7/LICENSE' \
+  'json|nlohmann/json/v3.12.0/LICENSE.MIT' \
+  'nghttp2|nghttp2/nghttp2/v1.69.0/COPYING' \
+  'hiredis|redis/hiredis/v1.3.0/COPYING' \
+  'uvw|skypjack/uvw/v3.4.0_libuv_v1.48/LICENSE' \
+  'alsa|alsa-project/alsa-lib/v1.2.14/COPYING' \
+  'portaudio|PortAudio/portaudio/v19.7.0/LICENSE.txt' \
+  'whisper|ggml-org/whisper.cpp/v1.9.2/LICENSE'; do
+  component=${entry%%|*}
+  license="${prefix}/share/licenses/a11/${component}.txt"
+  if [[ "${components}" == *" ${component} "* && ! -f "${license}" ]]; then
+    curl --fail --location --retry 3 \
+      "https://raw.githubusercontent.com/${entry#*|}" --output "${license}.tmp"
+    mv "${license}.tmp" "${license}"
+  fi
+done
+if [[ "${components}" == *" uvw "* \
+      && ! -f "${prefix}/share/licenses/a11/libuv.txt" ]]; then
+  curl --fail --location --retry 3 \
+    https://raw.githubusercontent.com/libuv/libuv/v1.48.0/LICENSE \
+    --output "${prefix}/share/licenses/a11/libuv.txt.tmp"
+  mv "${prefix}/share/licenses/a11/libuv.txt.tmp" \
+    "${prefix}/share/licenses/a11/libuv.txt"
+fi
+cmake -DA11_RELOCATE_PREFIX="${prefix}" \
+  -P "${script_dir}/relocate_cmake_prefix.cmake"
+touch "${relocation_stamp}"
+if [[ -z "${A11_DEPS_COMPONENTS:-}" ]]; then
+  touch "${stamp}"
+fi

@@ -248,6 +248,13 @@ export interface WasmSession {
 }
 
 export function createA11WasmRuntime(options?: {
+  /** Host-owned worker creation, for environments that delegate worker startup.
+   * The returned worker is owned and terminated by this runtime. */
+  createWorker?: (url: URL, options: {type: 'module'}) =>
+    (Pick<Worker, 'postMessage' | 'addEventListener'> &
+      {terminate(): void | Promise<void>}) |
+    Promise<Pick<Worker, 'postMessage' | 'addEventListener'> &
+      {terminate(): void | Promise<void>}>;
   workerUrl?: URL | string;
   moduleUrl?: URL | string;
   wasmUrl?: URL | string;

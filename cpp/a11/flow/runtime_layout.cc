@@ -24,6 +24,18 @@ absl::StatusOr<std::shared_ptr<const RuntimeLayouts>> BuildRuntimeLayouts(
       continue;
     }
     const auto& graph = resolved.graph;
+    std::vector<RefId> retained;
+    if (resolved.plan.entry && RuntimeAccess::RetainsBindings(program)) {
+      for (const auto& symbol : resolved.symbols) {
+        if (symbol.ref != kNone && symbol.external.empty() && !symbol.implicit &&
+            graph.refs[symbol.ref].owner == graph.root && symbol.readable) {
+          retained.push_back(symbol.ref);
+        }
+      }
+      std::sort(retained.begin(), retained.end());
+      retained.erase(std::unique(retained.begin(), retained.end()),
+                     retained.end());
+    }
     auto& flow = layouts->flows[graph.name];
     flow.step_slots.resize(graph.steps.size(), kNone);
     flow.step_outcomes.resize(graph.steps.size(), kNone);
@@ -57,7 +69,7 @@ absl::StatusOr<std::shared_ptr<const RuntimeLayouts>> BuildRuntimeLayouts(
     for (const auto& body : graph.bodies) {
       const size_t id = flow.bodies.size();
       auto layout = std::make_unique<RuntimeLayouts::Body>();
-      layout->analysis = graph::Analyse(graph, id);
+      layout->analysis = graph::Analyse(graph, id, retained);
       size_t outcomes = 0;
       size_t winners = 0;
       for (size_t local = 0; local < body.steps.size(); ++local) {

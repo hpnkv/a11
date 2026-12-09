@@ -73,14 +73,4 @@ vscode-plugin/node_modules/
 # Local campaign plans, reports, exports, and draft creative.
 .campaign/
 
-HEADROOM.md
-FLOW_AS_A_STAGE.md
-FLOW_COMPILER_OPTIMISATIONS.md
-FLOW_IMPROVEMENTS.md
-FLOW_IMPROVEMENTS_2.md
-FLOW_INSIGHTS.md
-FLOW_PROBLEMS.md
-FLOW_REFERENCE_SHORT.md
-FLOW_STACKS.md
 FLOW_WIRE.md
-NODE_REF.md

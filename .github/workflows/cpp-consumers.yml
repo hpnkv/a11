@@ -1,0 +1,88 @@
+# Copyright 2026 The A11 Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: C++ consumers
+
+on:
+  pull_request:
+    paths:
+      - "CMakeLists.txt"
+      - "cpp/**"
+      - "scripts/bootstrap_wheel_deps.sh"
+      - "scripts/bootstrap_deps.cmake"
+      - "scripts/relocate_cmake_prefix.cmake"
+      - "scripts/tests/test_cmake_prefix.py"
+      - "scripts/patches/**"
+      - "scripts/smoke_cmake_*.sh"
+      - ".github/workflows/cpp-consumers.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  consumers:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, macos-15]
+        features: [minimal, no-audio, full]
+    runs-on: ${{ matrix.runner }}
+    env:
+      A11_DEPS_BUILD_DIR: ${{ runner.temp }}/a11-dependency-build
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build perl
+      - uses: actions/cache@v4
+        with:
+          path: build-cpp/_deps/a11-prefix
+          key: cpp-deps-${{ runner.os }}-${{ runner.arch }}-${{ matrix.features }}-${{ hashFiles('scripts/bootstrap_wheel_deps.sh', 'scripts/bootstrap_deps.cmake', 'scripts/relocate_cmake_prefix.cmake', 'scripts/patches/**') }}
+      - name: Configure standalone C++
+        shell: bash
+        run: |
+          args=()
+          if [[ "${{ matrix.features }}" == minimal ]]; then
+            args=(-DA11_BUILD_HTTP=OFF -DA11_BUILD_WEBRTC=OFF
+                  -DA11_BUILD_AUDIO=OFF -DA11_BUILD_REDIS=OFF
+                  -DA11_BUILD_SQLITE=OFF -DA11_BUILD_FLOW_ACTIONS=OFF
+                  -DA11_WITH_OTLP_HTTP=OFF)
+          elif [[ "${{ matrix.features }}" == no-audio ]]; then
+            args=(-DA11_BUILD_AUDIO=OFF)
+          fi
+          cmake -S cpp -B build-cpp -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
+            -DA11_BUILD_PYTHON=OFF -DA11_ALLOCATOR=system "${args[@]}"
+      - name: Test prefix metadata
+        run: python3 -m unittest discover -s scripts/tests -p test_cmake_prefix.py
+      - name: Build standalone C++
+        run: cmake --build build-cpp --parallel 4
+      - name: Test relocated installed SDK
+        run: scripts/smoke_cmake_install.sh build-cpp
+      - name: Test source consumer and system uvw discovery
+        shell: bash
+        env:
+          A11_DEPS_PREFIX: ${{ github.workspace }}/build-cpp/_deps/a11-prefix
+        run: |
+          scripts/smoke_cmake_source.sh \
+            -DA11_BUILD_HTTP=OFF -DA11_BUILD_WEBRTC=OFF \
+            -DA11_BUILD_AUDIO=OFF -DA11_BUILD_REDIS=OFF \
+            -DA11_BUILD_SQLITE=OFF -DA11_BUILD_FLOW_ACTIONS=OFF \
+            -DA11_WITH_OTLP_HTTP=OFF \
+            -DA11_USE_SYSTEM_UVW=ON -DCMAKE_PREFIX_PATH="$A11_DEPS_PREFIX" \
+            -DA11_SMOKE_FETCHCONTENT=ON -DA11_SOURCE_SUBDIR=cpp \
+            -DFETCHCONTENT_SOURCE_DIR_ABSEIL-CPP="$PWD/build-cpp/_deps/abseil-cpp-src" \
+            -DFETCHCONTENT_SOURCE_DIR_RE2="$PWD/build-cpp/_deps/re2-src" \
+            -DFETCHCONTENT_SOURCE_DIR_OPENTELEMETRY-CPP="$PWD/build-cpp/_deps/opentelemetry-cpp-src"

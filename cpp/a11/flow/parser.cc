@@ -1701,10 +1701,16 @@ class ParserImpl {
           // The same tail `fail` takes, because it is the same question: which
           // status, and what to say about it.
           if (OptionalArgument()) {
-            abort->code = ParseExpression();
+            abort->code = ParseNestedExpression(
+                "a statement value",
+                {TokenKind::kNewline, TokenKind::kSemicolon,
+                 TokenKind::kRightBrace, TokenKind::kEnd});
           }
           if (OptionalArgument()) {
-            abort->message = ParseExpression();
+            abort->message = ParseNestedExpression(
+                "a statement value",
+                {TokenKind::kNewline, TokenKind::kSemicolon,
+                 TokenKind::kRightBrace, TokenKind::kEnd});
           }
           abort->after = ParseAfter();
           return abort;
@@ -1983,10 +1989,14 @@ class ParserImpl {
   NodePtr ParseFail(const Token& keyword) {
     auto fail = Make<syntax::Fail>(keyword);
     if (OptionalArgument()) {
-      fail->code = ParseExpression();
+      fail->code = ParseNestedExpression(
+          "a statement value", {TokenKind::kNewline, TokenKind::kSemicolon,
+                                TokenKind::kRightBrace, TokenKind::kEnd});
     }
     if (OptionalArgument()) {
-      fail->message = ParseExpression();
+      fail->message = ParseNestedExpression(
+          "a statement value", {TokenKind::kNewline, TokenKind::kSemicolon,
+                                TokenKind::kRightBrace, TokenKind::kEnd});
     }
     fail->after = ParseAfter();
     return fail;
@@ -2032,7 +2042,13 @@ class ParserImpl {
                Current(), Severity::kError, Family::kForm);
       }
       while (OptionalArgument() && !AtStageEnd()) {
-        tail.arguments.push_back(ParseExpression());
+        tail.arguments.push_back(
+            in_stage ? ParseExpression()
+                     : ParseNestedExpression(
+                           "a statement value",
+                           {TokenKind::kComma, TokenKind::kNewline,
+                            TokenKind::kSemicolon, TokenKind::kRightBrace,
+                            TokenKind::kEnd}));
         if (!AcceptToken(TokenKind::kComma)) {
           break;
         }
@@ -2040,7 +2056,12 @@ class ParserImpl {
       return tail;
     }
     if (OptionalArgument() && !AtStageEnd()) {
-      tail.arguments.push_back(ParseExpression());
+      tail.arguments.push_back(
+          in_stage ? ParseExpression()
+                   : ParseNestedExpression(
+                         "a statement value",
+                         {TokenKind::kNewline, TokenKind::kSemicolon,
+                          TokenKind::kRightBrace, TokenKind::kEnd}));
       // Something is still there, so the bare name just read was meant as the
       // level and is not one of the five.
       if (tail.level.Empty() && !AtStatementEnd() && !AtStageEnd()) {
@@ -2049,7 +2070,12 @@ class ParserImpl {
             name != nullptr) {
           tail.level = Word{name->name, value->location};
           tail.arguments.clear();
-          tail.arguments.push_back(ParseExpression());
+          tail.arguments.push_back(
+              in_stage ? ParseExpression()
+                       : ParseNestedExpression(
+                             "a statement value",
+                             {TokenKind::kNewline, TokenKind::kSemicolon,
+                              TokenKind::kRightBrace, TokenKind::kEnd}));
         }
       }
     } else if (!in_stage) {
@@ -2094,7 +2120,7 @@ class ParserImpl {
     {
       const Bracketed brackets(this);
       if (!At(TokenKind::kRightParen)) {
-        node->id = ParseExpression();
+        node->id = ParsePipelineArgument();
       }
       Expect(TokenKind::kRightParen);
     }
@@ -2186,7 +2212,9 @@ class ParserImpl {
       repeat->variable = Word{std::string(name.text), syntax::LocationOf(name)};
       Expect(TokenKind::kEqual);
       const BlockHeader header(this);
-      repeat->start = ParseExpression();
+      repeat->start = ParseNestedExpression(
+          "a repeat initializer", {TokenKind::kLeftBrace, TokenKind::kWord},
+          true);
     }
     if (AcceptWord("max")) {
       if (Current().IsWord()) {
@@ -2211,7 +2239,11 @@ class ParserImpl {
     const Token keyword = Advance();
     auto condition = Make<syntax::Until>(keyword);
     condition->stop_when = vocabulary::Canonical(keyword.text) == "until";
-    condition->condition = ParseExpression();
+    condition->condition =
+        ParseNestedExpression("a condition",
+                              {TokenKind::kNewline, TokenKind::kSemicolon,
+                               TokenKind::kRightBrace, TokenKind::kEnd},
+                              true);
     condition->extent.end = tokens_[position_ - 1].end;
     return condition;
   }
@@ -2227,7 +2259,8 @@ class ParserImpl {
     }
     {
       const BlockHeader header(this);
-      branch->condition = ParseExpression();
+      branch->condition =
+          ParseNestedExpression("a condition", {TokenKind::kLeftBrace}, true);
     }
     branch->binding_scope = syntax::LocationOf(Current());
     branch->then_body = ParseBlock();
@@ -2293,7 +2326,8 @@ class ParserImpl {
   NodePtr ParseParallelCount(int& count) {
     const Token& token = Current();
     const BlockHeader header(this);
-    auto expression = ParseExpression();
+    auto expression = ParseNestedExpression("a parallel count",
+                                            {TokenKind::kLeftBrace}, true);
     const auto literal = syntax::ConstantValue(expression.get());
     if (literal.has_value() &&
         (literal->kind == syntax::Constant::Kind::kInteger ||
@@ -2408,6 +2442,24 @@ class ParserImpl {
                    "and value explicitly.",
                    token);
           }
+        } else if (AcceptToken(TokenKind::kColon)) {
+          argument.pipeline = ParsePipeline();
+        } else if (!argument.port.Empty()) {
+          const Token unexpected = Current();
+          Report("flow.syntax.shorthand-argument",
+                 "A shorthand action argument must be a single name; write "
+                 "'port: expression' for a pipeline or other expression.",
+                 unexpected);
+          const size_t diagnostic = result_.diagnostics.size() - 1;
+          position_ = before;
+          argument.pipeline = ParsePipeline();
+          if (result_.diagnostics.size() == diagnostic + 1 &&
+              (At(TokenKind::kComma) || At(TokenKind::kRightParen))) {
+            result_.diagnostics[diagnostic].fixes.push_back(
+                {"Name the action input explicitly",
+                 {{argument.port.location.start, argument.port.location.start,
+                   absl::StrCat(argument.port.text, ": ")}}});
+          }
         } else {
           Expect(TokenKind::kColon);
           argument.pipeline = ParsePipeline();
@@ -2438,7 +2490,8 @@ class ParserImpl {
         suffix.member = ExpectName("a member name").text;
       } else {
         Advance();
-        suffix.index = ParseExpression();
+        suffix.index =
+            ParseNestedExpression("an index", {TokenKind::kRightBracket});
         Expect(TokenKind::kRightBracket);
       }
       suffix.location.end = tokens_[position_ - 1].end;
@@ -2573,6 +2626,77 @@ class ParserImpl {
       }
       break;
     }
+  }
+
+  NodePtr ParsePipelineArgument() {
+    const Token source = Current();
+    auto pipeline = ParsePipeline();
+    if (pipeline->stages.empty()) {
+      return std::move(pipeline->source);
+    }
+    auto value = Make<syntax::PipelineValue>(source);
+    value->extent = pipeline->extent;
+    value->pipeline = std::move(pipeline);
+    return value;
+  }
+
+  NodePtr ParseNestedExpression(std::string_view context,
+                                std::initializer_list<TokenKind> endings,
+                                bool condition = false) {
+    const Token source = Current();
+    NodePtr value = ParseExpression();
+    if (!Continue([&](size_t at) {
+          return Peek(at).kind == TokenKind::kPipe || AtBareStage(at);
+        })) {
+      return value;
+    }
+    const Token stage = Current();
+    const auto* builtin = syntax::As<syntax::Builtin>(value.get());
+    const auto* literal = syntax::As<syntax::Literal>(value.get());
+    const bool unary_string =
+        context == "an object field" &&
+        ((builtin != nullptr && builtin->name == "std::string") ||
+         (literal != nullptr &&
+          literal->value.kind == syntax::Constant::Kind::kString));
+    Report("flow.syntax.ungrouped-pipeline",
+           unary_string
+               ? "A unary string cannot start a pipeline in an object field "
+                 "without parentheses; wrap the source and stages in "
+                 "parentheses."
+               : absl::StrCat("A pipeline used as ", context,
+                              " needs parentheses around its source and "
+                              "stages."),
+           stage);
+    const size_t diagnostic = result_.diagnostics.size() - 1;
+    auto pipeline = Make<syntax::Pipeline>(source);
+    pipeline->source = std::move(value);
+    pipeline->extent.start = pipeline->source->extent.start;
+    ParsePipelineTail(*pipeline);
+    pipeline->extent.end = tokens_[position_ - 1].end;
+    const bool at_end = std::find(endings.begin(), endings.end(),
+                                  Current().kind) != endings.end() ||
+                        (context == "a statement value" && AtWord("after")) ||
+                        (condition && (IsComparison(Current().kind) ||
+                                       AtWord("in") || AtWord("and", "or")));
+    if (result_.diagnostics.size() == diagnostic + 1 && at_end) {
+      result_.diagnostics[diagnostic].fixes.push_back(
+          {"Parenthesize the pipeline",
+           {{pipeline->extent.start, pipeline->extent.start, "("},
+            {pipeline->extent.end, pipeline->extent.end, ")"}},
+           context != "a statement value"});
+    }
+    auto grouped = Make<syntax::PipelineValue>(source);
+    grouped->extent = pipeline->extent;
+    grouped->pipeline = std::move(pipeline);
+    if (!condition) {
+      return grouped;
+    }
+    value = ParseComparisonTail(std::move(grouped));
+    value = ParseAndTail(std::move(value));
+    value = ParseOrTail(std::move(value));
+    value->extent.start = source.start;
+    value->extent.end = tokens_[position_ - 1].end;
+    return value;
   }
 
   /// Whether a stage that may go without its pipe starts here.
@@ -3029,8 +3153,9 @@ class ParserImpl {
     return Bounded(std::move(result));
   }
 
-  NodePtr ParseOr() {
-    NodePtr left = ParseAnd();
+  NodePtr ParseOr() { return ParseOrTail(ParseAnd()); }
+
+  NodePtr ParseOrTail(NodePtr left) {
     while (ContinueWord("or")) {
       const Token& op = Advance();
       auto binary = Make<syntax::Binary>(op);
@@ -3043,8 +3168,9 @@ class ParserImpl {
     return left;
   }
 
-  NodePtr ParseAnd() {
-    NodePtr left = ParseNot();
+  NodePtr ParseAnd() { return ParseAndTail(ParseNot()); }
+
+  NodePtr ParseAndTail(NodePtr left) {
     while (ContinueWord("and")) {
       const Token& op = Advance();
       auto binary = Make<syntax::Binary>(op);
@@ -3087,8 +3213,9 @@ class ParserImpl {
     }
   }
 
-  NodePtr ParseComparison() {
-    NodePtr left = ParseAdditive();
+  NodePtr ParseComparison() { return ParseComparisonTail(ParseAdditive()); }
+
+  NodePtr ParseComparisonTail(NodePtr left) {
     if (Continue([&](size_t at) { return IsComparison(Peek(at).kind); })) {
       const Token& op = Advance();
       auto binary = Make<syntax::Binary>(op);
@@ -3297,7 +3424,8 @@ class ParserImpl {
             suffix.member = ExpectName("a member name").text;
           } else {
             Advance();
-            suffix.index = ParseExpression();
+            suffix.index =
+                ParseNestedExpression("an index", {TokenKind::kRightBracket});
             Expect(TokenKind::kRightBracket);
           }
           suffix.location.end = tokens_[position_ - 1].end;
@@ -3337,7 +3465,8 @@ class ParserImpl {
         index->optional = bracket.kind == TokenKind::kQuestionBracket;
         {
           const Bracketed brackets(this);
-          index->index = ParseExpression();
+          index->index =
+              ParseNestedExpression("an index", {TokenKind::kRightBracket});
           Expect(TokenKind::kRightBracket);
         }
         index->extent = node->extent;
@@ -3503,8 +3632,12 @@ class ParserImpl {
           return list;
         }
         const size_t before = position_;
-        list->items.push_back(At(TokenKind::kSpread) ? ParseSpread()
-                                                     : ParseExpression());
+        list->items.push_back(
+            At(TokenKind::kSpread)
+                ? ParseSpread()
+                : ParseNestedExpression(
+                      "a list element",
+                      {TokenKind::kComma, TokenKind::kRightBracket}));
         SkipNewlines();
         if (!AcceptToken(TokenKind::kComma)) {
           if (position_ == before) {
@@ -3564,7 +3697,7 @@ class ParserImpl {
             return zip;
           }
           const size_t before = position_;
-          zip->sources.push_back(ParseExpression());
+          zip->sources.push_back(ParsePipelineArgument());
           SkipNewlines();
           if (!AcceptToken(TokenKind::kComma)) {
             if (position_ == before) {
@@ -3612,14 +3745,14 @@ class ParserImpl {
             std::string key = ExpectName("a reference option").text;
             Expect(TokenKind::kColon);
             reference_options->pairs.emplace_back(std::move(key),
-                                                  ParseExpression());
+                                                  ParsePipelineArgument());
           } else {
             if (reference_options != nullptr) {
               ReportHere(
                   "flow.form.stage-argument",
                   "Positional reference arguments precede named options.");
             }
-            builtin->args.push_back(ParseExpression());
+            builtin->args.push_back(ParsePipelineArgument());
           }
           SkipNewlines();
           if (!AcceptToken(TokenKind::kComma)) {
@@ -3712,7 +3845,10 @@ class ParserImpl {
         key = ExpectName("an object key").text;
       }
       Expect(TokenKind::kColon);
-      object->pairs.emplace_back(std::move(key), ParseExpression());
+      object->pairs.emplace_back(
+          std::move(key),
+          ParseNestedExpression("an object field",
+                                {TokenKind::kComma, TokenKind::kRightBrace}));
       SkipNewlines();
       if (!AcceptToken(TokenKind::kComma)) {
         if (position_ == before) {

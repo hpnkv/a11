@@ -22,11 +22,52 @@ build_dir=${1:-"${root}/cmake-build-debug"}
 work=$(mktemp -d "${TMPDIR:-/tmp}/a11-install-smoke.XXXXXX")
 trap 'rm -rf "${work}"' EXIT
 
-cmake --install "${build_dir}" --prefix "${work}/prefix"
-cmake -S "${root}/cpp/tests/install_smoke" -B "${work}/build" -G Ninja \
-  -DCMAKE_PREFIX_PATH="${work}/prefix;${A11_DEPS_PREFIX:-}"
+cmake --install "${build_dir}" --prefix "${work}/stage"
+python3 - "${build_dir}" "${work}/stage" <<'PYTHON'
+from pathlib import Path
+import subprocess
+import sys
+
+prefix = Path(sys.argv[2])
+metadata = list(prefix.rglob("*.cmake")) + list(prefix.rglob("*.pc"))
+before = {path: path.stat().st_mtime_ns for path in metadata}
+subprocess.run(
+    ["cmake", "--install", sys.argv[1], "--prefix", str(prefix)],
+    check=True, stdout=subprocess.DEVNULL,
+)
+assert {path: path.stat().st_mtime_ns for path in metadata} == before
+PYTHON
+mv "${work}/stage" "${work}/prefix"
+configure_consumer() {
+  env -u CMAKE_PREFIX_PATH -u OPENSSL_ROOT_DIR -u PKG_CONFIG_PATH \
+    cmake -S "${root}/cpp/tests/install_smoke" -G Ninja \
+      -DCMAKE_PREFIX_PATH="${work}/prefix" \
+      -DCMAKE_IGNORE_PREFIX_PATH="${A11_DEPS_PREFIX:-}" \
+      -DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF \
+      -DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF "$@"
+}
+configure_consumer -B "${work}/build"
 # Installed A11 headers compile without RE2's implementation headers.
-mv "${work}/prefix/include/re2" "${work}/re2-headers"
-cmake --build "${work}/build"
-"${work}/build/a11_install_smoke"
-"${work}/build/a11_regex_install_smoke"
+if [[ -d "${work}/prefix/include/re2" ]]; then
+  mv "${work}/prefix/include/re2" "${work}/re2-headers"
+fi
+cmake --build "${work}/build" --parallel 8
+ctest --test-dir "${work}/build" --output-on-failure
+configure_consumer -B "${work}/core" -DA11_SMOKE_COMPONENTS=core \
+  -DCMAKE_DISABLE_FIND_PACKAGE_Boost=TRUE \
+  -DCMAKE_DISABLE_FIND_PACKAGE_re2=TRUE \
+  -DCMAKE_DISABLE_FIND_PACKAGE_uvw=TRUE \
+  -DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=TRUE \
+  -DCMAKE_DISABLE_FIND_PACKAGE_CURL=TRUE \
+  -DCMAKE_DISABLE_FIND_PACKAGE_opentelemetry-cpp=TRUE \
+  -DCMAKE_DISABLE_FIND_PACKAGE_portaudio=TRUE \
+  -DCMAKE_DISABLE_FIND_PACKAGE_whisper=TRUE \
+  -DCMAKE_DISABLE_FIND_PACKAGE_LibDataChannel=TRUE
+cmake --build "${work}/core"
+ctest --test-dir "${work}/core" --output-on-failure
+if configure_consumer -B "${work}/missing" \
+    -DA11_SMOKE_COMPONENTS=unavailable >"${work}/missing.log" 2>&1; then
+  cat "${work}/missing.log"
+  exit 1
+fi
+grep -q "A11 component is unavailable: unavailable" "${work}/missing.log"

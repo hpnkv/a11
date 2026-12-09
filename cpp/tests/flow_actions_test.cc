@@ -1214,6 +1214,41 @@ TEST(SpawnProcessTest, SetsTheEnvironmentItWasGiven) {
   EXPECT_EQ(Concat(ReadAll(action, "stdout")), "present\n");
 }
 
+TEST(SpawnProcessTest,
+     ConcurrentChildrenUseTheirOwnPathDirectoryAndEnvironment) {
+  Workspace workspace;
+  const auto script = workspace.Write(
+      "a11-spawn-probe", "printf '%s:%s\\n' \"$A11_TEST\" \"$PWD\"\n");
+  std::error_code error;
+  fs::permissions(
+      script,
+      fs::perms::owner_exec | fs::perms::owner_read | fs::perms::owner_write,
+      fs::perm_options::replace, error);
+  ASSERT_FALSE(error);
+  auto capabilities = std::make_shared<Capabilities>();
+  capabilities->filesystem.roots = {workspace.root().string()};
+  capabilities->process.enabled = true;
+  capabilities->process.any_program = true;
+  capabilities->process.sandbox = SandboxRequest::kNever;
+  std::vector<std::shared_ptr<Action>> children;
+  for (int i = 0; i < 8; ++i) {
+    auto child = MakeSpawn(
+        capabilities, "a11-spawn-probe", {},
+        {{"cwd", workspace.root().string()},
+         {"clear_environment", true},
+         {"environment", {{"PATH", "."}, {"A11_TEST", std::to_string(i)}}}});
+    ASSERT_NE(child, nullptr);
+    ASSERT_TRUE(child->Run().ok());
+    children.push_back(std::move(child));
+  }
+  for (size_t i = 0; i < children.size(); ++i) {
+    ASSERT_TRUE(children[i]->Wait(kPatience).Await().ok());
+    EXPECT_EQ(ReadOne(children[i], "exit_code"), 0);
+    EXPECT_EQ(Concat(ReadAll(children[i], "stdout")),
+              absl::StrCat(i, ":", workspace.root().string(), "\n"));
+  }
+}
+
 TEST(SpawnProcessTest, StopsALongRunningProcessAndSaysHow) {
   const std::shared_ptr<Action> action =
       MakeSpawn(CanRun({}), "sleep", nlohmann::json::array({"120"}),

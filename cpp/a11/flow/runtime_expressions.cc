@@ -100,6 +100,17 @@ absl::Status Scope::NodeOutcome(RefId ref, absl::Status* absl_nonnull outcome) {
     *outcome = StepDone(graph().refs[ref].subject_step);
     return absl::OkStatus();
   }
+  if (runner_->persistent()) {
+    ABSL_ASSIGN_OR_RETURN(auto node, ReadableNode(ref));
+    if (node != nullptr) {
+      const Sink discard([](ItemPtr) { return absl::OkStatus(); });
+      *outcome = ReadNode(node, discard);
+      if (outcome->ok()) {
+        *outcome = node->GetWriterStatus();
+      }
+      return absl::OkStatus();
+    }
+  }
   if (Destination* written = FindDestination(ref); written != nullptr) {
     if (written->writers() <= 0) {
       // Nothing in this flow writes it, so nothing in this flow will close it

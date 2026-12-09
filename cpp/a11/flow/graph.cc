@@ -395,7 +395,8 @@ std::vector<RefId> DestsWrittenIn(const FlowGraph& flow,
 
 }  // namespace
 
-Analysis Analyse(const FlowGraph& flow, BodyId body) {
+Analysis Analyse(const FlowGraph& flow, BodyId body,
+                  absl::Span<const RefId> retained) {
   Analysis analysis;
   analysis.body = body;
   if (body == kNone) {
@@ -450,6 +451,10 @@ Analysis Analyse(const FlowGraph& flow, BodyId body) {
     for (const RefId ref : flow.ValueSources(step)) {
       value_read(ref);
     }
+  }
+
+  for (const auto ref : retained) {
+    note(ref);
   }
 
   // A node's id is computed once per pass however many steps name the node, so

@@ -149,6 +149,8 @@ struct Stage {
 /// One plan stream. `kind` determines which fields apply.
 /// [Graph::Upstreams] and [Graph::ValueRefs] expose its dependencies.
 struct Ref {
+  /// Persistent lexical binding supplied by an interactive host.
+  std::string external;
   StepId phase_gate = kNone;
   RefKind kind = RefKind::kExpr;
   /// How a reader would say it: `search.hits | truncate 200`.
@@ -240,6 +242,8 @@ struct TransferPlan {
 
 /// One resolved statement.
 struct Step {
+  /// Persistent call or barrier supplied by an interactive host.
+  std::string external;
   StepId phase_gate = kNone;
   bool scope_barrier = false;
   std::vector<StepId> preceding_steps;
@@ -450,7 +454,8 @@ struct Analysis {
 };
 
 /// Work out who reads and writes what in one body.
-Analysis Analyse(const FlowGraph& flow, BodyId body);
+Analysis Analyse(const FlowGraph& flow, BodyId body,
+                  absl::Span<const RefId> retained = {});
 
 /// Appends to a [FlowGraph] while the resolver walks a flow.
 ///

@@ -16,6 +16,12 @@
 
 namespace a11::flow::internal {
 
+absl::Status Group::WaitForFailure() {
+  thread::MutexLock lock(&monitor_->mu());
+  ABSL_RETURN_IF_ERROR(monitor_->Wait(cv_, [this] { return !first_.ok(); }));
+  return Cause();
+}
+
 uint64_t Monitor::CompletionOrder() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
   if (completion_order_ != std::numeric_limits<uint64_t>::max()) {
     ++completion_order_;

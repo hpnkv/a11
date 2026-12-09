@@ -15,7 +15,13 @@
 cmake_minimum_required(VERSION 3.28)
 project(a11_websocket_echo LANGUAGES CXX)
 
-find_package(a11 CONFIG REQUIRED)
+set(A11_SOURCE_DIR "" CACHE PATH "Optional A11 checkout")
+if(A11_SOURCE_DIR)
+  add_subdirectory("${A11_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/a11"
+                   EXCLUDE_FROM_ALL)
+else()
+  find_package(a11 CONFIG REQUIRED COMPONENTS service)
+endif()
 add_executable(websocket-echo main.cc)
 target_compile_features(websocket-echo PRIVATE cxx_std_20)
 target_compile_options(websocket-echo PRIVATE -fno-exceptions)

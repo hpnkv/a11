@@ -353,20 +353,33 @@ Configure your project with `-DCMAKE_PREFIX_PATH=/path/to/install` so
 Use the release tag or commit used in your paper. Replace the placeholders
 below with its year, full commit hash, and access date.
 
+Both [hpnkv/a11](https://github.com/hpnkv/a11) and
+[JetBrains/actionengine](https://github.com/JetBrains/actionengine) provide
+source code for the same A11 software project. The canonical project website
+is [a11.to](https://a11.to).
+
 Free-form reference:
 
-> Helena Pankov (JetBrains; Google DeepMind). *Action Engine (A11)*, version VERSION (commit COMMIT).
+> Helena Pankov (JetBrains; Google DeepMind), JetBrains, and Google DeepMind.
+> *Action Engine (A11)*, version VERSION (commit COMMIT).
 > Software, YEAR. https://a11.to (accessed DATE).
 
 BibTeX:
 
 ```bibtex
 @misc{a11_VERSION,
-  author       = {Pankov, Helena},
+  author       = {Pankov, Helena and {JetBrains} and {Google DeepMind}},
   title        = {{Action Engine (A11)}},
   institution  = {JetBrains; Google DeepMind},
   year         = {YEAR},
+  url          = {https://a11.to},
   howpublished = {\url{https://a11.to}},
   note         = {Software, version VERSION (commit COMMIT); accessed DATE}
 }
 ```
+
+The example includes version and commit details, institutional authorship,
+and institutional attribution. `cffconvert` 2.0.0 exports institutional author
+names without protective BibTeX braces. GitHub's citation export uses the
+source repository URL. Both exports omit the `institution` field. Use the
+example above to retain the canonical URL and institutional attribution.

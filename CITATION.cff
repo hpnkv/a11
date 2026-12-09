@@ -8,8 +8,20 @@ authors:
   - given-names: Helena
     family-names: Pankov
     affiliation: JetBrains; Google DeepMind
+  - name: JetBrains
+  - name: Google DeepMind
 abstract: >-
   A streaming action runtime for AI agents, model serving, and multimodal APIs.
 repository-code: https://github.com/hpnkv/a11
-url: https://github.com/hpnkv/a11
+url: https://a11.to
+identifiers:
+  - type: url
+    value: https://a11.to
+    description: Official project website
+  - type: url
+    value: https://github.com/hpnkv/a11
+    description: A11 source code repository
+  - type: url
+    value: https://github.com/JetBrains/actionengine
+    description: Action Engine source code repository
 license: Apache-2.0

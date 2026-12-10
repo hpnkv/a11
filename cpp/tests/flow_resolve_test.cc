@@ -69,6 +69,19 @@ flow main {
   EXPECT_EQ(result.FirstError(), nullptr) << Messages(result);
 }
 
+TEST(FlowResolve, StandardQualifiedBuiltinPortTypes) {
+  const auto result = Check(R"(
+flow main {
+  in request: std::any required
+  out response: std::json
+}
+)");
+  EXPECT_EQ(result.FirstError(), nullptr) << Messages(result);
+  ASSERT_FALSE(result.flows.empty());
+  ASSERT_FALSE(result.flows.front().plan.ports.empty());
+  EXPECT_EQ(result.flows.front().plan.ports.front().type, "any");
+}
+
 TEST(FlowResolve, InteractiveBindingsRetainIdentityAcrossRebinding) {
   const std::string source = R"(
 flow worker {

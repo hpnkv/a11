@@ -90,12 +90,15 @@ class TypeReader {
       CheckParameters(type, {0});
       return type.name;
     }
-    const std::string& declared = type.name;
+    const std::string_view declared =
+        std::string_view(type.name).starts_with("std::")
+            ? std::string_view(type.name).substr(5)
+            : std::string_view(type.name);
     if (vocabulary::TypeNames().contains(declared)) {
       const absl::Span<const int> allowed =
           vocabulary::TypeParameters(declared);
       CheckParameters(type, std::vector<int>(allowed.begin(), allowed.end()));
-      return declared;
+      return std::string(declared);
     }
     // A shape is written as it was declared, case and all: `struct` names are
     // not keywords and `Canonical` would fold a shouted one into something
@@ -129,7 +132,11 @@ class TypeReader {
     if (type.quoted) {
       return "";
     }
-    if (vocabulary::TypeNames().contains(vocabulary::Canonical(type.name))) {
+    const std::string_view declared =
+        std::string_view(type.name).starts_with("std::")
+            ? std::string_view(type.name).substr(5)
+            : std::string_view(type.name);
+    if (vocabulary::TypeNames().contains(vocabulary::Canonical(declared))) {
       return "";
     }
     return dtos_.contains(type.name) ? type.name : "";
@@ -1169,12 +1176,11 @@ class FlowResolver {
       symbol.kind = input ? SymbolKind::kInputPort : SymbolKind::kOutputPort;
       symbol.name = port.name;
       symbol.location = port.location;
-      symbol.implicit = declaration_.entry &&
-                        std::any_of(vocabulary::EntryPorts().begin(),
-                                    vocabulary::EntryPorts().end(),
-                                    [&](const auto& argument) {
-                                      return argument.name == port.name;
-                                    });
+      symbol.implicit =
+          declaration_.entry &&
+          std::any_of(
+              vocabulary::EntryPorts().begin(), vocabulary::EntryPorts().end(),
+              [&](const auto& argument) { return argument.name == port.name; });
       // An `in` port is read and an `out` port is written. Reading an `out`
       // port back is what a node of the flow's own is for, and the message for
       // it says so rather than leaving the author guessing.

@@ -47,6 +47,7 @@
 #include "a11/data/serial_tags.h"
 #include "a11/data/serializable.h"
 #include "a11/data/serialization.h"
+#include "a11/data/status_value.h"
 #include "a11/data/types.h"
 #include "a11/exception_guard.h"
 #include "a11/flow/contract.h"

@@ -1,0 +1,92 @@
+// Copyright 2026 The A11 Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include <memory>
+#include <string>
+
+#include <absl/strings/cord.h>
+#include <absl/strings/str_cat.h>
+#include <absl/time/time.h>
+#include <gtest/gtest.h>
+
+#include "a11/actions/registry.h"
+#include "a11/data/status_value.h"
+#include "a11/nodes/async_node.h"
+#include "a11/stores/local_chunk_store.h"
+
+namespace a11 {
+namespace {
+TEST(StatusValueTest, TypedDataKeepsAllPayloadsAndExplicitOkIsNotControl) {
+  auto codecs = std::make_shared<data::SerializationRegistry>(true);
+  ASSERT_TRUE(data::RegisterSerializable<StatusValue>(*codecs).ok());
+  auto error = absl::DataLossError("payload");
+  error.SetPayload("example/binary", absl::Cord(std::string("\0\xff", 2)));
+  error.SetPayload(kStatusDetailsPayloadUrl, absl::Cord("not JSON"));
+  for (const auto& status : {absl::OkStatus(), error}) {
+    auto chunk = codecs->ToChunk(StatusValue{status}, data::kMsgpackMimetype);
+    ASSERT_TRUE(chunk.ok()) << chunk.status();
+    ASSERT_TRUE(chunk->Materialize().ok());
+    EXPECT_FALSE(data::IsStatusChunk(*chunk));
+    auto decoded = codecs->FromChunk<StatusValue>(*chunk);
+    ASSERT_TRUE(decoded.ok()) << decoded.status();
+    EXPECT_EQ(decoded->status, status);
+  }
+}
+
+TEST(StatusValueTest, ConflictingDetailsAndMalformedPayloadsAreRejected) {
+  auto encoded = StatusToJson(absl::DataLossError("payload"));
+  ASSERT_TRUE(encoded.ok());
+  (*encoded)["payloads"] = {{std::string(kStatusDetailsPayloadUrl),
+                             "W3sicmVhc29uIjoiZGlmZmVyZW50In1d"}};
+  EXPECT_FALSE(StatusFromJson(*encoded).ok());
+  (*encoded)["payloads"] = {{"example/payload", "%%%"}};
+  EXPECT_FALSE(StatusFromJson(*encoded).ok());
+}
+
+TEST(StatusValueTest, OutboundPayloadBudgetsMatchTheDecoder) {
+  auto status = absl::DataLossError("payload");
+  status.SetPayload("example/large", absl::Cord(std::string(786432, 'x')));
+  auto encoded = StatusToJson(status);
+  ASSERT_TRUE(encoded.ok()) << encoded.status();
+  auto decoded = StatusFromJson(*encoded);
+  ASSERT_TRUE(decoded.ok()) << decoded.status();
+  EXPECT_EQ(*decoded, status);
+  status.SetPayload("example/large", absl::Cord(std::string(786433, 'x')));
+  EXPECT_TRUE(absl::IsResourceExhausted(StatusToJson(status).status()));
+
+  status = absl::DataLossError("payload");
+  for (int index = 0; index < 64; ++index) {
+    status.SetPayload(absl::StrCat("example/", index),
+                      absl::Cord(std::string(16384, 'x')));
+  }
+  encoded = StatusToJson(status);
+  ASSERT_TRUE(encoded.ok()) << encoded.status();
+  EXPECT_TRUE(StatusFromJson(*encoded).ok());
+  status.SetPayload("example/64", absl::Cord("x"));
+  EXPECT_TRUE(absl::IsResourceExhausted(StatusToJson(status).status()));
+  status.ErasePayload("example/64");
+  status.SetPayload("example/0", absl::Cord(std::string(16385, 'x')));
+  EXPECT_TRUE(absl::IsResourceExhausted(StatusToJson(status).status()));
+
+  status = absl::DataLossError("payload");
+  status.SetPayload(std::string(1024, 'u'), absl::Cord("x"));
+  encoded = StatusToJson(status);
+  ASSERT_TRUE(encoded.ok()) << encoded.status();
+  EXPECT_TRUE(StatusFromJson(*encoded).ok());
+  status.SetPayload(std::string(1025, 'u'), absl::Cord("x"));
+  EXPECT_TRUE(absl::IsResourceExhausted(StatusToJson(status).status()));
+}
+
+}  // namespace
+}  // namespace a11

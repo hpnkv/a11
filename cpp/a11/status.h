@@ -43,6 +43,11 @@
 
 namespace a11 {
 
+/** A Status carried as an application value, independently of node control. */
+struct StatusValue {
+  absl::Status status;
+};
+
 /**
  * @brief Maps an HTTP status code to a canonical status code.
  * @param http_code HTTP status code.
@@ -91,7 +96,11 @@ absl::Status MakeStatus(absl::StatusCode code, std::string_view message,
 nlohmann::json StatusDetails(const absl::Status& status);
 
 /**
- * @brief Serializes a status (code, message, details) to JSON.
+ * @brief Serializes a status and its opaque base64 payloads to JSON.
+ *
+ * Payloads are bounded to 64 entries, 1024 UTF-8 bytes per type URL,
+ * 1 MiB base64 per entry and 1 MiB decoded bytes in total. Exceeding a
+ * budget returns ResourceExhausted; an invalid type URL returns InvalidArgument.
  * @param status Status to serialize.
  * @return The JSON representation, or an error status on failure.
  */
@@ -101,7 +110,7 @@ absl::StatusOr<nlohmann::json> StatusToJson(const absl::Status& status);
  *
  * For diagnostics that embed a status in a larger document and have nothing
  * useful to do with an encoding failure. Falls back to the same fields with
- * empty details, so the layout is the one StatusToJson produces either way.
+ * empty details and no payloads when encoding exceeds a payload budget.
  * @param status Status to serialize.
  * @return The JSON representation.
  */

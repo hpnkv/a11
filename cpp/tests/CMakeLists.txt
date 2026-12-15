@@ -13,6 +13,7 @@
 # limitations under the License.
 
 add_executable(a11_core_test
+  activity_contract_test.cc
   byte_chunking_test.cc
   data_json_test.cc
   data_types_test.cc

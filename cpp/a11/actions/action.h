@@ -167,6 +167,8 @@ class Action : public std::enable_shared_from_this<Action> {
 
   /** @brief Returns this action's instance id. */
   [[nodiscard]] std::string GetId() const;
+  /// Actual in-process execution parent; supplied correlation IDs grant none.
+  [[nodiscard]] std::shared_ptr<Action> GetParent() const;
   /** @brief Sets this action's instance id. */
   absl::Status SetId(std::string action_id);
   /** @brief Returns this action's schema. */
@@ -188,9 +190,14 @@ class Action : public std::enable_shared_from_this<Action> {
   absl::Status BindStreamsOnInputsByDefault(bool bind);
   /** @brief Sets whether output port streams are bound by default. */
   absl::Status BindStreamsOnOutputsByDefault(bool bind);
-  /** @brief Sets whether inputs are released after each run. */
+  /** @brief Releases input bindings after local or remote execution completes.
+   * Remote mirrors remain bound until their backing writers close. Retained
+   * AsyncNode references remain readable after removal from the map.
+   */
   absl::Status ClearInputsAfterRun(bool clear = true);
-  /** @brief Sets whether outputs are released after each run. */
+  /** @brief Releases output bindings after local or remote execution completes.
+   * A locally cancelled call retains its bindings until the peer completes.
+   */
   absl::Status ClearOutputsAfterRun(bool clear = true);
 
   /** @brief Binds the node map that backs this action's ports. */
@@ -227,6 +234,13 @@ class Action : public std::enable_shared_from_this<Action> {
    */
   absl::StatusOr<std::shared_ptr<nodes::AsyncNode>> GetInput(
       std::string_view name, std::optional<bool> bind_stream = std::nullopt);
+  /**
+   * Whether an input has a producer binding. Required local inputs are
+   * supplied; optional local inputs are supplied by GetInput before Run/Call.
+   * Incoming actions preserve exactly the input bindings in their message.
+   * Reading an input in a running handler does not change this fact.
+   */
+  absl::StatusOr<bool> InputWasSupplied(std::string_view name) const;
   /**
    * @brief Returns the output port node named @p name.
    * @param name Output port name from the schema.
@@ -406,7 +420,8 @@ class Action : public std::enable_shared_from_this<Action> {
   /**
    * @brief Dispatches the action to a peer over the bound wire stream.
    * @param wire_headers Extra headers to send with the dispatch.
-   * @return An awaitable resolving to this action once dispatch is accepted.
+   * @return An awaitable resolving to this action once the local transport
+   *   accepts the dispatch. WaitForDispatch observes the peer's admission.
    */
   a11::Future<std::shared_ptr<Action>> Call(data::ByteMap wire_headers = {});
   /**
@@ -594,6 +609,8 @@ class Action : public std::enable_shared_from_this<Action> {
   std::shared_ptr<const VerifiedAuthorization> verified_authorization_
       ABSL_GUARDED_BY(mu_);
   std::unique_ptr<PortOverrides> port_overrides_ ABSL_GUARDED_BY(mu_);
+  absl::flat_hash_set<std::string> supplied_inputs_ ABSL_GUARDED_BY(mu_);
+  bool mapped_inputs_ ABSL_GUARDED_BY(mu_) = false;
   absl::flat_hash_set<std::shared_ptr<nodes::AsyncNode>> input_nodes_
       ABSL_GUARDED_BY(mu_);
   absl::flat_hash_set<std::shared_ptr<nodes::AsyncNode>> output_nodes_

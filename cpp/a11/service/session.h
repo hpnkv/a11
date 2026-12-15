@@ -84,7 +84,8 @@ struct SessionOptions {
   size_t max_buffered_bytes_total = 32 * 1024 * 1024;
   /// Maximum bytes buffered per stream.
   size_t max_buffered_bytes_per_stream = 4 * 1024 * 1024;
-  /// How long the session waits with no active stream before finishing.
+  /// How long the session waits with no active stream before aborting and
+  /// releasing retained Actions. Expiration reports DeadlineExceeded.
   absl::Duration no_stream_timeout = absl::Seconds(30);
   /// Absolute time after which the session is aborted.
   absl::Time deadline = absl::InfiniteFuture();
@@ -239,6 +240,17 @@ class Session : public std::enable_shared_from_this<Session> {
   absl::Status CancelAction(std::string_view action_id);
 
   /**
+   * @brief Accept one late terminal status for an explicitly retired peer call.
+   *
+   * For verified logical-session transport resumption only: the caller must
+   * own this former call's identity. This neither invokes nor cancels it.
+   * At most 1024 identities of 128 bytes may be pending. Malformed statuses
+   * remain errors and do not consume the expectation; unrelated unknown
+   * completions remain errors. Terminal mirror nodes are discarded on receipt.
+   */
+  absl::Status ExpectRetiredActionStatus(std::string_view action_id);
+
+  /**
    * @brief Request cancellation of every running action.
    * @return OK, or an error status on failure; each action unwinds
    *   asynchronously.
@@ -258,6 +270,9 @@ class Session : public std::enable_shared_from_this<Session> {
    * @param fragment The fragment to apply; fragments are applied in order.
    * @return An awaitable that resolves to the applied revision.
    */
+  // A validated dispatch receipt without a pending call is a no-op: its
+  // completion may already have retired the call. Other unknown status nodes
+  // and malformed receipts still fail without allocating a node.
   a11::Future<std::uint32_t> DispatchNodeFragment(data::NodeFragment fragment);
 
   /**
@@ -333,6 +348,8 @@ class Session : public std::enable_shared_from_this<Session> {
 
   /**
    * @brief Abort the session immediately, cancelling streams and actions.
+   * Also interrupts a pending graceful HalfClose; a completed session retains
+   * its existing terminal status.
    * @param status The error to abort with.
    * @return OK, or an error status on failure.
    */
@@ -382,6 +399,7 @@ class Session : public std::enable_shared_from_this<Session> {
   void RemoveStream(const std::shared_ptr<StreamState>& stream_state);
   void FinishIfPossible();
   void NotifyStateChanged();
+  bool ConsumeRetiredActionStatus(std::string_view action_id);
 
   absl::Status TrackAction(const std::shared_ptr<actions::Action>& action);
   void UntrackAction(const std::shared_ptr<actions::Action>& action);

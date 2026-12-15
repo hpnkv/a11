@@ -118,6 +118,16 @@ closes too. A handler that streams with plain `put()` and then closes therefore
 ends the caller's read even though it never marked a fragment final — see
 [the node lifecycle](../lifecycles/async-node.md#4-close-writes).
 
+A normal closure marker arriving during local cancellation acknowledges the
+already stopped mirror; it does not abort the shared connection or change the
+node's cancellation reason. Other nodes continue independently. Genuine storage
+closure failures and malformed markers remain dispatch errors.
+
+A Session owns each attached stream's dispatch state until the stream finishes.
+Installed transport callbacks hold weak references to that state, so removing a
+finished stream releases its ownership even while the Session remains alive.
+Callbacks already executing retain their state until that invocation completes.
+
 ## Run the complete example
 
 Register the handler and create the sessions **inside the async entrypoint**
@@ -201,3 +211,13 @@ moves server-side without changing its `interactions`, `config`, `tools`,
 `text_output`, or `new_interactions` ports. Set provider, model, and key headers
 on the action returned by `make_action`, then call `.call()`. Next, let the model
 [call an application action](agent-tool.md).
+
+## Native HTTP connection lifecycle
+
+The native HTTP client owns each pending resolver, TCP handle, and protocol
+handshake until it either returns a client or fails. Asynchronous connection
+refusal closes the TCP handle. Cancellation and deadline expiry also cancel
+resolution, close connecting or handshaking sockets, and cancel a protocol
+fallback attempt. Late completions cannot create a replacement client after
+that attempt has ended. This lifecycle belongs to A11's HTTP implementation;
+consumers do not need a generated source patch or a reconnection cleanup hook.

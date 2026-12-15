@@ -33,6 +33,7 @@
 #include <absl/status/status_macros.h>
 #include <absl/status/statusor.h>
 #include <absl/strings/ascii.h>
+#include <absl/strings/cord.h>
 #include <absl/strings/str_cat.h>
 #include <absl/strings/str_format.h>
 #include <absl/time/clock.h>
@@ -40,6 +41,7 @@
 #include <nlohmann/json.hpp>
 
 #include "a11/actions/action.h"
+#include "a11/actions/dispatch.h"
 #include "a11/actions/reference_mirror.h"
 #include "a11/actions/registry.h"
 #include "a11/actions/schema.h"
@@ -192,6 +194,7 @@ struct Session::State {
   size_t buffered_bytes ABSL_GUARDED_BY(mu) = 0;
   absl::flat_hash_map<std::string, std::shared_ptr<actions::Action>> actions
       ABSL_GUARDED_BY(mu);
+  absl::flat_hash_set<std::string> retired_action_statuses ABSL_GUARDED_BY(mu);
 
   const std::shared_ptr<a11::Promise<a11::Unit>> done_promise;
   const a11::Task done_future;
@@ -356,7 +359,10 @@ absl::Status Session::Initialize(
         return;
       }
       if (no_stream_due) {
-        session->HalfClose().IgnoreError();
+        session
+            ->Abort(absl::DeadlineExceededError(
+                "The Session expired without an active stream"))
+            .IgnoreError();
         return;
       }
       const int selected =
@@ -482,6 +488,46 @@ absl::Status Session::CancelAction(std::string_view action_id) {
   return action.ok() ? (*action)->Cancel() : action.status();
 }
 
+absl::Status Session::ExpectRetiredActionStatus(std::string_view action_id) {
+  if (action_id.empty() || action_id.size() > 128) {
+    return absl::InvalidArgumentError(
+        "Retired Action id must contain 1..128 bytes");
+  }
+  ABSL_RETURN_IF_ERROR(data::ValidateName(action_id));
+  thread::MutexLock lock(&state_->mu);
+  if (state_->phase != Phase::kOpen) {
+    return absl::FailedPreconditionError("The Session is not open");
+  }
+  if (state_->actions.contains(action_id)) {
+    return absl::AlreadyExistsError("The Action is still tracked");
+  }
+  if (!state_->retired_action_statuses.contains(action_id) &&
+      state_->retired_action_statuses.size() >= 1024) {
+    return absl::ResourceExhaustedError(
+        "Too many expected retired Action statuses");
+  }
+  state_->retired_action_statuses.emplace(action_id);
+  return absl::OkStatus();
+}
+
+bool Session::ConsumeRetiredActionStatus(std::string_view action_id) {
+  std::shared_ptr<nodes::NodeMap> nodes;
+  {
+    thread::MutexLock lock(&state_->mu);
+    if (state_->retired_action_statuses.erase(action_id) == 0) {
+      return false;
+    }
+    nodes = state_->node_map;
+  }
+  const std::string prefix = absl::StrCat(action_id, "#");
+  for (const auto& id : nodes->Ids()) {
+    if (id.starts_with(prefix)) {
+      nodes->Discard(id).IgnoreError();
+    }
+  }
+  return true;
+}
+
 absl::Status Session::CancelAllActions() {
   std::vector<std::shared_ptr<actions::Action>> actions;
   {
@@ -584,11 +630,16 @@ void Session::UntrackAction(const std::shared_ptr<actions::Action>& action) {
   if (action == nullptr) {
     return;
   }
-  thread::MutexLock lock(&state_->mu);
-  const auto found = state_->actions.find(action->GetId());
-  if (found != state_->actions.end() && found->second == action) {
+  {
+    thread::MutexLock lock(&state_->mu);
+    const auto found = state_->actions.find(action->GetId());
+    if (found == state_->actions.end() || found->second != action) {
+      return;
+    }
     state_->actions.erase(found);
   }
+  NotifyStateChanged();
+  FinishIfPossible();
 }
 
 std::shared_ptr<actions::ActionLimiter> Session::GetActionLimiter(
@@ -670,6 +721,17 @@ a11::Future<std::uint32_t> Session::DispatchNodeFragment(
       absl::StatusOr<std::shared_ptr<actions::Action>> found =
           GetAction(fast_special->first);
       if (!found.ok()) {
+        if (absl::IsNotFound(found.status()) &&
+            fast_special->second == actions::kActionStatusOutput &&
+            ConsumeRetiredActionStatus(fast_special->first)) {
+          return a11::CompletedFuture<std::uint32_t>(fragment.seq.value_or(0));
+        }
+        // Completion can retire a call before its dispatch receipt arrives.
+        // A validated receipt without a pending call has no remaining effect.
+        if (absl::IsNotFound(found.status()) &&
+            fast_special->second == actions::kActionDispatchStatusOutput) {
+          return a11::CompletedFuture<std::uint32_t>(fragment.seq.value_or(0));
+        }
         return a11::FailedFuture<std::uint32_t>(
             absl::NotFoundError("Received status for an unknown Action"));
       }
@@ -728,6 +790,13 @@ a11::Future<std::uint32_t> Session::DispatchNodeFragment(
     if (!carried.ok()) {
       return a11::FailedFuture<std::uint32_t>(carried.status());
     }
+    // A retired call's final status already removed its terminal mirrors.
+    // Its later closure marker carries no data and must not recreate them.
+    if (close_marker && fast_special.has_value() &&
+        absl::IsNotFound(GetAction(fast_special->first).status()) &&
+        !GetNodeMap()->Contains(fragment.id)) {
+      return a11::CompletedFuture<std::uint32_t>(fragment.seq.value_or(0));
+    }
     if (!close_marker && carried->ok()) {
       return a11::FailedFuture<std::uint32_t>(absl::InvalidArgumentError(
           "An ordinary node cannot be aborted with an OK status"));
@@ -750,16 +819,26 @@ a11::Future<std::uint32_t> Session::DispatchNodeFragment(
       if (!writable.ok()) {
         return a11::FailedFuture<std::uint32_t>(writable.status());
       }
-      if (!*writable) {
+      if (!*writable &&
+          (!close_marker || (*node)->GetWriterAbortStatus().has_value())) {
         return a11::CompletedFuture<std::uint32_t>(seq);
       }
-      a11::Task applied = (close_marker && carried->ok())
-                              ? (*node)->Close()
-                              : (*node)->AbortWithStatus(*carried);
+      const bool normal_close = close_marker && carried->ok();
+      a11::Task applied =
+          normal_close ? (*node)->Close() : (*node)->AbortWithStatus(*carried);
       return a11::Then(applied,
-                       [seq](const absl::StatusOr<a11::Unit>& done)
+                       [seq, normal_close,
+                        mirror = *node](const absl::StatusOr<a11::Unit>& done)
                            -> absl::StatusOr<std::uint32_t> {
                          if (!done.ok()) {
+                           // Cancellation can win after IsWritable. Account for
+                           // its marker; genuine storage closure failures have
+                           // no writer abort status and still propagate.
+                           if (normal_close &&
+                               absl::IsFailedPrecondition(done.status()) &&
+                               mirror->GetWriterAbortStatus().has_value()) {
+                             return seq;
+                           }
                            return done.status();
                          }
                          return seq;
@@ -791,13 +870,19 @@ a11::Future<std::uint32_t> Session::DispatchNodeFragment(
         return seq;
       }
       ABSL_ASSIGN_OR_RETURN(bool writable, mirror->IsWritable().Await());
-      if (!writable) {
+      if (!writable && mirror->GetWriterAbortStatus().has_value()) {
         return seq;
       }
+      const bool normal_close = closed.ok();
       const a11::Task applied =
-          closed.ok() ? mirror->Close()
-                      : mirror->AbortWithStatus(std::move(closed));
-      ABSL_RETURN_IF_ERROR(applied.Await().status());
+          normal_close ? mirror->Close()
+                       : mirror->AbortWithStatus(std::move(closed));
+      const absl::Status applied_status = applied.Await().status();
+      if (!applied_status.ok() &&
+          !(normal_close && absl::IsFailedPrecondition(applied_status) &&
+            mirror->GetWriterAbortStatus().has_value())) {
+        return applied_status;
+      }
       return seq;
     }
 
@@ -812,6 +897,15 @@ a11::Future<std::uint32_t> Session::DispatchNodeFragment(
       absl::StatusOr<std::shared_ptr<actions::Action>> found =
           self->GetAction(special->first);
       if (!found.ok()) {
+        if (absl::IsNotFound(found.status()) &&
+            special->second == actions::kActionStatusOutput &&
+            self->ConsumeRetiredActionStatus(special->first)) {
+          return fragment.seq.value_or(0);
+        }
+        if (absl::IsNotFound(found.status()) &&
+            special->second == actions::kActionDispatchStatusOutput) {
+          return fragment.seq.value_or(0);
+        }
         return absl::NotFoundError("Received status for an unknown Action");
       }
       action = std::move(*found);
@@ -891,6 +985,8 @@ a11::Task Session::DispatchActionMessage(
         }
 
         absl::Status dispatch_status;
+        bool unknown_action = false;
+        bool action_has_no_handler = false;
         std::shared_ptr<actions::ActionRegistry> registry;
         {
           thread::MutexLock lock(&self->state_->mu);
@@ -916,6 +1012,7 @@ a11::Task Session::DispatchActionMessage(
                                    origin_stream, self);
           if (!action.ok()) {
             dispatch_status = action.status();
+            unknown_action = absl::IsNotFound(dispatch_status);
           } else {
             dispatch_status = (*action)->MapPortsFromMessage(message);
             for (const auto& [name, value] : message.headers) {
@@ -935,6 +1032,7 @@ a11::Task Session::DispatchActionMessage(
               // node fragments are dispatched.
               dispatch_status = (*action)->ApplyInputAutofills();
               if (dispatch_status.ok()) {
+                action_has_no_handler = !(*action)->GetHandler();
                 absl::StatusOr<std::shared_ptr<actions::Action>> started =
                     (*action)->Run();
                 dispatch_status = started.status();
@@ -944,6 +1042,22 @@ a11::Task Session::DispatchActionMessage(
         }
 
         if (origin_stream != nullptr) {
+          if (!dispatch_status.ok()) {
+            const auto reason =
+                unknown_action          ? actions::kUnknownActionDispatchReason
+                : action_has_no_handler ? actions::kDisabledActionDispatchReason
+                                        : actions::kOtherDispatchReason;
+            auto details = StatusDetails(dispatch_status);
+            if (!details.is_array()) {
+              details = nlohmann::json::array();
+            }
+            details.push_back({{"type", actions::kDispatchRejectedPayload},
+                               {"reason", reason}});
+            dispatch_status = MakeStatus(dispatch_status.code(),
+                                         dispatch_status.message(), details);
+            dispatch_status.SetPayload(actions::kDispatchRejectedPayload,
+                                       absl::Cord(reason));
+          }
           ABSL_ASSIGN_OR_RETURN(data::Chunk chunk,
                                 actions::StatusToChunk(dispatch_status));
           ABSL_ASSIGN_OR_RETURN(
@@ -958,6 +1072,10 @@ a11::Task Session::DispatchActionMessage(
               .continued = false,
           });
           if (!dispatch_status.ok()) {
+            for (const auto& port : message.outputs) {
+              report.node_fragments.push_back(data::NodeFragment{
+                  .id = port.id, .data = chunk, .seq = 0, .continued = false});
+            }
             ABSL_ASSIGN_OR_RETURN(
                 std::string status_id,
                 actions::Action::MakeNodeId(message.id,
@@ -965,6 +1083,14 @@ a11::Task Session::DispatchActionMessage(
             report.node_fragments.push_back(data::NodeFragment{
                 .id = status_id,
                 .data = chunk,
+                .seq = 0,
+                .continued = false,
+            });
+            ABSL_ASSIGN_OR_RETURN(
+                auto closed, data::MakeStatusChunk(absl::OkStatus(), true));
+            report.node_fragments.push_back(data::NodeFragment{
+                .id = std::move(status_id),
+                .data = std::move(closed),
                 .seq = 0,
                 .continued = false,
             });
@@ -1187,18 +1313,24 @@ absl::StatusOr<a11::Task> Session::AddStream(
   }
   NotifyStateChanged();
   std::weak_ptr<Session> weak = shared_from_this();
+  // The Session owns StreamState, which owns the transport. Installed
+  // transport callbacks borrow that state to avoid retaining their own owner.
+  std::weak_ptr<StreamState> weak_stream_state = stream_state;
   net::OnMessage on_message =
-      [weak, stream_state](std::optional<data::WireMessage> message) mutable {
+      [weak,
+       weak_stream_state](std::optional<data::WireMessage> message) mutable {
         std::shared_ptr<Session> self = weak.lock();
-        return self != nullptr
-                   ? self->HandleStreamMessage(stream_state, std::move(message))
+        auto active = weak_stream_state.lock();
+        return self != nullptr && active != nullptr
+                   ? self->HandleStreamMessage(active, std::move(message))
                    : a11::FailedTask(
-                         absl::CancelledError("Session was destroyed"));
+                         absl::CancelledError("Session stream was removed"));
       };
-  net::OnDone on_done = [weak, stream_state]() {
+  net::OnDone on_done = [weak, weak_stream_state]() {
     std::shared_ptr<Session> self = weak.lock();
-    return self != nullptr ? self->HandleStreamDone(stream_state)
-                           : a11::ReadyTask();
+    auto active = weak_stream_state.lock();
+    return self != nullptr && active != nullptr ? self->HandleStreamDone(active)
+                                                : a11::ReadyTask();
   };
   // Run the transport's Start()/Accept() on the runtime's fiber pool rather
   // than the caller's thread.
@@ -1301,8 +1433,11 @@ a11::Task Session::HandleStreamMessage(
           .status();
     }
 
-    ABSL_ASSIGN_OR_RETURN(std::string encoded, message->ToMsgpack());
-    const size_t size = encoded.size();
+    size_t size = message->ApproxBytes();
+    if (!stream_state->stream->PreservesObjects()) {
+      ABSL_ASSIGN_OR_RETURN(std::string encoded, message->ToMsgpack());
+      size = encoded.size();
+    }
     if (size > self->state_->options.max_single_message_size) {
       return absl::OutOfRangeError(
           "Incoming WireMessage exceeds max_single_message_size");
@@ -1453,6 +1588,7 @@ a11::Task Session::HandleStreamDone(
           if (remote_session_abort && self->state_->phase != Phase::kAborted) {
             self->state_->remote_closed = true;
             self->state_->phase = Phase::kAborted;
+            self->state_->retired_action_statuses.clear();
             self->state_->status = stream_status;
             for (const auto& [unused, action] : self->state_->actions) {
               (void)unused;
@@ -1469,6 +1605,7 @@ a11::Task Session::HandleStreamDone(
         }
         for (const auto& action : actions_to_cancel) {
           (void)action->Cancel();
+          action->SetCompletionStatus(stream_status);
         }
         self->NotifyStateChanged();
 
@@ -1530,7 +1667,8 @@ void Session::FinishIfPossible() {
   {
     thread::MutexLock lock(&state_->mu);
     if ((state_->phase == Phase::kOpen && !state_->remote_closed) ||
-        !state_->stream_states.empty() || state_->destroyed) {
+        !state_->stream_states.empty() || !state_->actions.empty() ||
+        state_->destroyed) {
       return;
     }
     state_->destroyed = true;
@@ -1598,7 +1736,7 @@ absl::Status Session::Abort(absl::Status status) {
   data::WireMessage terminal;
   {
     thread::MutexLock lock(&state_->mu);
-    if (state_->phase != Phase::kOpen) {
+    if (state_->phase == Phase::kAborted || state_->destroyed) {
       return absl::OkStatus();
     }
     if (state_->deadline <= absl::Now()) {
@@ -1620,6 +1758,7 @@ absl::Status Session::Abort(absl::Status status) {
     terminal.headers.insert_or_assign(std::string(net::kAbortStatusHeader),
                                       std::move(*stream_status));
     state_->phase = Phase::kAborted;
+    state_->retired_action_statuses.clear();
     state_->status = status;
     for (const auto& [unused, stream] : state_->stream_states) {
       (void)unused;
@@ -1642,6 +1781,8 @@ absl::Status Session::Abort(absl::Status status) {
   }
   for (const auto& action : actions) {
     (void)action->Cancel();
+    // A terminal Session cannot receive a late completion for a canceled Call.
+    action->SetCompletionStatus(status);
   }
   absl::Status first;
   for (const auto& stream : streams) {

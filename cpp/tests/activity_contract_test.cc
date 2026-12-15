@@ -27,6 +27,45 @@
 
 namespace a11 {
 namespace {
+TEST(ExclusiveConsumptionTest, OriginalLogsSurviveReadingButCannotBeReplayed) {
+  auto store = stores::LocalChunkStore::Create("exclusive-log");
+  ASSERT_TRUE(store.ok());
+  stores::ChunkStoreReaderOptions options;
+  options.pop_chunks = true;
+  options.follow_node_refs = false;
+  options.preserve_popped_metadata = false;
+  options.num_chunks_to_buffer = 2;
+  auto node = nodes::AsyncNode::Create(*store, nullptr, options);
+  ASSERT_TRUE(node.ok());
+  for (std::uint32_t index = 0; index < 1000; ++index) {
+    data::Chunk chunk;
+    chunk.metadata = data::ChunkMetadata{
+        .mimetype = "text/plain", .timestamp = absl::FromUnixMillis(index)};
+    chunk.data = "message";
+    ASSERT_TRUE((*node)->PutChunk(std::move(chunk)).Await().ok());
+    auto value = (*node)->NextChunk().Await();
+    ASSERT_TRUE(value.ok()) << value.status();
+    ASSERT_TRUE(value->has_value());
+    EXPECT_EQ((**value).metadata->timestamp, absl::FromUnixMillis(index));
+    EXPECT_EQ((**value).data, "message");
+  }
+  EXPECT_TRUE(absl::IsFailedPrecondition(
+      (*store)->Get(0, absl::InfiniteFuture()).Await().status()));
+  EXPECT_TRUE(absl::IsFailedPrecondition(
+      (*store)->GetByArrivalOrder(0, absl::InfiniteFuture()).Await().status()));
+  EXPECT_TRUE(absl::IsFailedPrecondition(
+      (*store)
+          ->Put(data::NodeFragment{.id = "exclusive-log",
+                                   .data = data::Chunk{.data = "rewrite"},
+                                   .seq = 0})
+          .Await()
+          .status()));
+  ASSERT_TRUE((*node)->Finalize().Await().ok());
+  auto end = (*node)->NextChunk().Await();
+  ASSERT_TRUE(end.ok());
+  EXPECT_FALSE(end->has_value());
+}
+
 TEST(StatusValueTest, TypedDataKeepsAllPayloadsAndExplicitOkIsNotControl) {
   auto codecs = std::make_shared<data::SerializationRegistry>(true);
   ASSERT_TRUE(data::RegisterSerializable<StatusValue>(*codecs).ok());
@@ -88,5 +127,58 @@ TEST(StatusValueTest, OutboundPayloadBudgetsMatchTheDecoder) {
   EXPECT_TRUE(absl::IsResourceExhausted(StatusToJson(status).status()));
 }
 
+TEST(ActionInputPresenceTest,
+     LocalPresenceFreezesBeforeHandlerMaterialization) {
+  actions::ActionSchema schema;
+  schema.name = "presence";
+  schema.inputs.emplace(
+      "omitted", actions::ActionPortSchema{.name = "omitted", .type = "any"});
+  schema.inputs.emplace(
+      "waiting", actions::ActionPortSchema{.name = "waiting", .type = "any"});
+  auto action = actions::Action::Create(schema);
+  ASSERT_TRUE(action.ok());
+  ASSERT_TRUE((*action)->GetInput("waiting").ok());
+  ASSERT_TRUE(
+      (*action)
+          ->BindHandler(
+              actions::MakeAsyncActionHandler([](const auto& running) {
+                const auto omitted = running->InputWasSupplied("omitted");
+                const auto waiting = running->InputWasSupplied("waiting");
+                if (!omitted.ok() || !waiting.ok() || *omitted || !*waiting) {
+                  return absl::InternalError("Input presence changed");
+                }
+                auto input = running->GetInput("omitted");
+                if (!input.ok()) {
+                  return input.status();
+                }
+                auto after = running->InputWasSupplied("omitted");
+                return after.ok() && !*after
+                           ? absl::OkStatus()
+                           : absl::InternalError(
+                                 "Handler materialization supplied input");
+              }))
+          .ok());
+  ASSERT_TRUE((*action)->Run().ok());
+  EXPECT_TRUE((*action)->Wait(absl::Seconds(2)).Await().ok());
+}
+
+TEST(ActionInputPresenceTest, RemoteMessagePreservesOmittedAndWaitingBindings) {
+  actions::ActionSchema schema;
+  schema.name = "presence";
+  schema.inputs.emplace(
+      "omitted", actions::ActionPortSchema{.name = "omitted", .type = "any"});
+  schema.inputs.emplace(
+      "waiting", actions::ActionPortSchema{.name = "waiting", .type = "any"});
+  auto action = actions::Action::Create(schema);
+  ASSERT_TRUE(action.ok());
+  data::ActionMessage message{.id = (*action)->GetId(),
+                              .name = "presence",
+                              .inputs = {{"waiting", "peer-node"}}};
+  ASSERT_TRUE((*action)->MapPortsFromMessage(message).ok());
+  ASSERT_TRUE((*action)->InputWasSupplied("waiting").ok());
+  EXPECT_TRUE(*(*action)->InputWasSupplied("waiting"));
+  EXPECT_FALSE(*(*action)->InputWasSupplied("omitted"));
+  EXPECT_EQ((*action)->GetActionMessage().inputs.size(), 1);
+}
 }  // namespace
 }  // namespace a11

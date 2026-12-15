@@ -544,6 +544,9 @@ absl::StatusOr<std::shared_ptr<nodes::AsyncNode>> Action::GetInput(
       return absl::NotFoundError(
           absl::StrCat("Action input '", name, "' is not mapped"));
     }
+    if (mode_ == Mode::kNone && !mapped_inputs_) {
+      supplied_inputs_.insert(std::string(name));
+    }
     node_id = InputIdLocked(name);
     bind = bind_stream.value_or(
         settings_.bind_streams_on_inputs_by_default.value_or(mode_ !=
@@ -557,6 +560,21 @@ absl::StatusOr<std::shared_ptr<nodes::AsyncNode>> Action::GetInput(
   }
   ABSL_RETURN_IF_ERROR(AttachStreamIfRequested(node, bind));
   return node;
+}
+
+absl::StatusOr<bool> Action::InputWasSupplied(std::string_view name) const {
+  thread::MutexLock lock(&mu_);
+  const auto port = schema_.inputs.find(name);
+  if (port == schema_.inputs.end()) {
+    return absl::NotFoundError("Unknown Action input");
+  }
+  return supplied_inputs_.contains(name) ||
+         (!mapped_inputs_ && port->second.required);
+}
+
+std::shared_ptr<Action> Action::GetParent() const {
+  thread::MutexLock lock(&mu_);
+  return parent_.lock();
 }
 
 absl::StatusOr<std::shared_ptr<nodes::AsyncNode>> Action::GetOutput(
@@ -778,6 +796,10 @@ data::ActionMessage Action::GetActionMessage() const {
   result.inputs.reserve(schema_.inputs.size());
   result.outputs.reserve(schema_.outputs.size());
   for (const auto& name : schema_.inputs | std::views::keys) {
+    if (!supplied_inputs_.contains(name) &&
+        (mapped_inputs_ || !schema_.inputs.at(name).required)) {
+      continue;
+    }
     result.inputs.push_back(
         data::Port{.name = name, .id = InputIdLocked(name)});
   }
@@ -799,7 +821,10 @@ absl::Status Action::MapPortsFromMessage(const data::ActionMessage& message) {
       ValidateMessagePorts(message.inputs, schema_.inputs, "input"));
   ABSL_RETURN_IF_ERROR(
       ValidateMessagePorts(message.outputs, schema_.outputs, "output"));
+  supplied_inputs_.clear();
+  mapped_inputs_ = true;
   for (const data::Port& port : message.inputs) {
+    supplied_inputs_.insert(port.name);
     if (port.id == absl::StrCat(id_, "#", port.name)) {
       if (port_overrides_ != nullptr) {
         port_overrides_->inputs.erase(port.name);
@@ -1242,8 +1267,9 @@ absl::Status Action::Cancel() {
   }
 
   if (mode == Mode::kCall) {
-    KeepFirstError(SendRemoteCancel(), &first);
     absl::Status cancelled = CancelledStatus();
+    SetDispatchStatus(cancelled);
+    KeepFirstError(SendRemoteCancel(), &first);
     CompleteCall(cancelled, false);
     std::shared_ptr<Action> self = shared_from_this();
     a11::Schedule([self, cancelled = std::move(cancelled)]() mutable {
@@ -2089,6 +2115,7 @@ absl::Status Action::ReleaseNodesAfterRun() {
   std::shared_ptr<nodes::NodeMap> node_map;
   std::vector<std::string> inputs;
   std::vector<std::string> outputs;
+  std::string dispatch_status_id;
   bool clear_inputs = false;
   bool clear_outputs = false;
   {
@@ -2096,6 +2123,7 @@ absl::Status Action::ReleaseNodesAfterRun() {
     node_map = node_map_;
     clear_inputs = settings_.clear_inputs_after_run;
     clear_outputs = settings_.clear_outputs_after_run;
+    dispatch_status_id = OutputIdLocked(kActionDispatchStatusOutput);
     for (const auto& name : schema_.inputs | std::views::keys) {
       inputs.push_back(InputIdLocked(name));
     }
@@ -2112,21 +2140,21 @@ absl::Status Action::ReleaseNodesAfterRun() {
   }
   if (node_map != nullptr && clear_inputs) {
     for (const std::string& id : inputs) {
-      absl::StatusOr<std::shared_ptr<nodes::AsyncNode>> removed =
-          node_map->Discard(id);
-      if (!removed.ok()) {
-        KeepFirstError(removed.status(), &first);
-      } else if (*removed) {
-        (*removed)->CancelReader();
+      auto node = node_map->GetIfExists(id);
+      if (!node.ok()) {
+        KeepFirstError(node.status(), &first);
+      } else if (*node != nullptr) {
+        (*node)->CancelReader();
+        (void)node_map->Retire(id);
       }
     }
   }
   if (node_map != nullptr && clear_outputs) {
     for (const std::string& id : outputs) {
-      absl::StatusOr<std::shared_ptr<nodes::AsyncNode>> removed =
-          node_map->Discard(id);
-      if (!removed.ok()) {
-        KeepFirstError(removed.status(), &first);
+      if (id == dispatch_status_id) {
+        KeepFirstError(node_map->Discard(id).status(), &first);
+      } else {
+        (void)node_map->Retire(id);
       }
     }
   }
@@ -2196,7 +2224,11 @@ void Action::CompleteCall(const absl::Status& status,
       }
       span.End();
     }
-    DetachBoundStreamNodes().IgnoreError();
+    if (remove_from_session) {
+      ReleaseNodesAfterRun().IgnoreError();
+    } else {
+      DetachBoundStreamNodes().IgnoreError();
+    }
     promise->SetValue(a11::Unit{}).IgnoreError();
     std::shared_ptr<Action> parent;
     {
@@ -2345,6 +2377,7 @@ void Action::SetCompletionStatus(const absl::Status& status) {
     dispatch->SetValue(a11::Unit{}).IgnoreError();
   }
   if (late_after_cancellation) {
+    ReleaseNodesAfterRun().IgnoreError();
     UntrackFromSession();
   } else if (should_complete) {
     CompleteCall(status, true);

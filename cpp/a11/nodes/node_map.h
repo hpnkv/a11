@@ -41,6 +41,7 @@
 #include <absl/status/status.h>
 #include <absl/status/statusor.h>
 
+#include "a11/concurrency/future.h"
 #include "a11/data/types.h"
 #include "thread/boost_primitives.h"
 
@@ -144,6 +145,13 @@ class NodeMap : public std::enable_shared_from_this<NodeMap> {
   absl::StatusOr<std::shared_ptr<AsyncNode>> Discard(
       std::string_view node_id,
       const std::shared_ptr<AsyncNode>& expected = nullptr);
+
+  /// Remove an existing node after its backing writer closes. Logical data
+  /// finality alone does not retire a mirror: its closure marker may be in
+  /// flight. Cancellation/deadline leaves the current binding intact. Removal
+  /// compares identity, so a replacement binding survives delayed cleanup.
+  a11::Task Retire(std::string_view node_id,
+                   absl::Time deadline = absl::InfiniteFuture());
 
   /**
    * @brief Report whether a node with the given id exists.

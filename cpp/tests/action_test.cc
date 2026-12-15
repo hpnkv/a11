@@ -20,6 +20,7 @@
 #include <string>
 #include <variant>
 
+#include <absl/cleanup/cleanup.h>
 #include <absl/status/status.h>
 #include <absl/status/status_macros.h>
 #include <absl/status/statusor.h>
@@ -149,6 +150,8 @@ TEST(ActionTest, StandaloneNestedActionsShareTheRootLimiter) {
 
 TEST(ActionTest, PortIdsUseDefaultsUntilExplicitlyRemapped) {
   auto action = *Action::Create(EchoSchema(), "original");
+  EXPECT_TRUE(action->GetActionMessage().inputs.empty());
+  ASSERT_TRUE(action->GetInput("input", false).ok());
   data::ActionMessage message = action->GetActionMessage();
   ASSERT_EQ(message.inputs.size(), 1);
   ASSERT_EQ(message.outputs.size(), 1);
@@ -436,6 +439,60 @@ TEST(ActionTest, AuthorizationEnvelopeAndActionHelpersAreNative) {
       (*installed_authorizer)->Resolve(protected_action);
   ASSERT_TRUE(protected_authorization.ok()) << protected_authorization.status();
   EXPECT_EQ((*protected_authorization)->subject, "user-1");
+}
+
+TEST(ActionTest, CancellingAnUnacknowledgedCallCompletesDispatchWaiters) {
+  auto pair = *net::InProcessWireStream::CreatePair();
+  auto call = *Action::Create(EmptySchema("unacknowledged"), "cancel-dispatch",
+                              {}, nullptr, pair.first);
+  ASSERT_TRUE(call->Call().Await().ok());
+  auto pending = call->WaitForDispatch();
+  EXPECT_FALSE(pending.IsReady());
+  ASSERT_TRUE(call->Cancel().ok());
+  auto cancelled = pending.Await(absl::Now() + absl::Seconds(1));
+  EXPECT_EQ(cancelled.status().code(), absl::StatusCode::kCancelled);
+  EXPECT_EQ(call->Wait(absl::ZeroDuration()).Await().status().code(),
+            absl::StatusCode::kCancelled);
+  EXPECT_TRUE(pair.first->Abort(absl::CancelledError("Test finished")).ok());
+  EXPECT_TRUE(pair.second->Abort(absl::CancelledError("Test finished")).ok());
+}
+
+TEST(ActionTest, CancellingAnAcceptedCallPreservesItsDispatchResult) {
+  auto registry = std::make_shared<ActionRegistry>();
+  auto release = std::make_shared<Promise<Unit>>();
+  const auto schema = EmptySchema("hold-accepted");
+  ASSERT_TRUE(registry
+                  ->Register(schema.name, schema,
+                             [release](std::shared_ptr<Action>) {
+                               return release->future();
+                             })
+                  .ok());
+  auto client = *service::Session::Create();
+  auto server =
+      *service::Session::Create({}, {}, {}, {}, {}, nullptr, registry);
+  auto pair = *net::InProcessWireStream::CreatePair();
+  const absl::Cleanup cleanup = [&] {
+    release->SetValue(Unit{}).IgnoreError();
+    client->Abort(absl::CancelledError("Test finished")).IgnoreError();
+    server->Abort(absl::CancelledError("Test finished")).IgnoreError();
+  };
+  ASSERT_TRUE(
+      client->AddStream(pair.first, service::StreamMode::kStart)->Await().ok());
+  ASSERT_TRUE(server->AddStream(pair.second, service::StreamMode::kAccept)
+                  ->Await()
+                  .ok());
+  auto call = *Action::Create(schema, "accepted-cancel", {},
+                              client->GetNodeMap(), pair.first, client);
+  ASSERT_TRUE(call->Call().Await().ok());
+  const auto accepted = call->WaitForDispatch(absl::Seconds(5)).Await();
+  ASSERT_TRUE(accepted.ok()) << accepted.status();
+  ASSERT_TRUE(accepted->ok());
+  ASSERT_TRUE(call->Cancel().ok());
+  const auto unchanged = call->WaitForDispatch(absl::ZeroDuration()).Await();
+  ASSERT_TRUE(unchanged.ok()) << unchanged.status();
+  EXPECT_TRUE(unchanged->ok());
+  EXPECT_EQ(call->Wait(absl::ZeroDuration()).Await().status().code(),
+            absl::StatusCode::kCancelled);
 }
 
 TEST(ActionTest, RemoteCallHasSymmetricInputOutputAndStatus) {

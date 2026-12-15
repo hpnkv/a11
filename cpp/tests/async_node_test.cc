@@ -455,6 +455,33 @@ TEST(AsyncNodeReferences, TimedOutDescendantResumesAtItsPosition) {
   EXPECT_FALSE(destination->NextChunk().Await()->has_value());
 }
 
+TEST(AsyncNodeReferences,
+     PendingRootReadAcceptsLaterReferenceAndEmptyFragments) {
+  auto map = *NodeMap::Create();
+  auto target = *map->Get("target-after-wait");
+  auto destination = *map->Get("root-before-reference");
+  auto pending = destination->NextChunk();
+  ASSERT_FALSE(pending.IsReady());
+  ASSERT_TRUE(target->PutChunk(data::Chunk{.data = "referenced"}, {}, true)
+                  .Await()
+                  .ok());
+  ASSERT_TRUE(
+      destination
+          ->PutChunk(
+              data::Chunk{.metadata =
+                              data::ChunkMetadata{
+                                  .mimetype = "application/octet-stream"}},
+              {}, false)
+          .Await()
+          .ok());
+  ASSERT_TRUE(destination->PutReference(*target->Ref(), {}, true).Await().ok());
+  auto chunk = pending.Await(absl::Now() + absl::Seconds(2));
+  ASSERT_TRUE(chunk.ok()) << chunk.status();
+  ASSERT_TRUE(chunk->has_value());
+  EXPECT_EQ((*chunk)->data, "referenced");
+  EXPECT_FALSE(destination->NextChunk().Await()->has_value());
+}
+
 TEST(AsyncNodeReferences, EmptyWindowNeedsNoTargetResolution) {
   auto map = *NodeMap::Create();
   auto destination = *map->Get("destination");
@@ -480,6 +507,69 @@ TEST(AsyncNodeReferences, HostMayOpenUncachedDurableTargets) {
   auto opened = host->ResolveForRead(reference);
   ASSERT_TRUE(opened.ok()) << opened.status();
   EXPECT_EQ(*opened, *backend->Get("uncached"));
+}
+
+TEST(NodeMapRetirement, FinalityKeepsMirrorUntilWriteClosure) {
+  auto map = *NodeMap::Create();
+  auto node = *map->Get("reply");
+  ASSERT_TRUE(
+      node->PutChunk(data::Chunk{.data = "owned"}, {}, true).Await().ok());
+  auto retired = map->Retire("reply");
+  EXPECT_FALSE(retired.IsReady());
+  EXPECT_EQ(*map->Get("reply"), node);
+  ASSERT_TRUE(node->Close().Await().ok());
+  EXPECT_TRUE(retired.Await(absl::Now() + absl::Seconds(2)).ok());
+  EXPECT_EQ(map->Size(), 0);
+  auto reply = node->NextChunk().Await();
+  ASSERT_TRUE(reply.ok()) << reply.status();
+  ASSERT_TRUE(reply->has_value());
+  EXPECT_EQ((**reply).data, "owned");
+}
+
+TEST(NodeMapRetirement, DelayedCleanupPreservesReplacement) {
+  auto map = *NodeMap::Create();
+  auto old = *map->Get("reused");
+  auto retired = map->Retire("reused");
+  ASSERT_TRUE(map->Discard("reused", old).ok());
+  auto replacement = *map->Get("reused");
+  ASSERT_NE(old, replacement);
+  ASSERT_TRUE(old->Close().Await().ok());
+  EXPECT_TRUE(retired.Await(absl::Now() + absl::Seconds(2)).ok());
+  EXPECT_EQ(*map->Get("reused"), replacement);
+}
+
+TEST(NodeMapRetirement, CancellationAndDeadlinePreserveOpenBindings) {
+  auto map = *NodeMap::Create();
+  auto node = *map->Get("pending");
+  auto retired = map->Retire("pending");
+  EXPECT_TRUE(retired.Cancel().ok());
+  EXPECT_EQ(*map->Get("pending"), node);
+  auto expired = map->Retire("pending", absl::Now());
+  EXPECT_EQ(expired.Await().status().code(),
+            absl::StatusCode::kDeadlineExceeded);
+  EXPECT_EQ(*map->Get("pending"), node);
+  ASSERT_TRUE(node->Close().Await().ok());
+  EXPECT_EQ(*map->Get("pending"), node);
+  EXPECT_TRUE(map->Retire("pending").Await().ok());
+  EXPECT_EQ(map->Size(), 0);
+}
+
+TEST(NodeMapRetirement, AbortedClosureReleasesBindingAndMapHasNoCycle) {
+  auto map = *NodeMap::Create();
+  auto node = *map->Get("aborted");
+  auto retired = map->Retire("aborted");
+  ASSERT_TRUE(node->AbortWithStatus(absl::DeadlineExceededError("producer"))
+                  .Await()
+                  .ok());
+  EXPECT_TRUE(retired.Await(absl::Now() + absl::Seconds(2)).ok());
+  EXPECT_EQ(map->Size(), 0);
+  auto pending = *map->Get("pending");
+  auto cleanup = map->Retire("pending");
+  auto weak = std::weak_ptr(map);
+  map.reset();
+  EXPECT_TRUE(weak.expired());
+  ASSERT_TRUE(pending->Close().Await().ok());
+  EXPECT_TRUE(cleanup.Await(absl::Now() + absl::Seconds(2)).ok());
 }
 
 }  // namespace

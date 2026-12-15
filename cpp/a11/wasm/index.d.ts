@@ -1,9 +1,11 @@
 export class A11WasmError extends Error {
   readonly code: number;
   readonly details: object[];
-  readonly status: {code: number; message: string; details: object[]};
+  readonly status: {code: number; message: string; details: object[];
+    payloads?: Record<string, string>};
   constructor(code: number, message: string, details?: object[]);
-  constructor(status: {code: number; message: string; details?: object[]});
+  constructor(status: {code: number; message: string; details?: object[];
+    payloads?: Record<string, string>});
 }
 
 export interface StorageCredentials {

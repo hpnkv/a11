@@ -1,6 +1,13 @@
 import type { A11HttpClient, HttpTransport } from './http-client.mjs';
 export {createHttpClient} from './http-client.mjs';
 
+export interface WasmStatus {
+  code: number;
+  message: string;
+  details?: object[];
+  payloads?: Record<string, string>;
+}
+
 export interface WasmFlowRun {
   source: string;
   flow: string;
@@ -77,19 +84,21 @@ export interface A11WasmRuntime {
   flushPersistence(): Promise<void>;
   registerAction(schema: WasmHostActionSchema,
     handler: (action: WasmAction, context: {signal?: AbortSignal}) =>
-      void | {code: number; message: string; details?: object[]} |
-      Promise<void | {code: number; message: string; details?: object[]}>):
+      void | WasmStatus |
+      Promise<void | WasmStatus>):
         () => void;
   registerRunnableAction(schema: WasmHostActionSchema,
     handler: (action: WasmAction, context: {signal?: AbortSignal}) =>
-      void | {code: number; message: string; details?: object[]} |
-      Promise<void | {code: number; message: string; details?: object[]}>):
+      void | WasmStatus |
+      Promise<void | WasmStatus>):
         Promise<() => Promise<void>>;
   registerSchema(schema: WasmHostActionSchema):
     Promise<() => Promise<void>>;
   actionRegistryHas(name: string): Promise<boolean>;
   actionRegistrySchema(name: string): Promise<Record<string, unknown>>;
   actionRegistryNames(): Promise<string[]>;
+  configureFlowModules(modules: {sources: Record<string, string>;
+    imports: Record<string, string>}): Promise<unknown>;
   actionRegistryMessage(name: string, actionId?: string):
     Promise<Record<string, unknown>>;
   unregisterRegisteredAction(name: string): Promise<void>;
@@ -119,13 +128,13 @@ export interface WasmNode {
   nextFragment(options?: {timeoutMs?: number; signal?: AbortSignal}):
     Promise<Record<string, unknown> | null>;
   close(options?: {signal?: AbortSignal}): Promise<unknown>;
-  abortWithStatus(status: {code: number; message: string; details?: object[]},
+  clearData(sequence: number): Promise<unknown>;
+  abortWithStatus(status: WasmStatus,
     options?: {signal?: AbortSignal}): Promise<unknown>;
   state(options?: {signal?: AbortSignal}): Promise<{
-    readerStatus: {code: number; message: string; details?: object[]};
-    writerStatus: {code: number; message: string; details?: object[]};
-    writerAbortStatus: {code: number; message: string;
-      details?: object[]} | null}>;
+    readerStatus: WasmStatus;
+    writerStatus: WasmStatus;
+    writerAbortStatus: WasmStatus | null}>;
   readerOptions(): Promise<Record<string, unknown>>;
   setReaderOptions(options: Record<string, unknown>): Promise<unknown>;
   resetReader(options?: Record<string, unknown>): Promise<unknown>;
@@ -176,6 +185,7 @@ export interface WasmAction {
   output(name: string, bindStream?: boolean): Promise<WasmNode>;
   port(name: string): Promise<WasmNode>;
   containsPort(name: string): Promise<boolean>;
+  inputWasSupplied(name: string): Promise<boolean>;
   logNode(): Promise<WasmNode>;
   log(chunk: Record<string, unknown>): Promise<void>;
   sessionId(): Promise<string | null>;
@@ -189,10 +199,9 @@ export interface WasmAction {
   run(options?: {signal?: AbortSignal}): Promise<unknown>;
   call(options?: {signal?: AbortSignal}): Promise<unknown>;
   state(options?: {signal?: AbortSignal}): Promise<{id: string;
-    status: {code: number; message: string; details?: object[]};
+    status: WasmStatus;
     run: boolean; called: boolean; done: boolean;
-    dispatchStatus?: {code: number; message: string;
-      details?: object[]}}>;
+    dispatchStatus?: WasmStatus}>;
   headers(options?: {signal?: AbortSignal}): Promise<Record<string, string>>;
   schema(): Promise<Record<string, unknown>>;
   settings(): Promise<Record<string, unknown>>;
@@ -209,8 +218,7 @@ export interface WasmAction {
     Promise<unknown>;
   wait(options?: {timeoutMs?: number; signal?: AbortSignal}): Promise<unknown>;
   waitForDispatch(options?: {timeoutMs?: number;
-    signal?: AbortSignal}): Promise<{code: number; message: string;
-      details?: object[]}>;
+    signal?: AbortSignal}): Promise<WasmStatus>;
   cancel(options?: {signal?: AbortSignal}): Promise<unknown>;
 }
 
@@ -219,21 +227,23 @@ export interface WasmSession {
   ready(): Promise<{id: string}>;
   state(options?: {signal?: AbortSignal}): Promise<{id: string; closed: boolean;
     done: boolean; deadlineMs: number | null;
-    status: {code: number; message: string; details?: object[]}}>;
+    status: WasmStatus}>;
   setDeadline(deadlineMs: number | null): Promise<unknown>;
   receiveWithStreamId(options?: {timeoutMs?: number; signal?: AbortSignal}):
     Promise<{message: Record<string, unknown>; streamId: string} | null>;
   done(options?: {timeoutMs?: number; signal?: AbortSignal}):
-    Promise<{code: number; message: string; details?: object[]}>;
+    Promise<WasmStatus>;
   halfClose(options?: {signal?: AbortSignal}): Promise<unknown>;
   cancelActions(options?: {signal?: AbortSignal}): Promise<unknown>;
   cancelAction(actionId: string,
+    options?: {signal?: AbortSignal}): Promise<unknown>;
+  expectRetiredActionStatus(actionId: string,
     options?: {signal?: AbortSignal}): Promise<unknown>;
   actions(): Promise<Array<{id: string; action: WasmAction}>>;
   existingAction(actionId: string): Promise<WasmAction>;
   awaitAllActions(options?: {timeoutMs?: number;
     signal?: AbortSignal}): Promise<unknown>;
-  abort(status?: {code: number; message: string; details?: object[]},
+  abort(status?: WasmStatus,
     options?: {signal?: AbortSignal}): Promise<unknown>;
   send(message: Record<string, unknown>, options?: {signal?: AbortSignal;
     streamId?: string}):

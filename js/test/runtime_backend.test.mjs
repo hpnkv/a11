@@ -102,6 +102,8 @@ test('WASM codecs, Flow tooling, fragment log, and Flow execution run natively',
   assert.deepEqual(decodeStatus(packedStatus), {status: {
     code: StatusCode.PERMISSION_DENIED, message: 'denied',
     details: [{reason: 'test'}],
+    payloads: {'type.a11.dev/status-details+json':
+      Buffer.from(JSON.stringify([{reason: 'test'}])).toString('base64')},
   }});
   const closing = statusToChunk({code: StatusCode.PERMISSION_DENIED,
     message: 'denied'}, true);
@@ -922,4 +924,30 @@ test('WASM asset directory must be an unambiguous URL', async () => {
     assetsBaseUrl: new URL('https://example.test/a11-assets'),
   }});
   assert.equal(value.code, StatusCode.INVALID_ARGUMENT);
+});
+
+
+test('graph operation cancellation leaves the writer available for normal EOF',
+  {skip: !builtNative}, async () => {
+  const runtime = await createA11Runtime(options());
+  assert.ok(runtime instanceof A11Runtime);
+  try {
+    const node = await runtime.graph().node('operation-cancellation');
+    assert.ok(node instanceof GraphNode);
+    const controller = new AbortController();
+    controller.abort();
+    assert.equal((await node.put('cancelled', {signal: controller.signal})).code,
+      StatusCode.CANCELLED);
+    assert.equal((await node.putFragment(new NodeFragment({id: node.getId(),
+      data: new Chunk({data: encoded.encode('cancelled')})}),
+      {signal: controller.signal})).code, StatusCode.CANCELLED);
+    assert.equal((await node.waitForBufferToDrain(undefined,
+      {signal: controller.signal})).code, StatusCode.CANCELLED);
+    // Complete a later independent operation on that same actual native node.
+    assert.equal(isOk(await node.finalize('last')), true);
+    assert.equal(await node.next(2000), 'last');
+    assert.equal(await node.next(2000), null);
+  } finally {
+    await runtime.dispose();
+  }
 });

@@ -17,7 +17,7 @@
 import {ActionSchema, type ActionSettings} from './action_schema.js';
 import {actionSchemaFromBridge, actionSchemaToBridge}
   from './internal/wasm/action_schema_bridge.js';
-import {type A11Runtime} from './runtime_backend.js';
+import {type A11Runtime, type FlowModuleEnvironment} from './runtime_backend.js';
 import type {SessionOptions, ChunkStoreReaderOptions,
   ChunkStoreWriterOptions} from './runtime_options.js';
 import {base64Decode, base64Encode, toBytes, type ByteMap,
@@ -31,7 +31,7 @@ import {fromChunk, getGlobalSerializationRegistry,
 import {parseStreamReference, type StreamReference}
   from './stream_reference.js';
 import {failedPreconditionError, invalidArgumentError, isOk, isStatus,
-  okStatus,
+  okStatus, statusFromUnknown, unimplementedError,
   type Status, type StatusOr} from './status.js';
 import {statusFromBridgeFailure, statusFromBridgeValue} from './internal/wasm/status_bridge.js';
 import {bridgeWireStream} from './internal/wasm/wire_stream_bridge.js';
@@ -45,13 +45,15 @@ export interface NodeBinding {
   ref(options?: {offset?: number; length?: number | null;
     storage?: 'auto' | 'include' | 'omit'}): Promise<Record<string, unknown>>;
   putChunk(chunk: Record<string, unknown>, options?: {sequence?: number;
-    final?: boolean}): Promise<{sequence: number}>;
-  putFragment(fragment: Record<string, unknown>): Promise<{sequence: number}>;
+    final?: boolean; signal?: AbortSignal}): Promise<{sequence: number}>;
+  putFragment(fragment: Record<string, unknown>, options?: {signal?: AbortSignal}):
+    Promise<{sequence: number}>;
   nextChunk(options?: {timeoutMs?: number; signal?: AbortSignal}):
     Promise<Record<string, unknown> | null>;
   nextFragment(options?: {timeoutMs?: number; signal?: AbortSignal}):
     Promise<Record<string, unknown> | null>;
   close(): Promise<unknown>;
+  clearData(sequence: number): Promise<unknown>;
   abortWithStatus(status: Status): Promise<unknown>;
   state(): Promise<{readerStatus: Status; writerStatus: Status;
     writerAbortStatus: Status | null}>;
@@ -61,7 +63,8 @@ export interface NodeBinding {
   writerOptions(): Promise<ChunkStoreWriterOptions>;
   setWriterOptions(options: ChunkStoreWriterOptions): Promise<unknown>;
   isWritable(): Promise<boolean>;
-  waitForBufferToDrain(options?: {timeoutMs?: number}): Promise<unknown>;
+  waitForBufferToDrain(options?: {timeoutMs?: number; signal?: AbortSignal}):
+    Promise<unknown>;
   cancelReader(): Promise<unknown>;
   cancelWriter(): Promise<unknown>;
   finalize(value?: {chunk?: Record<string, unknown>;
@@ -79,6 +82,7 @@ export interface ActionBinding {
   output(name: string, bindStream?: boolean): Promise<NodeBinding>;
   port(name: string): Promise<NodeBinding>;
   containsPort(name: string): Promise<boolean>;
+  inputWasSupplied(name: string): Promise<boolean>;
   logNode(): Promise<NodeBinding>;
   log(chunk: Record<string, unknown>): Promise<void>;
   sessionId(): Promise<string | null>;
@@ -131,6 +135,7 @@ export interface SessionBinding {
   halfClose(): Promise<unknown>;
   cancelActions(): Promise<unknown>;
   cancelAction(actionId: string): Promise<unknown>;
+  expectRetiredActionStatus(actionId: string): Promise<unknown>;
   actions(): Promise<Array<{id: string; action: ActionBinding}>>;
   existingAction(actionId: string): Promise<ActionBinding>;
   awaitAllActions(options?: {timeoutMs?: number}): Promise<unknown>;
@@ -166,6 +171,7 @@ export interface GraphBinding {
   actionRegistryHas(name: string): Promise<boolean>;
   actionRegistrySchema(name: string): Promise<Record<string, unknown>>;
   actionRegistryNames(): Promise<string[]>;
+  configureFlowModules?(modules: FlowModuleEnvironment): Promise<unknown>;
   actionRegistryMessage(name: string, actionId?: string):
     Promise<Record<string, unknown>>;
   unregisterRegisteredAction(name: string): Promise<void>;
@@ -261,48 +267,51 @@ export class GraphNode {
   }
 
   async putChunk(chunk: Chunk | NodeRef, sequence?: number,
-      final = false): Promise<StatusOr<number>> {
+      final = false, options: {signal?: AbortSignal} = {}):
+      Promise<StatusOr<number>> {
     const fragment = new NodeFragment({id: this.binding.id, data: chunk,
       seq: sequence ?? null, continued: !final});
     const raw = toRaw(fragment);
     if (!isOk(raw)) return raw;
     try {
       const written = chunk instanceof NodeRef
-        ? await this.binding.putFragment(raw)
+        ? await this.binding.putFragment(raw, options)
         : await this.binding.putChunk(raw.data as Record<string, unknown>,
-          {sequence, final});
+          {sequence, final, signal: options.signal});
       return written.sequence;
     } catch (error) {
       return statusFromBridgeFailure(error, 'Node write failed.');
     }
   }
 
-  async putFragment(fragment: NodeFragment): Promise<StatusOr<number>> {
+  async putFragment(fragment: NodeFragment,
+      options: {signal?: AbortSignal} = {}): Promise<StatusOr<number>> {
     if (fragment.id !== this.binding.id) {
       return invalidArgumentError('Fragment belongs to another node.');
     }
     const raw = toRaw(fragment);
     if (!isOk(raw)) return raw;
-    try { return (await this.binding.putFragment(raw)).sequence; }
+    try { return (await this.binding.putFragment(raw, options)).sequence; }
     catch (error) { return statusFromBridgeFailure(error, 'Node write failed.'); }
   }
 
   async put(value: unknown, options: {seq?: number; final?: boolean;
-      mimetype?: string} = {}): Promise<StatusOr<number>> {
+      mimetype?: string; signal?: AbortSignal} = {}): Promise<StatusOr<number>> {
     if (value instanceof NodeFragment) {
       if (options.seq !== undefined || options.final !== undefined ||
           options.mimetype !== undefined) {
         return invalidArgumentError('NodeFragment carries its own write options.');
       }
-      return this.putFragment(value);
+      return this.putFragment(value, {signal: options.signal});
     }
     if (value instanceof Chunk || value instanceof NodeRef) {
-      return this.putChunk(value, options.seq, options.final);
+      return this.putChunk(value, options.seq, options.final,
+        {signal: options.signal});
     }
     const chunk = await getGlobalSerializationRegistry().toChunk(value,
       options.mimetype ?? '');
     return isOk(chunk) ? this.putChunk(chunk, options.seq,
-      options.final) : chunk;
+      options.final, {signal: options.signal}) : chunk;
   }
 
   async nextFragment(timeoutMs?: number, signal?: AbortSignal):
@@ -421,6 +430,15 @@ export class GraphNode {
     catch (error) { return statusFromBridgeFailure(error, 'Node close failed.'); }
   }
 
+  /** Release a stored payload after readers and mirrors have consumed it. */
+  async clearData(sequence: number): Promise<Status> {
+    if (!Number.isInteger(sequence) || sequence < 0 || sequence > 0xffffffff) {
+      return invalidArgumentError('Sequence must be a uint32.');
+    }
+    try { await this.binding.clearData(sequence); return okStatus(); }
+    catch (error) { return statusFromBridgeFailure(error, 'Node payload release failed.'); }
+  }
+
   async abortWithStatus(status: Status): Promise<Status> {
     if (isOk(status)) return invalidArgumentError('Abort status must be non-OK.');
     try { await this.binding.abortWithStatus(status); return okStatus(); }
@@ -433,8 +451,12 @@ export class GraphNode {
       return statusFromBridgeFailure(error, 'Node writability check failed.');
     }
   }
-  async waitForBufferToDrain(timeoutMs?: number): Promise<Status> {
-    try { await this.binding.waitForBufferToDrain({timeoutMs}); return okStatus(); }
+  async waitForBufferToDrain(timeoutMs?: number,
+      options: {signal?: AbortSignal} = {}): Promise<Status> {
+    try {
+      await this.binding.waitForBufferToDrain({timeoutMs, signal: options.signal});
+      return okStatus();
+    }
     catch (error) {
       return statusFromBridgeFailure(error, 'Node buffer wait failed.');
     }
@@ -610,6 +632,12 @@ export class GraphAction {
     try { return await this.binding.containsPort(name); }
     catch (error) { return statusFromBridgeFailure(error, 'Action port failed.'); }
   }
+
+  /** Whether the caller supplied this input, before handler materialization. */
+  async inputWasSupplied(name: string): Promise<StatusOr<boolean>> {
+    try { return await this.binding.inputWasSupplied(name); }
+    catch (error) { return statusFromBridgeFailure(error, 'Action input presence failed.'); }
+  }
   async getLogNode(): Promise<StatusOr<GraphNode>> {
     try { return new GraphNode(await this.binding.logNode()); }
     catch (error) { return statusFromBridgeFailure(error, 'Action log node failed.'); }
@@ -770,6 +798,7 @@ export class GraphAction {
     try { await this.binding.cancel(); return okStatus(); }
     catch (error) { return statusFromBridgeFailure(error, 'Action cancel failed.'); }
   }
+  /** Release this completed Action and its borrowed port wrappers. */
   async release(): Promise<Status> {
     try { await this.binding.release(); return okStatus(); }
     catch (error) { return statusFromBridgeFailure(error,
@@ -869,6 +898,13 @@ export class GraphSession {
       return statusFromBridgeFailure(error, 'Session action cancellation failed.');
     }
   }
+  /** Expect one validated completion from an owned, retired peer call after
+   * verified logical-session resumption. Does not invoke or cancel the call. */
+  async expectRetiredActionStatus(actionId: string): Promise<Status> {
+    try { await this.binding.expectRetiredActionStatus(actionId); return okStatus(); }
+    catch (error) { return statusFromBridgeFailure(error,
+      'Retired Action status expectation failed.'); }
+  }
   async actions(): Promise<StatusOr<Array<[string, GraphAction]>>> {
     try {
       const found = await this.binding.actions();
@@ -953,6 +989,17 @@ export class RuntimeGraph {
   private readonly nodes = new Map<string, GraphNode>();
   private readonly pendingNodes = new Map<string, Promise<StatusOr<GraphNode>>>();
   constructor(private readonly binding: GraphBinding) {}
+  async configureFlowModules(modules: FlowModuleEnvironment): Promise<Status> {
+    if (!this.binding.configureFlowModules) {
+      return unimplementedError('Native graph does not support host Flow modules.');
+    }
+    try {
+      await this.binding.configureFlowModules(modules);
+      return okStatus();
+    } catch (error) {
+      return statusFromBridgeFailure(error, 'Flow module configuration failed.');
+    }
+  }
   static create(runtime: A11Runtime): StatusOr<RuntimeGraph> {
     return runtime.graph();
   }
@@ -1086,7 +1133,10 @@ export class RuntimeGraph {
     try {
       const unregister = await this.binding.registerRunnableAction(
         description,
-        async (binding, context) => handler(new GraphAction(binding), context));
+        async (binding, context) => {
+          try { return await handler(new GraphAction(binding), context); }
+          catch (error) { return statusFromUnknown(error); }
+        });
       return async () => {
         try { await unregister(); return okStatus(); }
         catch (error) {

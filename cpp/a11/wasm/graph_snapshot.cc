@@ -38,13 +38,28 @@ namespace a11::wasm {
 namespace {
 
 constexpr size_t kMaxSnapshotBytes = 64 * 1024 * 1024;
-constexpr size_t kMaxSnapshotFragments = 1'000'000;
+constexpr size_t kMaxSnapshotFragments = 1000000;
+
+struct TrackedStore {
+  ~TrackedStore() {
+    if (const auto owner = registry.lock()) {
+      thread::MutexLock lock(&owner->mu);
+      const auto found = owner->stores.find(id);
+      if (found != owner->stores.end() && found->second.expired()) {
+        owner->stores.erase(found);
+      }
+    }
+  }
+
+  std::weak_ptr<StoreRegistry> registry;
+  std::string id;
+  std::shared_ptr<stores::LocalChunkStore> store;
+};
 
 }  // namespace
 
 absl::StatusOr<std::shared_ptr<nodes::NodeMap>> MakeTrackedNodeMap(
-    const std::shared_ptr<StoreRegistry>& registry,
-    std::string storage_id) {
+    const std::shared_ptr<StoreRegistry>& registry, std::string storage_id) {
   if (registry == nullptr) {
     return absl::InvalidArgumentError("store registry is required");
   }
@@ -54,14 +69,24 @@ absl::StatusOr<std::shared_ptr<nodes::NodeMap>> MakeTrackedNodeMap(
         thread::MutexLock lock(&registry->mu);
         const auto found = registry->stores.find(node_id);
         if (found != registry->stores.end()) {
-          return std::static_pointer_cast<stores::ChunkStore>(found->second);
+          if (auto store = found->second.lock()) {
+            return std::static_pointer_cast<stores::ChunkStore>(
+                std::move(store));
+          }
         }
         ABSL_ASSIGN_OR_RETURN(auto store,
                               stores::LocalChunkStore::Create(node_id));
-        registry->stores.emplace(std::move(node_id), store);
-        return std::static_pointer_cast<stores::ChunkStore>(store);
-      }, data::StorageIdentity{.id = std::move(storage_id),
-                               .credentials = {}, .services = {}});
+        auto owner = std::make_shared<TrackedStore>();
+        owner->registry = registry;
+        owner->id = node_id;
+        owner->store = std::move(store);
+        std::shared_ptr<stores::LocalChunkStore> tracked(owner,
+                                                         owner->store.get());
+        registry->stores.insert_or_assign(std::move(node_id), tracked);
+        return std::static_pointer_cast<stores::ChunkStore>(std::move(tracked));
+      },
+      data::StorageIdentity{
+          .id = std::move(storage_id), .credentials = {}, .services = {}});
 }
 
 absl::StatusOr<std::string> ExportGraphSnapshot(StoreRegistry& registry,
@@ -72,7 +97,9 @@ absl::StatusOr<std::string> ExportGraphSnapshot(StoreRegistry& registry,
     thread::MutexLock lock(&registry.mu);
     stores.reserve(registry.stores.size());
     for (const auto& [id, store] : registry.stores) {
-      stores.emplace_back(id, store);
+      if (auto retained = store.lock()) {
+        stores.emplace_back(id, std::move(retained));
+      }
     }
   }
   std::sort(stores.begin(), stores.end(),

@@ -94,6 +94,7 @@ jobs:
           node cpp/a11/wasm/test-native-store.mjs
           node cpp/a11/wasm/test-native-persistence.mjs
           node cpp/a11/wasm/test-native-actions.mjs
+          node cpp/a11/wasm/test-native-port-lifetime.mjs
           node cpp/a11/wasm/test-native-host-stream.mjs
           node cpp/a11/wasm/test-native-host-action.mjs
           node cpp/a11/wasm/test-native-flow-stream.mjs

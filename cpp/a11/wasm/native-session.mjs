@@ -40,6 +40,8 @@ export function createNativeSession(command, action, attachStream,
       options),
     cancelAction: (actionId, options) => command({
       operation: 'session_cancel_action', id, actionId}, options),
+    expectRetiredActionStatus: (actionId, options) => command({
+      operation: 'session_expect_retired_action_status', id, actionId}, options),
     actions: async () => (await command({operation: 'session_actions', id}))
       .map(found => ({id: found.id,
         action: existingAction(found.name, found.id)})),

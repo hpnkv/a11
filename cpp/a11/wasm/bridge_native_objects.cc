@@ -104,6 +104,21 @@ absl::StatusOr<std::string> RequiredString(const nlohmann::json& request,
   return found->get<std::string>();
 }
 
+absl::StatusOr<nlohmann::json> RetainActionNode(
+    const std::shared_ptr<a11::wasm::NativeGraph>& graph,
+    const std::shared_ptr<a11::actions::Action>& action,
+    std::shared_ptr<a11::nodes::AsyncNode> node) {
+  ABSL_ASSIGN_OR_RETURN(auto node_id, node->GetId());
+  const std::string action_id = action->GetId();
+  thread::MutexLock lock(&graph->mu);
+  const auto owner = graph->actions.find(action_id);
+  if (owner == graph->actions.end() || owner->second != action) {
+    return absl::NotFoundError("Action port owner was released");
+  }
+  graph->action_nodes[action_id].insert_or_assign(node_id, std::move(node));
+  return nlohmann::json{{"id", node_id}, {"ownerActionId", action_id}};
+}
+
 absl::Status ReadChannelConfig(
     const nlohmann::json& request, a11::net::WireStreamOptions* options,
     a11::net::ChannelFramingOptions* framing,
@@ -263,6 +278,8 @@ absl::StatusOr<a11::stores::ChunkStoreReaderOptions> ReadReaderOptions(
   }
   ABSL_RETURN_IF_ERROR(ReadBoolField(value, "ordered", &options.ordered));
   ABSL_RETURN_IF_ERROR(ReadBoolField(value, "popChunks", &options.pop_chunks));
+  ABSL_RETURN_IF_ERROR(ReadBoolField(value, "preservePoppedMetadata",
+                                     &options.preserve_popped_metadata));
   ABSL_RETURN_IF_ERROR(ReadUnsignedField(value, "numChunksToBuffer",
                                          &options.num_chunks_to_buffer));
   ABSL_RETURN_IF_ERROR(ReadUnsignedField(value, "offset", &options.offset));
@@ -302,6 +319,7 @@ nlohmann::json WriteReaderOptions(
   return nlohmann::json{
       {"ordered", options.ordered},
       {"popChunks", options.pop_chunks},
+      {"preservePoppedMetadata", options.preserve_popped_metadata},
       {"numChunksToBuffer", options.num_chunks_to_buffer},
       {"offset", options.offset},
       {"maxChunksToRead", options.max_chunks_to_read},
@@ -557,6 +575,24 @@ absl::StatusOr<nlohmann::json> Command(
     return nlohmann::json::object();
   }
   ABSL_RETURN_IF_ERROR(EnsureInitialized(state->graph));
+  if (operation == "flow_modules") {
+    const auto supplied = request.find("modules");
+    if (supplied == request.end()) {
+      return absl::InvalidArgumentError("Flow module configuration is missing");
+    }
+    ABSL_ASSIGN_OR_RETURN(auto modules, a11::wasm::ParseFlowModules(*supplied));
+    ABSL_RETURN_IF_ERROR(a11::flow::CompiledProgram::Compile(
+                             "flow {}", "<host>", modules.sources,
+                             modules.resolver, {}, true, modules.imports)
+                             .status());
+    {
+      thread::MutexLock lock(&state->graph->mu);
+      ABSL_RETURN_IF_ERROR(a11::flow::RegisterInteractiveAction(
+          state->graph->registry.get(), {}, {}, modules));
+      state->graph->host_settings.flow_modules = std::move(modules);
+    }
+    return nlohmann::json::object();
+  }
   if (operation == "snapshot_export") {
     ABSL_ASSIGN_OR_RETURN(auto storage_id,
                           RequiredString(request, "storageId"));
@@ -1225,6 +1261,12 @@ absl::StatusOr<nlohmann::json> Command(
       ABSL_RETURN_IF_ERROR(session->CancelAction(action_id));
       return nlohmann::json::object();
     }
+    if (operation == "session_expect_retired_action_status") {
+      ABSL_ASSIGN_OR_RETURN(auto action_id,
+                            RequiredString(request, "actionId"));
+      ABSL_RETURN_IF_ERROR(session->ExpectRetiredActionStatus(action_id));
+      return nlohmann::json::object();
+    }
     if (operation == "session_actions") {
       nlohmann::json actions = nlohmann::json::array();
       for (const auto& [action_id, running] : session->Actions()) {
@@ -1543,6 +1585,7 @@ absl::StatusOr<nlohmann::json> Command(
             "action must finish before release");
       }
       thread::MutexLock lock(&state->graph->mu);
+      state->graph->action_nodes.erase(id);
       state->graph->actions.erase(id);
       return nlohmann::json::object();
     }
@@ -1572,17 +1615,21 @@ absl::StatusOr<nlohmann::json> Command(
                     absl::InvalidArgumentError(
                         "direction must be input, output, or either"));
       ABSL_ASSIGN_OR_RETURN(auto node, std::move(port));
-      ABSL_ASSIGN_OR_RETURN(auto node_id, node->GetId());
-      return nlohmann::json{{"id", node_id}};
+      return RetainActionNode(state->graph, action, std::move(node));
     }
     if (operation == "action_contains_port") {
       ABSL_ASSIGN_OR_RETURN(auto name, RequiredString(request, "name"));
       return action->ContainsPort(name);
     }
+    if (operation == "action_input_was_supplied") {
+      ABSL_ASSIGN_OR_RETURN(auto name, RequiredString(request, "name"));
+      ABSL_ASSIGN_OR_RETURN(const bool supplied,
+                            action->InputWasSupplied(name));
+      return nlohmann::json(supplied);
+    }
     if (operation == "action_log_node") {
       ABSL_ASSIGN_OR_RETURN(auto node, action->GetLogNode());
-      ABSL_ASSIGN_OR_RETURN(auto node_id, node->GetId());
-      return nlohmann::json{{"id", node_id}};
+      return RetainActionNode(state->graph, action, std::move(node));
     }
     if (operation == "action_log") {
       const auto found = request.find("chunk");
@@ -1606,8 +1653,7 @@ absl::StatusOr<nlohmann::json> Command(
       }
       ABSL_ASSIGN_OR_RETURN(auto node,
                             action->GetStreamSourcesNode(request_payload));
-      ABSL_ASSIGN_OR_RETURN(auto node_id, node->GetId());
-      return nlohmann::json{{"id", node_id}};
+      return RetainActionNode(state->graph, action, std::move(node));
     }
     if (operation == "action_expose_stream_sources") {
       ABSL_ASSIGN_OR_RETURN(auto port, RequiredString(request, "port"));
@@ -1655,8 +1701,8 @@ absl::StatusOr<nlohmann::json> Command(
     }
     if (operation == "action_node") {
       ABSL_ASSIGN_OR_RETURN(auto node_id, RequiredString(request, "nodeId"));
-      ABSL_RETURN_IF_ERROR(action->GetNodeMap()->Get(node_id).status());
-      return nlohmann::json{{"id", node_id}};
+      ABSL_ASSIGN_OR_RETURN(auto node, action->GetNodeMap()->Get(node_id));
+      return RetainActionNode(state->graph, action, std::move(node));
     }
     if (operation == "action_resolve_node") {
       const auto reference = request.find("reference");
@@ -1667,8 +1713,7 @@ absl::StatusOr<nlohmann::json> Command(
                             a11::data::NodeRefFromJsonValue(*reference));
       ABSL_ASSIGN_OR_RETURN(auto node,
                             action->GetNodeMap()->Resolve(decoded));
-      ABSL_ASSIGN_OR_RETURN(auto node_id, node->GetId());
-      return nlohmann::json{{"id", node_id}};
+      return RetainActionNode(state->graph, action, std::move(node));
     }
     return absl::UnimplementedError("unknown native action operation");
   }
@@ -1718,7 +1763,26 @@ absl::StatusOr<nlohmann::json> Command(
     ABSL_ASSIGN_OR_RETURN(auto resolved_id, resolved->GetId());
     return nlohmann::json{{"id", resolved_id}};
   }
-  ABSL_ASSIGN_OR_RETURN(auto node, node_map->Get(id));
+  std::shared_ptr<a11::nodes::AsyncNode> node;
+  if (const auto owner = request.find("ownerActionId");
+      owner != request.end()) {
+    if (!owner->is_string() || request.contains("scopeId")) {
+      return absl::InvalidArgumentError("invalid Action port owner");
+    }
+    thread::MutexLock lock(&state->graph->mu);
+    const auto ports =
+        state->graph->action_nodes.find(owner->get<std::string>());
+    if (ports == state->graph->action_nodes.end()) {
+      return absl::NotFoundError("Action port owner was released");
+    }
+    const auto port = ports->second.find(id);
+    if (port == ports->second.end()) {
+      return absl::NotFoundError("Action port handle is unknown");
+    }
+    node = port->second;
+  } else {
+    ABSL_ASSIGN_OR_RETURN(node, node_map->Get(id));
+  }
   if (operation.rfind("store_", 0) == 0) {
     const auto store = node->GetChunkStore();
     if (operation == "store_get") {
@@ -2051,6 +2115,13 @@ absl::StatusOr<nlohmann::json> Command(
   }
   if (operation == "node_cancel_reader") {
     node->CancelReader();
+    return nlohmann::json::object();
+  }
+  if (operation == "node_clear_data") {
+    ABSL_ASSIGN_OR_RETURN(const auto sequence,
+                          RequiredSequence(request, "sequence"));
+    ABSL_RETURN_IF_ERROR(
+        node->GetChunkStore()->ClearData(sequence).Await().status());
     return nlohmann::json::object();
   }
   if (operation == "node_cancel_writer") {

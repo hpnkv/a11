@@ -43,6 +43,8 @@ export interface ChunkStore {
 export interface ChunkStoreReaderOptions {
   ordered?: boolean;
   popChunks?: boolean;
+  /** Release consumed metadata too; exclusive ordered reads starting at zero. */
+  preservePoppedMetadata?: boolean;
   numChunksToBuffer?: number;
   offset?: number;
   maxChunksToRead?: number | null;

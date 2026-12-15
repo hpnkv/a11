@@ -62,4 +62,4 @@ export {A11Runtime, createA11Runtime} from './runtime_backend.js';
 export type {A11RuntimeOptions, A11Backend, A11Feature}
   from './runtime_backend.js';
 export type {RuntimeActionOptions, A11SnapshotStore, A11WasmModule,
-  A11FlowRunnerBridge, A11WasmWorkerOptions} from './runtime_backend.js';
+  A11FlowRunnerBridge, A11WasmWorkerOptions, FlowModuleEnvironment} from './runtime_backend.js';

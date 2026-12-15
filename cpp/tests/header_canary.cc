@@ -32,8 +32,8 @@
  */
 
 #include "a11/actions/action.h"
-#include "a11/actions/dispatch.h"
 #include "a11/actions/authorization.h"
+#include "a11/actions/dispatch.h"
 #include "a11/actions/log.h"
 #include "a11/actions/reference_mirror.h"
 #include "a11/actions/registry.h"

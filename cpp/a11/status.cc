@@ -17,10 +17,10 @@
 #include <string>
 #include <utility>
 
+#include <absl/status/status_macros.h>
 #include <absl/strings/cord.h>
 #include <absl/strings/escaping.h>
 #include <absl/strings/str_cat.h>
-#include <absl/status/status_macros.h>
 #include <nlohmann/json.hpp>
 
 #include "a11/json_codec.h"
@@ -230,7 +230,8 @@ absl::StatusOr<nlohmann::json> StatusToJson(const absl::Status& status) {
         url.size() > kMaximumStatusPayloadUrlBytes ||
         payload.size() > kMaximumStatusEncodedPayloadBytes / 4 * 3 ||
         payload.size() > kMaximumStatusPayloadBytes - payload_bytes) {
-      validation = absl::ResourceExhaustedError("Status payload budget exceeded");
+      validation =
+          absl::ResourceExhaustedError("Status payload budget exceeded");
       return;
     }
     payload_bytes += payload.size();
@@ -296,7 +297,8 @@ absl::StatusOr<absl::Status> StatusFromJson(const nlohmann::json& value) {
     size_t bytes = 0;
     for (auto item = payloads->begin(); item != payloads->end(); ++item) {
       std::string decoded;
-      if (item.key().empty() || item.key().size() > kMaximumStatusPayloadUrlBytes ||
+      if (item.key().empty() ||
+          item.key().size() > kMaximumStatusPayloadUrlBytes ||
           !item.value().is_string() ||
           item.value().get_ref<const std::string&>().size() >
               kMaximumStatusEncodedPayloadBytes ||

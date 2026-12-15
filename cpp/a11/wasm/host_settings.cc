@@ -22,6 +22,40 @@
 
 namespace a11::wasm {
 
+absl::StatusOr<flow::ModuleEnvironment> ParseFlowModules(
+    const nlohmann::json& value) {
+  if (!value.is_object()) {
+    return absl::InvalidArgumentError("Flow modules must be an object");
+  }
+  flow::ModuleEnvironment modules;
+  const flow::CompilationLimits limits;
+  size_t bytes = 0;
+  for (const auto& [key, target] : {std::pair{"sources", &modules.sources},
+                                    std::pair{"imports", &modules.imports}}) {
+    const auto values = value.find(key);
+    if (values == value.end()) {
+      continue;
+    }
+    if (!values->is_object() || values->size() > limits.max_modules) {
+      return absl::InvalidArgumentError("Invalid Flow module map");
+    }
+    for (const auto& item : values->items()) {
+      if (!item.value().is_string()) {
+        return absl::InvalidArgumentError("Flow module values must be strings");
+      }
+      const auto& text = item.value().get_ref<const std::string&>();
+      if (item.key().size() > 4096 || text.size() > limits.max_source_bytes ||
+          item.key().size() + text.size() > limits.max_source_bytes - bytes) {
+        return absl::ResourceExhaustedError(
+            "Flow module source limit exceeded");
+      }
+      bytes += item.key().size() + text.size();
+      target->emplace(item.key(), text);
+    }
+  }
+  return modules;
+}
+
 absl::StatusOr<HostSettings> ParseHostSettings(const nlohmann::json& value) {
   if (!value.is_object()) {
     return absl::InvalidArgumentError("host settings must be an object");
@@ -37,8 +71,8 @@ absl::StatusOr<HostSettings> ParseHostSettings(const nlohmann::json& value) {
           std::pair{"web-fetch", &settings.register_web_fetch}}) {
       if (const auto enabled = actions->find(name); enabled != actions->end()) {
         if (!enabled->is_boolean()) {
-          return absl::InvalidArgumentError(
-              std::string(name) + " registration must be boolean");
+          return absl::InvalidArgumentError(std::string(name) +
+                                            " registration must be boolean");
         }
         *target = enabled->get<bool>();
       }
@@ -64,8 +98,7 @@ absl::StatusOr<HostSettings> ParseHostSettings(const nlohmann::json& value) {
     }
     for (const auto& item : values->items()) {
       if (!item.value().is_string()) {
-        return absl::InvalidArgumentError(
-            "environment values must be strings");
+        return absl::InvalidArgumentError("environment values must be strings");
       }
       settings.environment->values.emplace(item.key(),
                                            item.value().get<std::string>());

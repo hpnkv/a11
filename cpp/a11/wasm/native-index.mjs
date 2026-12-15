@@ -444,6 +444,7 @@ export async function createA11WasmRuntime(options = {}) {
       id: name}),
     actionRegistrySchema: name => command({operation: 'action_registry_schema',
       id: name}),
+    configureFlowModules: modules => command({operation: 'flow_modules', modules}),
     actionRegistryNames: () => command({operation: 'action_registry_names'}),
     actionRegistryMessage: (name, actionId) => command({operation:
       'action_registry_message', id: name, actionId}),
@@ -626,11 +627,15 @@ export async function createA11WasmRuntime(options = {}) {
     store: (id, scopeId) => createNativeStore(command, id, scopeId),
     action: (name, id, sessionId, streamId, settings, schema) =>
       createNativeAction(command,
-      nodeId => api.node(nodeId), name, id, sessionId, streamId,
+      (nodeId, ownerActionId) =>
+        createNativeNode(command, nodeId, undefined, ownerActionId),
+      name, id, sessionId, streamId,
       actionId => activeCallbacks.get(actionId)?.abort(), false, settings,
       schema),
     actionExisting: (name, id) => createNativeAction(command,
-      nodeId => api.node(nodeId), name, id, undefined, undefined,
+      (nodeId, ownerActionId) =>
+        createNativeNode(command, nodeId, undefined, ownerActionId),
+      name, id, undefined, undefined,
       actionId => activeCallbacks.get(actionId)?.abort(), true),
     session: (id, options = {}, callbacks) => {
       const sessionId = id ?? globalThis.crypto?.randomUUID?.();

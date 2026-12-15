@@ -15,27 +15,33 @@
 #ifndef A11_WASM_SHIMS_THREAD_BOOST_PRIMITIVES_H_
 #define A11_WASM_SHIMS_THREAD_BOOST_PRIMITIVES_H_
 
+#include <absl/base/nullability.h>
+#include <absl/base/thread_annotations.h>
+
 // The WASM module is entered synchronously on one JS agent. ByteReassembler
 // retains native packet logic while its native fiber mutex maps to this lock.
 namespace thread {
-class Mutex {
+class ABSL_LOCKABLE Mutex {
  public:
-  void Lock() {}
+  void Lock() ABSL_EXCLUSIVE_LOCK_FUNCTION() {}
 
-  void Unlock() {}
+  void Unlock() ABSL_UNLOCK_FUNCTION() {}
 };
 
-class MutexLock {
+class ABSL_SCOPED_LOCKABLE MutexLock {
  public:
-  explicit MutexLock(Mutex* mu) : mu_(mu) { mu_->Lock(); }
+  explicit MutexLock(Mutex* absl_nonnull mu) ABSL_EXCLUSIVE_LOCK_FUNCTION(mu)
+      : mu_(mu) {
+    mu_->Lock();
+  }
 
-  ~MutexLock() { mu_->Unlock(); }
+  ~MutexLock() ABSL_UNLOCK_FUNCTION() { mu_->Unlock(); }
 
   MutexLock(const MutexLock&) = delete;
   MutexLock& operator=(const MutexLock&) = delete;
 
  private:
-  Mutex* mu_;
+  Mutex* absl_nonnull mu_;
 };
 }  // namespace thread
 

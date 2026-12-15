@@ -36,7 +36,7 @@ namespace a11::wasm {
 
 struct StoreRegistry {
   thread::Mutex mu;
-  absl::flat_hash_map<std::string, std::shared_ptr<stores::LocalChunkStore>>
+  absl::flat_hash_map<std::string, std::weak_ptr<stores::LocalChunkStore>>
       stores ABSL_GUARDED_BY(mu);
 };
 
@@ -46,8 +46,7 @@ struct RestoredStores {
 };
 
 absl::StatusOr<std::shared_ptr<nodes::NodeMap>> MakeTrackedNodeMap(
-    const std::shared_ptr<StoreRegistry>& registry,
-    std::string storage_id);
+    const std::shared_ptr<StoreRegistry>& registry, std::string storage_id);
 absl::StatusOr<std::string> ExportGraphSnapshot(StoreRegistry& registry,
                                                 const std::string& storage_id);
 absl::StatusOr<RestoredStores> RestoreGraphSnapshot(

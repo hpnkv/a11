@@ -190,6 +190,10 @@ prevents export. Snapshots include native fragments, close statuses, and
 storage-qualified references. The adapter has one writer per storage namespace.
 The same worker owns stores made through `runtime.store()` and nodes made
 through `runtime.node()`.
+The snapshot catalogue observes stores owned by live node bindings and native
+port handles. Retiring a binding and releasing its last handle removes that
+transient store from the catalogue. Live graph stores remain available for
+snapshot export and restore.
 If a worker terminates, its runtime rejects further calls. Create a new runtime
 to load the last saved snapshot.
 
@@ -198,6 +202,16 @@ The TypeScript SDK accepts an `ActionSchema` and a TypeScript callback through
 the C++ action and node graph. Callback failures become A11 statuses.
 `test-native-host-action.mjs` and the TypeScript runtime test exercise this
 route.
+Action port wrappers retain the native `AsyncNode` acquired by the lookup until
+the Action is released. They remain readable after opted-in NodeMap retirement,
+including when completion precedes the first read. `Action.release()` releases
+these borrowed handles; subsequent wrapper operations return `NOT_FOUND`.
+Host callback port handles expire when their invocation ends.
+`node test-native-port-lifetime.mjs` checks completed success/error ports and
+repeated cleanup without retaining their NodeMap bindings.
+It also bounds encoded snapshot growth after 32 released Actions, while keeping
+an independent graph node readable. Encoded snapshot bytes are not process RSS
+or a peak-memory measurement.
 `A11Runtime.graph()` exposes `GraphNode`, `GraphAction`, and `GraphSession`
 conveniences over the same worker. Their operations return SDK statuses, and
 the graph shares stores with `A11Runtime.createChunkStore()`. Node finalization

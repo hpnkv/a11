@@ -12,10 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-export function createNativeNode(command, id, scopeId) {
+export function createNativeNode(command, id, scopeId, ownerActionId) {
   if (typeof id !== 'string' || !id) throw new TypeError('node id is required');
   const call = (operation, extra = {}, options = {}) => command({operation, id,
-    ...(scopeId ? {scopeId} : {}), ...extra}, options);
+    ...(scopeId ? {scopeId} : {}),
+    ...(ownerActionId ? {ownerActionId} : {}), ...extra}, options);
   return Object.freeze({
     id,
     ready: () => call('node_get'),
@@ -39,6 +40,7 @@ export function createNativeNode(command, id, scopeId) {
       { ...(options.timeoutMs === undefined ? {} : {timeoutMs: options.timeoutMs})},
     options),
     close: options => call('node_close', {}, options),
+    clearData: sequence => call('node_clear_data', {sequence}),
     abortWithStatus: (status, options) => call('node_abort', {status}, options),
     state: options => call('node_state', {}, options),
     readerOptions: options => call('node_reader_options', {}, options),

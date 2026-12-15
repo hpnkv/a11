@@ -473,3 +473,96 @@ test('browser Gemma adapter runs as a C++ action with host inference',
       assert.equal(isOk(await runtime.dispose()), true);
     }
   });
+
+test('host Flow modules bind original Actions in persistent closures',
+  {skip: !built}, async () => {
+    const runtime = await createA11Runtime({wasm: {moduleUrl, flowRuntimeUrl}});
+    assert.equal(isOk(runtime), true);
+    let calls = 0;
+    try {
+      const schema = new ActionSchema({name: 'private_reflect',
+        inputs: {request: new ActionPortSchema({name: 'request',
+          type: 'string', unary: false})},
+        outputs: {response: new ActionPortSchema({name: 'response',
+          type: 'string', unary: false})}});
+      assert.equal(isOk(await runtime.registerAction(schema, async action => {
+        ++calls;
+        const input = await action.getInput('request');
+        const output = await action.getOutput('response');
+        if (!isOk(input)) return input;
+        if (!isOk(output)) return output;
+        while (true) {
+          const value = await input.next(2000);
+          if (!isOk(value)) return value;
+          if (value === null) return output.finalize();
+          const written = await output.put(value);
+          if (!isOk(written)) return written;
+        }
+      })), true);
+      const environment = {sources: {host: `
+        declare flow private_reflect { in request: string stream
+                                      out response: string stream }
+        mod tools exported { export private_reflect as reflect }
+      `}, imports: {host: 'host'}};
+      const configuring = runtime.configureFlowModules(environment);
+      assert.equal((await runtime.configureFlowModules(environment)).code,
+        StatusCode.FAILED_PRECONDITION);
+      assert.equal(isOk(await configuring), true);
+      const tool = new FlowTooling(runtime);
+      const source = 'flow { job = run host::tools::re';
+      const completion = tool.request('complete', source, {offset: source.length});
+      assert.equal(isOk(completion), true);
+      assert.equal(completion.ok, true);
+      assert.ok(completion.result.proposals.some(item => item.name === 'reflect'));
+      assert.ok(completion.result.proposals.every(item =>
+        !item.name.includes('private_reflect')));
+      assert.equal(isOk(await runtime.configureFlowModules({sources: {},
+        imports: {host: 'missing'}})), false);
+      const program = new FlowProgram(runtime, `flow module_run {
+        out result: string stream
+        job = run host::tools::reflect(request: "batch")
+        job.response -> result
+      }`, 'module_run');
+      const executed = await program.run();
+      assert.equal(isOk(executed), true);
+      assert.equal(executed.result.length, 1);
+      const registry = new ActionRegistry(runtime);
+      const interactive = await registry.getSchema('flow-interactive');
+      for (let round = 0; round < 2; ++round) {
+        const action = await runtime.createAction(interactive, {settings: {
+          clearInputsAfterRun: true, clearOutputsAfterRun: true}});
+        assert.equal(isOk(action), true);
+        const input = await action.getInput('source');
+        const output = await action.getOutput('events');
+        assert.equal(isOk(await action.run()), true);
+        let sequence = 0;
+        const submit = async (source, kind = 'done') => {
+          const current = ++sequence;
+          assert.equal(isOk(await input.put(source)), true);
+          for (;;) {
+            const event = await output.next(5000);
+            assert.equal(isOk(event), true);
+            assert.notEqual(event, null);
+            if (event.sequence !== current) continue;
+            if (event.kind === kind) return event;
+            assert.notEqual(event.kind, 'error', event.message);
+          }
+        };
+        try {
+          await submit('job = run host::tools::reflect()');
+          await submit('"one" -> job.request');
+          await submit('"two" -> job.request');
+          await submit('close job.request');
+          assert.equal((await submit('job.response | collect', 'value')).text,
+            '["one", "two"]');
+          assert.equal((await submit('run private_reflect()', 'error')).code,
+            StatusCode.INVALID_ARGUMENT);
+        } finally {
+          await action.cancel();
+          await action.wait(2000);
+          await action.release();
+        }
+      }
+      assert.equal(calls, 3);
+    } finally { await runtime.dispose(); }
+  });

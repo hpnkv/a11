@@ -25,7 +25,7 @@ export function createNativeAction(command, node, name,
     const result = await command({operation: 'action_port', id,
       name: port, direction,
       ...(bindStream === undefined ? {} : {bindStream})});
-    return node(result.id);
+    return node(result.id, result.ownerActionId);
   };
   return Object.freeze({
     id, name,
@@ -40,16 +40,17 @@ export function createNativeAction(command, node, name,
     port: port => portNode(port, 'either'),
     containsPort: name => command({operation: 'action_contains_port', id,
       name}),
+    inputWasSupplied: name => command({operation: 'action_input_was_supplied', id, name}),
     logNode: async () => {
       const result = await command({operation: 'action_log_node', id});
-      return node(result.id);
+      return node(result.id, result.ownerActionId);
     },
     log: chunk => command({operation: 'action_log', id, chunk}),
     sessionId: () => command({operation: 'action_session_id', id}),
     streamSourcesNode: async requestPayload => {
       const result = await command({operation: 'action_stream_sources_node',
         id, requestPayload});
-      return node(result.id);
+      return node(result.id, result.ownerActionId);
     },
     exposeStreamSources: (port, purpose) => command({operation:
       'action_expose_stream_sources', id, port, purpose}),
@@ -58,12 +59,12 @@ export function createNativeAction(command, node, name,
         producerId, parentProducerId}),
     async node(nodeId) {
       const result = await command({operation: 'action_node', id, nodeId});
-      return node(result.id);
+      return node(result.id, result.ownerActionId);
     },
     async resolveNode(reference) {
       const result = await command({operation: 'action_resolve_node',
         id, reference});
-      return node(result.id);
+      return node(result.id, result.ownerActionId);
     },
     run: options => command({operation: 'action_run', id}, options),
     call: options => command({operation: 'action_call', id}, options),

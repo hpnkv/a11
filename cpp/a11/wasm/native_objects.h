@@ -48,6 +48,11 @@ struct NativeGraph {
   std::string storage_id ABSL_GUARDED_BY(mu) = "local";
   absl::flat_hash_map<std::string, std::shared_ptr<actions::Action>>
       actions ABSL_GUARDED_BY(mu);
+  // JS port wrappers borrow these handles until their Action is released.
+  absl::flat_hash_map<
+      std::string,
+      absl::flat_hash_map<std::string, std::shared_ptr<nodes::AsyncNode>>>
+      action_nodes ABSL_GUARDED_BY(mu);
   absl::flat_hash_map<std::string, std::shared_ptr<service::Session>>
       sessions ABSL_GUARDED_BY(mu);
   std::vector<std::shared_ptr<nodes::NodeMap>> flow_nodes ABSL_GUARDED_BY(mu);

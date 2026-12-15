@@ -194,6 +194,7 @@ absl::Status RegisterHostActionImpl(
           const absl::Status status = HostInvokeAction(id, name, flow_id);
           if (inserted) {
             thread::MutexLock lock(&graph->mu);
+            graph->action_nodes.erase(id);
             graph->actions.erase(id);
           }
           return status;
@@ -282,9 +283,15 @@ absl::StatusOr<nlohmann::json> Run(
     return absl::InvalidArgumentError("Flow inputs must be an object");
   }
 
+  a11::flow::ModuleEnvironment modules;
+  {
+    thread::MutexLock lock(&state->graph->mu);
+    modules = state->graph->host_settings.flow_modules;
+  }
   ABSL_ASSIGN_OR_RETURN(
       auto program, a11::flow::CompiledProgram::Compile(
-                        source->get<std::string>(), "wasm.flow"));
+                        source->get<std::string>(), "wasm.flow", modules.sources,
+                        modules.resolver, {}, true, modules.imports));
   const auto* flow = program->Flow(flow_name->get_ref<const std::string&>());
   if (flow == nullptr) {
     return absl::NotFoundError("Flow name is not present in source");

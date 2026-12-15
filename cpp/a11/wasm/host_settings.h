@@ -20,17 +20,21 @@
 #include <absl/status/statusor.h>
 #include <nlohmann/json_fwd.hpp>
 
+#include "a11/flow/module.h"
 #include "thread/wasm_system_actions.h"
 
 namespace a11::wasm {
 
 struct HostSettings {
-  std::shared_ptr<Environment> environment =
-      std::make_shared<Environment>();
+  flow::ModuleEnvironment flow_modules;
+  std::shared_ptr<Environment> environment = std::make_shared<Environment>();
   bool register_environment = true;
   bool register_make_http_request = true;
   bool register_web_fetch = true;
 };
+
+absl::StatusOr<flow::ModuleEnvironment> ParseFlowModules(
+    const nlohmann::json& value);
 
 absl::StatusOr<HostSettings> ParseHostSettings(const nlohmann::json& value);
 

@@ -33,7 +33,7 @@ import {statusFromBridgeFailure} from './internal/wasm/status_bridge.js';
 import {installStatusCodecBridge,
   type StatusCodecBridge} from './internal/wasm/native_status_codec.js';
 import { WireMessage } from './data.js';
-import { invalidArgumentError, isOk, okStatus, statusFromUnknown,
+import { failedPreconditionError, invalidArgumentError, isOk, okStatus, statusFromUnknown,
   unimplementedError, type Status,
   type StatusOr } from './status.js';
 import {flowToolBridge, installFlowToolingService, runFlowBridge,
@@ -64,6 +64,12 @@ export interface A11WasmModule {
   serialization: SerializationBridge;
   status: StatusCodecBridge;
   framing: FramingBridge;
+}
+
+/** Host-owned source modules and initial lexical namespace imports. */
+export interface FlowModuleEnvironment {
+  sources: Record<string, string>;
+  imports: Record<string, string>;
 }
 
 /** Host persistence for a WASM store namespace. */
@@ -384,11 +390,37 @@ export class A11Runtime {
     return decodeWireBridge(this.native!.wire, bytes);
   }
 
+  private flowModules: FlowModuleEnvironment = {sources: {}, imports: {}};
+  private configuringFlowModules = false;
+
+  /** Configure future runs and interactive closures; running Actions keep theirs. */
+  async configureFlowModules(modules: FlowModuleEnvironment): Promise<Status> {
+    const graph = this.graph();
+    if (!isOk(graph)) return graph;
+    if (this.configuringFlowModules) {
+      return failedPreconditionError('Flow module configuration is in progress.');
+    }
+    this.configuringFlowModules = true;
+    try {
+      const owned = structuredClone(modules);
+      const status = await graph.configureFlowModules(owned);
+      if (isOk(status)) this.flowModules = owned;
+      return status;
+    } catch (error) {
+      return statusFromUnknown(error, 'Flow module configuration failed.');
+    } finally {
+      this.configuringFlowModules = false;
+    }
+  }
+
   /** Native Flow service envelope. */
   flowTool(request: Record<string, unknown>): StatusOr<Record<string, unknown>> {
     const live = this.live();
     if (!isOk(live)) return live;
-    return flowToolBridge(this.native!, request);
+    return flowToolBridge(this.native!, {
+      ...request, modules: {...this.flowModules.sources,
+        ...(request.modules as Record<string, string> | undefined)},
+      initial_imports: this.flowModules.imports});
   }
 
   /** Execute a Flow in the pinned native worker, returning chunk JSON by port. */

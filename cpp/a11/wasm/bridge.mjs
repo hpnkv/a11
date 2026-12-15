@@ -20,12 +20,21 @@ import {A11WasmError, normalizeStatus} from './status.mjs';
 export {A11WasmError} from './status.mjs';
 
 export function createBridge(module) {
+  let heap = module.HEAPU8;
+  function heapBytes() {
+    // Another WASM thread can grow memory without updating this JS worker's
+    // exported HEAPU8. Reuse a view until the actual memory buffer changes.
+    const buffer = module.wasmMemory?.buffer ?? module.HEAPU8.buffer;
+    if (heap.buffer !== buffer) heap = new Uint8Array(buffer);
+    return heap;
+  }
+
   function input(bytes, use) {
     if (!(bytes instanceof Uint8Array)) throw new TypeError("expected Uint8Array");
     const pointer = module._malloc(Math.max(1, bytes.length));
     if (!pointer) throw new Error("WASM allocation failed");
     try {
-      module.HEAPU8.set(bytes, pointer);
+      heapBytes().set(bytes, pointer);
       return use(pointer, bytes.length);
     } finally {
       module._free(pointer);
@@ -41,7 +50,7 @@ export function createBridge(module) {
     const pointer = module._malloc(Math.max(1, bytes.length));
     if (!pointer) throw new Error("WASM allocation failed");
     try {
-      module.HEAPU8.set(bytes, pointer);
+      heapBytes().set(bytes, pointer);
       return await use(pointer, bytes.length);
     } finally {
       module._free(pointer);
@@ -55,7 +64,7 @@ export function createBridge(module) {
       const ready = !!module._a11_wasm_result_ready(pointer);
       const address = module._a11_wasm_result_data(pointer);
       const length = module._a11_wasm_result_size(pointer);
-      const bytes = module.HEAPU8.slice(address, address + length);
+      const bytes = heapBytes().slice(address, address + length);
       if (code) {
         const message = decoder.decode(bytes);
         let status;

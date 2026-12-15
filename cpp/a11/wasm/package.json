@@ -11,7 +11,7 @@
     "./persistence-browser": "./persistence-browser.mjs"
   },
   "scripts": {
-    "test": "node test.mjs",
+    "test": "node --test test-bridge-memory.mjs && node test.mjs",
     "package": "node package.mjs"
   }
 }

@@ -7,12 +7,20 @@ browser:
 emcmake cmake -S cpp/a11/wasm -B cpp/a11/wasm/build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release
 cmake --build cpp/a11/wasm/build -j 8
+node --test cpp/a11/wasm/test-bridge-memory.mjs
 node cpp/a11/wasm/test.mjs
 ```
 
 `index.mjs` loads `build/a11.mjs` and its adjacent `a11.wasm`. The caller can
 provide a module factory or Emscripten `locateFile` function when bundling.
 Serve `cpp/a11/wasm/` over HTTP to run `test-browser.html`.
+
+Built modules export the existing Emscripten memory object alongside HEAPU8.
+The shared bridge caches its byte view against the current memory buffer. This
+keeps inputs, results and structured status details valid when a different WASM
+thread grows memory before the calling JS worker refreshes its exported view.
+The memory-only tests above exercise shared and ordinary memory without a build;
+the native browser tests exercise the full threaded runtime.
 
 Release builds use `-Oz` and omit Emscripten's virtual filesystem. The public
 module starts small, grows as needed, and defaults to a 512 MiB maximum;

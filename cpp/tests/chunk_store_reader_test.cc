@@ -15,12 +15,14 @@
 #include "a11/stores/chunk_store_reader.h"
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include <absl/cleanup/cleanup.h>
 #include <absl/status/status.h>
 #include <absl/status/statusor.h>
 #include <absl/time/time.h>
@@ -30,9 +32,71 @@
 #include "a11/stores/local_chunk_store.h"
 #include "thread/boost_primitives.h"
 #include "thread/fiber.h"
+#include "thread/introspect.h"
 
 namespace a11::stores {
 namespace {
+
+class ReleaseObservedPayload final : public data::ChunkObject {
+ public:
+  explicit ReleaseObservedPayload(
+      std::shared_ptr<a11::Promise<a11::Unit>> released)
+      : released_(std::move(released)) {}
+
+  ~ReleaseObservedPayload() override {
+    released_->SetValue(a11::Unit{}).IgnoreError();
+  }
+
+  [[nodiscard]] std::string_view tag() const override { return "test.Payload"; }
+
+  [[nodiscard]] std::string_view mimetype() const override {
+    return "application/octet-stream";
+  }
+
+  absl::StatusOr<data::Bytes> Encode() const override {
+    return absl::UnimplementedError("Payload must stay local");
+  }
+
+  [[nodiscard]] size_t ApproxBytes() const override { return 1024; }
+
+  [[nodiscard]] const void* absl_nonnull address() const override {
+    return this;
+  }
+
+ private:
+  std::shared_ptr<a11::Promise<a11::Unit>> released_;
+};
+
+TEST(ChunkStoreReaderTest,
+     ConsumedPendingFetchReleasesPayloadWhileReaderLives) {
+  auto store = *LocalChunkStore::Create("reader-pending-release");
+  auto reader = *ChunkStoreReader::Create(
+      store, ChunkStoreReaderOptions{.num_chunks_to_buffer = 0,
+                                     .pop_chunks = true,
+                                     .follow_node_refs = false});
+  const absl::Cleanup cancel = [reader] {
+    reader->Cancel();
+  };
+  auto released = std::make_shared<a11::Promise<a11::Unit>>();
+  {
+    auto pending = reader->Next();
+    ASSERT_FALSE(pending.IsReady());
+    data::Chunk chunk;
+    chunk.object = std::make_shared<const ReleaseObservedPayload>(released);
+    ASSERT_TRUE(store
+                    ->Put(data::NodeFragment{
+                        .data = std::move(chunk), .seq = 0, .continued = true})
+                    .Await()
+                    .ok());
+    auto fragment = pending.Await(absl::Now() + absl::Seconds(2));
+    ASSERT_TRUE(fragment.ok()) << fragment.status();
+    ASSERT_TRUE(fragment->has_value());
+    EXPECT_TRUE(std::get<data::Chunk>((*fragment)->data).HasObject());
+  }
+  EXPECT_TRUE(released->future().Await(absl::Now() + absl::Seconds(1)).ok());
+  EXPECT_TRUE(reader->GetStatus().ok());
+  EXPECT_FALSE(reader->Done().IsReady());
+}
 
 TEST(ChunkStoreReaderTest, StopsAfterOrderedFinalFragment) {
   auto store_result = LocalChunkStore::Create("reader");
@@ -131,6 +195,149 @@ TEST(ChunkStoreReaderTest, ConcurrentLogicalReadsDoNotLoseValues) {
   const std::string b = std::get<data::Chunk>((*two)->data).data;
   EXPECT_TRUE((a == "first" && b == "second") ||
               (a == "second" && b == "first"));
+}
+
+TEST(ChunkStoreReaderTest, PendingSimpleReadersShareStacklessStorePumps) {
+  const auto before = thread::SnapshotFibers(0).size();
+  std::vector<std::shared_ptr<LocalChunkStore>> stores;
+  std::vector<std::shared_ptr<ChunkStoreReader>> readers;
+  std::vector<a11::Future<std::optional<data::NodeFragment>>> pending;
+  for (int index = 0; index != 128; ++index) {
+    auto store = *LocalChunkStore::Create("logical-pending-population");
+    auto reader = *ChunkStoreReader::Create(store);
+    pending.push_back(reader->NextLogical());
+    EXPECT_FALSE(pending.back().IsReady());
+    stores.push_back(std::move(store));
+    readers.push_back(std::move(reader));
+  }
+  EXPECT_LT(thread::SnapshotFibers(0).size(), before + 16);
+  for (size_t index = 0; index != readers.size(); ++index) {
+    ASSERT_TRUE(stores[index]
+                    ->Put({.data = data::Chunk{.data = "delivered"},
+                           .seq = 0,
+                           .continued = false})
+                    .Await()
+                    .ok());
+    auto next = pending[index].Await(absl::Now() + absl::Seconds(2));
+    ASSERT_TRUE(next.ok()) << next.status();
+    ASSERT_TRUE(next->has_value());
+    EXPECT_EQ(std::get<data::Chunk>((**next).data).data, "delivered");
+    EXPECT_FALSE(readers[index]->NextLogical().Await()->has_value());
+    readers[index]->Cancel();
+  }
+}
+
+TEST(ChunkStoreReaderTest, CancelPendingSimpleReadReleasesItsSourceWait) {
+  auto store = *LocalChunkStore::Create("logical-future-cancel");
+  auto reader = *LogicalChunkStoreReader::Create(store, {});
+  auto pending = reader->Next();
+  ASSERT_FALSE(pending.IsReady());
+  ASSERT_TRUE(pending.Cancel().ok());
+  EXPECT_TRUE(absl::IsCancelled(
+      pending.Await(absl::Now() + absl::Seconds(2)).status()));
+  EXPECT_TRUE(absl::IsCancelled(reader->GetStatus()));
+  EXPECT_TRUE(absl::IsCancelled(reader->Next().Await().status()));
+  reader->Cancel();
+}
+
+TEST(ChunkStoreReaderTest, PendingBatchWaitsForEarlierSimpleRead) {
+  auto store = *LocalChunkStore::Create("logical-pending-batch");
+  auto reader = *ChunkStoreReader::Create(store);
+  auto first = reader->NextLogical();
+  auto batch = reader->NextLogicalMany(8);
+  ASSERT_TRUE(store
+                  ->PutMany({{.data = data::Chunk{.data = "first"},
+                              .seq = 0,
+                              .continued = true},
+                             {.data = data::Chunk{.data = "second"},
+                              .seq = 1,
+                              .continued = true},
+                             {.data = data::Chunk{.data = "last"},
+                              .seq = 2,
+                              .continued = false}})
+                  .Await()
+                  .ok());
+  auto one = first.Await(absl::Now() + absl::Seconds(2));
+  auto many = batch.Await(absl::Now() + absl::Seconds(2));
+  ASSERT_TRUE(one.ok()) << one.status();
+  ASSERT_TRUE(many.ok()) << many.status();
+  ASSERT_TRUE(one->has_value());
+  EXPECT_EQ(std::get<data::Chunk>((**one).data).data, "first");
+  std::vector<std::string> remaining;
+  for (const auto& item : *many) {
+    if (item) {
+      remaining.push_back(std::get<data::Chunk>(item->data).data);
+    }
+  }
+  while (true) {
+    auto item = reader->NextLogical().Await(absl::Now() + absl::Seconds(2));
+    ASSERT_TRUE(item.ok()) << item.status();
+    if (!item->has_value()) {
+      break;
+    }
+    remaining.push_back(std::get<data::Chunk>((**item).data).data);
+  }
+  EXPECT_EQ(remaining, (std::vector<std::string>{"second", "last"}));
+  reader->Cancel();
+}
+
+TEST(ChunkStoreReaderTest, LogicalBatchesPreserveObjectsAndBoundReservations) {
+  auto store = *LocalChunkStore::Create("logical-batch");
+  auto released = std::make_shared<a11::Promise<a11::Unit>>();
+  auto payload = std::make_shared<const ReleaseObservedPayload>(released);
+  for (std::uint32_t index = 0; index < 32; ++index) {
+    data::Chunk chunk;
+    chunk.object = payload;
+    ASSERT_TRUE(store
+                    ->Put({.data = std::move(chunk),
+                           .seq = index,
+                           .continued = index != 31})
+                    .Await()
+                    .ok());
+  }
+  auto reader = *ChunkStoreReader::Create(store);
+  size_t count = 0;
+  bool ended = false;
+  while (!ended) {
+    auto batch =
+        reader->NextLogicalMany(8).Await(absl::Now() + absl::Seconds(2));
+    ASSERT_TRUE(batch.ok()) << batch.status();
+    ASSERT_FALSE(batch->empty());
+    EXPECT_LE(batch->size(), 8);
+    for (const auto& fragment : *batch) {
+      if (!fragment.has_value()) {
+        ended = true;
+        break;
+      }
+      EXPECT_EQ(fragment->seq, count++);
+      EXPECT_EQ(std::get<data::Chunk>(fragment->data).object, payload);
+    }
+  }
+  EXPECT_EQ(count, 32);
+  auto empty = reader->NextLogicalMany(std::numeric_limits<size_t>::max())
+                   .Await(absl::Now() + absl::Seconds(2));
+  ASSERT_TRUE(empty.ok()) << empty.status();
+  ASSERT_EQ(empty->size(), 1);
+  EXPECT_FALSE(empty->front().has_value());
+  EXPECT_LE(empty->capacity(), 32);
+}
+
+TEST(ChunkStoreReaderTest, CancellationWakesAnEmptyLogicalBatch) {
+  auto reader = *ChunkStoreReader::Create(
+      *LocalChunkStore::Create("logical-batch-cancel"));
+  auto pending = reader->NextLogicalMany(8);
+  reader->Cancel();
+  const auto result = pending.Await(absl::Now() + absl::Seconds(2));
+  EXPECT_TRUE(absl::IsCancelled(result.status())) << result.status();
+}
+
+TEST(ChunkStoreReaderTest, CancellationWakesAnEmptyLogicalRead) {
+  auto reader = *ChunkStoreReader::Create(
+      *LocalChunkStore::Create("logical-single-cancel"));
+  auto pending = reader->NextLogical();
+  reader->Cancel();
+  const auto result = pending.Await(absl::Now() + absl::Seconds(2));
+  EXPECT_TRUE(absl::IsCancelled(result.status())) << result.status();
 }
 
 TEST(ChunkStoreReaderTest, PopReplacesStoredPayloadWithTombstone) {

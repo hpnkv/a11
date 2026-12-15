@@ -87,7 +87,8 @@ void MaskInPlace(char* data, size_t length, const char (&mask)[4]) {
     std::memcpy(data + index, &chunk, sizeof(chunk));
   }
   for (; index < length; ++index) {
-    data[index] ^= mask[index % 4];
+    data[index] = static_cast<char>(static_cast<unsigned char>(data[index]) ^
+                                    mask[index % 4]);
   }
 }
 
@@ -381,11 +382,15 @@ class Http2WebSocketChannel final
     }
     for (std::string& message : actions.messages) {
       std::function<void(std::string)> callback;
+      std::function<a11::Task(std::string)> admission;
       {
         thread::MutexLock lock(&mu_);
         callback = callbacks_.on_message;
+        admission = callbacks_.on_message_async;
       }
-      if (callback) {
+      if (admission) {
+        ABSL_RETURN_IF_ERROR(admission(std::move(message)).Await().status());
+      } else if (callback) {
         callback(std::move(message));
       }
     }

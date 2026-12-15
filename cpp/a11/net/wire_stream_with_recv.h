@@ -74,6 +74,10 @@ class WireStreamWithRecv final
   [[nodiscard]] std::string GetId() const override;
   [[nodiscard]] void* absl_nullable GetImpl() const override;
 
+  [[nodiscard]] bool PreservesObjects() const override {
+    return stream_->PreservesObjects();
+  }
+
   /**
    * @brief Await one inbound message, or nullopt after the peer half-closes.
    * @param timeout Maximum duration to wait for the next lifecycle event.

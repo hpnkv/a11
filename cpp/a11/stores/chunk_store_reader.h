@@ -81,6 +81,9 @@ struct ChunkStoreReaderOptions {
   bool ordered = true;
   /// Whether fragments are removed from the store as they are read.
   bool pop_chunks = false;
+  /// Exclusive sequential consumption releases metadata as well as payloads.
+  /// Older reads then fail; requires pop_chunks, ordered, offset zero.
+  bool preserve_popped_metadata = true;
   /// Whether ordered reads inherit the last explicitly set chunk mimetype.
   bool sticky_mimetype = false;
   /// Expand references in logical chunk and value reads.

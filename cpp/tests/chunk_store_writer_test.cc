@@ -20,11 +20,13 @@
 #include <variant>
 #include <vector>
 
+#include <absl/cleanup/cleanup.h>
 #include <absl/status/status.h>
 #include <absl/status/statusor.h>
 #include <absl/time/time.h>
 #include <gtest/gtest.h>
 
+#include "a11/concurrency/executor.h"
 #include "a11/data/types.h"
 #include "a11/net/in_process_wire_stream.h"
 #include "a11/net/wire_stream.h"
@@ -33,15 +35,20 @@
 #include "a11/stores/local_chunk_store.h"
 #include "thread/boost_primitives.h"
 #include "thread/fiber.h"
+#include "thread/introspect.h"
+#include "thread/select.h"
 
 namespace a11::stores {
 namespace {
 
-class FailFirstCloseStore final : public ChunkStore {
+class ControlledCloseStore final : public ChunkStore {
  public:
-  explicit FailFirstCloseStore(std::shared_ptr<ChunkStore> store,
-                               absl::Status failure)
-      : store_(std::move(store)), failure_(std::move(failure)) {}
+  explicit ControlledCloseStore(
+      std::shared_ptr<ChunkStore> store, absl::Status failure,
+      std::shared_ptr<a11::Promise<absl::Status>> first_close = {})
+      : store_(std::move(store)),
+        failure_(std::move(failure)),
+        first_close_(std::move(first_close)) {}
 
   a11::Future<data::NodeFragment> Get(std::uint32_t seq,
                                       absl::Time deadline) override {
@@ -84,6 +91,9 @@ class FailFirstCloseStore final : public ChunkStore {
       absl::Status status, bool return_status_if_already_closed) override {
     close_statuses_.push_back(status);
     if (close_statuses_.size() == 1) {
+      if (first_close_ != nullptr) {
+        return first_close_->future();
+      }
       return a11::FailedFuture<absl::Status>(failure_);
     }
     return store_->CloseWritesWithStatus(std::move(status),
@@ -101,20 +111,37 @@ class FailFirstCloseStore final : public ChunkStore {
  private:
   const std::shared_ptr<ChunkStore> store_;
   const absl::Status failure_;
+  const std::shared_ptr<a11::Promise<absl::Status>> first_close_;
   std::vector<absl::Status> close_statuses_;
 };
 
 class CountingSendStream final : public net::WireStream {
  public:
-  absl::Status Send(data::WireMessage) override {
+  absl::Status Send(data::WireMessage message) override {
     thread::MutexLock lock(&mu_);
     ++sends_;
+    for (const auto& fragment : message.node_fragments) {
+      if (fragment.seq.has_value()) {
+        sequences_.push_back(*fragment.seq);
+      }
+    }
+    last_message_ = std::move(message);
     return absl::OkStatus();
+  }
+
+  [[nodiscard]] std::optional<data::WireMessage> last_message() const {
+    thread::MutexLock lock(&mu_);
+    return last_message_;
   }
 
   [[nodiscard]] size_t sends() const {
     thread::MutexLock lock(&mu_);
     return sends_;
+  }
+
+  [[nodiscard]] std::vector<std::uint32_t> sequences() const {
+    thread::MutexLock lock(&mu_);
+    return sequences_;
   }
 
   a11::Task Start(net::OnMessage, net::OnDone) override {
@@ -152,28 +179,49 @@ class CountingSendStream final : public net::WireStream {
  private:
   mutable thread::Mutex mu_;
   size_t sends_ ABSL_GUARDED_BY(mu_) = 0;
+  std::vector<std::uint32_t> sequences_ ABSL_GUARDED_BY(mu_);
+  std::optional<data::WireMessage> last_message_ ABSL_GUARDED_BY(mu_);
+};
+
+struct EncodeGate {
+  thread::PermanentEvent entered;
+  thread::PermanentEvent release;
 };
 
 class EncodedOnDemand final : public data::ChunkObject {
  public:
-  explicit EncodedOnDemand(std::shared_ptr<int> encodes)
-      : encodes_(std::move(encodes)) {}
+  explicit EncodedOnDemand(std::shared_ptr<int> encodes, bool fail = false,
+                           std::shared_ptr<EncodeGate> gate = {})
+      : encodes_(std::move(encodes)), fail_(fail), gate_(std::move(gate)) {}
 
-  std::string_view tag() const override { return "test.Value"; }
+  [[nodiscard]] std::string_view tag() const override { return "test.Value"; }
 
-  std::string_view mimetype() const override { return "text/plain"; }
+  [[nodiscard]] std::string_view mimetype() const override {
+    return "text/plain";
+  }
 
   absl::StatusOr<data::Bytes> Encode() const override {
+    if (gate_ != nullptr) {
+      gate_->entered.Notify();
+      (void)thread::Select({gate_->release.OnEvent()});
+    }
     ++*encodes_;
+    if (fail_) {
+      return absl::InvalidArgumentError("Test encoding failure");
+    }
     return std::string("wire bytes");
   }
 
-  size_t ApproxBytes() const override { return 32; }
+  [[nodiscard]] size_t ApproxBytes() const override { return 32; }
 
-  const void* absl_nonnull address() const override { return this; }
+  [[nodiscard]] const void* absl_nonnull address() const override {
+    return this;
+  }
 
  private:
   std::shared_ptr<int> encodes_;
+  bool fail_ = false;
+  std::shared_ptr<EncodeGate> gate_;
 };
 
 /// A stream whose every Send fails, standing in for an unreachable peer.
@@ -339,7 +387,7 @@ TEST(ChunkStoreWriterTest, FailedGracefulCloseCanBeRetriedAsAbort) {
       absl::InternalError("graceful close failed");
   const absl::Status abort_status = absl::DataLossError("producer failed");
   auto local = *LocalChunkStore::Create("writer-close-retry");
-  auto store = std::make_shared<FailFirstCloseStore>(local, close_failure);
+  auto store = std::make_shared<ControlledCloseStore>(local, close_failure);
   auto writer = *ChunkStoreWriter::Create(store);
 
   EXPECT_EQ(writer->DrainAndClose().Await().status(), close_failure);
@@ -350,6 +398,68 @@ TEST(ChunkStoreWriterTest, FailedGracefulCloseCanBeRetriedAsAbort) {
   EXPECT_EQ(store->close_statuses()[1], abort_status);
   ASSERT_TRUE(writer->GetStatus().has_value());
   EXPECT_EQ(*writer->GetStatus(), abort_status);
+}
+
+TEST(ChunkStoreWriterTest, AsynchronousCloseNotifiesEveryDrainWaiter) {
+  auto local = *LocalChunkStore::Create("writer-delayed-close");
+  auto completion = std::make_shared<a11::Promise<absl::Status>>();
+  auto store = std::make_shared<ControlledCloseStore>(local, absl::OkStatus(),
+                                                      completion);
+  auto writer = *ChunkStoreWriter::Create(store);
+  ASSERT_TRUE(writer->PutChunk(data::Chunk{.data = "value"}).Await().ok());
+  auto closing = writer->DrainAndClose();
+  auto first_drain = writer->WaitForBufferToDrain();
+  auto second_drain = writer->WaitForBufferToDrain();
+  ASSERT_FALSE(closing.IsReady());
+  EXPECT_FALSE(first_drain.IsReady());
+  EXPECT_FALSE(second_drain.IsReady());
+  auto closed = local->CloseWritesWithStatus(absl::OkStatus()).Await();
+  ASSERT_TRUE(closed.ok());
+  ASSERT_TRUE(completion->SetValue(*closed).ok());
+  ASSERT_TRUE(closing.IsReady());
+  EXPECT_TRUE(closing.Await().ok());
+  ASSERT_TRUE(first_drain.IsReady());
+  ASSERT_TRUE(second_drain.IsReady());
+  EXPECT_TRUE(first_drain.Await().ok());
+  EXPECT_TRUE(second_drain.Await().ok());
+}
+
+TEST(ChunkStoreWriterTest, AsynchronousCloseFailureNotifiesDrainWaiters) {
+  auto local = *LocalChunkStore::Create("writer-delayed-close-failure");
+  auto completion = std::make_shared<a11::Promise<absl::Status>>();
+  const auto failure = absl::InternalError("Controlled close failed");
+  auto store =
+      std::make_shared<ControlledCloseStore>(local, failure, completion);
+  auto writer = *ChunkStoreWriter::Create(store);
+  auto closing = writer->DrainAndClose();
+  auto drained = writer->WaitForBufferToDrain();
+  ASSERT_FALSE(closing.IsReady());
+  EXPECT_FALSE(drained.IsReady());
+  ASSERT_TRUE(completion->SetStatus(failure).ok());
+  ASSERT_TRUE(closing.IsReady());
+  EXPECT_EQ(closing.Await().status(), failure);
+  ASSERT_TRUE(drained.IsReady());
+  EXPECT_EQ(drained.Await().status(), failure);
+  EXPECT_EQ(writer->WaitForBufferToDrain().Await().status(), failure);
+}
+
+TEST(ChunkStoreWriterTest, AsynchronousAbortPreservesTerminalStatusForDrains) {
+  auto local = *LocalChunkStore::Create("writer-delayed-abort");
+  auto completion = std::make_shared<a11::Promise<absl::Status>>();
+  const auto terminal = absl::DataLossError("Producer stopped");
+  auto store =
+      std::make_shared<ControlledCloseStore>(local, terminal, completion);
+  auto writer = *ChunkStoreWriter::Create(store);
+  auto closing = writer->AbortWithStatus(terminal);
+  writer->Flush();
+  auto drained = writer->WaitForBufferToDrain();
+  auto closed = local->CloseWritesWithStatus(terminal).Await();
+  ASSERT_TRUE(closed.ok());
+  ASSERT_TRUE(completion->SetValue(*closed).ok());
+  ASSERT_TRUE(closing.Await(absl::Now() + absl::Seconds(3)).ok());
+  ASSERT_TRUE(drained.IsReady());
+  EXPECT_EQ(drained.Await().status(), terminal);
+  EXPECT_EQ(writer->WaitForBufferToDrain().Await().status(), terminal);
 }
 
 TEST(ChunkStoreWriterTest, TeesOnlyStoreConfirmedFragments) {
@@ -385,7 +495,138 @@ TEST(ChunkStoreWriterTest, TeesOnlyStoreConfirmedFragments) {
   ASSERT_TRUE(pair.second->Done().Await(shutdown_deadline).ok());
 }
 
-TEST(ChunkStoreWriterTest, WireTeeEncodesCopyAndKeepsLocalObject) {
+void CheckSlowTee(bool cancel) {
+  auto store = *LocalChunkStore::Create("slow-tee");
+  auto writer = *ChunkStoreWriter::Create(
+      store, ChunkStoreWriterOptions{.num_chunks_to_buffer = 1});
+  auto stream = std::make_shared<CountingSendStream>();
+  ASSERT_TRUE(writer->AttachStream(stream).ok());
+  auto gate = std::make_shared<EncodeGate>();
+  bool gate_released = false;
+  const auto release_gate = [&] {
+    if (!gate_released) {
+      gate_released = true;
+      gate->release.Notify();
+    }
+  };
+  const absl::Cleanup release = [&] {
+    release_gate();
+    writer->AbortWithStatus(absl::CancelledError("Test cleanup"))
+        .Await(absl::Now() + absl::Seconds(5))
+        .IgnoreError();
+  };
+  data::Chunk first;
+  first.metadata = data::ChunkMetadata{.mimetype = "text/plain"};
+  first.object = std::make_shared<const EncodedOnDemand>(
+      std::make_shared<int>(0), false, gate);
+  ASSERT_EQ(*writer->PutChunk(std::move(first)).Await(), 0);
+  ASSERT_EQ(thread::SelectUntil(absl::Now() + absl::Seconds(5),
+                                {gate->entered.OnEvent()}),
+            0);
+  auto second = writer->EnqueueChunk(data::Chunk{.data = "second"},
+                                     std::nullopt, false, false);
+  writer->Flush();
+  auto third = writer->EnqueueChunk(data::Chunk{.data = "third"}, std::nullopt,
+                                    true, false);
+  writer->Flush();
+  EXPECT_TRUE(second.admitted.IsReady());
+  EXPECT_FALSE(third.admitted.IsReady());
+  EXPECT_FALSE(second.confirmation.IsReady());
+  if (cancel) {
+    const auto cancelled =
+        writer->Cancel().Await(absl::Now() + absl::Seconds(5));
+    EXPECT_TRUE(cancelled.ok()) << cancelled.status() << '\n'
+                                << thread::FormatFiberReport();
+    EXPECT_TRUE(absl::IsAborted(second.confirmation.Await().status()));
+    EXPECT_TRUE(absl::IsAborted(third.confirmation.Await().status()));
+    EXPECT_TRUE(absl::IsAborted(third.admitted.Await().status()));
+    release_gate();
+    return;
+  }
+  release_gate();
+  EXPECT_EQ(*second.confirmation.Await(absl::Now() + absl::Seconds(5)), 1);
+  EXPECT_EQ(*third.confirmation.Await(absl::Now() + absl::Seconds(5)), 2);
+  EXPECT_TRUE(writer->WaitForBufferToDrain()
+                  .Await(absl::Now() + absl::Seconds(5))
+                  .ok());
+  EXPECT_EQ(stream->sequences(), (std::vector<std::uint32_t>{0, 1, 2}));
+  EXPECT_TRUE(
+      writer->DrainAndClose().Await(absl::Now() + absl::Seconds(5)).ok());
+}
+
+TEST(ChunkStoreWriterTest, SlowByteTeeBoundsPendingWorkAndPreservesOrder) {
+  CheckSlowTee(false);
+}
+
+TEST(ChunkStoreWriterTest, CancellationWakesAdmissionsBehindSlowByteTee) {
+  CheckSlowTee(true);
+}
+
+TEST(ChunkStoreWriterTest, CancellingOperationWaitersPreservesNormalEof) {
+  auto store = *LocalChunkStore::Create("operation-cancel");
+  auto writer = *ChunkStoreWriter::Create(
+      store, ChunkStoreWriterOptions{.num_chunks_to_buffer = 1});
+  auto stream = std::make_shared<CountingSendStream>();
+  ASSERT_TRUE(writer->AttachStream(stream).ok());
+  auto gate = std::make_shared<EncodeGate>();
+  bool released = false;
+  const absl::Cleanup cleanup = [&] {
+    if (!released) {
+      gate->release.Notify();
+    }
+    writer->AbortWithStatus(absl::CancelledError("Test cleanup"))
+        .Await(absl::Now() + absl::Seconds(5))
+        .IgnoreError();
+  };
+  data::Chunk first;
+  first.metadata = data::ChunkMetadata{.mimetype = "text/plain"};
+  first.object = std::make_shared<const EncodedOnDemand>(
+      std::make_shared<int>(0), false, gate);
+  ASSERT_EQ(*writer->PutChunk(std::move(first)).Await(), 0);
+  ASSERT_EQ(thread::SelectUntil(absl::Now() + absl::Seconds(5),
+                                {gate->entered.OnEvent()}),
+            0);
+  auto second = writer->EnqueueChunk(data::Chunk{.data = "second"},
+                                     std::nullopt, false, false);
+  writer->Flush();
+  thread::PermanentEvent putting;
+  auto put = a11::SubmitTask([&] {
+    auto pending = writer->PutChunk(data::Chunk{.data = "third"});
+    putting.Notify();
+    return pending.Await().status();
+  });
+  thread::PermanentEvent draining;
+  auto drain = a11::SubmitTask([&] {
+    auto pending = writer->WaitForBufferToDrain();
+    draining.Notify();
+    return pending.Await().status();
+  });
+  const absl::Time deadline = absl::Now() + absl::Seconds(5);
+  ASSERT_EQ(thread::SelectUntil(deadline, {putting.OnEvent()}), 0);
+  ASSERT_EQ(thread::SelectUntil(deadline, {draining.OnEvent()}), 0);
+  ASSERT_FALSE(put.IsReady());
+  ASSERT_FALSE(drain.IsReady());
+  EXPECT_TRUE(put.Cancel().ok());
+  EXPECT_TRUE(drain.Cancel().ok());
+  EXPECT_TRUE(absl::IsCancelled(put.Await(deadline).status()));
+  EXPECT_TRUE(absl::IsCancelled(drain.Await(deadline).status()));
+  released = true;
+  gate->release.Notify();
+  ASSERT_EQ(*second.confirmation.Await(deadline), 1);
+  ASSERT_TRUE(writer->WaitForBufferToDrain().Await(deadline).ok());
+  ASSERT_EQ(*writer->PutChunk(data::Chunk{.data = "last"}, std::nullopt, true)
+                 .Await(deadline),
+            3);
+  ASSERT_TRUE(writer->WaitForBufferToDrain().Await(deadline).ok());
+  EXPECT_EQ(stream->sequences(), (std::vector<std::uint32_t>{0, 1, 2, 3}));
+  ASSERT_TRUE(writer->DrainAndClose().Await(deadline).ok());
+  EXPECT_EQ(*store->GetFinalSeq().Await(deadline), 3);
+  const auto final = store->Get(3, deadline).Await();
+  ASSERT_TRUE(final.ok()) << final.status();
+  EXPECT_FALSE(final->continued);
+}
+
+TEST(ChunkStoreWriterTest, LocalTeePreservesObjectWithoutEncoding) {
   auto pair = *net::InProcessWireStream::CreatePair();
   auto receiver = *net::WireStreamWithRecv::Create(pair.second);
   ASSERT_TRUE(pair.first
@@ -420,15 +661,78 @@ TEST(ChunkStoreWriterTest, WireTeeEncodesCopyAndKeepsLocalObject) {
   const data::Chunk* wire =
       std::get_if<data::Chunk>(&(**received).node_fragments.front().data);
   ASSERT_NE(wire, nullptr);
-  EXPECT_FALSE(wire->HasObject());
-  EXPECT_EQ(wire->data, "wire bytes");
-  EXPECT_EQ(*encodes, 1);
+  EXPECT_TRUE(wire->HasObject());
+  EXPECT_EQ(wire->object, local->object);
+  EXPECT_TRUE(wire->data.empty());
+  EXPECT_EQ(*encodes, 0);
 
   ASSERT_TRUE(pair.first->HalfClose().ok());
   ASSERT_TRUE(receiver->HalfClose().ok());
   const absl::Time deadline = absl::Now() + absl::Seconds(5);
   ASSERT_TRUE(pair.first->Done().Await(deadline).ok());
   ASSERT_TRUE(pair.second->Done().Await(deadline).ok());
+}
+
+TEST(ChunkStoreWriterTest, MixedTeesEncodeOnlyByteDestination) {
+  auto pair = *net::InProcessWireStream::CreatePair();
+  auto receiver = *net::WireStreamWithRecv::Create(pair.second);
+  ASSERT_TRUE(pair.first
+                  ->Start([](const auto&) { return a11::ReadyTask(); },
+                          [] { return a11::ReadyTask(); })
+                  .Await()
+                  .ok());
+  ASSERT_TRUE(receiver->Accept().Await().ok());
+  auto store = *LocalChunkStore::Create("mixed-object-tee");
+  auto writer = *ChunkStoreWriter::Create(store);
+  auto bytes = std::make_shared<CountingSendStream>();
+  ASSERT_TRUE(writer->AttachStream(bytes).ok());
+  ASSERT_TRUE(writer->AttachStream(pair.first).ok());
+  auto encodes = std::make_shared<int>(0);
+  data::Chunk chunk;
+  chunk.object = std::make_shared<const EncodedOnDemand>(encodes);
+  auto object = chunk.object;
+  ASSERT_TRUE(
+      writer->PutChunk(std::move(chunk), std::nullopt, true).Await().ok());
+  ASSERT_TRUE(writer->WaitForBufferToDrain()
+                  .Await(absl::Now() + absl::Seconds(3))
+                  .ok());
+  auto received = receiver->Receive().Await(absl::Now() + absl::Seconds(3));
+  ASSERT_TRUE(received.ok()) << received.status();
+  ASSERT_TRUE(received->has_value());
+  EXPECT_EQ(
+      std::get<data::Chunk>((**received).node_fragments.front().data).object,
+      object);
+  auto encoded = bytes->last_message();
+  ASSERT_TRUE(encoded.has_value());
+  const auto& wire =
+      std::get<data::Chunk>(encoded->node_fragments.front().data);
+  EXPECT_FALSE(wire.HasObject());
+  EXPECT_EQ(wire.data, "wire bytes");
+  EXPECT_EQ(*encodes, 1);
+  pair.first->Abort(absl::CancelledError("Test finished")).IgnoreError();
+  receiver->Abort(absl::CancelledError("Test finished")).IgnoreError();
+}
+
+TEST(ChunkStoreWriterTest, ByteTeeEncodingFailurePreservesStoredObject) {
+  auto store = *LocalChunkStore::Create("failed-object-tee");
+  auto writer = *ChunkStoreWriter::Create(store);
+  auto bytes = std::make_shared<CountingSendStream>();
+  ASSERT_TRUE(writer->AttachStream(bytes).ok());
+  auto encodes = std::make_shared<int>(0);
+  data::Chunk chunk;
+  chunk.object = std::make_shared<const EncodedOnDemand>(encodes, true);
+  ASSERT_TRUE(
+      writer->PutChunk(std::move(chunk), std::nullopt, true).Await().ok());
+  EXPECT_EQ(writer->WaitForBufferToDrain()
+                .Await(absl::Now() + absl::Seconds(3))
+                .status()
+                .code(),
+            absl::StatusCode::kInvalidArgument);
+  auto stored = store->Get(0, absl::Now() + absl::Seconds(3)).Await();
+  ASSERT_TRUE(stored.ok());
+  EXPECT_TRUE(std::get<data::Chunk>(stored->data).HasObject());
+  EXPECT_EQ(bytes->sends(), 0);
+  EXPECT_EQ(*encodes, 1);
 }
 
 TEST(ChunkStoreWriterTest, DrainTeesAClosureMarkerAfterTheData) {

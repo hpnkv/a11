@@ -26,6 +26,8 @@
 #include <absl/status/status.h>
 #include <absl/status/statusor.h>
 
+#include "a11/concurrency/future.h"
+
 namespace rtc {
 class Channel;
 }  // namespace rtc
@@ -42,6 +44,11 @@ struct BinaryChannelCallbacks {
   std::function<void()> on_closed = {};
 
   std::function<void()> on_buffered_amount_low = {};
+
+  // Cooperative transports prefer this callback and await its admission before
+  // reading another packet. It runs on an A11 fiber, never an external I/O
+  // callback thread. Push-only adapters retain the bounded on_message path.
+  std::function<a11::Task(std::string)> on_message_async = {};
 };
 
 // A small dependency-neutral boundary around message-oriented transports.

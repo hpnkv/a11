@@ -81,6 +81,16 @@ class ChannelWireStream
   a11::Task Accept(OnMessage on_message, OnDone on_done) override;
   absl::Status HalfClose(data::ByteMap trailers) override;
   a11::Task DrainOutgoingMessages() override;
+  // Wait for this endpoint's accepted messages and local channel buffer to
+  // become empty without half-closing. This is a local delivery barrier, not
+  // peer acknowledgement or proof of an Action's outcome. Cancellation stops
+  // only this waiter; callers retain ownership of the stream.
+  a11::Task FlushOutgoingMessages();
+  // Immediately discard local transport work, including a blocked write. This
+  // physical disconnect cannot guarantee delivery of its status to the peer
+  // and says nothing about whether a previously sent Action executed. Session
+  // ownership and any reconnect/reconciliation policy remain with the caller.
+  absl::Status AbortLocal(absl::Status status);
   absl::Status Abort(absl::Status status) override;
   absl::Status SetDeadline(absl::Time deadline) override;
 
@@ -110,6 +120,8 @@ class ChannelWireStream
                              const data::WireMessage& message,
                              std::uint64_t message_id);
   static void Receiver(const std::shared_ptr<State>& state);
+  static absl::Status ReceivePacket(const std::shared_ptr<State>& state,
+                                    std::string packet, bool can_wait);
   static void WatchTiming(const std::shared_ptr<State>& state);
   static void MarkActivity(const std::shared_ptr<State>& state);
   static void ForceAbort(const std::shared_ptr<State>& state,

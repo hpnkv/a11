@@ -22,6 +22,7 @@
 #include <thread>
 #include <vector>
 
+#include <absl/cleanup/cleanup.h>
 #include <absl/status/status.h>
 #include <absl/time/clock.h>
 #include <absl/time/time.h>
@@ -29,10 +30,133 @@
 
 #include "a11/concurrency/future.h"
 #include "a11/data/types.h"
+#include "a11/net/internal/binary_channel.h"
 #include "thread/concurrency.h"
 
 namespace a11::net {
 namespace {
+
+struct BurstProbe {
+  a11::Promise<a11::Unit> first_message;
+  a11::Promise<a11::Unit> release;
+  a11::Promise<a11::Unit> all_messages;
+  a11::Promise<a11::Unit> client_done;
+  std::atomic<int> received = 0;
+};
+
+void SlowConsumerBurst(bool abort, size_t message_budget = 2) {
+  a11::Promise<std::shared_ptr<WebSocketWireStream>> accepted;
+  const auto probe = std::make_shared<BurstProbe>();
+  const auto gate = probe->release.future();
+  WebSocketServerOptions options;
+  options.port = 0;
+  options.bind_address = "127.0.0.1";
+  options.stream_options.max_buffered_incoming_messages = message_budget;
+  options.stream_options.max_buffered_incoming_bytes = 12 * 1024;
+  auto server = WebSocketWireServer::Create(
+      [&accepted, probe,
+       gate](const std::shared_ptr<WebSocketWireStream>& stream) {
+        (void)accepted.SetValue(stream);
+        return stream->Accept(
+            [probe, gate](std::optional<data::WireMessage> message) {
+              if (!message) {
+                return a11::ReadyTask();
+              }
+              const auto count = probe->received.fetch_add(1);
+              EXPECT_EQ(message->node_fragments.size(), 1);
+              if (message->node_fragments.size() == 1) {
+                const auto& fragment = message->node_fragments.front();
+                EXPECT_EQ(fragment.seq, static_cast<std::uint32_t>(count));
+                const auto chunk = fragment.GetChunk();
+                EXPECT_TRUE(chunk.ok()) << chunk.status();
+                if (chunk.ok()) {
+                  EXPECT_EQ((*chunk)->data, std::string(4096, 'x'));
+                }
+              }
+              if (count == 0) {
+                (void)probe->first_message.SetValue(a11::Unit{});
+                return gate;
+              }
+              if (count == 127) {
+                (void)probe->all_messages.SetValue(a11::Unit{});
+              }
+              return a11::ReadyTask();
+            },
+            [] { return a11::ReadyTask(); });
+      },
+      options);
+  ASSERT_TRUE(server.ok()) << server.status();
+  const absl::Cleanup cleanup = [&] {
+    (void)probe->release.SetValue(a11::Unit{});
+    (void)(*server)->Stop();
+  };
+  const auto port = (*server)->port();
+  ASSERT_TRUE(port.ok()) << port.status();
+  auto client = WebSocketWireStream::CreateClient(
+      "ws://127.0.0.1:" + std::to_string(*port) + "/a11");
+  ASSERT_TRUE(client.ok()) << client.status();
+  const absl::Cleanup disconnect = [&] {
+    (void)(*client)->Abort(absl::CancelledError("Test complete"));
+  };
+  ASSERT_TRUE(
+      (*client)
+          ->Start(
+              [](std::optional<data::WireMessage>) { return a11::ReadyTask(); },
+              [probe] {
+                (void)probe->client_done.SetValue(a11::Unit{});
+                return a11::ReadyTask();
+              })
+          .Await(absl::Now() + absl::Seconds(5))
+          .ok());
+  const auto peer = accepted.future().Await(absl::Now() + absl::Seconds(5));
+  ASSERT_TRUE(peer.ok()) << peer.status();
+  for (int i = 0; i < 128; ++i) {
+    data::WireMessage message{
+        .node_fragments = {{.id = "burst",
+                            .data = data::Chunk{.data = std::string(4096, 'x')},
+                            .seq = static_cast<std::uint32_t>(i),
+                            .continued = false}}};
+    ASSERT_TRUE((*client)->Send(std::move(message)).ok());
+    if (i == 0) {
+      ASSERT_TRUE(probe->first_message.future()
+                      .Await(absl::Now() + absl::Seconds(5))
+                      .ok());
+    }
+  }
+  ASSERT_TRUE(
+      probe->first_message.future().Await(absl::Now() + absl::Seconds(5)).ok());
+  // The first callback remains blocked while the transport receives the burst.
+  thread::SleepFor(absl::Milliseconds(100));
+  EXPECT_EQ(probe->received.load(), 1);
+  if (abort) {
+    ASSERT_TRUE((*peer)->Abort(absl::CancelledError("Reader closed")).ok());
+    (void)probe->release.SetValue(a11::Unit{});
+    const auto done =
+        probe->client_done.future().Await(absl::Now() + absl::Seconds(5));
+    EXPECT_TRUE(done.ok()) << done.status();
+    EXPECT_FALSE((*client)->GetStatus().ok());
+    return;
+  }
+  EXPECT_TRUE((*peer)->GetStatus().ok()) << (*peer)->GetStatus();
+  (void)probe->release.SetValue(a11::Unit{});
+  const auto complete =
+      probe->all_messages.future().Await(absl::Now() + absl::Seconds(5));
+  EXPECT_TRUE(complete.ok()) << complete.status();
+  EXPECT_EQ(probe->received.load(), 128);
+}
+
+TEST(WebSocketWireStreamTest,
+     SlowConsumerRetainsBurstWithinSmallReceiveBudget) {
+  SlowConsumerBurst(false);
+}
+
+TEST(WebSocketWireStreamTest, AbortReleasesAReaderWaitingForReceiveCapacity) {
+  SlowConsumerBurst(true);
+}
+
+TEST(WebSocketWireStreamTest, SlowConsumerRetainsBurstWithinByteBudget) {
+  SlowConsumerBurst(false, 128);
+}
 
 TEST(WebSocketWireStreamTest, ClientAndServerExchangeBinaryWireProtocol) {
   a11::Promise<std::shared_ptr<WebSocketWireStream>> accepted_promise;
@@ -515,5 +639,229 @@ TEST(WebSocketWireStreamTest, ReassemblesMultipleLargeChunkedMessagesInOrder) {
   EXPECT_TRUE((*server)->Stop().ok());
 }
 
+}  // namespace
+}  // namespace a11::net
+
+// A deterministic transport boundary exercises the distinction between enqueue
+// and local delivery without depending on operating-system socket capacities.
+namespace a11::net {
+namespace {
+class HeldBinaryChannel final : public internal::BinaryChannel {
+ public:
+  absl::Status SetCallbacks(
+      internal::BinaryChannelCallbacks callbacks) override {
+    thread::MutexLock lock(&mutex_);
+    callbacks_ = std::move(callbacks);
+    return absl::OkStatus();
+  }
+
+  absl::Status ResetCallbacks() override {
+    thread::MutexLock lock(&mutex_);
+    callbacks_ = {};
+    return absl::OkStatus();
+  }
+
+  absl::Status Open() override {
+    std::function<void()> opened;
+    {
+      thread::MutexLock lock(&mutex_);
+      opened = callbacks_.on_open;
+    }
+    if (opened) {
+      opened();
+    }
+    return absl::OkStatus();
+  }
+
+  absl::Status Send(std::string bytes) override {
+    thread::MutexLock lock(&mutex_);
+    if (closed_) {
+      return absl::FailedPreconditionError("Held channel closed");
+    }
+    if (holding_) {
+      buffered_ += bytes.size();
+    }
+    return absl::OkStatus();
+  }
+
+  absl::StatusOr<size_t> BufferedAmount() const override {
+    size_t buffered = 0;
+    {
+      thread::MutexLock lock(&mutex_);
+      buffered = buffered_;
+    }
+    if (buffered != 0) {
+      observed.SetValue(a11::Unit{}).IgnoreError();
+    }
+    return buffered;
+  }
+
+  absl::StatusOr<bool> IsOpen() const override {
+    thread::MutexLock lock(&mutex_);
+    return !closed_;
+  }
+
+  absl::Status Close() override {
+    thread::MutexLock lock(&mutex_);
+    closed_ = true;
+    buffered_ = 0;
+    return absl::OkStatus();
+  }
+
+  [[nodiscard]] bool Closed() const {
+    thread::MutexLock lock(&mutex_);
+    return closed_;
+  }
+
+  [[nodiscard]] void* absl_nullable GetImpl() const override { return nullptr; }
+
+  void Release() {
+    std::function<void()> low;
+    {
+      thread::MutexLock lock(&mutex_);
+      buffered_ = 0;
+      holding_ = false;
+      low = callbacks_.on_buffered_amount_low;
+    }
+    if (low) {
+      low();
+    }
+  }
+
+  void Fail(absl::Status status) {
+    std::function<void(absl::Status)> error;
+    {
+      thread::MutexLock lock(&mutex_);
+      error = callbacks_.on_error;
+    }
+    if (error) {
+      error(std::move(status));
+    }
+  }
+
+  mutable a11::Promise<a11::Unit> observed;
+
+ private:
+  mutable thread::Mutex mutex_;
+  size_t buffered_ ABSL_GUARDED_BY(mutex_) = 0;
+  bool holding_ ABSL_GUARDED_BY(mutex_) = true;
+  bool closed_ ABSL_GUARDED_BY(mutex_) = false;
+  internal::BinaryChannelCallbacks callbacks_ ABSL_GUARDED_BY(mutex_);
+};
+
+class HeldWireStream final : public ChannelWireStream {
+ public:
+  static absl::StatusOr<std::shared_ptr<HeldWireStream>> Create(
+      const std::shared_ptr<HeldBinaryChannel>& channel) {
+    auto state =
+        MakeState(channel, "held-flush", ChannelEndpointRole::kEither, {}, {});
+    if (!state.ok()) {
+      return state.status();
+    }
+    return std::shared_ptr<HeldWireStream>(
+        new HeldWireStream(*std::move(state)));
+  }
+
+ private:
+  explicit HeldWireStream(std::shared_ptr<State> state)
+      : ChannelWireStream(std::move(state)) {}
+};
+
+data::WireMessage HeldMessage(std::string bytes) {
+  return data::WireMessage{
+      .node_fragments = {
+          {.id = "probe", .data = data::Chunk{.data = std::move(bytes)}}}};
+}
+
+TEST(ChannelWireStreamFlush, WaitsForLocalBufferZeroWithoutHalfClosing) {
+  auto channel = std::make_shared<HeldBinaryChannel>();
+  auto stream = HeldWireStream::Create(channel);
+  ASSERT_TRUE(stream.ok()) << stream.status();
+  auto done = std::make_shared<a11::Promise<a11::Unit>>();
+  ASSERT_TRUE((*stream)
+                  ->Start([](auto) { return a11::ReadyTask(); },
+                          [done] {
+                            done->SetValue(a11::Unit{}).IgnoreError();
+                            return a11::ReadyTask();
+                          })
+                  .Await()
+                  .ok());
+  auto message = HeldMessage("first");
+  ASSERT_TRUE((*stream)->Send(std::move(message)).ok());
+  auto flushed = (*stream)->FlushOutgoingMessages();
+  ASSERT_TRUE(
+      channel->observed.future().Await(absl::Now() + absl::Seconds(2)).ok());
+  EXPECT_FALSE(flushed.IsReady());
+  channel->Release();
+  EXPECT_TRUE(flushed.Await(absl::Now() + absl::Seconds(2)).ok());
+  // A local flush never closes the endpoint or blocks the next message.
+  EXPECT_TRUE((*stream)->Send(HeldMessage("second")).ok());
+  auto second = (*stream)->FlushOutgoingMessages();
+  channel->Release();
+  EXPECT_TRUE(second.Await(absl::Now() + absl::Seconds(2)).ok());
+  EXPECT_TRUE((*stream)->Abort(absl::CancelledError("Test finished")).ok());
+  EXPECT_TRUE(done->future().Await(absl::Now() + absl::Seconds(2)).ok());
+}
+
+TEST(ChannelWireStreamFlush,
+     CancelledWaiterKeepsEndpointAndCloseWakesOtherWaiter) {
+  auto channel = std::make_shared<HeldBinaryChannel>();
+  auto stream = HeldWireStream::Create(channel);
+  ASSERT_TRUE(stream.ok()) << stream.status();
+  auto done = std::make_shared<a11::Promise<a11::Unit>>();
+  ASSERT_TRUE((*stream)
+                  ->Start([](auto) { return a11::ReadyTask(); },
+                          [done] {
+                            done->SetValue(a11::Unit{}).IgnoreError();
+                            return a11::ReadyTask();
+                          })
+                  .Await()
+                  .ok());
+  ASSERT_TRUE((*stream)->Send(HeldMessage("held")).ok());
+  auto cancelled = (*stream)->FlushOutgoingMessages();
+  ASSERT_TRUE(
+      channel->observed.future().Await(absl::Now() + absl::Seconds(2)).ok());
+  EXPECT_TRUE(cancelled.Cancel().ok());
+  EXPECT_EQ(cancelled.Await(absl::Now() + absl::Seconds(2)).status().code(),
+            absl::StatusCode::kCancelled);
+  EXPECT_TRUE((*stream)->GetStatus().ok());
+  auto remaining = (*stream)->FlushOutgoingMessages();
+  channel->Fail(absl::UnavailableError("Transport lost"));
+  EXPECT_EQ(remaining.Await(absl::Now() + absl::Seconds(2)).status().code(),
+            absl::StatusCode::kUnavailable);
+  EXPECT_TRUE(done->future().Await(absl::Now() + absl::Seconds(2)).ok());
+}
+}  // namespace
+}  // namespace a11::net
+
+namespace a11::net {
+namespace {
+TEST(ChannelWireStreamFlush, LocalAbortClosesAHeldTransportAndWakesFlush) {
+  auto channel = std::make_shared<HeldBinaryChannel>();
+  auto stream = HeldWireStream::Create(channel);
+  ASSERT_TRUE(stream.ok()) << stream.status();
+  auto done = std::make_shared<a11::Promise<a11::Unit>>();
+  ASSERT_TRUE((*stream)
+                  ->Start([](const auto&) { return a11::ReadyTask(); },
+                          [done] {
+                            done->SetValue(a11::Unit{}).IgnoreError();
+                            return a11::ReadyTask();
+                          })
+                  .Await()
+                  .ok());
+  ASSERT_TRUE((*stream)->Send(HeldMessage("held transport")).ok());
+  auto flush = (*stream)->FlushOutgoingMessages();
+  ASSERT_TRUE(
+      channel->observed.future().Await(absl::Now() + absl::Seconds(2)).ok());
+  ASSERT_TRUE((*stream)->Abort(absl::CancelledError("Owner closed")).ok());
+  EXPECT_TRUE(
+      (*stream)
+          ->AbortLocal(absl::CancelledError("Owner forced physical close"))
+          .ok());
+  EXPECT_TRUE(done->future().Await(absl::Now() + absl::Seconds(2)).ok());
+  EXPECT_EQ(flush.Await(absl::Now() + absl::Seconds(2)).status().code(),
+            absl::StatusCode::kCancelled);
+  EXPECT_TRUE(channel->Closed());
+}
 }  // namespace
 }  // namespace a11::net

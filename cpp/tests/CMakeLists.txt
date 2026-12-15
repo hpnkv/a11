@@ -33,11 +33,6 @@ add_executable(a11_core_test
   http_connection_pool_test.cc
   http_download_test.cc
   http_sse_wire_stream_test.cc
-  signalling_test.cc
-  webrtc_wire_stream_test.cc
-  multiplexed_binary_channel_test.cc
-  path_mtu_test.cc
-  websocket_signalling_test.cc
   chunk_store_reader_test.cc
   chunk_store_reader_wedge_test.cc
   fiber_reaping_test.cc
@@ -58,6 +53,14 @@ add_executable(a11_core_test
   obs_tracer_test.cc
   obs_action_span_test.cc
   obs_session_stream_test.cc)
+if(A11_BUILD_WEBRTC)
+  target_sources(a11_core_test PRIVATE
+    signalling_test.cc
+    webrtc_wire_stream_test.cc
+    multiplexed_binary_channel_test.cc
+    path_mtu_test.cc
+    websocket_signalling_test.cc)
+endif()
 # a11::allocator so the suite runs against the allocator the executables ship
 # with: swapping malloc under a fiber runtime is exactly the kind of change that
 # should be exercised by 200-odd tests rather than only by the benchmark.
@@ -73,7 +76,6 @@ target_link_libraries(a11_allocator_test PRIVATE GTest::gtest_main
   a11::warnings a11::allocator)
 add_test(NAME a11_allocator_test COMMAND a11_allocator_test)
 set_tests_properties(a11_allocator_test PROPERTIES TIMEOUT 10)
-
 
 # Isolate the process-wide executor so the test can inspect its handle list.
 add_executable(a11_uv_test uv_loop_test.cc)

@@ -226,9 +226,23 @@ class ChunkStore {
    *  @param seq
    *    The sequence number whose payload should be cleared.
    *  @return
-   *    An awaitable that resolves with the (now payload-cleared) fragment.
+   *    An awaitable that resolves with the original fragment, transferring its
+   *    payload ownership out of the store. Subsequent reads see a tombstone
+   *    with the same sequence and metadata. Clearing an existing tombstone
+   *    returns that tombstone.
    */
   virtual a11::Future<data::NodeFragment> ClearData(std::uint32_t seq) = 0;
+
+  /**
+   * Consume the next sequential fragment without retaining payload metadata.
+   * Only an exclusive, ordered reader starting at zero may use this operation.
+   * Older sequence reads fail explicitly. Backends may report Unimplemented.
+   */
+  virtual a11::Future<data::NodeFragment> ForgetData(std::uint32_t seq) {
+    (void)seq;
+    return a11::CompletedFuture<data::NodeFragment>(absl::UnimplementedError(
+        "Store does not support exclusive consumption"));
+  }
 
   /** @brief
    *    Translate an arrival order into the sequence number of that fragment.

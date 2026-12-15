@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -27,6 +28,7 @@
 #include <variant>
 #include <vector>
 
+#include <absl/container/btree_map.h>
 #include <absl/container/flat_hash_map.h>
 #include <absl/container/flat_hash_set.h>
 #include <absl/container/inlined_vector.h>
@@ -59,6 +61,18 @@ using internal::WaitForChange;
 struct LocalChunkStore::State
     : public std::enable_shared_from_this<LocalChunkStore::State> {
   enum class ReadKind { kSequence, kArrivalOrder };
+  using Payload = std::variant<data::Chunk, data::NodeRef>;
+
+  struct ArrivalRun {
+    std::uint64_t first_arrival = 0;
+    std::uint32_t first_seq = 0;
+    std::uint64_t length = 0;
+  };
+
+  struct ClearedRun {
+    std::uint32_t last_seq = 0;
+    Payload payload{};
+  };
 
   struct ReadRequest {
     ReadRequest(ReadKind read_kind, std::uint64_t read_value)
@@ -80,6 +94,88 @@ struct LocalChunkStore::State
   };
 
   explicit State(std::string id) : node_id(std::move(id)) {}
+
+  const Payload* absl_nullable FindPayloadLocked(std::uint32_t seq) const
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu) {
+    if (const auto live = chunks.find(seq); live != chunks.end()) {
+      return &live->second;
+    }
+    auto cleared = cleared_runs.upper_bound(seq);
+    if (cleared == cleared_runs.begin()) {
+      return nullptr;
+    }
+    --cleared;
+    return seq <= cleared->second.last_seq ? &cleared->second.payload : nullptr;
+  }
+
+  std::optional<std::uint32_t> SequenceForArrivalLocked(
+      std::uint64_t arrival) const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu) {
+    auto run =
+        std::upper_bound(arrival_runs.begin(), arrival_runs.end(), arrival,
+                         [](std::uint64_t value, const ArrivalRun& candidate) {
+                           return value < candidate.first_arrival;
+                         });
+    if (run == arrival_runs.begin()) {
+      return std::nullopt;
+    }
+    --run;
+    const std::uint64_t offset = arrival - run->first_arrival;
+    if (offset >= run->length) {
+      return std::nullopt;
+    }
+    return static_cast<std::uint32_t>(run->first_seq + offset);
+  }
+
+  void AppendArrivalLocked(std::uint32_t seq)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu) {
+    if (!arrival_runs.empty() &&
+        static_cast<std::uint64_t>(arrival_runs.back().first_seq) +
+                arrival_runs.back().length ==
+            seq) {
+      ++arrival_runs.back().length;
+    } else {
+      arrival_runs.push_back(ArrivalRun{
+          .first_arrival = total_chunks_put, .first_seq = seq, .length = 1});
+    }
+    ++total_chunks_put;
+    highest_seq = highest_seq.has_value() ? std::max(*highest_seq, seq) : seq;
+  }
+
+  void RememberClearedLocked(std::uint32_t seq,
+                             const std::optional<data::ChunkMetadata>& metadata)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu) {
+    auto next = cleared_runs.lower_bound(seq);
+    if (next != cleared_runs.begin()) {
+      auto previous = std::prev(next);
+      if (static_cast<std::uint64_t>(previous->second.last_seq) + 1 == seq &&
+          std::get<data::Chunk>(previous->second.payload).metadata ==
+              metadata) {
+        previous->second.last_seq = seq;
+        if (next != cleared_runs.end() &&
+            static_cast<std::uint64_t>(seq) + 1 == next->first &&
+            std::get<data::Chunk>(next->second.payload).metadata == metadata) {
+          previous->second.last_seq = next->second.last_seq;
+          cleared_runs.erase(next);
+        }
+        return;
+      }
+    }
+    std::optional<std::uint32_t> next_key;
+    std::uint32_t last_seq = seq;
+    if (next != cleared_runs.end() &&
+        static_cast<std::uint64_t>(seq) + 1 == next->first &&
+        std::get<data::Chunk>(next->second.payload).metadata == metadata) {
+      next_key = next->first;
+      last_seq = next->second.last_seq;
+    }
+    cleared_runs.emplace(
+        seq, ClearedRun{.last_seq = last_seq,
+                        .payload = data::Chunk{.metadata = metadata,
+                                               .ref = "__tombstone__"}});
+    if (next_key.has_value()) {
+      cleared_runs.erase(*next_key);
+    }
+  }
 
   a11::Future<data::NodeFragment> Read(ReadKind kind, std::uint64_t value,
                                        absl::Time deadline) {
@@ -153,13 +249,21 @@ struct LocalChunkStore::State
     std::optional<std::uint32_t> seq;
     if (kind == ReadKind::kSequence) {
       const auto requested_seq = static_cast<std::uint32_t>(value);
-      if (chunks.find(requested_seq) != chunks.end()) {
+      if (requested_seq < forgotten_before) {
+        return absl::FailedPreconditionError(
+            "Fragment was exclusively consumed");
+      }
+      if (FindPayloadLocked(requested_seq) != nullptr) {
         seq = requested_seq;
       }
     } else {
-      if (value < arrival_order_to_seq.size()) {
-        seq = arrival_order_to_seq[static_cast<size_t>(value)];
-        if (chunks.find(*seq) == chunks.end()) {
+      seq = SequenceForArrivalLocked(value);
+      if (seq.has_value()) {
+        if (*seq < forgotten_before) {
+          return absl::FailedPreconditionError(
+              "Fragment was exclusively consumed");
+        }
+        if (FindPayloadLocked(*seq) == nullptr) {
           return absl::DataLossError(
               "Chunk store index references a missing chunk");
         }
@@ -167,10 +271,10 @@ struct LocalChunkStore::State
     }
 
     if (seq.has_value()) {
-      const auto chunk = chunks.find(*seq);
+      const auto* chunk = FindPayloadLocked(*seq);
       return data::NodeFragment{
           .id = node_id,
-          .data = chunk->second,
+          .data = *chunk,
           .seq = *seq,
           .continued = !final_seq.has_value() || *seq < *final_seq,
       };
@@ -257,6 +361,10 @@ struct LocalChunkStore::State
         return absl::OkStatus();
       }
       const auto expected_seq = static_cast<std::uint32_t>(total_chunks_read);
+      if (expected_seq < forgotten_before) {
+        return absl::FailedPreconditionError(
+            "Fragment was exclusively consumed");
+      }
       const bool final_was_read =
           final_seq.has_value() && total_chunks_read > *final_seq;
       if (final_was_read) {
@@ -270,8 +378,8 @@ struct LocalChunkStore::State
         return absl::OkStatus();
       }
 
-      const auto found = chunks.find(expected_seq);
-      if (found == chunks.end() && status.has_value()) {
+      const auto* found = FindPayloadLocked(expected_seq);
+      if (found == nullptr && status.has_value()) {
         if (status->ok()) {
           fragments.emplace_back(std::nullopt);
           return absl::OkStatus();
@@ -284,7 +392,7 @@ struct LocalChunkStore::State
       if (fragments.size() == limit) {
         return absl::OkStatus();
       }
-      if (found == chunks.end()) {
+      if (found == nullptr) {
         *waiter = changed.lock();
         if (*waiter == nullptr) {
           *waiter = std::make_shared<thread::PermanentEvent>();
@@ -295,7 +403,7 @@ struct LocalChunkStore::State
       ++total_chunks_read;
       fragments.emplace_back(data::NodeFragment{
           .id = node_id,
-          .data = found->second,
+          .data = *found,
           .seq = expected_seq,
           .continued = !final_seq.has_value() || expected_seq < *final_seq,
       });
@@ -304,13 +412,14 @@ struct LocalChunkStore::State
 
   thread::Mutex mu;
   const std::string node_id;
-  absl::InlinedVector<std::uint32_t, 4> arrival_order_to_seq
-      ABSL_GUARDED_BY(mu);
-  absl::flat_hash_map<std::uint32_t, std::variant<data::Chunk, data::NodeRef>>
-      chunks ABSL_GUARDED_BY(mu);
+  absl::InlinedVector<ArrivalRun, 1> arrival_runs ABSL_GUARDED_BY(mu);
+  absl::btree_map<std::uint32_t, ClearedRun> cleared_runs ABSL_GUARDED_BY(mu);
+  absl::flat_hash_map<std::uint32_t, Payload> chunks ABSL_GUARDED_BY(mu);
+  std::optional<std::uint32_t> highest_seq ABSL_GUARDED_BY(mu);
   std::optional<std::uint32_t> final_seq ABSL_GUARDED_BY(mu);
   std::uint64_t total_chunks_put ABSL_GUARDED_BY(mu) = 0;
   std::uint64_t total_chunks_read ABSL_GUARDED_BY(mu) = 0;
+  std::uint64_t forgotten_before ABSL_GUARDED_BY(mu) = 0;
   std::optional<absl::Status> status ABSL_GUARDED_BY(mu);
   std::vector<std::shared_ptr<ReadRequest>> pending_reads ABSL_GUARDED_BY(mu);
   std::weak_ptr<thread::PermanentEvent> changed ABSL_GUARDED_BY(mu);
@@ -439,8 +548,8 @@ a11::Future<std::vector<std::uint32_t>> LocalChunkStore::PutMany(
             std::uint64_t candidate = state->total_chunks_put;
             for (size_t index = 0; index < fragments.size(); ++index) {
               while (candidate <= std::numeric_limits<std::uint32_t>::max() &&
-                     state->chunks.find(static_cast<std::uint32_t>(
-                         candidate)) != state->chunks.end()) {
+                     state->FindPayloadLocked(
+                         static_cast<std::uint32_t>(candidate)) != nullptr) {
                 ++candidate;
               }
               if (candidate > std::numeric_limits<std::uint32_t>::max()) {
@@ -451,7 +560,11 @@ a11::Future<std::vector<std::uint32_t>> LocalChunkStore::PutMany(
             }
           }
           for (std::uint32_t seq : assigned) {
-            if (state->chunks.find(seq) != state->chunks.end()) {
+            if (seq < state->forgotten_before) {
+              return absl::FailedPreconditionError(
+                  "Cannot rewrite an exclusively consumed fragment");
+            }
+            if (state->FindPayloadLocked(seq) != nullptr) {
               return absl::AlreadyExistsError(
                   absl::StrCat("A fragment with seq ", seq, " already exists"));
             }
@@ -488,11 +601,8 @@ a11::Future<std::vector<std::uint32_t>> LocalChunkStore::PutMany(
                     "A fragment sequence exceeds the final sequence");
               }
             }
-            const bool has_later =
-                std::any_of(state->chunks.begin(), state->chunks.end(),
-                            [pending_final](const auto& entry) {
-                              return entry.first > *pending_final;
-                            });
+            const bool has_later = state->highest_seq.has_value() &&
+                                   *state->highest_seq > *pending_final;
             if (has_later) {
               return absl::InvalidArgumentError(
                   "An existing fragment exceeds the proposed final sequence");
@@ -508,12 +618,10 @@ a11::Future<std::vector<std::uint32_t>> LocalChunkStore::PutMany(
                                 std::move(fragments[index].data));
           }
           state->chunks.reserve(state->chunks.size() + chunk_nodes.size());
-          state->arrival_order_to_seq.reserve(
-              state->arrival_order_to_seq.size() + assigned.size());
           state->chunks.merge(chunk_nodes);
-          state->arrival_order_to_seq.insert(state->arrival_order_to_seq.end(),
-                                             assigned.begin(), assigned.end());
-          state->total_chunks_put += fragments.size();
+          for (const auto seq : assigned) {
+            state->AppendArrivalLocked(seq);
+          }
           state->final_seq = pending_final;
           notify = state->changed.lock();
           state->changed.reset();
@@ -527,6 +635,30 @@ a11::Future<std::vector<std::uint32_t>> LocalChunkStore::PutMany(
       });
 }
 
+a11::Future<data::NodeFragment> LocalChunkStore::ForgetData(std::uint32_t seq) {
+  std::shared_ptr<State> state = state_;
+  return CompleteInline<data::NodeFragment>(
+      [state = std::move(state), seq]() -> absl::StatusOr<data::NodeFragment> {
+        thread::MutexLock lock(&state->mu);
+        if (seq != state->forgotten_before) {
+          return absl::FailedPreconditionError(
+              "Exclusive consumption requires sequential fragments from zero");
+        }
+        const auto found = state->chunks.find(seq);
+        if (found == state->chunks.end()) {
+          return absl::NotFoundError("Fragment to consume does not exist");
+        }
+        auto payload = std::move(found->second);
+        state->chunks.erase(found);
+        ++state->forgotten_before;
+        return data::NodeFragment{.id = state->node_id,
+                                  .data = std::move(payload),
+                                  .seq = seq,
+                                  .continued = !state->final_seq.has_value() ||
+                                               seq < *state->final_seq};
+      });
+}
+
 a11::Future<data::NodeFragment> LocalChunkStore::ClearData(std::uint32_t seq) {
   std::shared_ptr<State> state = state_;
   return CompleteInline<data::NodeFragment>(
@@ -534,6 +666,15 @@ a11::Future<data::NodeFragment> LocalChunkStore::ClearData(std::uint32_t seq) {
         thread::MutexLock lock(&state->mu);
         const auto found = state->chunks.find(seq);
         if (found == state->chunks.end()) {
+          if (const auto* cleared = state->FindPayloadLocked(seq);
+              cleared != nullptr) {
+            return data::NodeFragment{
+                .id = state->node_id,
+                .data = *cleared,
+                .seq = seq,
+                .continued =
+                    !state->final_seq.has_value() || seq < *state->final_seq};
+          }
           return absl::NotFoundError(
               absl::StrCat("No fragment with seq ", seq, " exists"));
         }
@@ -542,9 +683,9 @@ a11::Future<data::NodeFragment> LocalChunkStore::ClearData(std::uint32_t seq) {
           return absl::UnimplementedError(
               "Clearing a reference fragment is unsupported");
         }
-        data::Chunk original = *chunk;
-        chunk->data.clear();
-        chunk->ref = "__tombstone__";
+        data::Chunk original = std::move(*chunk);
+        state->RememberClearedLocked(seq, original.metadata);
+        state->chunks.erase(found);
         return data::NodeFragment{
             .id = state->node_id,
             .data = std::move(original),
@@ -562,11 +703,12 @@ a11::Future<std::uint32_t> LocalChunkStore::GetSeqForArrivalOrder(
       [state = std::move(state),
        arrival_order]() -> absl::StatusOr<std::uint32_t> {
         thread::MutexLock lock(&state->mu);
-        if (arrival_order >= state->arrival_order_to_seq.size()) {
+        const auto seq = state->SequenceForArrivalLocked(arrival_order);
+        if (!seq.has_value()) {
           return absl::NotFoundError(
               absl::StrCat("No fragment has arrival order ", arrival_order));
         }
-        return state->arrival_order_to_seq[static_cast<size_t>(arrival_order)];
+        return *seq;
       });
 }
 
@@ -627,7 +769,7 @@ a11::Future<size_t> LocalChunkStore::Size() {
   return CompleteInline<size_t>(
       [state = std::move(state)]() -> absl::StatusOr<size_t> {
         thread::MutexLock lock(&state->mu);
-        return state->chunks.size();
+        return static_cast<size_t>(state->total_chunks_put);
       });
 }
 

@@ -96,6 +96,7 @@ class LocalChunkStore final : public ChunkStore {
   a11::Future<std::vector<std::uint32_t>> PutMany(
       std::vector<data::NodeFragment> fragments) override;
   a11::Future<data::NodeFragment> ClearData(std::uint32_t seq) override;
+  a11::Future<data::NodeFragment> ForgetData(std::uint32_t seq) override;
   a11::Future<std::uint32_t> GetSeqForArrivalOrder(
       std::uint64_t arrival_order) override;
   a11::Future<std::optional<std::uint32_t>> GetFinalSeq() override;

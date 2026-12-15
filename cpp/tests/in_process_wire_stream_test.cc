@@ -15,22 +15,332 @@
 #include "a11/net/in_process_wire_stream.h"
 
 #include <atomic>
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <thread>
 #include <vector>
 
+#include <absl/cleanup/cleanup.h>
 #include <absl/status/status.h>
 #include <absl/status/statusor.h>
 #include <absl/time/clock.h>
 #include <absl/time/time.h>
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 #include "a11/concurrency/future.h"
+#include "a11/data/serialization.h"
 #include "a11/data/types.h"
 
 namespace a11::net {
 namespace {
+
+struct OversizedLocalValue {};
+
+size_t A11ApproxBytes(const OversizedLocalValue&) {
+  return std::numeric_limits<size_t>::max();
+}
+
+TEST(InProcessWireStreamTest, ObjectAdmissionWeightCannotOverflow) {
+  auto pair = *InProcessWireStream::CreatePair();
+  auto registry = std::make_shared<data::SerializationRegistry>();
+  auto chunk = data::MakeChunkObject(OversizedLocalValue{}, "test.Oversized",
+                                     "application/octet-stream", registry);
+  data::WireMessage message{
+      .node_fragments = {{.id = "oversized", .data = std::move(chunk)}}};
+  EXPECT_EQ(message.ApproxBytes(), std::numeric_limits<size_t>::max());
+  EXPECT_EQ(pair.first->Send(std::move(message)).code(),
+            absl::StatusCode::kOutOfRange);
+}
+
+class ReleaseObservedObject final : public data::ChunkObject {
+ public:
+  ReleaseObservedObject(std::shared_ptr<const data::ChunkObject> value,
+                        std::shared_ptr<a11::Promise<a11::Unit>> released)
+      : value_(std::move(value)), released_(std::move(released)) {}
+
+  ~ReleaseObservedObject() override {
+    value_.reset();
+    released_->SetValue(a11::Unit{}).IgnoreError();
+  }
+
+  [[nodiscard]] std::string_view tag() const override { return value_->tag(); }
+
+  [[nodiscard]] std::string_view mimetype() const override {
+    return value_->mimetype();
+  }
+
+  absl::StatusOr<data::Bytes> Encode() const override {
+    return value_->Encode();
+  }
+
+  [[nodiscard]] size_t ApproxBytes() const override {
+    return value_->ApproxBytes();
+  }
+
+  [[nodiscard]] const void* absl_nonnull address() const override {
+    return value_->address();
+  }
+
+ private:
+  std::shared_ptr<const data::ChunkObject> value_;
+  std::shared_ptr<a11::Promise<a11::Unit>> released_;
+};
+
+class AdmissionObservedObject final : public data::ChunkObject {
+ public:
+  AdmissionObservedObject(std::shared_ptr<std::atomic<size_t>> observations,
+                          size_t weight)
+      : observations_(std::move(observations)), weight_(weight) {}
+
+  [[nodiscard]] std::string_view tag() const override {
+    return "test.AdmissionObserved";
+  }
+
+  [[nodiscard]] std::string_view mimetype() const override {
+    return "application/octet-stream";
+  }
+
+  absl::StatusOr<data::Bytes> Encode() const override {
+    return absl::UnimplementedError("Local object has no byte representation");
+  }
+
+  [[nodiscard]] size_t ApproxBytes() const override {
+    ++*observations_;
+    return weight_;
+  }
+
+  [[nodiscard]] const void* absl_nonnull address() const override {
+    return this;
+  }
+
+ private:
+  std::shared_ptr<std::atomic<size_t>> observations_;
+  size_t weight_;
+};
+
+TEST(InProcessWireStreamTest, QueuedObjectAdmissionMeasuresEachValueOnce) {
+  WireStreamOptions options;
+  options.max_buffered_incoming_messages = 1;
+  options.max_buffered_incoming_bytes = data::EmptyWireMessageSize();
+  auto pair = *InProcessWireStream::CreatePair(options);
+  auto observations = std::make_shared<std::atomic<size_t>>(0);
+  data::Chunk chunk;
+  chunk.object =
+      std::make_shared<const AdmissionObservedObject>(observations, 1024);
+  const data::WireMessage message{
+      .node_fragments = {{.id = "admission", .data = std::move(chunk)}}};
+  constexpr size_t kMessages = 512;
+  // Before Start, one message enters the peer and the remainder stay queued.
+  for (size_t index = 0; index < kMessages; ++index) {
+    ASSERT_TRUE(pair.first->Send(message).ok());
+  }
+  EXPECT_LE(observations->load(), kMessages * 3);
+}
+
+TEST(InProcessWireStreamTest, DrainingRestoresOutgoingObjectByteAdmission) {
+  WireStreamOptions options;
+  options.max_buffered_incoming_messages = 1;
+  options.max_buffered_incoming_bytes = data::EmptyWireMessageSize();
+  auto pair = *InProcessWireStream::CreatePair(options);
+  auto entered = std::make_shared<a11::Promise<a11::Unit>>();
+  auto blocked = std::make_shared<a11::Promise<a11::Unit>>();
+  auto drained = std::make_shared<a11::Promise<a11::Unit>>();
+  auto delivered = std::make_shared<std::atomic<size_t>>(0);
+  auto expected =
+      std::make_shared<std::atomic<size_t>>(std::numeric_limits<size_t>::max());
+  const absl::Cleanup release = [&] {
+    blocked->SetValue(a11::Unit{}).IgnoreError();
+    pair.first->SetDeadline(absl::InfinitePast()).IgnoreError();
+    pair.second->SetDeadline(absl::InfinitePast()).IgnoreError();
+  };
+  ASSERT_TRUE(pair.first
+                  ->Start([](const auto&) { return a11::ReadyTask(); },
+                          [] { return a11::ReadyTask(); })
+                  .Await()
+                  .ok());
+  ASSERT_TRUE(pair.second
+                  ->Accept(
+                      [entered, blocked, drained, delivered,
+                       expected](const auto& message) {
+                        if (message.has_value()) {
+                          const size_t count = ++*delivered;
+                          if (count == 1) {
+                            entered->SetValue(a11::Unit{}).IgnoreError();
+                            return blocked->future();
+                          }
+                          if (count == expected->load()) {
+                            drained->SetValue(a11::Unit{}).IgnoreError();
+                          }
+                        }
+                        return a11::ReadyTask();
+                      },
+                      [] { return a11::ReadyTask(); })
+                  .Await()
+                  .ok());
+  auto observations = std::make_shared<std::atomic<size_t>>(0);
+  data::Chunk chunk;
+  chunk.object = std::make_shared<const AdmissionObservedObject>(observations,
+                                                                 1024 * 1024);
+  data::WireMessage message{
+      .node_fragments = {{.id = "admission", .data = std::move(chunk)}}};
+  ASSERT_TRUE(pair.first->Send(message).ok());
+  ASSERT_TRUE(entered->future().Await(absl::Now() + absl::Seconds(3)).ok());
+  size_t admitted = 1;
+  absl::Status status;
+  for (size_t index = 0; index < 64; ++index) {
+    message.headers.insert_or_assign("index", std::to_string(index));
+    status = pair.first->Send(message);
+    if (!status.ok()) {
+      break;
+    }
+    ++admitted;
+  }
+  EXPECT_EQ(status.code(), absl::StatusCode::kResourceExhausted);
+  EXPECT_LE(admitted, 35);
+  *expected = admitted;
+  blocked->SetValue(a11::Unit{}).IgnoreError();
+  ASSERT_TRUE(drained->future().Await(absl::Now() + absl::Seconds(3)).ok());
+  ASSERT_TRUE(pair.first->Send(message).ok());
+  ASSERT_TRUE(pair.first->HalfClose().ok());
+  ASSERT_TRUE(pair.second->HalfClose().ok());
+  EXPECT_TRUE(pair.first->Done().Await(absl::Now() + absl::Seconds(3)).ok());
+  EXPECT_TRUE(pair.second->Done().Await(absl::Now() + absl::Seconds(3)).ok());
+}
+
+TEST(InProcessWireStreamTest, LocalObjectsNeedNoCodecAndRetainIdentity) {
+  auto pair = *InProcessWireStream::CreatePair();
+  auto observed = std::make_shared<a11::Promise<data::WireMessage>>();
+  ASSERT_TRUE(pair.first
+                  ->Start([](const auto&) { return a11::ReadyTask(); },
+                          [] { return a11::ReadyTask(); })
+                  .Await()
+                  .ok());
+  ASSERT_TRUE(pair.second
+                  ->Accept(
+                      [observed](auto message) {
+                        if (message) {
+                          observed->SetValue(std::move(*message)).IgnoreError();
+                        }
+                        return a11::ReadyTask();
+                      },
+                      [] { return a11::ReadyTask(); })
+                  .Await()
+                  .ok());
+  auto registry = std::make_shared<data::SerializationRegistry>();
+  auto chunk = data::MakeChunkObject(std::string("local-value"), "string",
+                                     "text/plain", registry);
+  auto original = chunk.object;
+  ASSERT_TRUE(pair.first
+                  ->Send(data::WireMessage{
+                      .node_fragments = {{.id = "object-node",
+                                          .data = std::move(chunk)}}})
+                  .ok());
+  auto received = observed->future().Await(absl::Now() + absl::Seconds(3));
+  ASSERT_TRUE(received.ok()) << received.status();
+  const auto& local =
+      std::get<data::Chunk>(received->node_fragments.front().data);
+  EXPECT_EQ(local.object, original);
+  EXPECT_EQ(*data::TryTakeObject<std::string>(local, "string"), "local-value");
+  pair.first->Abort(absl::CancelledError("Test finished")).IgnoreError();
+  pair.second->Abort(absl::CancelledError("Test finished")).IgnoreError();
+}
+
+TEST(InProcessWireStreamTest, LargeLocalObjectUsesItsOwnedStorageForAdmission) {
+  WireStreamOptions options;
+  options.max_single_message_size = 1024;
+  auto pair = *InProcessWireStream::CreatePair(options);
+  auto registry = std::make_shared<data::SerializationRegistry>();
+  auto chunk = data::MakeChunkObject(std::string(4096, 'x'), "string",
+                                     "text/plain", registry);
+  EXPECT_GE(chunk.ApproxBytes(), 4096);
+  EXPECT_EQ(pair.first
+                ->Send(data::WireMessage{
+                    .node_fragments = {{.id = "object-node",
+                                        .data = std::move(chunk)}}})
+                .code(),
+            absl::StatusCode::kOutOfRange);
+}
+
+TEST(InProcessWireStreamTest,
+     JsonAdmissionIncludesNestedStringsAndBinaryStorage) {
+  WireStreamOptions options;
+  options.max_single_message_size = 1024;
+  auto pair = *InProcessWireStream::CreatePair(options);
+  auto registry = std::make_shared<data::SerializationRegistry>();
+  nlohmann::json value = {
+      {"nested",
+       {{"text", std::string(4096, 'x')},
+        {"bytes",
+         nlohmann::json::binary(std::vector<std::uint8_t>(4096, 0xff))}}}};
+  auto chunk = data::MakeChunkObject(std::move(value), "object",
+                                     "application/x-msgpack", registry);
+  EXPECT_GE(chunk.ApproxBytes(), 8192);
+  EXPECT_EQ(pair.first
+                ->Send(data::WireMessage{
+                    .node_fragments = {{.id = "json-node",
+                                        .data = std::move(chunk)}}})
+                .code(),
+            absl::StatusCode::kOutOfRange);
+}
+
+TEST(InProcessWireStreamTest,
+     SlowObjectConsumerBoundsOutgoingAdmissionAndAbortReleasesValues) {
+  WireStreamOptions options;
+  options.max_buffered_incoming_messages = 1;
+  options.max_buffered_incoming_bytes = 1024;
+  auto pair = *InProcessWireStream::CreatePair(options);
+  auto blocked = std::make_shared<a11::Promise<a11::Unit>>();
+  auto entered = std::make_shared<a11::Promise<a11::Unit>>();
+  ASSERT_TRUE(pair.first
+                  ->Start([](const auto&) { return a11::ReadyTask(); },
+                          [] { return a11::ReadyTask(); })
+                  .Await()
+                  .ok());
+  ASSERT_TRUE(pair.second
+                  ->Accept(
+                      [entered, blocked](const auto&) {
+                        entered->SetValue(a11::Unit{}).IgnoreError();
+                        return blocked->future();
+                      },
+                      [] { return a11::ReadyTask(); })
+                  .Await()
+                  .ok());
+  auto registry = std::make_shared<data::SerializationRegistry>();
+  auto chunk = data::MakeChunkObject(std::string(128, 'x'), "string",
+                                     "text/plain", registry);
+  auto released = std::make_shared<a11::Promise<a11::Unit>>();
+  chunk.object = std::make_shared<ReleaseObservedObject>(
+      std::move(chunk.object), released);
+  std::weak_ptr<const data::ChunkObject> weak = chunk.object;
+  data::WireMessage message{
+      .node_fragments = {{.id = "object-node", .data = std::move(chunk)}}};
+  ASSERT_TRUE(pair.first->Send(message).ok());
+  ASSERT_TRUE(entered->future().Await(absl::Now() + absl::Seconds(3)).ok());
+  absl::Status status;
+  for (size_t index = 0; index < 1100 && status.ok(); ++index) {
+    // Distinct headers keep these independent messages from being coalesced.
+    message.headers.insert_or_assign("index", std::to_string(index));
+    status = pair.first->Send(message);
+  }
+  EXPECT_EQ(status.code(), absl::StatusCode::kResourceExhausted);
+  message = {};
+  pair.first->Abort(absl::CancelledError("Test finished")).IgnoreError();
+  pair.second->Abort(absl::CancelledError("Test finished")).IgnoreError();
+  blocked->SetValue(a11::Unit{}).IgnoreError();
+  pair.first->Done()
+      .Await(absl::Now() + absl::Seconds(3))
+      .status()
+      .IgnoreError();
+  pair.second->Done()
+      .Await(absl::Now() + absl::Seconds(3))
+      .status()
+      .IgnoreError();
+  EXPECT_TRUE(released->future().Await(absl::Now() + absl::Seconds(3)).ok());
+  EXPECT_TRUE(weak.expired());
+}
 
 TEST(InProcessWireStreamTest, DeliversMessagesAndOrderedHalfClose) {
   auto pair = InProcessWireStream::CreatePair();

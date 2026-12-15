@@ -86,6 +86,8 @@ class InProcessWireStream final : public WireStream {
 
   ~InProcessWireStream() override = default;
 
+  [[nodiscard]] bool PreservesObjects() const override { return true; }
+
   using WireStream::HalfClose;
   using WireStream::SetDeadline;
 

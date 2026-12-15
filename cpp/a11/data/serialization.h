@@ -32,8 +32,10 @@
 #include <any>
 #include <cstddef>
 #include <functional>
+#include <limits>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <typeindex>
 #include <typeinfo>
 #include <utility>
@@ -44,11 +46,36 @@
 #include <absl/status/status_macros.h>
 #include <absl/status/statusor.h>
 #include <absl/strings/str_cat.h>
+#include <nlohmann/json_fwd.hpp>
 
 #include "a11/data/types.h"
 #include "a11/exception_guard.h"
 
 namespace a11::data {
+
+// Iterative estimate of owned JSON memory; never calls a serializer.
+[[nodiscard]] size_t EstimateObjectBytes(const nlohmann::json& value);
+
+/** @brief Admission weight for an immutable local value, without encoding.
+ *
+ * Values owning dynamic storage should provide A11ApproxBytes(value) by ADL.
+ * Strings include their capacity; JSON includes its tree and binary storage.
+ * Other values default to their inline size plus allocation overhead. These
+ * are trusted memory estimates, not encoded-size or hard RSS guarantees.
+ */
+template <typename T>
+[[nodiscard]] size_t EstimateObjectBytes(const T& value) {
+  if constexpr (requires { A11ApproxBytes(value); }) {
+    return A11ApproxBytes(value);
+  } else if constexpr (std::is_same_v<T, std::string>) {
+    return value.capacity() >
+                   std::numeric_limits<size_t>::max() - sizeof(T) - 64
+               ? std::numeric_limits<size_t>::max()
+               : sizeof(T) + value.capacity() + 64;
+  } else {
+    return sizeof(T) + 64;
+  }
+}
 
 /** @brief Media type of the built-in JSON codec. */
 inline constexpr std::string_view kJsonMimetype = "application/json";
@@ -105,7 +132,8 @@ class TypedChunkObject final : public ChunkObject {
       : value_(std::move(value)),
         tag_(std::move(tag)),
         mimetype_(std::move(mimetype)),
-        registry_(std::move(registry)) {}
+        registry_(std::move(registry)),
+        estimated_bytes_(EstimateObjectBytes(value_)) {}
 
   [[nodiscard]] std::string_view tag() const override { return tag_; }
 
@@ -119,18 +147,14 @@ class TypedChunkObject final : public ChunkObject {
 
   [[nodiscard]] absl::StatusOr<Bytes> Encode() const override;
 
-  [[nodiscard]] size_t ApproxBytes() const override {
-    // A stand-in, not a measurement: this is called for buffer accounting on
-    // every put, and encoding the value to find its size would be the cost the
-    // whole mechanism exists to avoid.
-    return sizeof(T) + 64;
-  }
+  [[nodiscard]] size_t ApproxBytes() const override { return estimated_bytes_; }
 
  private:
   const T value_;
   const std::string tag_;
   const std::string mimetype_;
   const std::shared_ptr<const SerializationRegistry> registry_;
+  const size_t estimated_bytes_;
 };
 
 /**

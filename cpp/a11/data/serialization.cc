@@ -18,6 +18,7 @@
 #include <any>
 #include <cctype>
 #include <cstddef>
+#include <limits>
 #include <new>
 #include <string>
 #include <string_view>
@@ -45,6 +46,38 @@
 #include "thread/boost_primitives.h"
 
 namespace a11::data {
+
+size_t EstimateObjectBytes(const nlohmann::json& value) {
+  size_t bytes = 64;
+  std::vector<const nlohmann::json*> pending{&value};
+  const auto add = [&bytes](size_t amount) {
+    bytes = amount > std::numeric_limits<size_t>::max() - bytes
+                ? std::numeric_limits<size_t>::max()
+                : bytes + amount;
+  };
+  while (!pending.empty()) {
+    const auto* current = pending.back();
+    pending.pop_back();
+    add(sizeof(nlohmann::json));
+    if (current->is_string()) {
+      add(current->get_ref<const std::string&>().capacity());
+    } else if (current->is_binary()) {
+      add(current->get_binary().capacity());
+    } else if (current->is_object()) {
+      for (auto item = current->begin(); item != current->end(); ++item) {
+        add(64);
+        add(item.key().capacity());
+        pending.push_back(&item.value());
+      }
+    } else if (current->is_array()) {
+      for (const auto& item : *current) {
+        pending.push_back(&item);
+      }
+    }
+  }
+  return bytes;
+}
+
 namespace {
 
 struct Mimetype {

@@ -99,6 +99,20 @@ inspecting a stored reference does not consume expanded values. Set
 `ChunkStoreReaderOptions(follow_node_refs=False)` before reading to reject
 references on the value path while keeping raw inspection available.
 
+In C++, a pending single-fragment logical read starts through the shared raw
+chunk-store reader pump. Ordinary byte and object fragments complete through a
+continuation without allocating a waiting fiber. Node references continue through
+the existing reference traversal; their range, ordering, cancellation and error
+semantics remain the same. A later concurrent batch read waits behind an earlier
+single read, so the fast path does not reorder cursor advancement.
+
+`ChunkStoreReaderOptions` still controls buffering, reference following and read
+limits. A lifetime/control stream that needs no lookahead can set
+`num_chunks_to_buffer` to zero. A unary reader can additionally set
+`max_chunks_to_read` to one. These are demand controls, not permission to consume
+raw fragments where the API requires reference expansion. Concurrent and complex
+reference reads can still use cooperative fibers.
+
 ## Valueless final markers
 
 A streaming producer usually does not know which token was the last one until it
@@ -144,3 +158,59 @@ asyncio.run(main())
 ```
 
 Next, [carry a node's data over a network](echo-session.md) with a session.
+
+## Native local objects and byte boundaries
+
+C++ `ChunkObject` values remain immutable shared objects through
+`InProcessWireStream`, its receive adapter, and Session admission. A local
+receiver can read the typed value without installing or invoking a codec.
+`WireStream::PreservesObjects()` identifies this behavior; custom byte
+transports retain the default `false` value.
+
+A store writer preserves the original object for local tees and materializes
+an independent Chunk copy for each byte destination. A store that persists
+bytes also materializes its own copy. Serialization failure is a writer or
+transport error; it cannot mutate a previously stored local object. As with
+other tee failures, the first failed destination ends that writer's tee batch;
+this is not an atomic multicast guarantee.
+
+A writer hands off one stored tee batch before starting its next batch. Slow
+encoding or a blocked destination therefore bounds pending tee work and
+propagates pressure to its configured admission buffer. The first
+batch's confirmations still describe store acceptance, without waiting for its
+tees. `WaitForBufferToDrain()` additionally waits for tee handoff. Cancellation
+wakes pending admissions even when an earlier tee remains blocked. Producers
+must observe the admission awaitable when enqueuing into a bounded writer.
+
+Local admission uses `ApproxBytes()` and message counts rather than encoding
+for measurement. Strings include owned capacity and JSON estimates include
+nested values, keys, and binary storage. Other C++ value types owning dynamic
+storage should provide `A11ApproxBytes(value)` by ADL, or implement
+`ChunkObject::ApproxBytes()`. These trusted estimates bound accounting weights,
+not exact resident memory. Overflow saturates the message estimate and cannot
+wrap a large object into a small admission weight. Byte transports still apply
+their encoded message limits and codec errors.
+
+The local transport applies the configured incoming message and byte budgets,
+allows one message while the incoming byte buffer is empty, and caps its
+outgoing queue at 1,024 messages and 32 MiB of estimated weight, plus one
+in-flight message and a terminal marker. It records each queued message's
+admitted weight and updates a running total on enqueue, drain and closure;
+admitting a new message does not traverse earlier objects. A full outgoing
+queue returns `ResourceExhausted`. WireStream retains its public absence of a
+global ordering guarantee; node sequence numbers order stream fragments.
+Closing or cancelling a stream releases queued object references and wakes
+blocked transport work.
+
+`LocalChunkStore::ClearData()` removes payload ownership from a stored entry.
+Its returned Future owns the original fragment, while the store retains
+metadata and a tombstone. Clearing releases both a structured object's shared
+reference and a raw byte string's capacity; it does not encode the object.
+Other consumers' copies remain valid. Tombstone and arrival-index bookkeeping
+remain until the store itself is released. The local store compresses consecutive
+arrival sequences and adjacent cleared slots with equal metadata into ranges.
+Historical reads, repeated clears, final-sequence validation and duplicate
+detection retain their usual behavior. Sequential streams with repeated metadata
+retain constant historical bookkeeping; irregular arrival patterns and distinct
+metadata require additional ranges. This compression does not impose a quota on
+arbitrary history or release capacity reserved for a previous live-payload peak.

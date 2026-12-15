@@ -24,6 +24,7 @@
 #include <utility>
 
 #include <absl/base/thread_annotations.h>
+#include <absl/cleanup/cleanup.h>
 #include <absl/status/status.h>
 #include <absl/status/status_macros.h>
 #include <absl/status/statusor.h>
@@ -110,6 +111,7 @@ struct ChannelWireStream::State {
   // Set while somebody is writing a message that is no longer in `outgoing`:
   // either Sender, or the thread that called Send and took the fast path.
   bool sending ABSL_GUARDED_BY(mu) = false;
+  size_t flush_waiters ABSL_GUARDED_BY(mu) = 0;
   bool channel_closed ABSL_GUARDED_BY(mu) = false;
   bool finished ABSL_GUARDED_BY(mu) = false;
   bool done_called ABSL_GUARDED_BY(mu) = false;
@@ -322,50 +324,10 @@ a11::Task ChannelWireStream::StartEndpoint(bool accept, OnMessage on_message,
             if (state == nullptr) {
               return;
             }
-            absl::Status error;
-            bool enqueued = false;
-            {
-              thread::MutexLock lock(&state->mu);
-              if (state->finished) {
-                return;
-              }
-              absl::StatusOr<std::optional<std::string>> reassembled =
-                  state->reassembler.Feed(std::move(packet));
-              std::optional<std::string> complete;
-              if (!reassembled.ok()) {
-                error = reassembled.status();
-              } else {
-                complete = std::move(*reassembled);
-              }
-              if (error.ok() && complete.has_value()) {
-                if (complete->size() > state->options.max_single_message_size) {
-                  error = absl::OutOfRangeError(
-                      "Incoming WireMessage exceeds max_single_message_size");
-                } else if (state->incoming.size() >=
-                               state->options.max_buffered_incoming_messages ||
-                           (!state->incoming.empty() &&
-                            (state->incoming_bytes >
-                                 state->options.max_buffered_incoming_bytes ||
-                             complete->size() >
-                                 state->options.max_buffered_incoming_bytes -
-                                     state->incoming_bytes))) {
-                  error = absl::ResourceExhaustedError(
-                      "Incoming WireMessage buffer capacity was exceeded");
-                } else {
-                  state->incoming_bytes += complete->size();
-                  state->incoming.push_back(std::move(*complete));
-                  if (state->options.message_timeout !=
-                      absl::InfiniteDuration()) {
-                    state->last_activity = absl::Now();
-                  }
-                  enqueued = true;
-                }
-              }
-            }
-            if (!error.ok()) {
-              ChannelWireStream::ForceAbort(state, std::move(error));
-            } else if (enqueued) {
-              ChannelWireStream::Notify(state);
+            absl::Status status =
+                ReceivePacket(state, std::move(packet), false);
+            if (!status.ok()) {
+              ForceAbort(state, std::move(status));
             }
           },
       .on_error =
@@ -403,7 +365,19 @@ a11::Task ChannelWireStream::StartEndpoint(bool accept, OnMessage on_message,
             if (std::shared_ptr<State> state = weak.lock(); state != nullptr) {
               ChannelWireStream::Notify(state);
             }
-          }};
+          },
+      .on_message_async = [weak](std::string packet) -> a11::Task {
+        const auto state = weak.lock();
+        if (state == nullptr) {
+          return a11::ReadyTask();
+        }
+        const auto status = ReceivePacket(state, std::move(packet), true);
+        if (!status.ok()) {
+          ForceAbort(state, status);
+          return a11::FailedTask(status);
+        }
+        return a11::ReadyTask();
+      }};
   absl::Status configured = state_->channel->SetCallbacks(std::move(callbacks));
   if (!configured.ok()) {
     Finish(state_, configured);
@@ -481,6 +455,53 @@ a11::Task ChannelWireStream::DrainOutgoingMessages() {
     return a11::ReadyTask();
   }
   return state_->drain_future;
+}
+
+a11::Task ChannelWireStream::FlushOutgoingMessages() {
+  return a11::SubmitTask([state = state_]() -> absl::Status {
+    {
+      thread::MutexLock lock(&state->mu);
+      if (!state->started) {
+        return absl::FailedPreconditionError("WireStream has not started");
+      }
+      ++state->flush_waiters;
+    }
+    const absl::Cleanup release = [&] {
+      thread::MutexLock lock(&state->mu);
+      --state->flush_waiters;
+    };
+    for (;;) {
+      std::shared_ptr<thread::PermanentEvent> changed;
+      bool pending = false;
+      {
+        thread::MutexLock lock(&state->mu);
+        if (state->finished) {
+          return state->status;
+        }
+        changed = state->changed;
+        pending = state->sending || !state->outgoing.empty();
+      }
+      if (!pending) {
+        ABSL_ASSIGN_OR_RETURN(auto buffered, state->channel->BufferedAmount());
+        if (buffered == 0) {
+          return absl::OkStatus();
+        }
+      }
+      if (thread::Select({thread::OnCancel(), changed->OnEvent()}) == 0) {
+        return absl::CancelledError("WireStream flush waiter cancelled");
+      }
+    }
+  });
+}
+
+absl::Status ChannelWireStream::AbortLocal(absl::Status status) {
+  if (status.ok()) {
+    return absl::InvalidArgumentError("AbortLocal status must be non-OK");
+  }
+  a11::Schedule([state = state_, status = std::move(status)]() mutable {
+    ForceAbort(state, std::move(status), false);
+  });
+  return absl::OkStatus();
 }
 
 absl::Status ChannelWireStream::Abort(absl::Status status) {
@@ -579,7 +600,7 @@ void ChannelWireStream::Sender(const std::shared_ptr<State>& state) {
       {
         thread::MutexLock lock(&state_->mu);
         state_->sending = false;
-        more = !state_->outgoing.empty();
+        more = !state_->outgoing.empty() || state_->flush_waiters != 0;
       }
       if (more) {
         Notify(state_);
@@ -711,6 +732,67 @@ void ChannelWireStream::Sender(const std::shared_ptr<State>& state) {
   }
 }
 
+absl::Status ChannelWireStream::ReceivePacket(
+    const std::shared_ptr<State>& state, std::string packet, bool can_wait) {
+  std::optional<std::string> complete;
+  {
+    thread::MutexLock lock(&state->mu);
+    if (state->finished) {
+      return absl::OkStatus();
+    }
+    ABSL_ASSIGN_OR_RETURN(complete, state->reassembler.Feed(std::move(packet)));
+  }
+  if (!complete) {
+    return absl::OkStatus();
+  }
+  if (complete->size() > state->options.max_single_message_size) {
+    return absl::OutOfRangeError(
+        "Incoming WireMessage exceeds max_single_message_size");
+  }
+  while (true) {
+    std::shared_ptr<thread::PermanentEvent> changed;
+    bool admitted = false;
+    {
+      thread::MutexLock lock(&state->mu);
+      if (state->finished) {
+        return state->status;
+      }
+      const bool full =
+          state->incoming.size() >=
+              state->options.max_buffered_incoming_messages ||
+          (!state->incoming.empty() &&
+           (state->incoming_bytes >
+                state->options.max_buffered_incoming_bytes ||
+            complete->size() > state->options.max_buffered_incoming_bytes -
+                                   state->incoming_bytes));
+      if (full && !can_wait) {
+        return absl::ResourceExhaustedError(
+            "Incoming WireMessage buffer capacity was exceeded");
+      }
+      if (!full) {
+        state->incoming_bytes += complete->size();
+        state->incoming.push_back(std::move(*complete));
+        if (state->options.message_timeout != absl::InfiniteDuration()) {
+          state->last_activity = absl::Now();
+        }
+        admitted = true;
+      } else {
+        changed = state->changed;
+      }
+    }
+    if (admitted) {
+      Notify(state);
+      return absl::OkStatus();
+    }
+    // One reassembled message is retained by this reader. Await capacity
+    // outside the lock; the transport stops reading instead of growing a queue
+    // or dropping the connection when application dispatch is slower.
+    if (thread::Select({thread::OnCancel(), changed->OnEvent()}) == 0) {
+      return absl::CancelledError("WireStream receive admission cancelled");
+    }
+  }
+}
+
 void ChannelWireStream::Receiver(const std::shared_ptr<State>& state) {
   while (true) {
     std::shared_ptr<thread::PermanentEvent> changed;
@@ -736,6 +818,8 @@ void ChannelWireStream::Receiver(const std::shared_ptr<State>& state) {
       }
       continue;
     }
+    // Capacity changes must also wake a transport waiting to admit a packet.
+    Notify(state);
     absl::StatusOr<data::WireMessage> message =
         data::WireMessage::FromMsgpack(bytes);
     if (!message.ok()) {
@@ -874,7 +958,7 @@ void ChannelWireStream::DeliverClaimed(const std::shared_ptr<State>& state,
   {
     thread::MutexLock lock(&state->mu);
     state->sending = false;
-    more = !state->outgoing.empty();
+    more = !state->outgoing.empty() || state->flush_waiters != 0;
   }
   if (more) {
     Notify(state);
@@ -912,8 +996,9 @@ void ChannelWireStream::ForceAbort(const std::shared_ptr<State>& state,
   bool finish_now = false;
   {
     thread::MutexLock lock(&state->mu);
-    if (state->finished || state->remote_aborted ||
-        state->local_end == End::kAbort) {
+    if (state->finished ||
+        (can_communicate &&
+         (state->remote_aborted || state->local_end == End::kAbort))) {
       return;
     }
     state->status = status;

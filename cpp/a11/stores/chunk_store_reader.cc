@@ -14,6 +14,7 @@
 
 #include "a11/stores/chunk_store_reader.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <deque>
@@ -27,6 +28,7 @@
 #include <vector>
 
 #include <absl/base/no_destructor.h>
+#include <absl/container/inlined_vector.h>
 #include <absl/log/log.h>
 #include <absl/status/status.h>
 #include <absl/status/statusor.h>
@@ -47,6 +49,11 @@ namespace a11::stores {
 
 absl::Status ChunkStoreReaderOptions::Validate() const {
   constexpr std::uint64_t kMaximum = std::uint64_t{1} << 32U;
+  if (!preserve_popped_metadata && (!pop_chunks || !ordered || offset != 0)) {
+    return absl::InvalidArgumentError(
+        "Forgetting consumed metadata requires exclusive ordered reads from "
+        "zero");
+  }
   if (follow_node_refs && (!ordered || pop_chunks)) {
     return absl::InvalidArgumentError(
         "Following references requires ordered, non-destructive reads");
@@ -86,6 +93,11 @@ struct ChunkStoreReader::State
     absl::Status status;
   };
 
+  struct Fetch {
+    std::uint64_t position;
+    a11::Future<data::NodeFragment> future;
+  };
+
   enum class Operation { kNone, kFetch, kClear };
 
   State(std::shared_ptr<ChunkStore> chunk_store,
@@ -117,7 +129,7 @@ struct ChunkStoreReader::State
   void Cancel() {
     std::vector<Completion> completions;
     a11::Future<data::NodeFragment> active;
-    std::vector<a11::Future<data::NodeFragment>> outstanding;
+    absl::InlinedVector<Fetch, 1> outstanding;
     {
       thread::MutexLock lock(&mu);
       if (!status.has_value()) {
@@ -136,9 +148,9 @@ struct ChunkStoreReader::State
     if (active.valid()) {
       (void)active.Cancel();
     }
-    for (a11::Future<data::NodeFragment>& fetch : outstanding) {
-      if (fetch.valid()) {
-        (void)fetch.Cancel();
+    for (Fetch& fetch : outstanding) {
+      if (fetch.future.valid()) {
+        (void)fetch.future.Cancel();
       }
     }
     MaybeCompleteDone();
@@ -329,8 +341,7 @@ struct ChunkStoreReader::State
       if (pending.IsReady()) {
         // Account for ready fetches in this scheduler pass.
         drive_again =
-            FetchArrived(wanted.position, wanted.generation, pending.Await(),
-                         /*inline_drive=*/true) ||
+            FetchArrived(wanted.position, wanted.generation, pending.Await()) ||
             drive_again;
       } else {
         InstallFetch(pending, wanted.position, wanted.generation);
@@ -347,47 +358,46 @@ struct ChunkStoreReader::State
       if (generation != fetch_generation) {
         cancel = true;
       } else {
-        active_fetches.push_back(pending);
+        active_fetches.push_back(
+            Fetch{.position = position_wanted, .future = pending});
         cancel = status.has_value();
       }
     }
     pending.OnReady([self = shared_from_this(), position_wanted, generation](
                         const absl::StatusOr<data::NodeFragment>& result) {
-      (void)self->FetchArrived(position_wanted, generation, result, false);
+      if (self->FetchArrived(position_wanted, generation, result)) {
+        self->Drive();
+      }
     });
     if (cancel) {
       (void)pending.Cancel();
     }
   }
 
-  /**
-   * @brief Record a completed fetch, in order.
-   *
-   * Completed reads wait in `arrived` until their position is next. Errors
-   * follow the same ordering, so a later NotFound cannot end the stream while
-   * an earlier read remains outstanding.
-   *
-   * @param arrived_position Arrival-order position of this fetch.
-   * @param generation Fetch generation used to reject stale completions.
-   * @param result Completed fragment or fetch error.
-   * @param inline_drive
-   *   True when the fetch resolved without waiting and DriveOnce() is still on
-   *   the stack; then this reports back whether to keep driving instead of
-   *   waking the scheduler.
-   * @return Whether the caller should drive again immediately.
-   */
+  // Reorder completed fetches, including errors, before delivery. Returns
+  // whether the caller can drive another turn; pending clears resume the pump
+  // from their own completion callback.
   bool FetchArrived(std::uint64_t arrived_position, std::uint64_t generation,
-                    absl::StatusOr<data::NodeFragment> result,
-                    bool inline_drive = false) {
+                    absl::StatusOr<data::NodeFragment> result) {
     std::vector<Completion> completions;
     bool start_clear = false;
     std::uint32_t clear_seq = 0;
     std::uint64_t clear_generation = 0;
     bool terminal = false;
+    a11::Future<data::NodeFragment> completed_fetch;
     {
       thread::MutexLock lock(&mu);
       if (generation != fetch_generation) {
         return false;
+      }
+      const auto completed =
+          std::find_if(active_fetches.begin(), active_fetches.end(),
+                       [arrived_position](const Fetch& fetch) {
+                         return fetch.position == arrived_position;
+                       });
+      if (completed != active_fetches.end()) {
+        completed_fetch = std::move(completed->future);
+        active_fetches.erase(completed);
       }
       if (fetches_in_flight > 0) {
         --fetches_in_flight;
@@ -409,6 +419,7 @@ struct ChunkStoreReader::State
       }
       terminal = status.has_value();
     }
+    completed_fetch = {};
     Complete(std::move(completions));
     // Only when there is something for it to do.
     if (terminal) {
@@ -417,15 +428,12 @@ struct ChunkStoreReader::State
 
     if (start_clear) {
       a11::Future<data::NodeFragment> pending;
-      pending = store->ClearData(clear_seq);
+      pending = options.preserve_popped_metadata ? store->ClearData(clear_seq)
+                                                 : store->ForgetData(clear_seq);
       InstallClear(pending, clear_generation);
       return false;
     }
-    if (inline_drive) {
-      return true;
-    }
-    Drive();
-    return false;
+    return true;
   }
 
   void InstallClear(const a11::Future<data::NodeFragment>& pending,
@@ -700,8 +708,7 @@ struct ChunkStoreReader::State
   std::uint64_t fetch_generation ABSL_GUARDED_BY(mu) = 0;
   std::map<std::uint64_t, absl::StatusOr<data::NodeFragment>> arrived
       ABSL_GUARDED_BY(mu);
-  std::vector<a11::Future<data::NodeFragment>> active_fetches
-      ABSL_GUARDED_BY(mu);
+  absl::InlinedVector<Fetch, 1> active_fetches ABSL_GUARDED_BY(mu);
   std::optional<a11::Promise<a11::Unit>> done_promise ABSL_GUARDED_BY(mu);
   bool done_completed ABSL_GUARDED_BY(mu) = false;
 };

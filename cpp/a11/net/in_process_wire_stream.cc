@@ -50,6 +50,9 @@ namespace {
 
 enum class End { kNone, kHalfClose, kAbort };
 
+constexpr size_t kMaxQueuedMessages = 1024;
+constexpr size_t kMaxQueuedBytes = kMaxSingleMessageSize;
+
 absl::Status InvokeMessageCallback(const OnMessage& callback,
                                    std::optional<data::WireMessage> message) {
   // Unguarded on purpose: StartEndpoint adopts both callbacks through
@@ -69,6 +72,7 @@ absl::Status InvokeDoneCallback(const OnDone& callback) {
 struct InProcessWireStream::State {
   struct Outbound {
     data::WireMessage message;
+    size_t bytes = 0;
     End end = End::kNone;
   };
 
@@ -94,7 +98,16 @@ struct InProcessWireStream::State {
   thread::CondVar room_cv;      // The peer's Sender, for buffer room.
   thread::CondVar timing_cv;    // WatchTiming, for a deadline that moved in.
   std::deque<Outbound> outbound ABSL_GUARDED_BY(mu);
-  std::deque<std::string> incoming ABSL_GUARDED_BY(mu);
+  size_t outbound_bytes ABSL_GUARDED_BY(mu) = 0;
+
+  struct Incoming {
+    data::WireMessage value;
+    size_t bytes = 0;
+
+    [[nodiscard]] size_t size() const { return bytes; }
+  };
+
+  std::deque<Incoming> incoming ABSL_GUARDED_BY(mu);
   size_t incoming_bytes ABSL_GUARDED_BY(mu) = 0;
   // Set while somebody is delivering a message that is no longer in `outbound`:
   // either Sender, or the thread that called Send and took the fast path.
@@ -166,6 +179,11 @@ absl::StatusOr<InProcessWireStream::Pair> InProcessWireStream::CreatePair(
 
 absl::Status InProcessWireStream::Send(data::WireMessage message) {
   ABSL_RETURN_IF_ERROR(message.Validate());
+  const size_t message_bytes = message.ApproxBytes();
+  if (message_bytes > state_->options.max_single_message_size) {
+    return absl::OutOfRangeError(
+        "Outgoing local WireMessage exceeds the size limit");
+  }
   bool claimed = false;
   if (const std::shared_ptr<State> peer = state_->peer.lock()) {
     thread::MutexLock peer_lock(&peer->mu);
@@ -197,6 +215,18 @@ absl::Status InProcessWireStream::Send(data::WireMessage message) {
     if (state_->transport_finished) {
       return absl::FailedPreconditionError("The transport has finished");
     }
+    if (end == End::kNone && (!state_->outbound.empty() || state_->sending)) {
+      if (state_->outbound.size() >= kMaxQueuedMessages) {
+        return absl::ResourceExhaustedError(
+            "Local WireStream outgoing message limit exceeded");
+      }
+      const size_t remaining =
+          kMaxQueuedBytes - std::min(kMaxQueuedBytes, state_->outbound_bytes);
+      if (message_bytes > remaining) {
+        return absl::ResourceExhaustedError(
+            "Local WireStream outgoing byte limit exceeded");
+      }
+    }
     if (state_->deadline <= absl::Now()) {
       // Abort outside the lock below.
     } else {
@@ -214,7 +244,7 @@ absl::Status InProcessWireStream::Send(data::WireMessage message) {
             {{"a11.wire.action_messages", absl::StrCat(message.actions.size())},
              {"a11.wire.node_fragments",
               absl::StrCat(message.node_fragments.size())},
-             {"a11.wire.bytes", absl::StrCat(message.ApproxBytes())}});
+             {"a11.wire.bytes", absl::StrCat(message_bytes)}});
       }
       // Deliver on this thread when there is nothing to get in the way. The
       // Sender fiber exists for the two things a caller of Send must not do:
@@ -222,8 +252,9 @@ absl::Status InProcessWireStream::Send(data::WireMessage message) {
         state_->sending = true;
         claimed = true;
       } else {
-        state_->outbound.push_back(
-            State::Outbound{.message = std::move(message), .end = end});
+        state_->outbound.push_back(State::Outbound{
+            .message = std::move(message), .bytes = message_bytes, .end = end});
+        state_->outbound_bytes += message_bytes;
         state_->outbound_cv.SignalAll();
         return absl::OkStatus();
       }
@@ -245,20 +276,19 @@ void InProcessWireStream::DeliverClaimed(const std::shared_ptr<State>& state,
   // turns a delivery failure into an abort.
   bool delivered = false;
   std::shared_ptr<State> peer;
-  absl::StatusOr<std::string> payload = message.ToMsgpack();
-  if (payload.ok()) {
-    peer = state->peer.lock();
-  }
+  const size_t bytes = message.ApproxBytes();
+  peer = state->peer.lock();
   if (peer != nullptr) {
     thread::MutexLock peer_lock(&peer->mu);
     if (!peer->transport_finished &&
         peer->incoming.size() < peer->options.max_buffered_incoming_messages &&
         (peer->incoming_bytes == 0 ||
          (peer->incoming_bytes <= peer->options.max_buffered_incoming_bytes &&
-          payload->size() <= peer->options.max_buffered_incoming_bytes -
-                                 peer->incoming_bytes))) {
-      peer->incoming_bytes += payload->size();
-      peer->incoming.push_back(std::move(*payload));
+          bytes <= peer->options.max_buffered_incoming_bytes -
+                       peer->incoming_bytes))) {
+      peer->incoming_bytes += bytes;
+      peer->incoming.push_back(State::Incoming{std::move(message), bytes});
+      message = {};
       peer->incoming_cv.SignalAll();
       delivered = true;
     }
@@ -269,8 +299,9 @@ void InProcessWireStream::DeliverClaimed(const std::shared_ptr<State>& state,
     if (!delivered) {
       // The front, not the back: this message was ahead of anything queued
       // while the claim was held.
-      state->outbound.push_front(
-          State::Outbound{.message = std::move(message), .end = End::kNone});
+      state->outbound.push_front(State::Outbound{
+          .message = std::move(message), .bytes = bytes, .end = End::kNone});
+      state->outbound_bytes += bytes;
     }
     if (!state->outbound.empty()) {
       state->outbound_cv.SignalAll();
@@ -338,10 +369,12 @@ absl::Status InProcessWireStream::HalfClose(data::ByteMap trailers) {
     } else {
       state_->local_end = End::kHalfClose;
       state_->half_close_requested = true;
-      state_->outbound.push_back(State::Outbound{
-          .message = data::MakeHalfCloseMessage(std::move(normalized)),
-          .end = End::kHalfClose,
-      });
+      auto message = data::MakeHalfCloseMessage(std::move(normalized));
+      const size_t bytes = message.ApproxBytes();
+      state_->outbound.push_back(State::Outbound{.message = std::move(message),
+                                                 .bytes = bytes,
+                                                 .end = End::kHalfClose});
+      state_->outbound_bytes += bytes;
       state_->outbound_cv.SignalAll();
       return absl::OkStatus();
     }
@@ -385,8 +418,10 @@ absl::Status InProcessWireStream::Abort(absl::Status status) {
       data::WireMessage message;
       message.headers.emplace(std::string(kAbortStatusHeader),
                               std::move(encoded));
-      state_->outbound.push_back(
-          State::Outbound{.message = std::move(message), .end = End::kAbort});
+      const size_t bytes = message.ApproxBytes();
+      state_->outbound.push_back(State::Outbound{
+          .message = std::move(message), .bytes = bytes, .end = End::kAbort});
+      state_->outbound_bytes += bytes;
       state_->outbound_cv.SignalAll();
       return absl::OkStatus();
     }
@@ -489,6 +524,7 @@ void InProcessWireStream::Sender(const std::shared_ptr<State>& state) {
       }
       outbound = std::move(state->outbound.front());
       state->outbound.pop_front();
+      state->outbound_bytes -= outbound.bytes;
       if (state->implementation_aborted && outbound.end != End::kAbort) {
         continue;
       }
@@ -496,22 +532,22 @@ void InProcessWireStream::Sender(const std::shared_ptr<State>& state) {
       // Fold in whatever is already waiting behind it. An action costs `3 + 2 x
       // ports` wire messages and most carry three bytes of status -- a dispatch
       // status, a completion status, one `a11-close` marker per output port.
-      if (outbound.end == End::kNone &&
-          outbound.message.ApproxBytes() < kMergeCeilingBytes) {
-        size_t approximate = outbound.message.ApproxBytes();
+      if (outbound.end == End::kNone && outbound.bytes < kMergeCeilingBytes) {
+        size_t approximate = outbound.bytes;
         while (!state->outbound.empty()) {
           const State::Outbound& next = state->outbound.front();
           if (next.end != End::kNone ||
               next.message.headers != outbound.message.headers) {
             break;
           }
-          const size_t addition = next.message.ApproxBytes();
+          const size_t addition = next.bytes;
           if (approximate + addition > kMergeCeilingBytes) {
             break;
           }
           approximate += addition;
           State::Outbound merged = std::move(state->outbound.front());
           state->outbound.pop_front();
+          state->outbound_bytes -= addition;
           auto& fragments = outbound.message.node_fragments;
           fragments.insert(
               fragments.end(),
@@ -532,11 +568,8 @@ void InProcessWireStream::Sender(const std::shared_ptr<State>& state) {
     // an encode failure, or returning for good.
     const Claim claim(state);
 
-    absl::StatusOr<std::string> payload = outbound.message.ToMsgpack();
-    if (!payload.ok()) {
-      ForceAbort(state, payload.status());
-      continue;
-    }
+    const size_t bytes = outbound.message.ApproxBytes();
+    State::Incoming payload{std::move(outbound.message), bytes};
     std::shared_ptr<State> peer = state->peer.lock();
     if (peer == nullptr) {
       ForceAbort(state, absl::InternalError("In-process stream has no peer"));
@@ -551,15 +584,15 @@ void InProcessWireStream::Sender(const std::shared_ptr<State>& state) {
                peer->options.max_buffered_incoming_messages ||
            (peer->incoming_bytes != 0 &&
             (peer->incoming_bytes > peer->options.max_buffered_incoming_bytes ||
-             payload->size() > peer->options.max_buffered_incoming_bytes -
-                                   peer->incoming_bytes)))) {
+             payload.size() > peer->options.max_buffered_incoming_bytes -
+                                  peer->incoming_bytes)))) {
         peer->room_cv.Wait(&peer->mu);
       }
       if (peer->transport_finished) {
         send_status = absl::UnavailableError("In-process peer has closed");
       } else {
-        peer->incoming_bytes += payload->size();
-        peer->incoming.push_back(std::move(*payload));
+        peer->incoming_bytes += payload.size();
+        peer->incoming.push_back(std::move(payload));
         peer->incoming_cv.SignalAll();
       }
     }
@@ -585,7 +618,7 @@ void InProcessWireStream::Sender(const std::shared_ptr<State>& state) {
 
 void InProcessWireStream::Receiver(const std::shared_ptr<State>& state) {
   while (true) {
-    std::string payload;
+    State::Incoming payload;
     {
       thread::MutexLock lock(&state->mu);
       while (state->incoming.empty() && !state->transport_finished) {
@@ -604,14 +637,9 @@ void InProcessWireStream::Receiver(const std::shared_ptr<State>& state) {
                             "Incoming WireMessage exceeds the size limit"));
       return;
     }
-    absl::StatusOr<data::WireMessage> message =
-        data::WireMessage::FromMsgpack(payload);
-    if (!message.ok()) {
-      ForceAbort(state, message.status());
-      return;
-    }
+    data::WireMessage message = std::move(payload.value);
     MarkActivity(state, state->peer.lock());
-    if (!data::IsHalfCloseMessage(*message)) {
+    if (!data::IsHalfCloseMessage(message)) {
       OnMessage callback;
       bool data_after_terminal = false;
       {
@@ -628,7 +656,7 @@ void InProcessWireStream::Receiver(const std::shared_ptr<State>& state) {
         return;
       }
       const absl::Status callback_status =
-          InvokeMessageCallback(callback, std::move(*message));
+          InvokeMessageCallback(callback, std::move(message));
       if (!callback_status.ok()) {
         ForceAbort(state, callback_status);
         return;
@@ -637,7 +665,7 @@ void InProcessWireStream::Receiver(const std::shared_ptr<State>& state) {
     }
 
     absl::StatusOr<data::ByteMap> headers =
-        NormalizeWireHeaders(std::move(message->headers));
+        NormalizeWireHeaders(std::move(message.headers));
     if (!headers.ok()) {
       ForceAbort(state, headers.status());
       return;
@@ -757,11 +785,14 @@ bool InProcessWireStream::ForceAbort(const std::shared_ptr<State>& state,
     state->implementation_aborted = true;
     if (state->local_end_sent == End::kNone) {
       state->outbound.clear();
+      state->outbound_bytes = 0;
       data::WireMessage message;
       message.headers.emplace(std::string(kAbortStatusHeader),
                               std::move(*encoded));
-      state->outbound.push_back(
-          State::Outbound{.message = std::move(message), .end = End::kAbort});
+      const size_t bytes = message.ApproxBytes();
+      state->outbound.push_back(State::Outbound{
+          .message = std::move(message), .bytes = bytes, .end = End::kAbort});
+      state->outbound_bytes = bytes;
     }
     state->outbound_cv.SignalAll();
   }
@@ -792,6 +823,9 @@ void InProcessWireStream::Finish(const std::shared_ptr<State>& state) {
     }
     state->transport_finished = true;
     state->outbound.clear();
+    state->outbound_bytes = 0;
+    state->incoming.clear();
+    state->incoming_bytes = 0;
     state->outbound_cv.SignalAll();
     state->incoming_cv.SignalAll();
     state->room_cv.SignalAll();

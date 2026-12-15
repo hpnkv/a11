@@ -104,6 +104,13 @@ class WireStream {
  public:
   virtual ~WireStream() = default;
 
+  /** @brief Whether Send preserves immutable ChunkObject values locally.
+   *
+   * Byte transports keep the default. Object transports use ApproxBytes()
+   * for admission rather than invoking a serializer to measure wire bytes.
+   */
+  [[nodiscard]] virtual bool PreservesObjects() const { return false; }
+
   /**
    * @brief Enqueue a message for delivery to the peer. Non-blocking.
    *

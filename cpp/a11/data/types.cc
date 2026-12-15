@@ -307,12 +307,12 @@ absl::StatusOr<ChunkMetadata> ChunkMetadata::FromMsgpack(
 }
 
 size_t Chunk::ApproxBytes() const {
-  // The object's estimate rather than its encoding: this is called for buffer
-  // accounting on every put, and encoding a value to find out how big it is
-  // would reintroduce exactly the cost the object exists to avoid.
-  return ref.size() + data.size() +
-         (object != nullptr ? object->ApproxBytes() : 0) +
-         (metadata ? metadata->ApproxBytes() : 1) + 5;
+  const size_t base =
+      ref.size() + data.size() + (metadata ? metadata->ApproxBytes() : 1) + 5;
+  const size_t owned = object != nullptr ? object->ApproxBytes() : 0;
+  return owned > std::numeric_limits<size_t>::max() - base
+             ? std::numeric_limits<size_t>::max()
+             : base + owned;
 }
 
 std::string Chunk::DebugString() const {
@@ -625,7 +625,10 @@ absl::StatusOr<NodeRef> NodeRef::FromMsgpack(std::string_view bytes) {
 size_t NodeFragment::ApproxBytes() const {
   const size_t data_size =
       std::visit([](const auto& value) { return value.ApproxBytes(); }, data);
-  return id.size() + data_size + (seq.has_value() ? 4 : 1) + 6;
+  const size_t base = id.size() + (seq.has_value() ? 4 : 1) + 6;
+  return data_size > std::numeric_limits<size_t>::max() - base
+             ? std::numeric_limits<size_t>::max()
+             : base + data_size;
 }
 
 std::string NodeFragment::DebugString() const {
@@ -911,14 +914,20 @@ absl::StatusOr<ActionMessage> ActionMessage::FromMsgpack(
 
 size_t WireMessage::ApproxBytes() const {
   size_t result = 8;
+  const auto add = [&result](size_t amount) {
+    result = amount > std::numeric_limits<size_t>::max() - result
+                 ? std::numeric_limits<size_t>::max()
+                 : result + amount;
+  };
   for (const NodeFragment& fragment : node_fragments) {
-    result += fragment.ApproxBytes();
+    add(fragment.ApproxBytes());
   }
   for (const ActionMessage& action : actions) {
-    result += action.ApproxBytes();
+    add(action.ApproxBytes());
   }
   for (const auto& [key, value] : headers) {
-    result += key.size() + value.size();
+    add(key.size());
+    add(value.size());
   }
   return result;
 }

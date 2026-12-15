@@ -409,7 +409,7 @@ if(A11_WASM_BUILD_BOOST_PROBE)
         -fwasm-exceptions -sPTHREAD_POOL_SIZE=1 -sENVIRONMENT=node
         -sEXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=1
         -sMAXIMUM_MEMORY=${A11_WASM_TEST_MAXIMUM_MEMORY_BYTES}
-        -sEXPORTED_RUNTIME_METHODS=callMain
+        -sEXPORTED_RUNTIME_METHODS=callMain,ENV
         -sEXPORTED_FUNCTIONS=_main,_a11_wasm_native_test_status)
       set_target_properties(a11_wasm_native_test PROPERTIES SUFFIX ".mjs")
     endif()

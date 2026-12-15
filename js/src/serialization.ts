@@ -355,7 +355,7 @@ function msgpackSerialize(value: unknown): StatusOr<Uint8Array> {
   const wire = toWire(value, true);
   if (!isOk(wire)) return wire;
   try {
-    return encode(wire);
+    return encode(wire, { useBigInt64: true });
   } catch (error) {
     return invalidArgumentError('Failed to serialize MessagePack.', [], error);
   }
@@ -367,6 +367,18 @@ function msgpackDeserialize(data: Uint8Array): StatusOr<unknown> {
   } catch (error) {
     return invalidArgumentError('Invalid MessagePack data.', [], error);
   }
+}
+
+/** Encode one value with the standard MessagePack codec and exact
+ * 64-bit integers. */
+export function packMsgpack(value: unknown): StatusOr<Uint8Array> {
+  return msgpackSerialize(value);
+}
+
+/** Decode one MessagePack value, retaining binary data and full-width
+ * integers. */
+export function unpackMsgpack(data: Uint8Array): StatusOr<unknown> {
+  return msgpackDeserialize(data);
 }
 
 function decodePayload(data: Uint8Array, mimetype: string): StatusOr<unknown> {
@@ -760,8 +772,9 @@ export class SerializationRegistry {
           } catch (error) { return statusFromBridgeFailure(error,
             'Native byte deserialization failed.'); }
         }
-        if (chunk.mimetype === JSON_MIMETYPE ||
-            chunk.mimetype === MSGPACK_MIMETYPE) {
+        // The JSON bridge cannot carry nested binary or full-width integers.
+        // MessagePack uses its existing binary decoder below.
+        if (chunk.mimetype === JSON_MIMETYPE) {
         const patterns = typeof mimetypePatterns === 'string'
           ? (mimetypePatterns === '' ? [] : [mimetypePatterns])
           : [...mimetypePatterns];
@@ -796,7 +809,10 @@ export class SerializationRegistry {
         if (mimetypeMatches(actual, parsed)) selected = true;
       }
       if (!selected) {
-        return notFoundError(
+        const mismatch = this.nativeDefaults && !customMatches &&
+          expectedTag === undefined && chunk.mimetype === MSGPACK_MIMETYPE
+          ? invalidArgumentError : notFoundError;
+        return mismatch(
           `The chunk mimetype ${chunk.mimetype} does not match the requested patterns.`,
         );
       }

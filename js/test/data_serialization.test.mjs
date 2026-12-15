@@ -39,6 +39,29 @@ test.after(async () => { await nativeRuntime.dispose(); });
 
 const hex = (bytes) => Buffer.from(bytes).toString('hex');
 
+test('generic MessagePack retains nested binary and full-width integers', async () => {
+  const registry = new SerializationRegistry({ registerDefaults: true });
+  const value = { id: 7, rows: [
+    { rgba: new Uint8Array([0, 128, 255]), empty: new Uint8Array() },
+    { maximum: 2n ** 64n - 1n, minimum: -(2n ** 63n) },
+  ] };
+  const chunk = await registry.toChunk(value, 'application/x-msgpack');
+  assert.equal(isOk(chunk), true);
+  assert.equal(chunk.mimetype, 'application/x-msgpack');
+  const decoded = await registry.fromChunk(chunk);
+  assert.equal(isOk(decoded), true);
+  assert.deepEqual(decoded, value);
+  assert(decoded.rows[0].rgba instanceof Uint8Array);
+  const filtered = await registry.fromChunk(chunk, 'application/json');
+  assert.equal(isOk(filtered), false);
+  assert.equal(filtered.code, StatusCode.INVALID_ARGUMENT);
+  const truncated = new Chunk({ metadata: chunk.metadata,
+    data: chunk.data.slice(0, -1) });
+  const invalid = await registry.fromChunk(truncated);
+  assert.equal(isOk(invalid), false);
+  assert.equal(invalid.code, StatusCode.INVALID_ARGUMENT);
+});
+
 test('A11 values use concatenated MessagePack fields', () => {
   const values = [
     [new ChunkMetadata(), 'a0c080', ChunkMetadata],

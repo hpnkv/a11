@@ -13,6 +13,12 @@ schema, authorization, stream-reference, or Flow tooling helpers. These
 helpers return `FAILED_PRECONDITION` until their WASM bindings are ready.
 Loading stays asynchronous and lazy at `createA11Runtime()`.
 
+Generic MessagePack values use the existing binary codec at the JavaScript
+boundary. Nested bytes remain `Uint8Array`; signed and unsigned 64-bit values
+retain their full range as `bigint`. They do not pass through a JSON string or
+base64 representation. JSON values continue to use the native JSON bridge.
+Mimetype filters, custom codecs, and malformed-input statuses still apply.
+
 The package root exports the C++ owned stateful classes. Initialize one
 `A11Runtime` and pass it to their factories. The previous TypeScript-only
 runtime implementation has been removed.

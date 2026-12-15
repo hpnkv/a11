@@ -416,6 +416,13 @@ target_link_libraries(
         $<BUILD_INTERFACE:absl::str_format> $<INSTALL_INTERFACE:absl::str_format>
         a11::warnings a11::regex)
 
+add_library(a11_flow_module_codec STATIC
+        a11/flow/module_json.h a11/flow/module_json.cc)
+add_library(a11::flow_module_codec ALIAS a11_flow_module_codec)
+set_target_properties(a11_flow_module_codec PROPERTIES EXPORT_NAME flow_module_codec)
+target_link_libraries(a11_flow_module_codec PUBLIC a11::flow_lang a11::data
+        PRIVATE a11::warnings)
+
 # The standalone language tool. Off where only the library is wanted (a wheel
 # build), on by default: an editor that cannot embed Python runs this, and the
 # IntelliJ plugin bundles it per platform instead of carrying language knowledge.
@@ -426,7 +433,7 @@ if (A11_BUILD_FLOW_TOOL)
             a11_flow_tool PROPERTIES OUTPUT_NAME a11-flow EXPORT_NAME flow_tool)
     target_link_libraries(
             a11_flow_tool
-            PRIVATE a11::flow_lang nlohmann_json::nlohmann_json
+            PRIVATE a11::flow_lang a11::flow_module_codec nlohmann_json::nlohmann_json
             absl::strings absl::str_format absl::flat_hash_map a11::warnings
             a11::allocator)
 endif ()
@@ -1270,7 +1277,7 @@ if (A11_BUILD_FLOW_TOOL)
 endif ()
 
 set(A11_INSTALL_TARGETS
-        a11_warnings a11_regex a11_core a11_data a11_concurrency a11_obs a11_flow_lang a11_stores
+        a11_warnings a11_regex a11_core a11_data a11_concurrency a11_obs a11_flow_lang a11_flow_module_codec a11_stores
         a11_net a11_nodes a11_actions a11_service a11_flow_runtime Thread)
 if (A11_BUILD_REDIS)
     list(APPEND A11_INSTALL_TARGETS a11_redis)

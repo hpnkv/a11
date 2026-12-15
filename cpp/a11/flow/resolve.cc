@@ -7058,6 +7058,26 @@ ResolveResult Resolve(std::string_view source, const ParseResult& parsed,
                       bool build_graph, const Program* context,
                       CompilationLimits limits, CompilationBudget* budget,
                       absl::Span<const Symbol> bindings) {
+  Program merged_context;
+  if (parsed.context) {
+    if (context == nullptr) {
+      context = parsed.context.get();
+    } else {
+      merged_context = *parsed.context;
+      for (const auto& flow : context->flows) {
+        std::erase_if(merged_context.flows,
+                      [&](const auto& one) { return one.name == flow.name; });
+        merged_context.flows.push_back(flow);
+      }
+      for (const auto& type : context->dtos) {
+        std::erase_if(merged_context.dtos,
+                      [&](const auto& one) { return one.name == type.name; });
+        merged_context.dtos.push_back(type);
+      }
+      context = &merged_context;
+    }
+  }
+
   CompilationBudget local_budget(limits);
   if (budget == nullptr) {
     budget = &local_budget;

@@ -72,7 +72,8 @@ class CompiledProgram {
   static absl::StatusOr<std::shared_ptr<CompiledProgram>> Compile(
       std::string source, std::string source_name = {},
       const ModuleSources& modules = {}, ModuleResolver resolver = {},
-      CompilationLimits limits = {}, bool single_item_slots = true);
+      CompilationLimits limits = {}, bool single_item_slots = true,
+      const ModuleImports& imports = {});
 
   [[nodiscard]] const Program& program() const { return resolved_.program; }
 
@@ -114,7 +115,9 @@ class CompiledProgram {
       std::string source, std::string source_name, const ModuleSources& modules,
       ModuleResolver resolver, CompilationLimits limits, bool single_item_slots,
       absl::Span<const Symbol> bindings, bool retain_bindings,
-      const Program* absl_nullable context = nullptr);
+      const Program* absl_nullable context = nullptr,
+      const ModuleImports& imports = {},
+      const ModuleEnvironment* absl_nullable environment = nullptr);
 
   std::shared_ptr<const RuntimeLayouts> layouts_;
 

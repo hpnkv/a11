@@ -22,9 +22,13 @@
 #include <utility>
 
 #include <absl/container/flat_hash_set.h>
+#include <absl/container/inlined_vector.h>
+#include <absl/status/status_macros.h>
+#include <absl/strings/match.h>
 #include <absl/strings/str_cat.h>
 #include <absl/strings/str_replace.h>
 
+#include "a11/flow/internal/editor_documentation.h"
 #include "a11/flow/resolve.h"
 #include "a11/flow/vocabulary.h"
 #include "a11/utf8.h"
@@ -50,8 +54,9 @@ struct Unit {
   ParseResult parsed;
   absl::flat_hash_map<std::string, Binding> members;
   absl::flat_hash_map<std::string, std::string> parents;
-  absl::flat_hash_map<size_t, size_t> dependencies;
+  absl::flat_hash_map<const syntax::Import*, size_t> dependencies;
   absl::flat_hash_map<std::string, std::vector<Binding>> contracts;
+  bool host = false;
   size_t depth = 0;
   size_t start = 0;
 };
@@ -211,7 +216,7 @@ std::string Target(const std::vector<std::unique_ptr<Unit>>& units,
              : Prefix(units[binding.unit]->document.identity) + binding.member;
 }
 
-bool Add(Unit& unit, std::string name, Binding binding) {
+bool Add(Unit& unit, std::string_view name, Binding binding) {
   if (Leaf(name) == "std" &&
       !(binding.unit == kBuiltin && binding.member == "std")) {
     Problem(unit, "flow.name.taken", "The builtin 'std' binding is reserved.",
@@ -230,7 +235,7 @@ bool Add(Unit& unit, std::string name, Binding binding) {
   }
   const auto found = unit.members.find(name);
   if (found == unit.members.end()) {
-    unit.members.emplace(std::move(name), std::move(binding));
+    unit.members.emplace(std::string(name), std::move(binding));
     return true;
   }
   if (found->second.unit == binding.unit &&
@@ -275,9 +280,14 @@ void Shift(syntax::Location& location, size_t base, const LineIndex& lines) {
 
 void ShiftType(syntax::TypeExpression& type, size_t base,
                const LineIndex& lines) {
-  Shift(type.location, base, lines);
-  for (auto& parameter : type.parameters) {
-    ShiftType(parameter, base, lines);
+  absl::InlinedVector<syntax::TypeExpression*, 8> pending{&type};
+  while (!pending.empty()) {
+    auto* current = pending.back();
+    pending.pop_back();
+    Shift(current->location, base, lines);
+    for (auto& parameter : current->parameters) {
+      pending.push_back(&parameter);
+    }
   }
 }
 
@@ -391,7 +401,8 @@ void ShiftTree(Node& tree, size_t base, const LineIndex& lines) {
 
 LinkedModule LinkModules(std::string source, std::string identity,
                          const ModuleSources& sources, ModuleResolver resolver,
-                         ModuleLimits limits, CompilationBudget* budget) {
+                         ModuleLimits limits, CompilationBudget* budget,
+                         const ModuleImports& imports) {
   CompilationBudget local_budget(limits);
   if (budget == nullptr) {
     budget = &local_budget;
@@ -399,11 +410,48 @@ LinkedModule LinkModules(std::string source, std::string identity,
   if (identity.empty()) {
     identity = "<flow>";
   }
+  size_t admitted_name_bytes = 0;
   std::vector<std::unique_ptr<Unit>> units;
   absl::flat_hash_map<std::string, size_t> loaded;
   auto root = std::make_unique<Unit>();
   root->document = {identity, std::move(source)};
   root->parsed = Parse(root->document.source, limits, budget);
+  const size_t source_imports = root->parsed.imports.size();
+  std::vector<std::string> aliases;
+  if (imports.size() > limits.max_modules) {
+    Problem(*root, "flow.form.import-context", "Host namespace limit exceeded.",
+            {});
+  } else {
+    for (const auto& [alias, reference] : imports) {
+      if (alias.size() > 4096 || reference.size() > 4096) {
+        Problem(*root, "flow.form.import-context",
+                "Host namespace identity limit exceeded.", {});
+      } else {
+        aliases.push_back(alias);
+      }
+    }
+  }
+  std::sort(aliases.begin(), aliases.end());
+  for (const auto& alias : aliases) {
+    auto parsed =
+        Parse(absl::StrCat("import \"host\" as ", alias), limits, budget);
+    if (parsed.HasErrors() || parsed.imports.size() != 1 ||
+        parsed.imports.front().alias.text != alias) {
+      Problem(*root, "flow.form.import-context",
+              "Invalid host namespace alias.", {});
+      continue;
+    }
+    syntax::Import import;
+    import.source = imports.at(alias);
+    import.alias.text = alias;
+    import.explicit_alias = true;
+    root->parsed.imports.push_back(std::move(import));
+  }
+  absl::flat_hash_set<const syntax::Import*> initial_imports;
+  for (size_t index = source_imports; index < root->parsed.imports.size();
+       ++index) {
+    initial_imports.insert(&root->parsed.imports[index]);
+  }
   size_t bytes = root->document.source.size();
   if (bytes > limits.max_source_bytes || limits.max_modules == 0) {
     Problem(*root, "flow.form.import-context", "Module loading limit exceeded.",
@@ -424,7 +472,7 @@ LinkedModule LinkModules(std::string source, std::string identity,
         return;
       }
       if (import.source == "std") {
-        unit.dependencies[import.location.start] = kBuiltin;
+        unit.dependencies[&import] = kBuiltin;
         return;
       }
       const auto path = std::filesystem::path(import.source);
@@ -481,13 +529,17 @@ LinkedModule LinkModules(std::string source, std::string identity,
         auto dependency = std::make_unique<Unit>();
         dependency->document = *std::move(document);
         dependency->depth = unit.depth + 1;
+        dependency->host =
+            unit.host || initial_imports.find(&import) != initial_imports.end();
         dependency->parsed = Parse(dependency->document.source, limits, budget);
         bytes += dependency->document.source.size();
         target = units.size();
         loaded.emplace(dependency->document.identity, target);
         units.push_back(std::move(dependency));
       }
-      unit.dependencies[import.location.start] = target;
+      units[target]->host |=
+          unit.host || initial_imports.find(&import) != initial_imports.end();
+      unit.dependencies[&import] = target;
     };
     for (const auto& import : unit.parsed.imports) {
       load(import);
@@ -499,6 +551,33 @@ LinkedModule LinkModules(std::string source, std::string identity,
     }
   }
 
+  std::vector<size_t> host_dependencies;
+  host_dependencies.reserve(units.size());
+  for (size_t index = 0; index < units.size(); ++index) {
+    if (units[index]->host) {
+      host_dependencies.push_back(index);
+    }
+  }
+  while (!host_dependencies.empty()) {
+    const auto index = host_dependencies.back();
+    host_dependencies.pop_back();
+    for (const auto& [import, target] : units[index]->dependencies) {
+      if (target != kBuiltin && !units[target]->host) {
+        units[target]->host = true;
+        host_dependencies.push_back(target);
+      }
+    }
+  }
+  absl::flat_hash_set<std::string> private_host_actions;
+  for (const auto& unit : units) {
+    if (unit->host) {
+      for (const auto& flow : unit->parsed.flows) {
+        if (flow->interface_only && !flow->exported) {
+          private_host_actions.insert(flow->name.text);
+        }
+      }
+    }
+  }
   std::vector<absl::flat_hash_map<const syntax::FlowDeclaration*, std::string>>
       environments(units.size());
   for (size_t index = 0; index < units.size(); ++index) {
@@ -585,7 +664,12 @@ LinkedModule LinkModules(std::string source, std::string identity,
   }
 
   const auto imports_of = [&](Unit& unit) {
+    size_t count = unit.parsed.imports.size();
+    for (const auto& flow : unit.parsed.flows) {
+      count += flow->imports.size();
+    }
     std::vector<const syntax::Import*> imports;
+    imports.reserve(count);
     for (const auto& import : unit.parsed.imports) {
       imports.push_back(&import);
     }
@@ -602,8 +686,7 @@ LinkedModule LinkModules(std::string source, std::string identity,
     if (import.namespace_source) {
       return Lookup(units, index, import.scope, import.source);
     }
-    const auto dependency =
-        units[index]->dependencies.find(import.location.start);
+    const auto dependency = units[index]->dependencies.find(&import);
     if (dependency == units[index]->dependencies.end()) {
       return std::nullopt;
     }
@@ -723,6 +806,7 @@ LinkedModule LinkModules(std::string source, std::string identity,
         names += name.size() + binding.member.size();
       }
     }
+    admitted_name_bytes = names;
     if (names > limits.max_linked_name_bytes) {
       Problem(*units[0], "flow.form.import-context",
               "Module names exceed the linking budget.", {});
@@ -738,6 +822,7 @@ LinkedModule LinkModules(std::string source, std::string identity,
             "Compilation exceeded the configured work or time limit.", {});
   }
   LinkedModule linked;
+  linked.admitted_name_bytes = admitted_name_bytes;
   for (size_t index = 0; index < units.size(); ++index) {
     auto& unit = *units[index];
     for (const auto* import : imports_of(unit)) {
@@ -992,7 +1077,7 @@ LinkedModule LinkModules(std::string source, std::string identity,
       }
     }
   }
-  const auto resolve_type = [&](size_t index, std::string scope,
+  const auto resolve_type = [&](size_t index, const std::string& scope,
                                 syntax::TypeExpression& type,
                                 std::string_view exposed = {}) {
     std::vector<syntax::TypeExpression*> pending{&type};
@@ -1026,7 +1111,7 @@ LinkedModule LinkModules(std::string source, std::string identity,
         next->name = target_of(*binding);
       } else if (inaccessible(index, scope, next->name, next->location)) {
         next->name = "any";
-      } else if (next->name.find("::") != std::string::npos &&
+      } else if (absl::StrContains(next->name, "::") &&
                  !next->name.starts_with("std::") &&
                  !Lookup(units, index, scope,
                          next->name.substr(0, next->name.find("::")))
@@ -1110,6 +1195,11 @@ LinkedModule LinkModules(std::string source, std::string identity,
             } else {
               call->action = target_of(*binding);
             }
+          } else if (!unit.host && private_host_actions.find(call->action) !=
+                                       private_host_actions.end()) {
+            Problem(unit, "flow.name.private-member",
+                    "Use the host module's exported callable name.",
+                    call->action_location);
           } else {
             inaccessible(index, env, call->action, call->action_location);
           }
@@ -1266,6 +1356,221 @@ LinkedModule LinkModules(std::string source, std::string identity,
   return linked;
 }
 
+struct ModuleCache {
+  ModuleSources sources;
+  ModuleImports imports;
+  CompilationLimits limits;
+  std::string source;
+  std::vector<ModuleRange> documents;
+  std::vector<ModuleMember> members;
+  Program program;
+  std::shared_ptr<const std::vector<std::pair<size_t, std::string>>> comments;
+  size_t work = 0;
+  size_t tokens = 0;
+  size_t admitted_name_bytes = 0;
+};
+
+absl::Status ModuleEnvironment::Prepare(CompilationLimits limits) {
+  if (cache && !resolver && cache->sources == sources &&
+      cache->imports == imports && cache->limits == limits) {
+    return absl::OkStatus();
+  }
+  cache.reset();
+  // The synthetic preparation document must not shadow a supplied module.
+  if (resolver || imports.empty() || sources.contains("<host>")) {
+    return absl::OkStatus();
+  }
+  CompilationBudget budget(limits);
+  auto linked =
+      LinkModules("flow {}", "<host>", sources, {}, limits, &budget, imports);
+  auto resolved =
+      Resolve(linked.source, linked.parsed, false, nullptr, limits, &budget);
+  if (const auto* first = resolved.FirstError(); first != nullptr) {
+    return absl::InvalidArgumentError(first->message);
+  }
+  if (!linked.parsed.constants.empty() ||
+      std::any_of(resolved.program.flows.begin(), resolved.program.flows.end(),
+                  [](const auto& flow) {
+                    return !flow.entry && !flow.interface_only;
+                  })) {
+    return absl::OkStatus();
+  }
+  std::erase_if(resolved.program.flows,
+                [](const auto& flow) { return flow.entry; });
+  internal::EditorDocumentation documentation(linked.source, linked.parsed,
+                                              limits, &budget);
+  if (budget.exhausted()) {
+    return absl::ResourceExhaustedError(
+        "Host module preparation budget exhausted");
+  }
+  auto prepared = std::make_shared<ModuleCache>();
+  prepared->comments =
+      std::make_shared<const std::vector<std::pair<size_t, std::string>>>(
+          documentation.comments().begin(), documentation.comments().end());
+  prepared->sources = sources;
+  prepared->imports = imports;
+  prepared->limits = limits;
+  prepared->source = std::move(linked.source);
+  prepared->documents = std::move(linked.documents);
+  prepared->members = std::move(linked.members);
+  prepared->program = std::move(resolved.program);
+  prepared->work = limits.max_work - budget.remaining_work();
+  prepared->tokens = limits.max_tokens - budget.remaining_tokens();
+  prepared->admitted_name_bytes = linked.admitted_name_bytes;
+  cache = std::move(prepared);
+  return absl::OkStatus();
+}
+
+LinkedModule ModuleEnvironment::Link(
+    std::string source, std::string identity, CompilationLimits limits,
+    CompilationBudget* absl_nullable budget) const {
+  CompilationBudget local_budget(limits);
+  if (budget == nullptr) {
+    budget = &local_budget;
+  }
+  const auto original_budget = *budget;
+  const auto ordinary = [&] {
+    *budget = original_budget;
+    return LinkModules(std::move(source), std::move(identity), sources,
+                       resolver, limits, budget, imports);
+  };
+  if (!cache || resolver ||
+      sources.contains(identity.empty() ? std::string_view("<flow>")
+                                        : std::string_view(identity)) ||
+      cache->sources != sources || cache->imports != imports ||
+      cache->limits != limits || source.size() > limits.max_source_bytes ||
+      cache->source.size() > limits.max_source_bytes - source.size()) {
+    return ordinary();
+  }
+  auto linked = LinkModules(source, identity, {}, {}, limits, budget);
+  if (!linked.parsed.imports.empty() || !linked.parsed.modules.empty() ||
+      !linked.parsed.exports.empty() || !linked.parsed.constants.empty() ||
+      !linked.parsed.dtos.empty() ||
+      linked.admitted_name_bytes >
+          limits.max_linked_name_bytes - cache->admitted_name_bytes) {
+    return ordinary();
+  }
+  for (const auto& flow : linked.parsed.flows) {
+    if (imports.find(flow->name.text) != imports.end() ||
+        cache->program.Flow(flow->name.text) != nullptr) {
+      return ordinary();
+    }
+  }
+  if (!budget->Check(cache->work) || !budget->ConsumeTokens(cache->tokens)) {
+    return ordinary();
+  }
+  const size_t base = linked.source.size();
+  linked.source += cache->source;
+  const LineIndex lines(linked.source);
+  auto context = std::make_shared<Program>(cache->program);
+  const auto shift_shape = [&](DtoPlan* absl_nonnull type) {
+    Shift(type->location, base, lines);
+    for (auto& field : type->fields) {
+      Shift(field.location, base, lines);
+      if (field.syntax_type) {
+        ShiftType(*field.syntax_type, base, lines);
+      }
+    }
+  };
+  for (auto& flow : context->flows) {
+    Shift(flow.location, base, lines);
+    for (auto& port : flow.ports) {
+      Shift(port.location, base, lines);
+      if (port.syntax_type) {
+        ShiftType(*port.syntax_type, base, lines);
+      }
+      if (port.analysis_shape) {
+        auto shape = std::make_shared<DtoPlan>(*port.analysis_shape);
+        shift_shape(shape.get());
+        port.analysis_shape = std::move(shape);
+      }
+    }
+    for (auto& header : flow.headers) {
+      Shift(header.location, base, lines);
+    }
+  }
+  for (auto& type : context->dtos) {
+    shift_shape(&type);
+  }
+  absl::flat_hash_map<std::string, std::string> calls;
+  absl::flat_hash_map<std::string, std::string> types;
+  for (const auto& member : cache->members) {
+    if (member.type) {
+      types.emplace(member.name, member.target);
+      types.emplace(absl::StrReplaceAll(member.name, {{"::", "."}}),
+                    member.target);
+    } else if (!member.module && member.intrinsic.empty()) {
+      calls.emplace(member.name, member.target);
+    }
+  }
+  bool cache_miss = false;
+  const auto host_reference = [&](std::string_view name) {
+    const auto separator = name.find_first_of(":.");
+    return imports.find(name.substr(0, separator)) != imports.end();
+  };
+  const auto type_name = [&](syntax::TypeExpression* absl_nonnull type) {
+    std::vector<syntax::TypeExpression*> pending{type};
+    while (!pending.empty()) {
+      auto* next = pending.back();
+      pending.pop_back();
+      if (!next->quoted) {
+        if (const auto found = types.find(next->name); found != types.end()) {
+          next->name = found->second;
+        } else if (host_reference(next->name)) {
+          cache_miss = true;
+        }
+      }
+      for (auto& parameter : next->parameters) {
+        pending.push_back(&parameter);
+      }
+    }
+  };
+  for (auto& flow : linked.parsed.flows) {
+    syntax::VisitMutableSubtree(*flow, [&](Node& node) {
+      if (auto* call = syntax::As<syntax::CallExpression>(&node);
+          call != nullptr) {
+        if (const auto found = calls.find(call->action); found != calls.end()) {
+          call->action = found->second;
+        } else if (cache->program.Flow(call->action) != nullptr ||
+                   host_reference(call->action)) {
+          cache_miss = true;
+        }
+      }
+      if (auto* port = syntax::As<syntax::PortDeclaration>(&node);
+          port != nullptr) {
+        type_name(&port->type);
+      }
+      if (auto* value = syntax::As<syntax::TypedValue>(&node);
+          value != nullptr) {
+        type_name(&value->type);
+      }
+      if (auto* bind = syntax::As<syntax::Bind>(&node);
+          bind != nullptr && bind->type) {
+        type_name(&*bind->type);
+      }
+    });
+  }
+  if (cache_miss) {
+    return ordinary();
+  }
+  for (size_t index = 1; index < cache->documents.size(); ++index) {
+    auto document = cache->documents[index];
+    document.start += base;
+    document.end += base;
+    linked.documents.push_back(std::move(document));
+  }
+  for (auto member : cache->members) {
+    member.scope_start = 0;
+    member.scope_end = base;
+    linked.members.push_back(std::move(member));
+  }
+  linked.admitted_name_bytes += cache->admitted_name_bytes;
+  linked.parsed.context = std::move(context);
+  linked.parsed.context_comments = cache->comments;
+  linked.parsed.context_start = base;
+  return linked;
+}
+
 bool LinkedModule::SelectingImport(size_t offset) const {
   return std::any_of(
       selections.begin(), selections.end(), [&](const auto& selection) {
@@ -1277,18 +1582,31 @@ catalogue::Catalogue LinkedModule::CatalogueAt(
     size_t offset, bool import_selection, CompilationLimits limits,
     CompilationBudget* budget) const {
   const auto resolved = Resolve(source, parsed, false, nullptr, limits, budget);
+  std::vector<LineIndex> document_lines;
+  document_lines.reserve(documents.size());
+  for (const auto& document : documents) {
+    document_lines.emplace_back(std::string_view(source).substr(
+        document.start, document.end - document.start));
+  }
   const bool selecting = import_selection && SelectingImport(offset);
-  const auto visible_type = [&](std::string text) {
-    std::vector<std::pair<std::string, std::string>> names;
-    for (const auto& member : members) {
-      if (member.selection == selecting && member.type &&
-          member.scope_start <= offset && offset <= member.scope_end) {
-        names.emplace_back(member.target, member.name);
-      }
+  std::vector<std::pair<std::string, std::string>> names;
+  for (const auto& member : members) {
+    if (member.selection == selecting && member.type &&
+        member.scope_start <= offset && offset <= member.scope_end) {
+      names.emplace_back(member.target, member.name);
     }
-    std::sort(names.begin(), names.end(), [](const auto& a, const auto& b) {
-      return a.first.size() > b.first.size();
-    });
+  }
+  std::sort(names.begin(), names.end(), [](const auto& a, const auto& b) {
+    return a.first.size() > b.first.size();
+  });
+  size_t minimum_target_length = std::string::npos;
+  for (const auto& [target, name] : names) {
+    minimum_target_length = std::min(minimum_target_length, target.size());
+  }
+  const auto visible_type = [&](std::string text) {
+    if (text.size() < minimum_target_length) {
+      return text;
+    }
     for (const auto& [target, name] : names) {
       size_t position = 0;
       while ((position = text.find(target, position)) != std::string::npos) {
@@ -1356,15 +1674,14 @@ catalogue::Catalogue LinkedModule::CatalogueAt(
         if (declaration->name.text != member.target) {
           continue;
         }
-        for (const auto& document : documents) {
+        for (size_t index = 0; index < documents.size(); ++index) {
+          const auto& document = documents[index];
           const size_t start = declaration->name.location.start;
           if (start < document.start || start > document.end) {
             continue;
           }
           const auto position =
-              LineIndex(std::string_view(source).substr(
-                            document.start, document.end - document.start))
-                  .At(start - document.start);
+              document_lines[index].At(start - document.start);
           const catalogue::Origin contributor{document.identity, position.line,
                                               position.column};
           if (std::find(action.schema_origins.begin(),
@@ -1374,6 +1691,9 @@ catalogue::Catalogue LinkedModule::CatalogueAt(
           }
           break;
         }
+      }
+      if (action.schema_origins.empty() && parsed.context) {
+        action.schema_origins.push_back(origin);
       }
       for (const auto& port : flow->ports) {
         catalogue::PortInfo info{

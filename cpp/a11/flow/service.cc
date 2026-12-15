@@ -393,6 +393,20 @@ nlohmann::json Handle(const nlohmann::json& request, ModuleResolver resolver,
     return Success(request, std::move(result));
   };
 
+  ModuleImports initial_imports;
+  if (const auto imports = request.find("initial_imports");
+      imports != request.end()) {
+    if (!imports->is_object() || imports->size() > limits.max_modules) {
+      return Failure(request, "initial_imports must be a bounded object.");
+    }
+    for (const auto& item : imports->items()) {
+      if (!item.value().is_string()) {
+        return Failure(request, "Initial import references must be strings.");
+      }
+      initial_imports.emplace(item.key(), item.value().get<std::string>());
+    }
+  }
+
   if (method == "check") {
     ModuleSources modules;
     if (auto supplied = request.find("modules");
@@ -403,8 +417,9 @@ nlohmann::json Handle(const nlohmann::json& request, ModuleResolver resolver,
         }
       }
     }
-    LinkedModule linked = LinkModules(source, path, modules,
-                                      std::move(resolver), limits, &budget);
+    LinkedModule linked =
+        LinkModules(source, path, modules, std::move(resolver), limits, &budget,
+                    initial_imports);
     remember(linked);
     const auto evidence = KnownWorld(request).SchemaProgram();
     ResolveResult resolved = Resolve(linked.source, linked.parsed, false,
@@ -432,8 +447,8 @@ nlohmann::json Handle(const nlohmann::json& request, ModuleResolver resolver,
         }
       }
     }
-    LinkedModule linked =
-        LinkModules(source, path, modules, resolver, limits, &budget);
+    LinkedModule linked = LinkModules(source, path, modules, resolver, limits,
+                                      &budget, initial_imports);
     remember(linked);
     const auto evidence = KnownWorld(request).SchemaProgram();
     ResolveResult resolved =
@@ -502,8 +517,8 @@ nlohmann::json Handle(const nlohmann::json& request, ModuleResolver resolver,
         }
       }
     }
-    const auto linked =
-        LinkModules(source, path, modules, resolver, limits, &budget);
+    const auto linked = LinkModules(source, path, modules, resolver, limits,
+                                    &budget, initial_imports);
     remember(linked);
     const catalogue::Catalogue known = [&] {
       auto scope =
@@ -623,8 +638,8 @@ nlohmann::json Handle(const nlohmann::json& request, ModuleResolver resolver,
         }
       }
     }
-    LinkedModule linked =
-        LinkModules(source, path, modules, resolver, limits, &budget);
+    LinkedModule linked = LinkModules(source, path, modules, resolver, limits,
+                                      &budget, initial_imports);
     remember(linked);
     ResolveResult resolved =
         Resolve(linked.source, linked.parsed, false, nullptr, limits, &budget);

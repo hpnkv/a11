@@ -749,6 +749,13 @@ EditorDocumentation::EditorDocumentation(std::string_view source,
                                          const ParseResult& parsed,
                                          CompilationLimits limits,
                                          CompilationBudget* budget) {
+  if (parsed.context_comments) {
+    for (const auto& [offset, text] : *parsed.context_comments) {
+      comments_.emplace(parsed.context_start + offset, text);
+    }
+    source = source.substr(0, parsed.context_start);
+  }
+
   const auto lexed =
       Lex(source, {.keep_comments = true, .limits = limits, .budget = budget});
   const auto leading = [&](size_t start) {
@@ -864,6 +871,27 @@ catalogue::Catalogue EditorDocumentation::CatalogueAt(
       }
       const auto found = flows_.find(member.target);
       if (found == flows_.end()) {
+        if (linked.parsed.context) {
+          const auto* plan = linked.parsed.context->Flow(member.target);
+          if (plan != nullptr) {
+            const auto shown = Flow(*plan);
+            action.description = shown.description;
+            for (auto& port : action.inputs) {
+              if (const auto* original =
+                      shown.Port(port.name, syntax::PortDirection::kInput);
+                  original != nullptr) {
+                port.description = original->description;
+              }
+            }
+            for (auto& port : action.outputs) {
+              if (const auto* original =
+                      shown.Port(port.name, syntax::PortDirection::kOutput);
+                  original != nullptr) {
+                port.description = original->description;
+              }
+            }
+          }
+        }
         continue;
       }
       const auto& flow = *found->second;
@@ -1084,12 +1112,10 @@ std::vector<DocumentSymbol> Symbols(std::string_view source,
     one.kind = SymbolClass::kVariable;
     const Program::ConstantPlan* plan =
         resolved.program.Constant(constant.name.text);
-    const auto type = plan != nullptr
-                          ? std::optional(plan->ValueType())
-                          : constant.type;
-    one.detail = type.has_value()
-                     ? absl::StrCat("const ", type->ToString())
-                     : "const";
+    const auto type =
+        plan != nullptr ? std::optional(plan->ValueType()) : constant.type;
+    one.detail =
+        type.has_value() ? absl::StrCat("const ", type->ToString()) : "const";
     one.selection = RangeOf(lines, constant.name.location);
     one.range = RangeOf(lines, constant.extent);
     found.push_back(std::move(one));
@@ -1648,6 +1674,23 @@ Description Describe(std::string_view source, size_t offset,
         about.detail = info.description;
         about.markdown = PortMarkdown(attr->name, info.type, false, info.unary,
                                       info.description);
+        const auto locate_port = [&](size_t start, size_t end) {
+          for (const auto& document : linked->documents) {
+            if (start >= document.start && start < document.end &&
+                document.identity != linked->documents.front().identity) {
+              const auto position =
+                  LineIndex(std::string_view(linked->source)
+                                .substr(document.start,
+                                        document.end - document.start))
+                      .At(start - document.start);
+              about.origin = catalogue::Origin{document.identity, position.line,
+                                               position.column};
+              return;
+            }
+          }
+          about.has_definition = true;
+          about.definition = lines.Between(start, end);
+        };
         const syntax::FlowDeclaration* target = nullptr;
         for (const auto& declaration : parsed.flows) {
           if (declaration->name.text == base->second.action &&
@@ -1662,12 +1705,40 @@ Description Describe(std::string_view source, size_t offset,
                   documentation.Get(info.description, port->location);
               about.markdown = PortMarkdown(attr->name, info.type, false,
                                             info.unary, about.detail);
-              about.has_definition = true;
-              about.definition = RangeOf(lines, port->name.location);
+              locate_port(port->name.location.start, port->name.location.end);
             }
           }
         }
-        if (!about.has_definition) {
+        if (target == nullptr && parsed.context) {
+          const auto* plan = parsed.context->Flow(base->second.action);
+          const auto* port =
+              plan == nullptr
+                  ? nullptr
+                  : plan->Port(attr->name,
+                               info.writable ? syntax::PortDirection::kInput
+                                             : syntax::PortDirection::kOutput);
+          if (port != nullptr) {
+            about.detail = documentation.Get(info.description, port->location);
+            about.markdown = PortMarkdown(attr->name, info.type, false,
+                                          info.unary, about.detail);
+            const auto start = port->location.start;
+            const auto end = port->syntax_type
+                                 ? port->syntax_type->location.start
+                                 : port->location.end;
+            if (start <= end && end <= linked->source.size()) {
+              const auto prefix = Lex(
+                  std::string_view(linked->source).substr(start, end - start),
+                  {.keep_comments = false, .limits = limits, .budget = budget});
+              for (const auto& token : prefix.tokens) {
+                if (token.IsWord() && token.text == port->name) {
+                  locate_port(start + token.start, start + token.end);
+                  break;
+                }
+              }
+            }
+          }
+        }
+        if (!about.has_definition && !about.origin) {
           if (const auto* action = editor_known.Action(base->second.action);
               action != nullptr) {
             about.origin = action->origin;

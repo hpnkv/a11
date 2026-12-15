@@ -797,3 +797,47 @@ The native `optimizations` method returns `flow.optimizations/v1` for single-ite
 transport. It accepts source/modules and a `single_item_slots` boolean (default
 true). Eligibility evidence is available with execution disabled; this storage
 choice has no source fix. See [single-item transport](flow-single-item-slots.md).
+
+## Host source modules
+
+Embedding applications supply `ModuleEnvironment` source maps and initial
+namespace imports to `InteractiveSession::Create` or
+`RegisterInteractiveAction`. The existing module linker binds those imports
+without inserting text into the user's source. The environment is retained
+across submissions and reset; replacing the interactive Action's handler affects
+new closures, while running closures keep their captured environment.
+
+```cpp
+flow::ModuleEnvironment modules;
+modules.sources.emplace("host", R"(
+  declare flow reflect { in request: string stream
+                         out response: string stream }
+  mod tools exported { export reflect as echo }
+)");
+modules.imports.emplace("host", "host");
+auto console = flow::InteractiveSession::Create(owner, {}, {}, modules);
+// The first submission can run host::tools::echo().
+```
+
+`LinkModules` and `CompiledProgram::Compile` accept the same initial imports.
+Compilation budgets apply to imported sources and names. Initial imports use
+ordinary lexical resolution, exports and diagnostics. Private Action contracts
+in host modules are not implicit globally callable names; use their exported
+aliases. Ordinary locally declared symbols retain lexical precedence. Direct
+qualified external Action names retain the `::` to `#` runtime convention.
+
+The WASM runtime's `configureFlowModules({sources, imports})` configures future
+runs and interactive closures. Its language service receives those same sources
+and `initial_imports` for analysis, completion, hover and navigation. Callers can
+also pass `initial_imports` to the native tooling request envelope. Missing,
+invalid and oversized module configurations return statuses.
+
+`ModuleEnvironment::Prepare(limits)` resolves static interface modules once.
+Copies share the immutable prepared contracts; `environment.Link(...)` reuses
+them for changed root documents. Interactive sessions prepare their environment
+when created. Repeated preparation of unchanged sources, imports and limits
+reuses the same cache. Changing those inputs invalidates reuse. Dynamic
+resolvers, executable modules, constants and lexical module declarations use
+ordinary linking. Compilation source, name, token and work limits still apply
+to every request. Cached contracts retain descriptions, record constraints and
+original source locations for completion, hover and navigation.

@@ -27,25 +27,30 @@ using internal::MakeRuntimeHandler;
 
 absl::StatusOr<std::shared_ptr<CompiledProgram>> CompiledProgram::Compile(
     std::string source, std::string source_name, const ModuleSources& modules,
-    ModuleResolver resolver, CompilationLimits limits, bool single_item_slots) {
+    ModuleResolver resolver, CompilationLimits limits, bool single_item_slots,
+    const ModuleImports& imports) {
   return CompileBound(std::move(source), std::move(source_name), modules,
-                      std::move(resolver), limits, single_item_slots, {},
-                      false);
+                      std::move(resolver), limits, single_item_slots, {}, false,
+                      nullptr, imports);
 }
 
 absl::StatusOr<std::shared_ptr<CompiledProgram>> CompiledProgram::CompileBound(
     std::string source, std::string source_name, const ModuleSources& modules,
     ModuleResolver resolver, CompilationLimits limits, bool single_item_slots,
     absl::Span<const Symbol> bindings, bool retain_bindings,
-    const Program* absl_nullable context) {
+    const Program* absl_nullable context, const ModuleImports& imports,
+    const ModuleEnvironment* absl_nullable environment) {
   CompilationBudget budget(limits);
   auto compiled = std::shared_ptr<CompiledProgram>(new CompiledProgram());
   compiled->source_ = std::move(source);
   compiled->retain_bindings_ = retain_bindings;
   compiled->source_name_ = std::move(source_name);
   LinkedModule linked =
-      LinkModules(compiled->source_, compiled->source_name_, modules,
-                  std::move(resolver), limits, &budget);
+      environment != nullptr
+          ? environment->Link(compiled->source_, compiled->source_name_, limits,
+                              &budget)
+          : LinkModules(compiled->source_, compiled->source_name_, modules,
+                        std::move(resolver), limits, &budget, imports);
   compiled->linked_source_ = linked.source;
   compiled->members_ = linked.members;
   compiled->parsed_ = std::move(linked.parsed);

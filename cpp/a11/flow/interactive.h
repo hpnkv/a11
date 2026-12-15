@@ -51,7 +51,7 @@ class InteractiveSession {
   /// Retain it until this closure is closed. Each cell owns nested resources.
   static absl::StatusOr<std::unique_ptr<InteractiveSession>> Create(
       std::shared_ptr<actions::Action> owner, RunOptions options = {},
-      InteractiveLimits limits = {});
+      InteractiveLimits limits = {}, ModuleEnvironment modules = {});
   ~InteractiveSession();
   InteractiveSession(const InteractiveSession&) = delete;
   InteractiveSession& operator=(const InteractiveSession&) = delete;
@@ -81,10 +81,11 @@ class InteractiveSession {
 /// its closure and running actions. Start a new action to reset it.
 actions::ActionSchema InteractiveActionSchema();
 actions::ActionHandler MakeInteractiveActionHandler(
-    RunOptions options = {}, InteractiveLimits limits = {});
+    RunOptions options = {}, InteractiveLimits limits = {},
+    ModuleEnvironment modules = {});
 absl::Status RegisterInteractiveAction(
     actions::ActionRegistry* absl_nonnull registry, RunOptions options = {},
-    InteractiveLimits limits = {});
+    InteractiveLimits limits = {}, ModuleEnvironment modules = {});
 
 }  // namespace a11::flow
 #endif  // A11_FLOW_INTERACTIVE_H_

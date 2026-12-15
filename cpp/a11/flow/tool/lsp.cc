@@ -27,11 +27,13 @@
 
 #include <absl/container/flat_hash_map.h>
 #include <absl/strings/ascii.h>
+#include <absl/strings/match.h>
 #include <absl/strings/str_cat.h>
 #include <absl/strings/str_format.h>
 #include <absl/strings/str_join.h>
 #include <nlohmann/json.hpp>
 
+#include "a11/data/serializable.h"
 #include "a11/flow/catalogue.h"
 #include "a11/flow/complete.h"
 #include "a11/flow/diagnostic.h"
@@ -40,10 +42,12 @@
 #include "a11/flow/file_modules.h"
 #include "a11/flow/highlight.h"
 #include "a11/flow/lexer.h"
+#include "a11/flow/module_json.h"
 #include "a11/flow/navigate.h"
 #include "a11/flow/offsets.h"
 #include "a11/flow/service.h"
 #include "a11/flow/vocabulary.h"
+#include "a11/json_codec.h"
 
 namespace a11::flow::tool {
 namespace {
@@ -266,16 +270,26 @@ class Server {
   }
 
  private:
-  ModuleSources Sources() const {
-    ModuleSources sources;
+  [[nodiscard]] ModuleSources Sources() const {
+    ModuleSources sources = modules_.sources;
     for (const auto& [uri, document] : documents_) {
       sources.emplace(FileModuleIdentity(uri), document.Text());
     }
     return sources;
   }
 
-  nlohmann::json HostHandle(nlohmann::json request) const {
+  [[nodiscard]] nlohmann::json HostHandle(nlohmann::json request) const {
     auto sources = Sources();
+    request["modules"] = nlohmann::json::object();
+    for (const auto& [identity, source] : sources) {
+      request["modules"][identity] = source;
+    }
+    request["initial_imports"] = nlohmann::json::object();
+    for (const auto& [alias, identity] : modules_.imports) {
+      request["initial_imports"][alias] = identity;
+    }
+    request["context"] = known_.ToJson();
+    request["context"]["replace"] = true;
     const auto path = request.find("path");
     if (path != request.end() && path->is_string()) {
       request["path"] = FileModuleIdentity(path->get<std::string>());
@@ -294,12 +308,13 @@ class Server {
     Analysis(const Document& document, const std::string& uri, size_t offset,
              const ModuleSources& sources,
              const std::vector<std::string>& roots,
-             const catalogue::Catalogue& registry, CompilationLimits limits)
+             const catalogue::Catalogue& registry, CompilationLimits limits,
+             const ModuleImports& imports)
         : budget(limits),
           linked(LinkModules(
               document.Text(), FileModuleIdentity(uri), sources,
               FileModuleResolver(limits.max_source_bytes, sources, roots),
-              limits, &budget)),
+              limits, &budget, imports)),
           known(registry.MergedWith(
               linked.CatalogueAt(offset, true, limits, &budget))) {}
   };
@@ -381,15 +396,30 @@ class Server {
 
   /// Converts a path to a `file://` URI, preserving path separators.
   /// Other bytes outside the unreserved set are percent-encoded.
-  static std::string FileUri(std::string_view path) {
+  [[nodiscard]] std::string FileUri(std::string_view path) const {
+    if (modules_.sources.contains(path)) {
+      std::string identity;
+      for (const char character : path) {
+        const auto byte = static_cast<unsigned char>(character);
+        if (absl::ascii_isalnum(byte) || character == '-' || character == '_' ||
+            character == '.' || character == '~') {
+          identity.push_back(character);
+        } else {
+          absl::StrAppend(&identity, absl::StrFormat("%%%02X", byte));
+        }
+      }
+      return absl::StrCat("a11-flow-module:", module_namespace_, "/", identity);
+    }
     std::string out = "file://";
+    std::string absolute_path;
     if (!path.empty() && path.front() != '/') {
       // Relative paths resolve against the process working directory.
       std::error_code error;
       const std::filesystem::path absolute =
           std::filesystem::absolute(std::filesystem::path(path), error);
       if (!error) {
-        return FileUri(absolute.string());
+        absolute_path = absolute.string();
+        path = absolute_path;
       }
     }
     for (const char c : path) {
@@ -690,7 +720,19 @@ class Server {
       return;
     }
     if (method == "a11flow/setContext") {
-      SetContext(params);
+      const auto status = SetContext(params);
+      if (!status.ok()) {
+        if (message.contains("id")) {
+          Send(nlohmann::json{
+              {"jsonrpc", "2.0"},
+              {"id", message["id"]},
+              {"error", {{"code", -32602}, {"message", status.message()}}}});
+        }
+        return;
+      }
+      if (message.contains("id")) {
+        Answer(message, nlohmann::json{{"applied", true}});
+      }
       for (const auto& [uri, document] : documents_) {
         Publish(uri, document);
       }
@@ -736,7 +778,7 @@ class Server {
     }
     const size_t offset = OffsetIn(*document, params);
     Analysis analysis(*document, Uri(params), offset, Sources(), source_roots_,
-                      known_, limits_);
+                      known_, limits_, modules_.imports);
     const CompleteResult completed =
         CompleteAt(document->Text(), offset, analysis.known, limits_,
                    &analysis.budget, &analysis.linked);
@@ -838,7 +880,7 @@ class Server {
     }
     const auto offset = OffsetIn(*document, params);
     Analysis analysis(*document, Uri(params), offset, Sources(), source_roots_,
-                      known_, limits_);
+                      known_, limits_, modules_.imports);
     const Description about =
         Describe(document->Text(), offset, analysis.known, limits_,
                  &analysis.budget, &analysis.linked);
@@ -874,7 +916,7 @@ class Server {
     }
     const auto offset = OffsetIn(*document, params);
     Analysis analysis(*document, Uri(params), offset, Sources(), source_roots_,
-                      known_, limits_);
+                      known_, limits_, modules_.imports);
     const Description about =
         Describe(document->Text(), offset, analysis.known, limits_,
                  &analysis.budget, &analysis.linked);
@@ -1020,14 +1062,81 @@ class Server {
   }
 
   /// Sets the action and type catalogue for subsequent session requests.
-  void SetContext(const nlohmann::json& params) {
+  absl::Status SetContext(const nlohmann::json& params) {
     if (!params.is_object()) {
-      return;
+      return absl::InvalidArgumentError("Context must be an object");
+    }
+    if (params.contains("replace") && !params["replace"].is_boolean()) {
+      return absl::InvalidArgumentError("Context replace must be a boolean");
+    }
+    ModuleEnvironment modules;
+    std::string module_namespace;
+    if (params.contains("modules")) {
+      auto decoded =
+          A11FromJson(data::TypeTag<ModuleEnvironment>{}, params["modules"]);
+      if (!decoded.ok()) {
+        return decoded.status();
+      }
+      modules = *std::move(decoded);
+      if (!params.contains("context") || !params["context"].is_object()) {
+        return absl::InvalidArgumentError("Module context origin is required");
+      }
+      const auto& context = params["context"];
+      if (context.size() != 3 || !context.contains("owner_incarnation") ||
+          !context["owner_incarnation"].is_string() ||
+          !context.contains("scope") || !context["scope"].is_string() ||
+          !context.contains("generation") ||
+          !context["generation"].is_number_integer() ||
+          (!context["generation"].is_number_unsigned() &&
+           context["generation"].get<std::int64_t>() <= 0) ||
+          context["generation"].get<std::uint64_t>() == 0) {
+        return absl::InvalidArgumentError("Invalid module context origin");
+      }
+      for (const auto field : {"owner_incarnation", "scope"}) {
+        const auto& value = context[field].get_ref<const std::string&>();
+        if (value.empty() || value.size() > 1024 || !a11::IsValidUtf8(value) ||
+            absl::StrContains(value, '\0')) {
+          return absl::InvalidArgumentError("Invalid module context identity");
+        }
+        for (const char character : value) {
+          const auto byte = static_cast<unsigned char>(character);
+          if (absl::ascii_isalnum(byte) || character == '-' ||
+              character == '_' || character == '.' || character == '~') {
+            module_namespace.push_back(character);
+          } else {
+            absl::StrAppend(&module_namespace, absl::StrFormat("%%%02X", byte));
+          }
+        }
+        module_namespace.push_back('/');
+      }
+      absl::StrAppend(&module_namespace,
+                      context["generation"].get<std::uint64_t>());
+      if (modules.sources.size() > limits_.max_modules ||
+          modules.imports.size() > limits_.max_modules) {
+        return absl::ResourceExhaustedError(
+            "Module context count exceeds tool limit");
+      }
+      size_t bytes = 0;
+      for (const auto& [identity, source] : modules.sources) {
+        (void)identity;
+        if (source.size() > limits_.max_source_bytes - bytes) {
+          return absl::ResourceExhaustedError(
+              "Module context bytes exceed tool limit");
+        }
+        bytes += source.size();
+      }
+      const auto status = modules.Prepare(limits_);
+      if (!status.ok()) {
+        return status;
+      }
     }
     auto given = catalogue::Catalogue::FromJson(params);
     known_ = params.value("replace", false)
                  ? std::move(given)
                  : catalogue::Catalogue::Builtin().MergedWith(given);
+    modules_ = std::move(modules);
+    module_namespace_ = std::move(module_namespace);
+    return absl::OkStatus();
   }
 
   static nlohmann::json Capabilities() {
@@ -1039,6 +1148,7 @@ class Server {
         {"capabilities",
          nlohmann::json{
              // Full sync: see `didChange`.
+             {"experimental", {{"a11flowContextModules", 1}}},
              {"textDocumentSync",
               nlohmann::json{
                   {"openClose", true}, {"change", 1}, {"save", true}}},
@@ -1076,6 +1186,8 @@ class Server {
   absl::flat_hash_map<std::string, nlohmann::json> publications_;
   /// Action and type metadata retained for this session.
   catalogue::Catalogue known_ = catalogue::Catalogue::Builtin();
+  ModuleEnvironment modules_;
+  std::string module_namespace_;
   bool shutdown_ = false;
   bool exited_ = false;
   /// Whether completion rows support `labelDetails`.

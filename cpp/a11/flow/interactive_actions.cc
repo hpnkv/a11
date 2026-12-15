@@ -79,94 +79,98 @@ actions::ActionSchema InteractiveActionSchema() {
 }
 
 actions::ActionHandler MakeInteractiveActionHandler(RunOptions options,
-                                                    InteractiveLimits limits) {
-  return actions::MakeAsyncActionHandler([options = std::move(options),
-                                          limits](const auto& action)
-                                             -> absl::Status {
-    ABSL_ASSIGN_OR_RETURN(auto input, action->GetInput("source"));
-    ABSL_ASSIGN_OR_RETURN(auto output, action->GetOutput("events"));
-    ABSL_ASSIGN_OR_RETURN(auto made,
-                          InteractiveSession::Create(action, options, limits));
-    const auto console = std::shared_ptr<InteractiveSession>(std::move(made));
-    ABSL_RETURN_IF_ERROR(action->SetOnCancelled([input](const auto&) {
-      input->CancelReader();
-      return absl::OkStatus();
-    }));
-    internal::Monitor monitor;
-    internal::Group completions(monitor);
-    const absl::Cleanup reset = [&] {
-      console->Reset();
-    };
-    uint64_t sequence = 0;
-    while (!action->Cancelled()) {
-      ABSL_ASSIGN_OR_RETURN(auto chunk, input->NextChunk().Await());
-      if (!chunk.has_value() || chunk->IsNull()) {
-        break;
-      }
-      ++sequence;
-      const auto source = NativeHostBridge()->FromChunk(*chunk);
-      if (!source.ok() || source->kind() != Value::Kind::kString) {
-        const auto status = source.ok()
-                                ? absl::InvalidArgumentError(
-                                      "A console submission must be a string.")
-                                : source.status();
-        ABSL_RETURN_IF_ERROR(Event(output, sequence, "error", "", "", status));
-        continue;
-      }
-      auto submission = console->Submit(
-          source->text(), absl::StrCat("<console:", sequence, ">"));
-      if (!submission.ok()) {
-        ABSL_RETURN_IF_ERROR(
-            Event(output, sequence, "error", "", "", submission.status()));
-        continue;
-      }
-      ABSL_RETURN_IF_ERROR(Event(output, sequence, "accepted", "", ""));
-      for (const auto& binding : submission->bindings) {
-        if (binding.name != "__console_result") {
-          ABSL_RETURN_IF_ERROR(
-              Event(output, sequence, "binding", binding.name,
-                    binding.kind == SymbolKind::kCall    ? "action started"
-                    : binding.kind == SymbolKind::kValue ? "value"
-                                                         : "stream"));
-        }
-      }
-      completions.Spawn([console, output, input, sequence,
-                         cell = submission->sequence]() -> absl::Status {
-        const auto result = console->Await(cell);
-        if (result.ok()) {
-          for (const auto& value : *result) {
-            const auto emitted =
-                Event(output, sequence, "value",
-                      value.name == "__console_result" ? "" : value.name,
-                      AsText(value.value));
-            if (!emitted.ok()) {
-              input->CancelReader();
-              return emitted;
+                                                    InteractiveLimits limits,
+                                                    ModuleEnvironment modules) {
+  return actions::MakeAsyncActionHandler(
+      [options = std::move(options), limits,
+       modules = std::move(modules)](const auto& action) -> absl::Status {
+        ABSL_ASSIGN_OR_RETURN(auto input, action->GetInput("source"));
+        ABSL_ASSIGN_OR_RETURN(auto output, action->GetOutput("events"));
+        ABSL_ASSIGN_OR_RETURN(auto made, InteractiveSession::Create(
+                                             action, options, limits, modules));
+        const auto console =
+            std::shared_ptr<InteractiveSession>(std::move(made));
+        ABSL_RETURN_IF_ERROR(action->SetOnCancelled([input](const auto&) {
+          input->CancelReader();
+          return absl::OkStatus();
+        }));
+        internal::Monitor monitor;
+        internal::Group completions(monitor);
+        const absl::Cleanup reset = [&] {
+          console->Reset();
+        };
+        uint64_t sequence = 0;
+        while (!action->Cancelled()) {
+          ABSL_ASSIGN_OR_RETURN(auto chunk, input->NextChunk().Await());
+          if (!chunk.has_value() || chunk->IsNull()) {
+            break;
+          }
+          ++sequence;
+          const auto source = NativeHostBridge()->FromChunk(*chunk);
+          if (!source.ok() || source->kind() != Value::Kind::kString) {
+            const auto status =
+                source.ok() ? absl::InvalidArgumentError(
+                                  "A console submission must be a string.")
+                            : source.status();
+            ABSL_RETURN_IF_ERROR(
+                Event(output, sequence, "error", "", "", status));
+            continue;
+          }
+          auto submission = console->Submit(
+              source->text(), absl::StrCat("<console:", sequence, ">"));
+          if (!submission.ok()) {
+            ABSL_RETURN_IF_ERROR(
+                Event(output, sequence, "error", "", "", submission.status()));
+            continue;
+          }
+          ABSL_RETURN_IF_ERROR(Event(output, sequence, "accepted", "", ""));
+          for (const auto& binding : submission->bindings) {
+            if (binding.name != "__console_result") {
+              ABSL_RETURN_IF_ERROR(
+                  Event(output, sequence, "binding", binding.name,
+                        binding.kind == SymbolKind::kCall    ? "action started"
+                        : binding.kind == SymbolKind::kValue ? "value"
+                                                             : "stream"));
             }
           }
+          completions.Spawn([console, output, input, sequence,
+                             cell = submission->sequence]() -> absl::Status {
+            const auto result = console->Await(cell);
+            if (result.ok()) {
+              for (const auto& value : *result) {
+                const auto emitted =
+                    Event(output, sequence, "value",
+                          value.name == "__console_result" ? "" : value.name,
+                          AsText(value.value));
+                if (!emitted.ok()) {
+                  input->CancelReader();
+                  return emitted;
+                }
+              }
+            }
+            const auto emitted =
+                Event(output, sequence, result.ok() ? "done" : "error", "", "",
+                      result.status());
+            if (!emitted.ok()) {
+              input->CancelReader();
+            }
+            return emitted;
+          });
         }
-        const auto emitted =
-            Event(output, sequence, result.ok() ? "done" : "error", "", "",
-                  result.status());
-        if (!emitted.ok()) {
-          input->CancelReader();
-        }
-        return emitted;
+        console->Reset();
+        ABSL_RETURN_IF_ERROR(completions.Join());
+        return output->Finalize().Await().status();
       });
-    }
-    console->Reset();
-    ABSL_RETURN_IF_ERROR(completions.Join());
-    return output->Finalize().Await().status();
-  });
 }
 
 absl::Status RegisterInteractiveAction(
     actions::ActionRegistry* absl_nonnull registry, RunOptions options,
-    InteractiveLimits limits) {
+    InteractiveLimits limits, ModuleEnvironment modules) {
   auto schema = InteractiveActionSchema();
   return registry->Register(
       schema.name, schema,
-      MakeInteractiveActionHandler(std::move(options), limits));
+      MakeInteractiveActionHandler(std::move(options), limits,
+                                   std::move(modules)));
 }
 
 }  // namespace a11::flow

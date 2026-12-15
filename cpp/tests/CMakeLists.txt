@@ -102,6 +102,12 @@ target_link_libraries(
   a11_flow_test PRIVATE a11::flow_lang GTest::gtest_main a11::warnings)
 add_test(NAME a11_flow_test COMMAND a11_flow_test)
 
+add_executable(a11_flow_module_codec_test flow_module_codec_test.cc
+  flow_module_lsp_test.cc ../a11/flow/tool/lsp.cc)
+target_link_libraries(a11_flow_module_codec_test PRIVATE a11::flow_module_codec
+  GTest::gtest_main a11::warnings a11::allocator)
+add_test(NAME a11_flow_module_codec_test COMMAND a11_flow_module_codec_test)
+
 # The executing half, which does link the node and action layers. Kept out of
 # a11_flow_test: the language tests run without the executing half.
 add_executable(a11_flow_runtime_test

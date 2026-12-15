@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <tuple>
 
 #include <absl/strings/str_cat.h>
 #include <gtest/gtest.h>
@@ -32,6 +33,67 @@
 
 namespace a11::flow {
 namespace {
+TEST(FlowModule, InitialImportsPreserveSourceRangesAndSharedDependencyPrivacy) {
+  const ModuleSources sources{
+      {"host",
+       "import \"shared\" as shared\nexport shared::reflect as reflect"},
+      {"shared", "import \"leaf\" as leaf\nexport leaf::reflect as reflect"},
+      {"leaf",
+       "declare flow hidden_echo { out value: string }\n"
+       "export hidden_echo as reflect"}};
+  const ModuleImports imports{{"host", "host"}};
+  const std::string source =
+      "import \"shared\" as other\nflow { job = run hidden_echo() }";
+  auto linked =
+      LinkModules(source, "client.flow", sources, {}, {}, nullptr, imports);
+  const auto private_call =
+      std::find_if(linked.parsed.diagnostics.begin(),
+                   linked.parsed.diagnostics.end(), [](const auto& diagnostic) {
+                     return diagnostic.code == "flow.name.private-member";
+                   });
+  ASSERT_NE(private_call, linked.parsed.diagnostics.end());
+  EXPECT_EQ(private_call->source, "client.flow");
+  EXPECT_EQ(private_call->range.start.offset, source.find("hidden_echo"));
+  auto visible = LinkModules(
+      "import \"shared\" as other\nflow { job = run host::reflect() }",
+      "client.flow", sources, {}, {}, nullptr, imports);
+  EXPECT_FALSE(visible.parsed.HasErrors());
+  EXPECT_NE(visible.CatalogueAt(0).Action("host::reflect"), nullptr);
+  EXPECT_EQ(visible.CatalogueAt(0).Action("hidden_echo"), nullptr);
+}
+
+TEST(FlowModule, InitialNamespaceAliasesUseTheCompilationLimits) {
+  CompilationLimits limits;
+  limits.max_modules = 1;
+  auto linked = LinkModules("flow {}", "client.flow", {}, {}, limits, nullptr,
+                            {{"first", "a"}, {"second", "b"}});
+  EXPECT_TRUE(linked.parsed.HasErrors());
+  ASSERT_FALSE(linked.parsed.diagnostics.empty());
+  EXPECT_EQ(linked.parsed.diagnostics.front().code, "flow.form.import-context");
+}
+
+TEST(FlowModule, UserModulesCannotImplicitlyCallPrivateHostActions) {
+  const ModuleSources sources{
+      {"host",
+       "declare flow hidden_echo { out value: string }\n"
+       "export hidden_echo as reflect"},
+      {"user",
+       "flow invoke exported { out value: string\n"
+       "(run hidden_echo()).value -> value\n}"}};
+  const auto linked =
+      LinkModules("import \"user\" as user\nflow {}", "client.flow", sources,
+                  {}, {}, nullptr, {{"host", "host"}});
+  const auto diagnostic =
+      std::find_if(linked.parsed.diagnostics.begin(),
+                   linked.parsed.diagnostics.end(), [](const auto& problem) {
+                     return problem.code == "flow.name.private-member";
+                   });
+  ASSERT_NE(diagnostic, linked.parsed.diagnostics.end());
+  EXPECT_EQ(diagnostic->source, "user");
+  EXPECT_EQ(diagnostic->range.start.offset,
+            sources.at("user").find("hidden_echo"));
+}
+
 TEST(FlowModule, DirectImportsBindContractsAndTypes) {
   const ModuleSources sources{{"lib", R"(
 struct Report exported { text: string }
@@ -561,6 +623,287 @@ TEST(FlowModule, EffectiveSchemaHoverRetainsEveryModuleContributor) {
   const auto restored = catalogue::Catalogue::FromJson(catalogue.ToJson());
   ASSERT_NE(restored.Action("work"), nullptr);
   EXPECT_EQ(restored.Action("work")->schema_origins, action->schema_origins);
+}
+
+TEST(FlowModule, PreparedInterfacesReuseContractsAndPreserveCatalogueOrigins) {
+  ModuleEnvironment modules;
+  modules.sources.emplace("host", R"(
+    struct Record { value: string required }
+    declare flow echo { in request: Record stream
+ out response: Record stream }
+    mod tools exported { export echo as reflect
+ export Record as Record }
+  )");
+  modules.imports.emplace("host", "host");
+  ASSERT_TRUE(modules.Prepare().ok());
+  ASSERT_NE(modules.cache, nullptr);
+  for (const std::string source :
+       {"flow { job = run host::tools::reflect() }",
+        "\n\nflow main { job = run host::tools::reflect() }"}) {
+    const auto prepared = modules.Link(source, "root");
+    const auto ordinary = LinkModules(source, "root", modules.sources, {}, {},
+                                      nullptr, modules.imports);
+    ASSERT_NE(prepared.parsed.context, nullptr);
+    EXPECT_EQ(prepared.parsed.flows.size(), 1u);
+    const auto resolved = Resolve(prepared.source, prepared.parsed);
+    EXPECT_FALSE(resolved.HasErrors())
+        << DiagnosticsToJsonValue("", resolved.diagnostics);
+    EXPECT_EQ(prepared.source,
+              source + modules.Link("flow {}", "root").source.substr(7));
+    auto cached_catalogue = prepared.CatalogueAt(0).ToJson();
+    auto ordinary_catalogue = ordinary.CatalogueAt(0).ToJson();
+    for (auto* catalogue : {&cached_catalogue, &ordinary_catalogue}) {
+      auto& actions = (*catalogue)["actions"];
+      std::sort(actions.begin(), actions.end(),
+                [](const auto& left, const auto& right) {
+                  return left["name"] < right["name"];
+                });
+    }
+    EXPECT_EQ(cached_catalogue, ordinary_catalogue);
+  }
+  auto private_call = modules.Link("flow { run echo() }", "root");
+  EXPECT_EQ(private_call.parsed.context, nullptr);
+  EXPECT_TRUE(Resolve(private_call.source, private_call.parsed).HasErrors());
+}
+
+TEST(FlowModule, PreparedCommentsAndPortNavigationMatchOrdinaryModules) {
+  ModuleEnvironment modules;
+  modules.sources.emplace("host", R"(
+    # A reusable record.
+    struct Record {
+      # The visible text.
+      value: string required
+    }
+    # Echoes records.
+    declare flow echo {
+      # Send records here.
+      in request: Record stream
+      # Receive records here.
+      out response: Record stream
+    }
+    mod tools exported { export echo as reflect
+ export Record as Record }
+  )");
+  modules.imports.emplace("host", "host");
+  ASSERT_TRUE(modules.Prepare().ok());
+  ASSERT_NE(modules.cache, nullptr);
+  const std::string source =
+      "flow main { job = run host::tools::reflect()\n result = take "
+      "job.response }";
+  const auto prepared = modules.Link(source, "root");
+  const auto ordinary = LinkModules(source, "root", modules.sources, {}, {},
+                                    nullptr, modules.imports);
+  ASSERT_NE(prepared.parsed.context, nullptr);
+  for (const auto name : {"reflect", "response"}) {
+    const auto at = source.find(name) + 2;
+    const auto cached = Describe(source, at, catalogue::Catalogue::Builtin(),
+                                 {}, nullptr, &prepared);
+    const auto baseline = Describe(source, at, catalogue::Catalogue::Builtin(),
+                                   {}, nullptr, &ordinary);
+    EXPECT_EQ(cached.found, baseline.found);
+    EXPECT_EQ(cached.detail, baseline.detail);
+    EXPECT_EQ(cached.markdown, baseline.markdown);
+    EXPECT_EQ(cached.origin, baseline.origin);
+    EXPECT_EQ(cached.has_definition, baseline.has_definition);
+    EXPECT_EQ(cached.definition.start.offset, baseline.definition.start.offset);
+    EXPECT_EQ(cached.definition.end.offset, baseline.definition.end.offset);
+  }
+}
+
+TEST(FlowModule, PreparedInterfacesPreservePrivateAndTypeFailureDiagnostics) {
+  ModuleEnvironment modules;
+  modules.sources.emplace("host", R"(
+    struct Hidden { value: int required }
+    declare flow echo { in request: int required
+ out response: int }
+    mod tools exported { export echo as reflect }
+  )");
+  modules.imports.emplace("host", "host");
+  ASSERT_TRUE(modules.Prepare().ok());
+  for (const std::string source :
+       {"\nflow { job = run host::tools::reflect(request: \"bad\") }",
+        "flow { value: host::Hidden = {value: 1} }",
+        "flow { run host::echo() }"}) {
+    auto cached = modules.Link(source, "root");
+    auto ordinary = LinkModules(source, "root", modules.sources, {}, {},
+                                nullptr, modules.imports);
+    auto cached_result = Resolve(cached.source, cached.parsed);
+    auto ordinary_result = Resolve(ordinary.source, ordinary.parsed);
+    cached.Locate(cached_result.diagnostics);
+    ordinary.Locate(ordinary_result.diagnostics);
+    EXPECT_EQ(DiagnosticsToJsonValue("", cached_result.diagnostics),
+              DiagnosticsToJsonValue("", ordinary_result.diagnostics));
+  }
+}
+
+TEST(FlowModule, PreparedRecursiveRecordConstraintsMatchOrdinaryModules) {
+  ModuleEnvironment modules;
+  modules.sources.emplace("host", R"(
+    struct Record { value: int required
+ next: list[Record] }
+    declare flow echo { in request: Record required
+ out response: Record }
+    mod tools exported { export echo as reflect
+ export Record as Record }
+  )");
+  modules.imports.emplace("host", "host");
+  ASSERT_TRUE(modules.Prepare().ok());
+  ASSERT_NE(modules.cache, nullptr);
+  for (const std::string source :
+       {"flow { job = run host::tools::reflect(request: {value: 1}) }",
+        "flow { job = run host::tools::reflect(request: {value: \"bad\"}) }",
+        "flow { job = run host::tools::reflect(request: {}) }",
+        "flow { value: host::tools::Record = {value: 1} }",
+        "flow { value: host::tools::Record = {value: \"bad\"} }"}) {
+    const auto cached = modules.Link(source, "root");
+    const auto ordinary = LinkModules(source, "root", modules.sources, {}, {},
+                                      nullptr, modules.imports);
+    ASSERT_NE(cached.parsed.context, nullptr);
+    auto cached_result = Resolve(cached.source, cached.parsed);
+    auto ordinary_result = Resolve(ordinary.source, ordinary.parsed);
+    cached.Locate(cached_result.diagnostics);
+    ordinary.Locate(ordinary_result.diagnostics);
+    EXPECT_EQ(DiagnosticsToJsonValue("", cached_result.diagnostics),
+              DiagnosticsToJsonValue("", ordinary_result.diagnostics))
+        << source;
+  }
+}
+
+TEST(FlowModule, PreparedInterfacesInvalidateAndKeepDynamicResolversLive) {
+  ModuleEnvironment modules;
+  modules.sources.emplace("host",
+                          "declare flow echo exported { out value: string }");
+  modules.imports.emplace("host", "host");
+  ASSERT_TRUE(modules.Prepare().ok());
+  const auto cache = modules.cache;
+  auto shared = modules;
+  ASSERT_TRUE(shared.Prepare().ok());
+  EXPECT_EQ(shared.cache, cache);
+  ASSERT_TRUE(modules.Prepare().ok());
+  EXPECT_EQ(modules.cache, cache);
+  auto before = modules.Link("flow {}", "root");
+  ASSERT_NE(before.parsed.context, nullptr);
+  modules.sources["host"] = "declare flow echo exported { out value: int }";
+  EXPECT_EQ(modules.Link("flow {}", "root").parsed.context, nullptr);
+  ASSERT_TRUE(modules.Prepare().ok());
+  const auto after = modules.Link("flow {}", "root");
+  EXPECT_NE(after.parsed.context, nullptr);
+  EXPECT_EQ(before.CatalogueAt(0).Action("host::echo")->outputs.front().type,
+            "string");
+  EXPECT_EQ(after.CatalogueAt(0).Action("host::echo")->outputs.front().type,
+            "int");
+  int loaded = 0;
+  modules.resolver = [&](std::string_view,
+                         std::string_view) -> absl::StatusOr<ModuleSource> {
+    ++loaded;
+    return ModuleSource{"dynamic", "declare flow dynamic exported {}"};
+  };
+  modules.sources.clear();
+  ASSERT_TRUE(modules.Prepare().ok());
+  EXPECT_EQ(modules.cache, nullptr);
+  modules.Link("flow {}", "root");
+  modules.Link("flow {}", "root");
+  EXPECT_EQ(loaded, 2);
+}
+
+TEST(FlowModule, PreparedRootIdentityCollisionsKeepOrdinaryResolution) {
+  const std::string source = "flow main { run api::echo() }";
+  for (const std::string identity : {"host", ""}) {
+    ModuleEnvironment modules;
+    const std::string module = identity.empty() ? "<flow>" : identity;
+    modules.sources.emplace(module,
+                            "declare flow echo exported { out value: string }");
+    modules.imports.emplace("api", module);
+    ASSERT_TRUE(modules.Prepare().ok());
+    ASSERT_NE(modules.cache, nullptr);
+    auto prepared = modules.Link(source, identity);
+    auto ordinary = LinkModules(source, identity, modules.sources, {}, {},
+                                nullptr, modules.imports);
+    auto prepared_result = Resolve(prepared.source, prepared.parsed);
+    auto ordinary_result = Resolve(ordinary.source, ordinary.parsed);
+    ASSERT_TRUE(ordinary_result.HasErrors());
+    prepared.Locate(prepared_result.diagnostics);
+    ordinary.Locate(ordinary_result.diagnostics);
+    EXPECT_EQ(DiagnosticsToJsonValue("", prepared_result.diagnostics),
+              DiagnosticsToJsonValue("", ordinary_result.diagnostics));
+    EXPECT_EQ(prepared.CatalogueAt(0).ToJson(),
+              ordinary.CatalogueAt(0).ToJson());
+  }
+}
+
+TEST(FlowModule, PreparationIdentityCannotShadowSuppliedLogicalSource) {
+  ModuleEnvironment modules;
+  modules.sources.emplace("<host>",
+                          "declare flow echo exported { out value: string }");
+  modules.imports.emplace("api", "<host>");
+  const auto status = modules.Prepare();
+  ASSERT_TRUE(status.ok()) << status;
+  // The catalogue must contain host exports before a call forces a fallback.
+  const std::string source = "flow main {}";
+  auto prepared = modules.Link(source, "client");
+  auto ordinary = LinkModules(source, "client", modules.sources, {}, {},
+                              nullptr, modules.imports);
+  const auto prepared_result = Resolve(prepared.source, prepared.parsed);
+  const auto ordinary_result = Resolve(ordinary.source, ordinary.parsed);
+  ASSERT_FALSE(ordinary_result.HasErrors());
+  EXPECT_FALSE(prepared_result.HasErrors());
+  EXPECT_EQ(prepared.CatalogueAt(0).ToJson(), ordinary.CatalogueAt(0).ToJson());
+  EXPECT_NE(prepared.CatalogueAt(0).Action("api::echo"), nullptr);
+}
+
+TEST(FlowModule, PreparedInterfacesKeepLexicalImportsAndCompilationLimits) {
+  ModuleEnvironment modules;
+  modules.sources.emplace("host",
+                          "declare flow echo exported { out value: string }");
+  modules.imports.emplace("host", "host");
+  ASSERT_TRUE(modules.Prepare().ok());
+  auto shadowed =
+      modules.Link("mod host { flow local exported {} }\nflow {}", "root");
+  EXPECT_EQ(shadowed.parsed.context, nullptr);
+  auto imported = modules.Link("import \"host\" as other\nflow {}", "root");
+  EXPECT_EQ(imported.parsed.context, nullptr);
+  for (const int dimension : {0, 1, 2, 3}) {
+    CompilationLimits limits;
+    if (dimension == 0) {
+      limits.max_work = 1;
+    }
+    if (dimension == 1) {
+      limits.max_tokens = 1;
+    }
+    if (dimension == 2) {
+      limits.max_source_bytes = 12;
+    }
+    if (dimension == 3) {
+      limits.max_linked_name_bytes = 1;
+    }
+    const auto cached = modules.Link("flow {}", "root", limits);
+    const auto ordinary = LinkModules("flow {}", "root", modules.sources, {},
+                                      limits, nullptr, modules.imports);
+    EXPECT_EQ(cached.parsed.context, nullptr);
+    EXPECT_EQ(cached.parsed.HasErrors(), ordinary.parsed.HasErrors());
+  }
+}
+
+TEST(FlowModule, CatalogueOriginsRetainEachDocumentsLineAndColumn) {
+  const auto linked = LinkModules(
+      "import \"one\" as one\nimport \"two\" as two\nflow main {}", "root",
+      {{"one",
+        "# first\n  declare flow alpha exported {}\n\n  declare flow beta "
+        "exported {}"},
+       {"two", "\n\n    declare flow gamma exported {}"}});
+  const auto catalogue = linked.CatalogueAt(0);
+  for (const auto& [name, file, line, column] :
+       std::vector<std::tuple<std::string, std::string, size_t, size_t>>{
+           {"one::alpha", "one", 2, 16},
+           {"one::beta", "one", 4, 16},
+           {"two::gamma", "two", 3, 18}}) {
+    const auto* action = catalogue.Action(name);
+    ASSERT_NE(action, nullptr);
+    ASSERT_EQ(action->schema_origins.size(), 1u);
+    EXPECT_EQ(action->schema_origins.front().file, file);
+    EXPECT_EQ(action->schema_origins.front().line, line);
+    EXPECT_EQ(action->schema_origins.front().column, column);
+  }
 }
 
 TEST(FlowModule, ImplementationCannotWeakenRequirednessOrTypes) {

@@ -32,6 +32,10 @@ class EditorDocumentation {
                       CompilationLimits limits,
                       CompilationBudget* absl_nullable budget);
 
+  const absl::flat_hash_map<size_t, std::string>& comments() const {
+    return comments_;
+  }
+
   std::string_view Get(std::string_view description,
                        const syntax::Location& location) const;
   FlowPlan Flow(const FlowPlan& flow) const;

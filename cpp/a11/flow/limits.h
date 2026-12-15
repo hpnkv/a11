@@ -30,6 +30,8 @@ struct CompilationLimits {
   size_t max_work = 2000000;
   size_t max_linked_name_bytes = 64 * 1024 * 1024;
   size_t max_duration_ms = 5000;
+  friend bool operator==(const CompilationLimits&,
+                         const CompilationLimits&) = default;
 };
 
 /// One cooperative deadline and work counter for a compilation request.
@@ -74,6 +76,10 @@ class CompilationBudget {
   }
 
   bool exhausted() const { return exhausted_; }
+
+  size_t remaining_work() const { return remaining_; }
+
+  size_t remaining_tokens() const { return remaining_tokens_; }
 
  private:
   size_t remaining_;

@@ -73,6 +73,8 @@ struct InteractiveSession::Impl {
   std::shared_ptr<actions::Action> owner;
   RunOptions options;
   InteractiveLimits limits;
+  ModuleEnvironment modules;
+  absl::flat_hash_set<std::string> module_actions;
   std::shared_ptr<actions::ActionRegistry> registry;
   std::shared_ptr<internal::FrameBudget> frames;
   thread::Mutex mu;
@@ -87,18 +89,20 @@ struct InteractiveSession::Impl {
   Program Context() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu) {
     Program context;
     for (const auto& name : registry->ListRegisteredActions()) {
+      if (module_actions.find(name) != module_actions.end()) {
+        continue;
+      }
       const auto schema = registry->GetSchema(name);
       if (!schema.ok()) {
         continue;
       }
       auto declaration = DeclareAction(*schema);
       if (!declaration.diagnostics.empty()) {
-        // Rich JSON Schema contracts need not have a lossless Flow struct
-        // spelling. Keep their actual ports visible as opaque payloads; the
-        // Action still owns and enforces the full original contract at run time.
+        // Contracts without a lossless Flow spelling remain opaque here.
+        // The Action retains and enforces its complete original port contracts.
         auto opaque = *schema;
         for (auto* ports : {&opaque.inputs, &opaque.outputs}) {
-          for (auto& [name, port] : *ports) {
+          for (auto& [port_name, port] : *ports) {
             port.json_schema.clear();
           }
         }
@@ -134,7 +138,7 @@ InteractiveSession::~InteractiveSession() {
 
 absl::StatusOr<std::unique_ptr<InteractiveSession>> InteractiveSession::Create(
     std::shared_ptr<actions::Action> owner, RunOptions options,
-    InteractiveLimits limits) {
+    InteractiveLimits limits, ModuleEnvironment modules) {
   if (owner == nullptr || owner->GetRegistry() == nullptr) {
     return absl::InvalidArgumentError(
         "An interactive session requires an owner with an action registry.");
@@ -153,6 +157,19 @@ absl::StatusOr<std::unique_ptr<InteractiveSession>> InteractiveSession::Create(
     impl->options.bridge = NativeHostBridge();
   }
   impl->limits = limits;
+  impl->modules = std::move(modules);
+  // The ordinary compiler below reports host diagnostics with source details.
+  impl->modules.Prepare().IgnoreError();
+  ABSL_ASSIGN_OR_RETURN(
+      auto initial,
+      CompiledProgram::Compile("flow {}", "<host>", impl->modules.sources,
+                               impl->modules.resolver, {}, true,
+                               impl->modules.imports));
+  for (const auto& flow : initial->flows()) {
+    if (flow.plan.interface_only) {
+      impl->module_actions.insert(flow.plan.binding_name);
+    }
+  }
   impl->registry = impl->owner->GetRegistry()->Copy(false);
   impl->frames = std::make_shared<internal::FrameBudget>(impl->options.frames);
   return std::unique_ptr<InteractiveSession>(
@@ -176,11 +193,19 @@ absl::StatusOr<InteractiveSubmission> InteractiveSession::Submit(
       !parsed.HasErrors() && (!parsed.flows.empty() || !parsed.dtos.empty());
   const bool entry = std::any_of(parsed.flows.begin(), parsed.flows.end(),
                                  [](const auto& one) { return one->entry; });
-  std::string text = declaration
-                         ? absl::StrCat(source, entry ? "" : "\nflow {}\n")
-                         : absl::StrCat("flow {\n", source, "\n}\n");
+  const size_t submitted_bytes = source.size();
+  constexpr std::string_view kCellPrefix = "flow {\n";
+  std::string text = std::move(source);
+  if (declaration) {
+    if (!entry) {
+      text += "\nflow {}\n";
+    }
+  } else {
+    text.insert(0, kCellPrefix);
+    text += "\n}\n";
+  }
   auto program = RuntimeAccess::CompileCell(text, source_name, impl_->symbols,
-                                            {}, {}, &context);
+                                            impl_->modules, {}, &context);
   bool expression = false;
   bool bare_expression = !program.ok();
   if (program.ok() && (*program)->Entry() != nullptr) {
@@ -193,8 +218,11 @@ absl::StatusOr<InteractiveSubmission> InteractiveSession::Submit(
   }
   if (!declaration && bare_expression) {
     auto value_program = RuntimeAccess::CompileCell(
-        absl::StrCat("flow {\n__console_result = take (", source, ")\n}\n"),
-        source_name, impl_->symbols, {}, {}, &context);
+        absl::StrCat(
+            "flow {\n__console_result = take (",
+            std::string_view(text).substr(kCellPrefix.size(), submitted_bytes),
+            ")\n}\n"),
+        std::move(source_name), impl_->symbols, impl_->modules, {}, &context);
     const bool scalar =
         value_program.ok() &&
         std::any_of((*value_program)->Entry()->symbols.begin(),
@@ -328,7 +356,8 @@ absl::StatusOr<InteractiveSubmission> InteractiveSession::Submit(
     }
   }
   for (const auto& definition : cell->program->flows()) {
-    if (definition.plan.entry) {
+    if (definition.plan.entry || (definition.declaration != nullptr &&
+                                  definition.declaration->imported)) {
       continue;
     }
     auto interface = definition.plan;
@@ -356,7 +385,7 @@ absl::StatusOr<InteractiveSubmission> InteractiveSession::Submit(
                   [&](const auto& one) { return one.name == shape.name; });
     impl_->definitions.dtos.push_back(shape);
   }
-  impl_->source_bytes += source.size();
+  impl_->source_bytes += submitted_bytes;
   ++impl_->next;
   impl_->cells.push_back(cell);
   return cell->submission;

@@ -17,7 +17,10 @@
 #ifndef A11_FLOW_PARSER_H_
 #define A11_FLOW_PARSER_H_
 
+#include <memory>
+#include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <absl/base/nullability.h>
@@ -30,7 +33,10 @@
 
 namespace a11::flow {
 
+struct Program;
+
 /// The flows a file declares, and everything wrong with it.
+
 struct ParseResult {
   std::vector<syntax::ModuleDeclaration> modules;
   std::vector<syntax::ExportDeclaration> exports;
@@ -46,6 +52,12 @@ struct ParseResult {
 
   /// Sorted subset of value braces that follow a type tag.
   std::vector<size_t> tagged_braces;
+
+  /// Resolved static module interfaces retained by the configured host.
+  std::shared_ptr<const Program> context = nullptr;
+  std::shared_ptr<const std::vector<std::pair<size_t, std::string>>>
+      context_comments = nullptr;
+  size_t context_start = 0;
 
   [[nodiscard]] bool HasErrors() const;
 

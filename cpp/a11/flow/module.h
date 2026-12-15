@@ -16,6 +16,7 @@
 #define A11_FLOW_MODULE_H_
 
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -40,6 +41,26 @@ using ModuleResolver = std::function<absl::StatusOr<ModuleSource>(
 
 /// Limits applied before imported source is parsed or linked.
 using ModuleLimits = CompilationLimits;
+
+/// Initial lexical imports, mapping namespace aliases to source references.
+using ModuleImports = absl::flat_hash_map<std::string, std::string>;
+
+struct LinkedModule;
+struct ModuleCache;
+
+/// Sources and initial imports supplied by an embedding host.
+struct ModuleEnvironment {
+  ModuleSources sources;
+  ModuleResolver resolver;
+  ModuleImports imports;
+  std::shared_ptr<const ModuleCache> cache = nullptr;
+
+  /// Cache static interface modules. Dynamic/executable modules use normal linking.
+  absl::Status Prepare(CompilationLimits limits = {});
+  LinkedModule Link(std::string source, std::string identity,
+                    CompilationLimits limits = {},
+                    CompilationBudget* absl_nullable budget = nullptr) const;
+};
 
 /// One original document's interval in linked analysis source.
 struct ModuleRange {
@@ -75,6 +96,7 @@ struct LinkedModule {
   std::vector<ModuleRange> documents;
   std::vector<ModuleMember> members;
   std::vector<ImportSelection> selections;
+  size_t admitted_name_bytes = 0;
 
   bool SelectingImport(size_t offset) const;
 
@@ -92,6 +114,7 @@ struct LinkedModule {
 LinkedModule LinkModules(std::string source, std::string identity,
                          const ModuleSources& sources = {},
                          ModuleResolver resolver = {}, ModuleLimits limits = {},
-                         CompilationBudget* absl_nullable budget = nullptr);
+                         CompilationBudget* absl_nullable budget = nullptr,
+                         const ModuleImports& imports = {});
 }  // namespace a11::flow
 #endif  // A11_FLOW_MODULE_H_

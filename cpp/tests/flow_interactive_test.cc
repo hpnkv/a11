@@ -78,6 +78,91 @@ struct Fixture {
   ~Fixture() { console.reset(); }
 };
 
+ModuleEnvironment HostEnvironment() {
+  ModuleEnvironment modules;
+  modules.sources.emplace("host", R"(
+    declare flow echo {
+      in request: string stream
+      out response: string stream
+    }
+    mod tools exported { export echo as reflect }
+  )");
+  modules.imports.emplace("host", "host");
+  return modules;
+}
+
+TEST(FlowInteractive, HostModulesStreamDirectlyAcrossSubmissionsAndReset) {
+  Fixture fixture;
+  ASSERT_TRUE(fixture.Initialize().ok());
+  auto console =
+      InteractiveSession::Create(fixture.owner, {}, {}, HostEnvironment());
+  ASSERT_TRUE(console.ok()) << console.status();
+  fixture.console = *std::move(console);
+  for (int round = 0; round < 2; ++round) {
+    ASSERT_TRUE(fixture.Execute("job = run host::tools::reflect()").ok());
+    ASSERT_TRUE(fixture.Execute("\"hello\" -> job.request").ok());
+    ASSERT_TRUE(fixture.Execute("close job.request").ok());
+    auto result = fixture.Execute("job.response | collect");
+    ASSERT_TRUE(result.ok()) << result.status();
+    EXPECT_EQ(AsText(result->front().value), "[\"hello\"]");
+    const auto private_call = fixture.console->Submit("job = run echo()");
+    EXPECT_TRUE(absl::IsInvalidArgument(private_call.status()));
+    EXPECT_NE(private_call.status().message().find("exported callable"),
+              std::string_view::npos);
+    fixture.console->Reset();
+  }
+  ASSERT_TRUE(fixture.Execute("idle = run host::tools::reflect()").ok());
+  ASSERT_TRUE(fixture.Execute("\"waiting\" -> idle.request").ok());
+  fixture.console->Reset();
+  EXPECT_EQ(fixture.started, 3);
+  EXPECT_EQ(fixture.finished, 3);
+}
+
+TEST(FlowInteractive, LocalDefinitionsDoNotCaptureHostAliases) {
+  Fixture fixture;
+  ASSERT_TRUE(fixture.Initialize().ok());
+  auto console =
+      InteractiveSession::Create(fixture.owner, {}, {}, HostEnvironment());
+  ASSERT_TRUE(console.ok()) << console.status();
+  fixture.console = *std::move(console);
+  auto defined =
+      fixture.Execute("flow reflect {\nout value: integer\n7 -> value\n}");
+  ASSERT_TRUE(defined.ok()) << defined.status();
+  ASSERT_TRUE(fixture.Execute("job = run reflect()").ok());
+  auto result = fixture.Execute("take job.value");
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ(AsText(result->front().value), "7");
+  EXPECT_EQ(fixture.started, 0);
+  ASSERT_TRUE(fixture.Execute("host_job = run host::tools::reflect()").ok());
+  ASSERT_TRUE(fixture.Execute("\"host\" -> host_job.request").ok());
+  ASSERT_TRUE(fixture.Execute("close host_job.request").ok());
+  auto echoed = fixture.Execute("host_job.response | collect");
+  ASSERT_TRUE(echoed.ok()) << echoed.status();
+  EXPECT_EQ(AsText(echoed->front().value), "[\"host\"]");
+  EXPECT_EQ(fixture.started, 1);
+}
+
+TEST(FlowInteractive, HostModulesSurviveRecreationAndValidateConfiguration) {
+  Fixture fixture;
+  ASSERT_TRUE(fixture.Initialize().ok());
+  for (int round = 0; round < 2; ++round) {
+    auto console =
+        InteractiveSession::Create(fixture.owner, {}, {}, HostEnvironment());
+    ASSERT_TRUE(console.ok()) << console.status();
+    fixture.console = *std::move(console);
+    ASSERT_TRUE(fixture.Execute("job = run host::tools::reflect()").ok());
+    ASSERT_TRUE(fixture.Execute("close job.request").ok());
+    ASSERT_TRUE(fixture.Execute("job.response | collect").ok());
+    fixture.console.reset();
+  }
+  auto missing = HostEnvironment();
+  missing.sources.clear();
+  EXPECT_FALSE(InteractiveSession::Create(fixture.owner, {}, {}, missing).ok());
+  auto invalid = HostEnvironment();
+  invalid.imports.emplace("bad alias", "host");
+  EXPECT_FALSE(InteractiveSession::Create(fixture.owner, {}, {}, invalid).ok());
+}
+
 TEST(FlowInteractive, ValuesRebindAndSyntaxErrorsDoNotReplayPreviousCells) {
   Fixture fixture;
   ASSERT_TRUE(fixture.Initialize().ok());

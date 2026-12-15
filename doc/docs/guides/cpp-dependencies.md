@@ -218,3 +218,11 @@ discovery with unrelated packages disabled. The source test checks parent
 settings, shared-library linkage, source-change rebuilding, and unchanged
 builds. Additional `-D` arguments to the source script select feature switches
 or dependency discovery settings.
+
+
+OpenTelemetry's trace, in-memory and ostream targets use its pinned source tree
+without fetching vendored Git submodules. Optional exporter, example and test
+submodules are not part of A11's telemetry dependency graph. This also avoids
+cloning a second JSON library during a fresh IDE configuration. The dependency
+fetch regression test runs against a local Git fixture with an unavailable JSON
+submodule: `python3 -m unittest scripts.tests.test_dependency_fetch`.

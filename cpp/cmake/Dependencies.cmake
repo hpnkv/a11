@@ -293,6 +293,8 @@ block(SCOPE_FOR VARIABLES)
       GIT_REPOSITORY https://github.com/open-telemetry/opentelemetry-cpp.git
       GIT_TAG v1.16.1
       GIT_SHALLOW TRUE
+      # Trace, in-memory and ostream targets use no vendored submodules.
+      GIT_SUBMODULES ""
       SYSTEM)
     FetchContent_MakeAvailable(opentelemetry-cpp)
     install(

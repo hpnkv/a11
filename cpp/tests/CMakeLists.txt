@@ -190,3 +190,11 @@ endif()
 add_executable(a11_llm_context_test llm_context_transform_test.cc)
 target_link_libraries(a11_llm_context_test PRIVATE a11::llm_context GTest::gtest_main a11::warnings)
 add_test(NAME a11_llm_context_test COMMAND a11_llm_context_test)
+
+find_package(Python3 QUIET COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+  add_test(NAME a11_dependency_fetch
+    COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/../../scripts/tests/test_dependency_fetch.py")
+  set_tests_properties(a11_dependency_fetch PROPERTIES TIMEOUT 30)
+endif()

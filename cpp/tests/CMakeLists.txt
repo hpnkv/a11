@@ -66,6 +66,13 @@ target_link_libraries(
                         nlohmann_json::nlohmann_json)
 add_test(NAME a11_core_test COMMAND a11_core_test)
 
+add_executable(a11_allocator_test allocator_initialization_test.cc)
+target_link_libraries(a11_allocator_test PRIVATE GTest::gtest_main
+  a11::warnings a11::allocator)
+add_test(NAME a11_allocator_test COMMAND a11_allocator_test)
+set_tests_properties(a11_allocator_test PROPERTIES TIMEOUT 10)
+
+
 # The Flow language has its own test binary to check its dependency boundary.
 add_executable(a11_flow_test
   flow_complete_test.cc

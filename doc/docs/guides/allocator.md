@@ -12,6 +12,12 @@ A11 in another process must preload it before startup.
 **A11's native executables**, including `a11_bench` and `a11-flow`, link the
 allocator directly.
 
+CMake consumers link `a11::allocator` on their executable. For mimalloc, this
+places its replacement object before consumer objects so allocator startup
+precedes allocation in global constructors. Adding `mimalloc.o` at the end of a
+library list can fail before `main` on macOS. `a11_allocator_test` exercises
+GoogleTest's pre-main allocation and registration in a separate process.
+
 **The `a11` command** re-executes itself once at startup with the allocator
 preloaded, so commands such as `a11 gateway` use it automatically. CPython
 3.14 and newer on macOS use the interpreter's allocator instead.

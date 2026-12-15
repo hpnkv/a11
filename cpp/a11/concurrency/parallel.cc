@@ -49,9 +49,23 @@ absl::Status RunAllToCompletion(
 
   // Await every one of them, including after a failure: see the header.
   absl::Status first;
+  bool cancellation_requested = false;
   for (const Task& task : tasks) {
-    if (absl::Status status = task.Await().status();
-        !status.ok() && first.ok()) {
+    absl::Status status = task.Await().status();
+    if (absl::IsCancelled(status) && !task.IsReady()) {
+      if (!cancellation_requested) {
+        cancellation_requested = true;
+        for (const Task& pending : tasks) {
+          pending.Cancel().IgnoreError();
+        }
+      }
+      // Cancellation interrupts Await, not the callable holding our captures.
+      // Join its actual completion before releasing the caller's stack.
+      thread::PermanentEvent completed;
+      task.OnReady([&completed](const auto&) { completed.Notify(); });
+      thread::Select({completed.OnEvent()});
+    }
+    if (!status.ok() && first.ok()) {
       first = std::move(status);
     }
   }

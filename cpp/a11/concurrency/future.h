@@ -169,10 +169,18 @@ class Future {
    *
    * A timeout or cancellation of the waiting fiber does not itself overwrite
    * the producer's result; another observer may continue waiting.
+   * Wait failures remain outer errors when T is absl::Status; a producer uses
+   * SetValue() to publish a Status as data.
    */
   absl::StatusOr<T> Await(absl::Time deadline = absl::InfiniteFuture()) const {
+    const auto failed = [](absl::Status status) {
+      // The StatusOr<Status> value constructor would turn this into data.
+      absl::StatusOr<T> result;
+      result.AssignStatus(std::move(status));
+      return result;
+    };
     if (state_ == nullptr) {
-      return absl::FailedPreconditionError("Future is not valid");
+      return failed(absl::FailedPreconditionError("Future is not valid"));
     }
     {
       thread::MutexLock lock(&state_->mu);
@@ -199,11 +207,11 @@ class Future {
       const int selected =
           thread::SelectUntil(deadline, {thread::OnCancel(), event->OnEvent()});
       if (selected == 0) {
-        return absl::CancelledError("Future wait cancelled");
+        return failed(absl::CancelledError("Future wait cancelled"));
       }
       if (selected < 0) {
-        return absl::DeadlineExceededError(
-            "Future was not ready before deadline");
+        return failed(absl::DeadlineExceededError(
+            "Future was not ready before deadline"));
       }
     } else {
       thread::MutexLock lock(&state_->mu);
@@ -213,8 +221,8 @@ class Future {
         }
         if (state_->cv->WaitWithDeadline(&state_->mu, deadline) &&
             !state_->result.has_value()) {
-          return absl::DeadlineExceededError(
-              "Future was not ready before deadline");
+          return failed(absl::DeadlineExceededError(
+              "Future was not ready before deadline"));
         }
       }
       return *state_->result;
@@ -222,7 +230,8 @@ class Future {
 
     thread::MutexLock lock(&state_->mu);
     if (!state_->result.has_value()) {
-      return absl::InternalError("Future wake-up did not publish a result");
+      return failed(
+          absl::InternalError("Future wake-up did not publish a result"));
     }
     return *state_->result;
   }
@@ -239,8 +248,9 @@ class Future {
       return;
     }
     if (state_ == nullptr) {
-      const absl::StatusOr<T> invalid =
-          absl::FailedPreconditionError("Future is not valid");
+      absl::StatusOr<T> invalid;
+      invalid.AssignStatus(
+          absl::FailedPreconditionError("Future is not valid"));
       internal::InvokeFutureCallback<T>(std::move(callback), invalid);
       return;
     }

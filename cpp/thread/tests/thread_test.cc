@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <atomic>
+#include <ctime>
 #include <memory>
 #include <thread>
 #include <utility>
@@ -22,8 +23,8 @@
 #include <absl/time/time.h>
 #include <gtest/gtest.h>
 
-#include "thread/concurrency.h"
 #include "thread/cases.h"
+#include "thread/concurrency.h"
 #include "thread/executor.h"
 #include "thread/internal/work_queue.h"
 
@@ -535,6 +536,30 @@ TEST(ThreadExecutorTest, TimersRegisteredInDecreasingOrderRunOnTime) {
       ASSERT_FALSE(cv.WaitWithDeadline(&mu, give_up));
     }
     EXPECT_LT(lateness, absl::Milliseconds(25)) << "delay " << delay;
+  }
+}
+
+TEST(ThreadExecutorTest, CompletedBurstsLeaveWorkersQuiescent) {
+  for (int round = 0; round < 8; ++round) {
+    std::vector<std::unique_ptr<Fiber>> work;
+    PermanentEvent release;
+    for (int index = 0; index < 16; ++index) {
+      work.push_back(NewTree({}, [&] { Select({release.OnEvent()}); }));
+    }
+    release.Notify();
+    for (const auto& fiber : work) {
+      fiber->Join();
+    }
+    absl::SleepFor(absl::Milliseconds(50));
+    const auto started = std::clock();
+    absl::SleepFor(absl::Milliseconds(250));
+    const double cpu_ms =
+        1000.0 * static_cast<double>(std::clock() - started) / CLOCKS_PER_SEC;
+    EXPECT_LT(cpu_ms, 100.0) << "completed burst " << round;
+    PermanentEvent responsive;
+    Post([&] { responsive.Notify(); });
+    EXPECT_EQ(
+        SelectUntil(absl::Now() + absl::Seconds(1), {responsive.OnEvent()}), 0);
   }
 }
 

@@ -72,6 +72,38 @@ bool StackMentions(const FiberSnapshot& fiber, std::string_view symbol) {
   return false;
 }
 
+TEST(FiberIntrospectTest, EmptyAndTruncatedNamesKeepTheirDiagnosticContract) {
+  const std::string long_name(2 * kFiberNameCapacity, 'n');
+  for (const auto name : {std::string_view{}, std::string_view(long_name)}) {
+    auto root = NewTree({.name = name}, [&] {
+      const auto root_id = CurrentFiberId();
+      Fiber child([&] {
+        const auto child_id = CurrentFiberId();
+        const auto snapshot = SnapshotFibers();
+        const auto* root_snapshot = FindById(snapshot, root_id);
+        const auto* child_snapshot = FindById(snapshot, child_id);
+        ASSERT_NE(root_snapshot, nullptr);
+        ASSERT_NE(child_snapshot, nullptr);
+        EXPECT_EQ(root_snapshot->name, name.substr(0, kFiberNameCapacity - 1));
+        EXPECT_TRUE(child_snapshot->name.empty());
+        SetCurrentFiberName(long_name);
+        const auto renamed = SnapshotFibers();
+        const auto* renamed_child = FindById(renamed, child_id);
+        ASSERT_NE(renamed_child, nullptr);
+        EXPECT_EQ(renamed_child->name,
+                  long_name.substr(0, kFiberNameCapacity - 1));
+        SetCurrentFiberName({});
+        const auto cleared = SnapshotFibers();
+        const auto* cleared_child = FindById(cleared, child_id);
+        ASSERT_NE(cleared_child, nullptr);
+        EXPECT_TRUE(cleared_child->name.empty());
+      });
+      child.Join();
+    });
+    root->Join();
+  }
+}
+
 TEST(StackWalkTest, RejectsFramesItCannotTrust) {
   void* frames[8];
   alignas(16) std::byte fake_stack[256] = {};

@@ -437,7 +437,9 @@ void SetCurrentFiberName(std::string_view name) {
     return;
   }
   const size_t length = std::min(name.size(), kFiberNameCapacity - 1);
-  std::memcpy(record->name, name.data(), length);
+  if (length != 0) {
+    std::memcpy(record->name, name.data(), length);
+  }
   std::memset(record->name + length, 0, kFiberNameCapacity - length);
 }
 

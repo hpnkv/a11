@@ -19,10 +19,15 @@
 #include <thread>
 #include <vector>
 
+#include <absl/cleanup/cleanup.h>
+#include <absl/status/status.h>
+#include <absl/status/status_macros.h>
+#include <absl/status/statusor.h>
 #include <absl/time/clock.h>
 #include <gtest/gtest.h>
 
 #include "a11/concurrency/executor.h"
+#include "a11/concurrency/parallel.h"
 #include "thread/boost_primitives.h"
 #include "thread/fiber.h"
 
@@ -42,6 +47,116 @@ TEST(FutureTest, PropagatesStatus) {
       []() -> absl::StatusOr<int> { return absl::DataLossError("bad data"); });
   EXPECT_EQ(value.Await(absl::Now() + absl::Seconds(5)).status().code(),
             absl::StatusCode::kDataLoss);
+}
+
+TEST(FutureTest, StatusValuesRemainDistinctFromProducerAndWaitFailures) {
+  Promise<absl::Status> producer;
+  auto pending = producer.future();
+  absl::StatusCode external = absl::StatusCode::kOk;
+  std::thread waiter([pending, &external] {
+    external = pending.Await(absl::Now()).status().code();
+  });
+  waiter.join();
+  EXPECT_EQ(external, absl::StatusCode::kDeadlineExceeded);
+  auto cooperative =
+      Submit<absl::Status>([pending] { return pending.Await(absl::Now()); });
+  EXPECT_EQ(cooperative.Await(absl::Now() + absl::Seconds(5)).status().code(),
+            absl::StatusCode::kDeadlineExceeded);
+  EXPECT_FALSE(pending.IsReady());
+  ASSERT_TRUE(producer.SetValue(absl::NotFoundError("status as data")).ok());
+  auto value = pending.Await();
+  ASSERT_TRUE(value.ok()) << value.status();
+  EXPECT_TRUE(absl::IsNotFound(*value));
+  Promise<absl::Status> failure;
+  ASSERT_TRUE(failure.SetStatus(absl::DataLossError("producer failure")).ok());
+  EXPECT_EQ(failure.future().Await().status().code(),
+            absl::StatusCode::kDataLoss);
+  Future<absl::Status> invalid;
+  EXPECT_EQ(invalid.Await().status().code(),
+            absl::StatusCode::kFailedPrecondition);
+  bool called = false;
+  invalid.OnReady([&called](const absl::StatusOr<absl::Status>& result) {
+    called = true;
+    EXPECT_EQ(result.status().code(), absl::StatusCode::kFailedPrecondition);
+  });
+  EXPECT_TRUE(called);
+}
+
+TEST(FutureTest, StatusWaitCancellationLeavesTheProducerAvailable) {
+  Promise<absl::Status> producer;
+  const auto pending = producer.future();
+  auto entered = std::make_shared<Promise<Unit>>();
+  auto observed = std::make_shared<Promise<absl::StatusCode>>();
+  auto waiter =
+      Submit<Unit>([pending, entered, observed]() -> absl::StatusOr<Unit> {
+        ABSL_RETURN_IF_ERROR(entered->SetValue(Unit{}));
+        const auto result = pending.Await();
+        ABSL_RETURN_IF_ERROR(observed->SetValue(result.status().code()));
+        ABSL_RETURN_IF_ERROR(result.status());
+        return Unit{};
+      });
+  ASSERT_TRUE(entered->future().Await(absl::Now() + absl::Seconds(5)).ok());
+  ASSERT_TRUE(waiter.Cancel().ok());
+  const auto result = observed->future().Await(absl::Now() + absl::Seconds(5));
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ(*result, absl::StatusCode::kCancelled);
+  EXPECT_FALSE(pending.IsReady());
+  EXPECT_EQ(waiter.Await(absl::Now() + absl::Seconds(5)).status().code(),
+            absl::StatusCode::kCancelled);
+  ASSERT_TRUE(producer.SetValue(absl::OkStatus()).ok());
+  const auto value = pending.Await();
+  ASSERT_TRUE(value.ok()) << value.status();
+  EXPECT_TRUE(value->ok());
+}
+
+TEST(FutureTest, RunAllJoinsOwnedWorkAfterTheWaitingFiberIsCancelled) {
+  for (const bool cooperative : {false, true}) {
+    struct Signals {
+      Promise<Unit> entered;
+      thread::PermanentEvent release;
+      Promise<Unit> child_done;
+    };
+
+    auto signals = std::make_shared<Signals>();
+    auto parent = SubmitTask([signals, cooperative] {
+      std::vector<absl::AnyInvocable<absl::Status() &&>> work;
+      work.emplace_back([signals, cooperative] {
+        signals->entered.SetValue(Unit{}).IgnoreError();
+        if (cooperative) {
+          thread::Select({thread::OnCancel(), signals->release.OnEvent()});
+        } else {
+          thread::Select({signals->release.OnEvent()});
+        }
+        signals->child_done.SetValue(Unit{}).IgnoreError();
+        return absl::OkStatus();
+      });
+      work.emplace_back([] { return absl::OkStatus(); });
+      return RunAllToCompletion(std::move(work));
+    });
+    const absl::Cleanup release = [&] {
+      if (!signals->release.HasBeenNotified()) {
+        signals->release.Notify();
+      }
+      parent.Await(absl::Now() + absl::Seconds(2)).IgnoreError();
+      signals->child_done.future()
+          .Await(absl::Now() + absl::Seconds(2))
+          .IgnoreError();
+    };
+    ASSERT_TRUE(
+        signals->entered.future().Await(absl::Now() + absl::Seconds(2)).ok());
+    ASSERT_TRUE(parent.Cancel().ok());
+    if (!cooperative) {
+      const auto pending = parent.Await(absl::Now() + absl::Milliseconds(50));
+      EXPECT_TRUE(absl::IsDeadlineExceeded(pending.status()))
+          << pending.status();
+      signals->release.Notify();
+    }
+    EXPECT_TRUE(absl::IsCancelled(
+        parent.Await(absl::Now() + absl::Seconds(2)).status()));
+    EXPECT_TRUE(signals->child_done.future()
+                    .Await(absl::Now() + absl::Seconds(2))
+                    .ok());
+  }
 }
 
 TEST(FutureTest, PendingWaitersWakeOnCompletionAndAbandonment) {

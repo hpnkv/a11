@@ -42,7 +42,9 @@ void InitDiagnostics(FiberDiagnostics* record, const Fiber* parent,
   record->parent_id = parent == nullptr ? 0 : parent->Diagnostics().id;
   record->creation_pc = creation_pc;
   const size_t length = std::min(name.size(), kFiberNameCapacity - 1);
-  std::memcpy(record->name, name.data(), length);
+  if (length != 0) {
+    std::memcpy(record->name, name.data(), length);
+  }
 }
 
 }  // namespace

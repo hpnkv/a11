@@ -1475,6 +1475,11 @@ void WorkerThreadPool::RunWorker(size_t index) {
       break;
     }
 
+    // The following scan and yield service this notification. Leaving it
+    // pending makes the spin path repeatedly rediscover an already drained
+    // wake without reaching the park that used to consume it.
+    self.consumed_seq = self.wake_seq.load(std::memory_order_acquire);
+
     // Workers reap finished fibers during their regular passes.
     if (++passes_since_reap >= kReapEveryPasses ||
         PendingReapCount() >= kReapBacklog) {

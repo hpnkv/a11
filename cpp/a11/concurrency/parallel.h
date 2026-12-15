@@ -72,6 +72,8 @@ std::vector<absl::StatusOr<T>> AwaitAll(
 /// returns the first error. Use it for independent ordered chains such as a
 /// sequence of writes followed by a close. `stack_size` sets each fiber's
 /// stack.
+/// Cancellation of the waiting fiber requests cancellation of pending work
+/// and still joins every callable before returning.
 absl::Status RunAllToCompletion(
     std::vector<absl::AnyInvocable<absl::Status() &&>> work,
     size_t stack_size = 256 * 1024);

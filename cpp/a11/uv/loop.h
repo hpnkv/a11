@@ -162,7 +162,10 @@ class UvExecutor {
     {
       IgnoreSigPipeIfDefaulted();
       loop_ = uvw::loop::create();
-      async_ = loop_->resource<uvw::async_handle>();
+      // resource() already initializes the handle. Use explicit allocation
+      // here because init() below reports its native error. Initializing twice
+      // corrupts libuv's intrusive handle list when another handle closes.
+      async_ = loop_->uninitialized_resource<uvw::async_handle>();
       const int initialized = async_->init();
       if (initialized != 0) {
         LOG(FATAL) << "Could not initialize the A11 libuv executor: "

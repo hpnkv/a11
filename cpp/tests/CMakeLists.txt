@@ -73,6 +73,12 @@ add_test(NAME a11_allocator_test COMMAND a11_allocator_test)
 set_tests_properties(a11_allocator_test PROPERTIES TIMEOUT 10)
 
 
+# Isolate the process-wide executor so the test can inspect its handle list.
+add_executable(a11_uv_test uv_loop_test.cc)
+target_link_libraries(a11_uv_test PRIVATE a11::uv GTest::gtest_main a11::warnings a11::allocator)
+add_test(NAME a11_uv_test COMMAND a11_uv_test)
+set_tests_properties(a11_uv_test PROPERTIES TIMEOUT 10)
+
 # The Flow language has its own test binary to check its dependency boundary.
 add_executable(a11_flow_test
   flow_complete_test.cc

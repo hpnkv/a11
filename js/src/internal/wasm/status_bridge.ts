@@ -28,7 +28,8 @@ export function statusFromBridgeFailure(error: unknown,
     if (typeof value === 'object' && value !== null) {
       const fields = value as Record<string, unknown>;
       const status = {code: fields.code, message: fields.message,
-        ...(fields.details === undefined ? {} : {details: fields.details})};
+        ...(fields.details === undefined ? {} : {details: fields.details}),
+        ...(fields.payloads === undefined ? {} : {payloads: fields.payloads})};
       if (isStatus(status) && status.code !== StatusCode.OK) return status;
     }
   }

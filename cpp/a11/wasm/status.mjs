@@ -21,18 +21,49 @@ export const StatusCode = Object.freeze({
   DATA_LOSS: 15, UNAUTHENTICATED: 16,
 });
 
-export function normalizeStatus(value, fallback = 'Native operation failed') {
-  if (value && typeof value === 'object' &&
-      Number.isInteger(value.code) && value.code >= StatusCode.OK &&
-      value.code <= StatusCode.UNAUTHENTICATED &&
-      typeof value.message === 'string' &&
-      (value.details === undefined ||
-       (Array.isArray(value.details) && value.details.every(
-         detail => detail !== null && typeof detail === 'object' &&
-           !Array.isArray(detail))))) {
-    return {code: value.code, message: value.message,
-      details: value.details ?? []};
+const payloadEncoder = new TextEncoder();
+const payloadDecoder = new TextDecoder('utf-8', {fatal: true});
+function validPayloads(value, code) {
+  if (value === undefined) return true;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return false;
+  if (Object.getOwnPropertySymbols(value).length) return false;
+  const fields = Object.getOwnPropertyDescriptors(value);
+  const keys = Object.keys(fields);
+  if (keys.length > 64 || (code === StatusCode.OK && keys.length)) return false;
+  let bytes = 0;
+  for (const key of keys) {
+    const field = fields[key];
+    if (!field || !('value' in field) || !field.enumerable ||
+        !key || key.length > 1024 || typeof field.value !== 'string') return false;
+    const keyBytes = payloadEncoder.encode(key);
+    if (keyBytes.length > 1024 || payloadDecoder.decode(keyBytes) !== key) return false;
+    const encoded = field.value;
+    if (encoded.length > 1048576 || encoded.length % 4) return false;
+    const padding = encoded.endsWith('==') ? 2 : encoded.endsWith('=') ? 1 : 0;
+    if (!/^[A-Za-z0-9+/]*$/.test(encoded.slice(0, encoded.length - padding))) return false;
+    bytes += encoded.length / 4 * 3 - padding;
+    if (bytes > 1048576) return false;
   }
+  return true;
+}
+
+export function normalizeStatus(value, fallback = 'Native operation failed') {
+  try {
+    if (value && typeof value === 'object' &&
+        Number.isInteger(value.code) && value.code >= StatusCode.OK &&
+        value.code <= StatusCode.UNAUTHENTICATED &&
+        typeof value.message === 'string' &&
+        (value.details === undefined ||
+         (Array.isArray(value.details) && value.details.every(
+           detail => detail !== null && typeof detail === 'object' &&
+             !Array.isArray(detail)))) && validPayloads(value.payloads, value.code)) {
+      return {code: value.code, message: value.message,
+        details: value.details ?? [],
+        ...(value.payloads === undefined ? {} : {payloads: {...value.payloads}})};
+    }
+  } catch {}
   return {code: StatusCode.INTERNAL, message: fallback, details: []};
 }
 

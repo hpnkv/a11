@@ -249,6 +249,7 @@ struct ChunkStoreWriter::State
         }
         in_flight_batch.emplace(Batch{
             .elements = std::move(elements),
+            .wire_payloads = {},
             .store_id = {},
             .streams = attached_streams,
         });
@@ -379,7 +380,7 @@ struct ChunkStoreWriter::State
     }
 
     // Assemble the message while this operation owns the batch. Stream handover
-    // follows operation release because WireStream::Send may block.
+    // follows operation release so codec and reference extensions can yield.
     data::WireMessage message;
     std::vector<Tee> tee_streams;
     if (operation_status.ok() && !active_batch.streams.empty()) {
@@ -532,8 +533,8 @@ struct ChunkStoreWriter::State
         // Ordinary byte/reference forwarding keeps its stackless hot path.
         auto sent = a11::SubmitTask(std::move(send));
         sent.OnReady([self = shared_from_this()](
-                         const absl::StatusOr<a11::Unit>& result) {
-          self->FinishTee(result.status());
+                         const absl::StatusOr<a11::Unit>& sent_result) {
+          self->FinishTee(sent_result.status());
         });
       } else {
         Scheduler().Schedule(

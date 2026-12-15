@@ -27,6 +27,7 @@ add_executable(a11_core_test
   http1_connection_test.cc
   http2_test.cc
   http2_concurrency_test.cc
+  http_connect_cleanup_test.cc
   http_url_test.cc
   http_fetch_test.cc
   http_connection_pool_test.cc
@@ -64,7 +65,7 @@ target_link_libraries(
   a11_core_test PRIVATE a11::concurrency a11::data a11::net a11::nodes
                         a11::stores a11::actions a11::service a11::obs
                         GTest::gtest_main a11::warnings a11::allocator
-                        nlohmann_json::nlohmann_json)
+                        nlohmann_json::nlohmann_json a11::uv)
 add_test(NAME a11_core_test COMMAND a11_core_test)
 
 add_executable(a11_allocator_test allocator_initialization_test.cc)

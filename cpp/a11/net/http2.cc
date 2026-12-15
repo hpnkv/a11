@@ -2470,6 +2470,41 @@ void* absl_nullable Http2Server::GetImpl() const {
   return state_->listener.get();
 }
 
+namespace {
+
+// Resource fields are accessed only on the libuv loop. Cancellation posts here.
+struct PendingHttpConnection {
+  std::shared_ptr<a11::Promise<std::shared_ptr<Http2Client>>> promise =
+      std::make_shared<a11::Promise<std::shared_ptr<Http2Client>>>();
+  std::shared_ptr<uvw::get_addr_info_req> resolver;
+  std::shared_ptr<uvw::tcp_handle> tcp;
+  std::shared_ptr<HttpTransport> transport;
+  a11::Future<std::shared_ptr<Http2Client>> retry;
+
+  void Fail(const absl::Status& status) {
+    if (promise->future().IsReady()) {
+      return;
+    }
+    promise->SetStatus(status).IgnoreError();
+    auto resolving = std::move(resolver);
+    auto connecting = std::move(tcp);
+    auto handshaking = std::move(transport);
+    if (resolving != nullptr) {
+      (void)resolving->cancel();
+    }
+    if (handshaking != nullptr) {
+      handshaking->Close(status).IgnoreError();
+    } else if (connecting != nullptr && !connecting->closing()) {
+      connecting->close();
+    }
+    if (retry.valid()) {
+      retry.Cancel().IgnoreError();
+    }
+  }
+};
+
+}  // namespace
+
 a11::Future<std::shared_ptr<Http2Client>> Http2Client::Connect(
     std::string host, std::uint16_t port, const Http2Options& options) {
   if (host.empty()) {
@@ -2490,25 +2525,52 @@ a11::Future<std::shared_ptr<Http2Client>> Http2Client::Connect(
     return a11::FailedFuture<std::shared_ptr<Http2Client>>(
         tls_context.status());
   }
-  auto promise = std::make_shared<a11::Promise<std::shared_ptr<Http2Client>>>();
+  auto pending = std::make_shared<PendingHttpConnection>();
+  auto promise = pending->promise;
   a11::Future<std::shared_ptr<Http2Client>> future = promise->future();
+  promise
+      ->SetCancellationCallback(
+          [weak = std::weak_ptr<PendingHttpConnection>(pending)] {
+            if (auto owner = weak.lock()) {
+              UvExecutor::Instance()
+                  .Post([owner] {
+                    owner->Fail(absl::CancelledError(
+                        "HTTP connection attempt cancelled"));
+                  })
+                  .IgnoreError();
+            }
+          })
+      .IgnoreError();
   absl::Status queued = UvExecutor::Instance().Post(
-      [promise, host = std::move(host), port, options,
+      [pending, promise, host = std::move(host), port, options,
        tls_context = std::move(*tls_context)]() mutable {
+        if (promise->future().IsReady()) {
+          return;
+        }
         std::shared_ptr<uvw::get_addr_info_req> resolver;
         resolver =
             UvExecutor::Instance().loop()->resource<uvw::get_addr_info_req>();
+        if (resolver == nullptr) {
+          pending->Fail(
+              absl::ResourceExhaustedError("Cannot allocate HTTP resolver"));
+          return;
+        }
+        pending->resolver = resolver;
         resolver->on<uvw::error_event>(
-            [promise](const uvw::error_event& event, uvw::get_addr_info_req&) {
-              promise
-                  ->SetStatus(absl::UnavailableError(
-                      absl::StrCat("HTTP/2 DNS lookup failed: ", event.what())))
-                  .IgnoreError();
+            [pending](const uvw::error_event& event, uvw::get_addr_info_req&) {
+              pending->resolver.reset();
+              pending->Fail(absl::UnavailableError(
+                  absl::StrCat("HTTP/2 DNS lookup failed: ", event.what())));
             });
         resolver->on<
-            uvw::addr_info_event>([promise, host, port, options, tls_context](
+            uvw::addr_info_event>([pending, promise, host, port, options,
+                                   tls_context](
                                       const uvw::addr_info_event& event,
                                       uvw::get_addr_info_req&) mutable {
+          pending->resolver.reset();
+          if (promise->future().IsReady()) {
+            return;
+          }
           const addrinfo* address = event.data.get();
           while (address != nullptr && address->ai_family != AF_INET &&
                  address->ai_family != AF_INET6) {
@@ -2523,20 +2585,41 @@ a11::Future<std::shared_ptr<Http2Client>> Http2Client::Connect(
           }
           std::shared_ptr<uvw::tcp_handle> tcp;
           tcp = UvExecutor::Instance().loop()->resource<uvw::tcp_handle>();
+          if (tcp == nullptr) {
+            pending->Fail(absl::ResourceExhaustedError(
+                "Cannot initialize HTTP TCP handle"));
+            return;
+          }
+          pending->tcp = tcp;
           SetNoDelay(tcp, "client");
           tcp->on<uvw::error_event>(
-              [promise](const uvw::error_event& error, uvw::tcp_handle&) {
-                promise
-                    ->SetStatus(absl::UnavailableError(absl::StrCat(
-                        "HTTP/2 connection failed: ", error.what())))
-                    .IgnoreError();
+              [pending](const uvw::error_event& error, uvw::tcp_handle&) {
+                pending->Fail(absl::UnavailableError(
+                    absl::StrCat("HTTP/2 connection failed: ", error.what())));
               });
-          tcp->on<uvw::connect_event>([promise, host, port, options,
+          tcp->on<uvw::connect_event>([weak =
+                                           std::weak_ptr<PendingHttpConnection>(
+                                               pending),
+                                       host, port, options,
                                        tls_context](const uvw::connect_event&,
                                                     uvw::tcp_handle& handle) {
+            auto pending = weak.lock();
+            if (pending == nullptr) {
+              if (!handle.closing()) {
+                handle.close();
+              }
+              return;
+            }
+            auto promise = pending->promise;
             const std::shared_ptr<uvw::tcp_handle> tcp_handle =
                 std::static_pointer_cast<uvw::tcp_handle>(
                     handle.shared_from_this());
+            if (promise->future().IsReady()) {
+              if (!handle.closing()) {
+                handle.close();
+              }
+              return;
+            }
             // Select the client protocol and the ALPN it will offer.
             using Preference = Http2Options::ProtocolPreference;
             bool use_http1 = false;
@@ -2560,16 +2643,23 @@ a11::Future<std::shared_ptr<Http2Client>> Http2Client::Connect(
                                                    options, tls_context, host);
             }
             if (!connection.ok()) {
-              promise->SetStatus(connection.status()).IgnoreError();
-              handle.close();
+              pending->Fail(connection.status());
               return;
             }
             std::shared_ptr<HttpTransport> ready_connection =
                 std::move(*connection);
+            pending->transport = ready_connection;
+            pending->tcp.reset();
             const bool tried_http1 = use_http1;
             ready_connection->Ready().OnReady(
-                [promise, host, port, options, tried_http1,
+                [pending, promise, host, port, options, tried_http1,
                  ready_connection](const absl::StatusOr<a11::Unit>& ready) {
+                  if (promise->future().IsReady()) {
+                    ready_connection
+                        ->Close(absl::CancelledError("HTTP attempt ended"))
+                        .IgnoreError();
+                    return;
+                  }
                   if (!ready.ok()) {
                     ready_connection->Close(ready.status()).IgnoreError();
                     // Cleartext try-and-downgrade: if the preferred protocol
@@ -2583,15 +2673,25 @@ a11::Future<std::shared_ptr<Http2Client>> Http2Client::Connect(
                                                     ? Preference::kHttp2
                                                     : Preference::kHttp11;
                       retry.client_allow_downgrade = false;
-                      Http2Client::Connect(host, port, retry)
-                          .OnReady(
-                              [promise](const absl::StatusOr<
-                                        std::shared_ptr<Http2Client>>& out) {
-                                (void)promise->SetResult(out);
-                              });
+                      pending->transport.reset();
+                      pending->retry = Http2Client::Connect(host, port, retry);
+                      pending->retry.OnReady(
+                          [pending,
+                           promise](const absl::StatusOr<
+                                    std::shared_ptr<Http2Client>>& out) {
+                            UvExecutor::Instance()
+                                .Post([pending, promise, out] {
+                                  if (out.ok()) {
+                                    promise->SetResult(out).IgnoreError();
+                                  } else {
+                                    pending->Fail(out.status());
+                                  }
+                                })
+                                .IgnoreError();
+                          });
                       return;
                     }
-                    promise->SetStatus(ready.status()).IgnoreError();
+                    pending->Fail(ready.status());
                     return;
                   }
                   struct MakeSharedEnabler final : Http2Client {
@@ -2604,16 +2704,13 @@ a11::Future<std::shared_ptr<Http2Client>> Http2Client::Connect(
                   std::shared_ptr<Http2Client> client =
                       std::make_shared<MakeSharedEnabler>(host, port, options,
                                                           ready_connection);
+                  pending->transport.reset();
                   promise->SetValue(std::move(client)).IgnoreError();
                 });
           });
           if (const int connected = tcp->connect(*address->ai_addr);
               connected != 0) {
-            promise
-                ->SetStatus(
-                    UvError(connected, "Starting HTTP/2 TCP connection"))
-                .IgnoreError();
-            tcp->close();
+            pending->Fail(UvError(connected, "Starting HTTP/2 TCP connection"));
           }
         });
         addrinfo hints{};
@@ -2623,8 +2720,8 @@ a11::Future<std::shared_ptr<Http2Client>> Http2Client::Connect(
         const int resolving =
             resolver->addr_info(host, std::to_string(port), &hints);
         if (resolving != 0) {
-          promise->SetStatus(UvError(resolving, "Starting HTTP/2 DNS lookup"))
-              .IgnoreError();
+          pending->resolver.reset();
+          pending->Fail(UvError(resolving, "Starting HTTP/2 DNS lookup"));
         }
       });
   if (!queued.ok()) {
@@ -2632,16 +2729,16 @@ a11::Future<std::shared_ptr<Http2Client>> Http2Client::Connect(
     return future;
   }
   if (options.deadline != absl::InfiniteFuture()) {
-    std::weak_ptr<a11::Promise<std::shared_ptr<Http2Client>>> weak = promise;
+    std::weak_ptr<PendingHttpConnection> weak = pending;
     a11::Schedule([future, weak, deadline = options.deadline]() {
       absl::Status status = future.Await(deadline).status();
       if (absl::IsDeadlineExceeded(status)) {
-        if (const std::shared_ptr<a11::Promise<std::shared_ptr<Http2Client>>>
-                pending = weak.lock();
-            pending != nullptr) {
-          pending
-              ->SetStatus(absl::DeadlineExceededError(
-                  "HTTP/2 connect deadline exceeded"))
+        if (auto owner = weak.lock()) {
+          UvExecutor::Instance()
+              .Post([owner] {
+                owner->Fail(absl::DeadlineExceededError(
+                    "HTTP/2 connect deadline exceeded"));
+              })
               .IgnoreError();
         }
       }

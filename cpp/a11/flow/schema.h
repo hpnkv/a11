@@ -26,7 +26,20 @@
 #include "a11/flow/diagnostic.h"
 #include "a11/flow/plan.h"
 
+namespace a11::actions {
+struct ActionSchema;
+}
+
 namespace a11::flow {
+
+/// Import an action interface and representable object metadata for generation.
+struct ActionDeclaration {
+  FlowPlan interface;
+  std::vector<DtoPlan> types;
+  std::vector<Diagnostic> diagnostics;
+};
+
+ActionDeclaration DeclareAction(const actions::ActionSchema& schema);
 
 /// Converts a Flow shape to JSON Schema Draft 2020-12.
 /// Referenced shapes use `$defs` and `$ref`, including self-references.

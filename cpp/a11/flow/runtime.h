@@ -36,6 +36,7 @@
 #include "a11/flow/parser.h"
 #include "a11/flow/plan.h"
 #include "a11/flow/resolve.h"
+#include "a11/flow/schema.h"
 #include "a11/flow/single_item.h"
 #include "a11/flow/values.h"
 
@@ -135,15 +136,6 @@ class CompiledProgram {
 /// dispatch an action can dispatch a composition without being told it is one.
 absl::StatusOr<actions::ActionSchema> FlowSchema(
     const FlowPlan& plan, const Program* absl_nullable shapes = nullptr);
-
-/// Import an action interface and representable object metadata for generation.
-struct ActionDeclaration {
-  FlowPlan interface;
-  std::vector<DtoPlan> types;
-  std::vector<Diagnostic> diagnostics;
-};
-
-ActionDeclaration DeclareAction(const actions::ActionSchema& schema);
 
 /// What a run needs besides the program.
 struct ExecutionSnapshot;

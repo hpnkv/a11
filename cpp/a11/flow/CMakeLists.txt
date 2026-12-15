@@ -52,6 +52,7 @@ set(A11_FLOW_LANG_SOURCES
 # and none of this, and keeping the two apart is what lets the tooling binary
 # stay small enough to bundle per platform.
 set(A11_FLOW_RUNTIME_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/action_declaration.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/interactive.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/interactive_actions.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/casefold.cc

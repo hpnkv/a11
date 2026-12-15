@@ -38,6 +38,37 @@ namespace {
 using syntax::As;
 using syntax::NodeKind;
 
+TEST(FlowParser, RequiredModifierPrecedesAnUpperOnlyFieldRange) {
+  const auto parsed = Parse("struct Limited { value: string required ..4096 }");
+  ASSERT_FALSE(parsed.HasErrors());
+  ASSERT_EQ(parsed.dtos.size(), 1);
+  ASSERT_EQ(parsed.dtos.front()->fields.size(), 1);
+  const auto& field = *parsed.dtos.front()->fields.front();
+  EXPECT_TRUE(field.required);
+  EXPECT_FALSE(field.range.has_minimum);
+  EXPECT_TRUE(field.range.has_maximum);
+  EXPECT_EQ(field.minimum_source, nullptr);
+  EXPECT_EQ(field.maximum_source, nullptr);
+}
+
+TEST(FlowConstant, NestedObjectsAndListsHaveIndependentValueOwnership) {
+  auto object = syntax::Constant::Null();
+  object.kind = syntax::Constant::Kind::kObject;
+  auto list = syntax::Constant::Null();
+  list.kind = syntax::Constant::Kind::kList;
+  list.items.push_back(syntax::Constant::Null());
+  list.items.push_back(syntax::Constant::String("original"));
+  object.pairs.emplace_back("nested", std::move(list));
+  auto copy = object;
+  ASSERT_EQ(copy.pairs.size(), 1);
+  ASSERT_EQ(copy.pairs.front().second.items.size(), 2);
+  EXPECT_EQ(copy.pairs.front().second.items.front().kind,
+            syntax::Constant::Kind::kNull);
+  copy.pairs.front().second.items.back().text = "changed";
+  EXPECT_EQ(object.pairs.front().second.items.back().text, "original");
+  EXPECT_EQ(copy.pairs.front().second.items.back().text, "changed");
+}
+
 TEST(FlowParser, OptionalProjectionKeepsItsOperatorAndStage) {
   const ParseResult parsed = Parse(R"(
 flow f {

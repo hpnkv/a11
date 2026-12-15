@@ -60,6 +60,13 @@ struct Word {
 /// A literal or folded literal expression, including nested lists and objects.
 /// Integer and floating-point values remain distinct.
 struct Constant {
+  Constant();
+  ~Constant();
+  Constant(const Constant&);
+  Constant(Constant&&) noexcept;
+  Constant& operator=(const Constant&);
+  Constant& operator=(Constant&&) noexcept;
+
   enum class Kind {
     kNull,
     kBool,
@@ -82,7 +89,7 @@ struct Constant {
   std::vector<Constant> items;
   std::vector<std::pair<std::string, Constant>> pairs;
 
-  static Constant Null() { return {}; }
+  static Constant Null();
 
   static Constant Bool(bool value);
   static Constant Integer(long long value);

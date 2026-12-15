@@ -198,6 +198,8 @@ class Completer {
 
   const ParseResult& parsed() const { return linked_->parsed; }
 
+  [[nodiscard]] const catalogue::Catalogue& known() const { return known_; }
+
   /// Whether this text is a flow body rather than a file of flows.
   [[nodiscard]] bool IsFragment() const {
     if (!parsed().flows.empty() || !parsed().dtos.empty() ||
@@ -298,6 +300,7 @@ class Completer {
         prefix_ =
             std::string(source_.substr(token.start, offset_ - token.start));
         prefix_start_ = token.start;
+        blocked_ = token.kind == TokenKind::kNumber;
       } else {
         blocked_ = true;
       }
@@ -311,6 +314,7 @@ class Completer {
         prefix_ = std::string(last.text);
         prefix_start_ = last.start;
         --cut_;
+        blocked_ = last.kind == TokenKind::kNumber;
       }
       // A comment and a string both run to the end of their line, so the caret
       // sitting at the end of one is the caret being *in* one -- somebody
@@ -1491,15 +1495,13 @@ class Completer {
       }
       const Program::ConstantPlan* plan =
           resolved_.program.Constant(constant.name.text);
-      const auto type = plan != nullptr
-                            ? std::optional(plan->ValueType())
-                            : constant.type;
+      const auto type =
+          plan != nullptr ? std::optional(plan->ValueType()) : constant.type;
       Add(constant.name.text, ProposalKind::kVariable, "",
           type.has_value() ? type->ToString() : "");
       proposals_.back().documentation =
           type.has_value()
-              ? absl::StrCat("Constant of type `", type->ToString(),
-                             "`.")
+              ? absl::StrCat("Constant of type `", type->ToString(), "`.")
               : "Module constant.";
     }
   }
@@ -2026,9 +2028,9 @@ CompleteResult CompleteAt(std::string_view source, size_t offset,
     return completer.Run();
   }
   const std::string wrapped = absl::StrCat(kFragmentPrefix, source, "\n}");
-  CompleteResult result =
-      Completer(wrapped, offset + kFragmentPrefix.size(), known, limits, budget)
-          .Run();
+  CompleteResult result = Completer(wrapped, offset + kFragmentPrefix.size(),
+                                    completer.known(), limits, budget)
+                              .Run();
   result.prefix_start = result.prefix_start >= kFragmentPrefix.size()
                             ? result.prefix_start - kFragmentPrefix.size()
                             : 0;

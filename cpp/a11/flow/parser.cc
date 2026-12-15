@@ -970,7 +970,8 @@ class ParserImpl {
                Peek(NewlinesAhead(ahead + 1)).IsWord()) {
           ahead = NewlinesAhead(ahead + 2);
         }
-        named_range = Peek(ahead).kind == TokenKind::kRange;
+        named_range = !vocabulary::FieldModifierWords().contains(Keyword()) &&
+                      Peek(ahead).kind == TokenKind::kRange;
       }
       if (At(TokenKind::kRange) || At(TokenKind::kNumber) ||
           At(TokenKind::kDuration) || named_range) {

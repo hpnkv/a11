@@ -75,6 +75,16 @@ TEST(FlowComplete, PlainPipelineNamesOfferCompletionSubjects) {
              "take until"));
 }
 
+TEST(FlowComplete, NumericLiteralsDoNotOfferIdentifierReplacements) {
+  for (const std::string_view source :
+       {"answer = 3|CARET|", "answer = 31|CARET|2", "answer = 3.14|CARET|",
+        "answer = -12|CARET|", "answer = 1e3|CARET|", "const value = 3|CARET|",
+        "flow f { value = 3|CARET| }"}) {
+    EXPECT_TRUE(At(source).proposals.empty()) << source;
+  }
+  EXPECT_TRUE(Offers(Names("struct Value { field: i3|CARET| }"), "i32"));
+}
+
 TEST(FlowComplete, OffersModuleConstantsAsValueSources) {
   const auto* offered = Find(
       "const int kLimit = 3\nflow f { out n: int\n"
@@ -87,27 +97,27 @@ TEST(FlowComplete, OffersModuleConstantsAsValueSources) {
 }
 
 TEST(FlowComplete, InfersConstantTypesForCompletion) {
-  const auto* pattern = Find(
-      "const kPattern = /hhh/\nflow f {\n  x = |CARET|", "kPattern");
+  const auto* pattern =
+      Find("const kPattern = /hhh/\nflow f {\n  x = |CARET|", "kPattern");
   ASSERT_NE(pattern, nullptr);
   EXPECT_EQ(pattern->type, "regex");
 
-  const auto* number = Find(
-      "const kNumber = 3\nflow f {\n  x = |CARET|", "kNumber");
+  const auto* number =
+      Find("const kNumber = 3\nflow f {\n  x = |CARET|", "kNumber");
   ASSERT_NE(number, nullptr);
   EXPECT_EQ(number->type, "integer");
 
-  const auto* alias = Find(
-      "const kNumber = 3\nconst kAlias = kNumber\nflow f {\n  x = |CARET|",
-      "kAlias");
+  const auto* alias =
+      Find("const kNumber = 3\nconst kAlias = kNumber\nflow f {\n  x = |CARET|",
+           "kAlias");
   ASSERT_NE(alias, nullptr);
   EXPECT_EQ(alias->type, "integer");
 }
 
 TEST(FlowComplete, CompletesConstantDeclarationsAndInitializers) {
   EXPECT_TRUE(Offers(Names("const |CARET|"), "string"));
-  EXPECT_TRUE(Offers(Names("const kFirst = 3\nconst kSecond = |CARET|"),
-                     "kFirst"));
+  EXPECT_TRUE(
+      Offers(Names("const kFirst = 3\nconst kSecond = |CARET|"), "kFirst"));
   EXPECT_FALSE(Offers(Names("const kFirst = |CARET|"), "kFirst"));
   const auto* field = Find(
       "const kRecord = {name: \"a\", count: 2}\n"
@@ -115,8 +125,8 @@ TEST(FlowComplete, CompletesConstantDeclarationsAndInitializers) {
       "name");
   ASSERT_NE(field, nullptr);
   EXPECT_EQ(field->type, "string");
-  EXPECT_TRUE(Offers(Names(
-      "const kRecord = {name: \"a\"}\nflow f {\n  x = kRecord.|CARET|"),
+  EXPECT_TRUE(Offers(
+      Names("const kRecord = {name: \"a\"}\nflow f {\n  x = kRecord.|CARET|"),
       "name"));
 }
 
@@ -132,14 +142,16 @@ TEST(FlowComplete, FieldModifierValuesOfferModuleConstants) {
   ASSERT_NE(fallback, nullptr);
   EXPECT_EQ(fallback->type, "string");
   EXPECT_EQ(fallback->insert, "kDefaultEmail");
-  EXPECT_TRUE(Offers(
-      Names(absl::StrCat(declarations,
-                         "struct Registration { email: string matching |CARET| }")),
-      "kPattern"));
-  EXPECT_TRUE(Offers(
-      Names(absl::StrCat(declarations,
-                         "struct Registration { email: string one of |CARET| }")),
-      "kChoices"));
+  EXPECT_TRUE(
+      Offers(Names(absl::StrCat(
+                 declarations,
+                 "struct Registration { email: string matching |CARET| }")),
+             "kPattern"));
+  EXPECT_TRUE(
+      Offers(Names(absl::StrCat(
+                 declarations,
+                 "struct Registration { email: string one of |CARET| }")),
+             "kChoices"));
   EXPECT_TRUE(Offers(
       Names(absl::StrCat(declarations,
                          "flow f { header \"x-email\" default |CARET| }")),

@@ -40,6 +40,17 @@ Location LocationOf(const Token& token) {
   return location;
 }
 
+Constant::Constant() = default;
+Constant::~Constant() = default;
+Constant::Constant(const Constant&) = default;
+Constant::Constant(Constant&&) noexcept = default;
+Constant& Constant::operator=(const Constant&) = default;
+Constant& Constant::operator=(Constant&&) noexcept = default;
+
+Constant Constant::Null() {
+  return {};
+}
+
 Constant Constant::Bool(bool value) {
   Constant constant;
   constant.kind = Kind::kBool;

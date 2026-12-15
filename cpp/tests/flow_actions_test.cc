@@ -1127,6 +1127,17 @@ TEST(SpawnProcessTest, KeepsStandardOutputAndStandardErrorApart) {
   EXPECT_EQ(out_lines[0], "to-out");
 }
 
+TEST(SpawnProcessTest, DrainsTrailingOutputBeforeReapingTheShell) {
+  const auto action = MakeSpawn(
+      CanRun({}), "sh",
+      nlohmann::json::array({"-c", "(sleep 0.05; printf tail) & printf head"}));
+  ASSERT_NE(action, nullptr);
+  ASSERT_TRUE(action->Run().ok());
+  ASSERT_TRUE(action->Wait(kPatience).Await().ok());
+  EXPECT_EQ(Concat(ReadAll(action, "stdout")), "headtail");
+  EXPECT_EQ(ReadOne(action, "exit_code"), 0);
+}
+
 TEST(SpawnProcessTest, WritesThePidBeforeAnyOutput) {
   const std::shared_ptr<Action> action =
       MakeSpawn(CanRun({}), "sh", nlohmann::json::array({"-c", "echo hi"}));
@@ -1270,6 +1281,22 @@ TEST(SpawnProcessTest, StopsALongRunningProcessAndSaysHow) {
   // Stopped on purpose, so `cancelled` -- and `signal` says which signal did it
   // rather than leaving the caller to decode an exit code of 143.
   EXPECT_EQ(status.code(), absl::StatusCode::kCancelled);
+}
+
+TEST(SpawnProcessTest, CancellationClosesBlockedInputAndReapsAfterOutputEof) {
+  const auto action = MakeSpawn(
+      CanRun({}), "sh",
+      nlohmann::json::array({"-c", "trap '' TERM; exec 1>&- 2>&-; sleep 120"}),
+      {{"grace", "40ms"}}, {std::string(2 * 1024 * 1024, 'x')});
+  ASSERT_NE(action, nullptr);
+  ASSERT_TRUE(action->Run().ok());
+  const auto pid = ReadOne(action, "pid");
+  ASSERT_TRUE(pid.has_value());
+  const auto started = absl::Now();
+  ASSERT_TRUE(action->Cancel().ok());
+  EXPECT_EQ(action->Wait(kPatience).Await().status().code(),
+            absl::StatusCode::kCancelled);
+  EXPECT_LT(absl::Now() - started, absl::Seconds(2));
 }
 
 TEST(SpawnProcessTest, StopsSuccessfullyAtTheOutputLineBound) {

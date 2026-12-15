@@ -809,6 +809,10 @@ if (A11_BUILD_HTTP)
     endif ()
 endif ()
 
+if (NOT EMSCRIPTEN AND UNIX)
+    add_subdirectory(a11/process)
+endif ()
+
 if (A11_BUILD_FLOW_ACTIONS)
     # The Flow standard library. Above a11::actions because that is what it
     # produces, and above nothing else: a host that wants `read_file` should not
@@ -833,7 +837,7 @@ if (A11_BUILD_FLOW_ACTIONS)
     # The loop. Unconditional: a deadline, a directory watch and a listening
     # socket all want it, and an action that has it only in some builds is an
     # action with two implementations, one of which nothing ever runs.
-    target_link_libraries(a11_flow_actions PRIVATE a11::uv)
+    target_link_libraries(a11_flow_actions PRIVATE a11::uv a11::process)
 endif ()
 
 if (A11_BUILD_FLOW_ACTIONS)
@@ -1295,6 +1299,9 @@ if (A11_BUILD_HTTP)
 endif ()
 if (A11_BUILD_FLOW_ACTIONS)
     list(APPEND A11_INSTALL_TARGETS a11_flow_actions a11_flow_interpreter_lib)
+endif ()
+if (TARGET a11_process)
+    list(APPEND A11_INSTALL_TARGETS a11_process)
 endif ()
 list(APPEND A11_INSTALL_TARGETS a11_llm_context a11_uv)
 include(cmake/Package.cmake)

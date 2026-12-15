@@ -14,13 +14,10 @@
 
 #include "sdk/flow/actions/process_actions.h"
 
-#include <array>
-#include <atomic>
-#include <cerrno>
+#include <algorithm>
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -29,7 +26,6 @@
 #include <utility>
 #include <vector>
 
-#include <absl/cleanup/cleanup.h>
 #include <absl/status/status.h>
 #include <absl/status/status_macros.h>
 #include <absl/status/statusor.h>
@@ -38,16 +34,7 @@
 #include <absl/strings/str_cat.h>
 #include <absl/time/clock.h>
 #include <absl/time/time.h>
-#include <fcntl.h>
 #include <nlohmann/json.hpp>
-#include <poll.h>
-#include <sys/resource.h>
-#include <sys/wait.h>
-#include <unistd.h>
-#if defined(__APPLE__)
-#include <paths.h>
-#include <spawn.h>
-#endif
 
 #include "a11/actions/action.h"
 #include "a11/actions/registry.h"
@@ -56,14 +43,14 @@
 #include "a11/concurrency/future.h"
 #include "a11/data/types.h"
 #include "a11/nodes/async_node.h"
+#include "a11/process/process.h"
 #include "sdk/flow/actions/options.h"
 #include "sdk/flow/actions/policy.h"
 #include "sdk/flow/actions/ports.h"
 #include "sdk/flow/actions/sandbox.h"
 #include "sdk/flow/actions/stop.h"
 #include "thread/concurrency.h"
-
-extern char** environ;
+#include "thread/select.h"
 
 namespace a11::sdk::flow {
 namespace {
@@ -73,44 +60,7 @@ using ::a11::actions::ActionHandler;
 using ::a11::actions::ActionSchema;
 using ::a11::nodes::AsyncNode;
 
-/// Poll interval for child output and cancellation: 50 ms.
-constexpr int kPollMilliseconds = 50;
 constexpr std::size_t kPipeChunkBytes = 64 * 1024;
-
-/// Ignore SIGPIPE on first use so closed child stdin writes return EPIPE.
-void IgnoreSigpipeOnce() {
-  static const bool ignored = []() {
-    // sigemptyset is a macro on some platforms, so it is called unqualified.
-    struct sigaction previous{};
-    if (::sigaction(SIGPIPE, nullptr, &previous) == 0 &&
-        previous.sa_handler != SIG_DFL) {
-      return true;  // Preserve an existing signal handler.
-    }
-    struct sigaction action{};
-    action.sa_handler = SIG_IGN;
-    sigemptyset(&action.sa_mask);
-    return ::sigaction(SIGPIPE, &action, nullptr) == 0;
-  }();
-  (void)ignored;
-}
-
-absl::Status ErrnoStatus(int code, std::string_view what) {
-  const std::string message = absl::StrCat(what, ": ", std::strerror(code));
-  switch (code) {
-    case ENOENT:
-      return absl::NotFoundError(message);
-    case EACCES:
-    case EPERM:
-      return absl::PermissionDeniedError(message);
-    case EAGAIN:
-    case EMFILE:
-    case ENFILE:
-    case ENOMEM:
-      return absl::ResourceExhaustedError(message);
-    default:
-      return absl::UnavailableError(message);
-  }
-}
 
 /// Portable signal names accepted by a control command.
 std::optional<int> SignalNamed(std::string_view name) {
@@ -176,65 +126,6 @@ std::string SignalName(int number) {
   }
 }
 
-/// A pipe whose ends close themselves. Both ends leak on an early return
-/// otherwise, and a leaked pipe per failed spawn is a process that eventually
-/// cannot spawn anything at all.
-class Pipe {
- public:
-  Pipe() = default;
-  Pipe(const Pipe&) = delete;
-  Pipe& operator=(const Pipe&) = delete;
-
-  ~Pipe() {
-    CloseRead();
-    CloseWrite();
-  }
-
-  absl::Status Open() {
-    int fds[2] = {-1, -1};
-    if (::pipe(fds) != 0) {
-      return ErrnoStatus(errno, "cannot create a pipe");
-    }
-    read_end_ = fds[0];
-    write_end_ = fds[1];
-    // So that neither end survives an exec in some *other* child spawned
-    // concurrently. The ends this child needs are dup2'd, which clears the
-    // flag.
-    (void)::fcntl(read_end_, F_SETFD, FD_CLOEXEC);
-    (void)::fcntl(write_end_, F_SETFD, FD_CLOEXEC);
-    return absl::OkStatus();
-  }
-
-  [[nodiscard]] int read_end() const { return read_end_; }
-
-  [[nodiscard]] int write_end() const { return write_end_; }
-
-  /// Transfers the write descriptor to its caller, which closes it after use.
-  int ReleaseWrite() {
-    const int fd = write_end_;
-    write_end_ = -1;
-    return fd;
-  }
-
-  void CloseRead() {
-    if (read_end_ >= 0) {
-      ::close(read_end_);
-      read_end_ = -1;
-    }
-  }
-
-  void CloseWrite() {
-    if (write_end_ >= 0) {
-      ::close(write_end_);
-      write_end_ = -1;
-    }
-  }
-
- private:
-  int read_end_ = -1;
-  int write_end_ = -1;
-};
-
 // ---------------------------------------------------------------------------
 // Options
 // ---------------------------------------------------------------------------
@@ -277,9 +168,8 @@ absl::StatusOr<SpawnSettings> ReadSpawnSettings(const Options& options,
             absl::StrCat("options.environment.", name, " must be a string"));
       }
       std::string text = entry.get<std::string>();
-      if (name.empty() || name.find('=') != std::string::npos ||
-          name.find('\0') != std::string::npos ||
-          text.find('\0') != std::string::npos) {
+      if (name.empty() || absl::StrContains(name, '=') ||
+          absl::StrContains(name, '\0') || absl::StrContains(text, '\0')) {
         return absl::InvalidArgumentError(
             "environment names must be nonempty and contain neither '=' nor "
             "NUL; environment values must not contain NUL");
@@ -323,286 +213,23 @@ absl::StatusOr<std::vector<std::string>> ReadArguments(
   return arguments;
 }
 
-// ---------------------------------------------------------------------------
-// Spawning
-// ---------------------------------------------------------------------------
-
-/**
- * Builds child strings and pointer arrays before fork. The fork-to-exec path
- * uses only operations safe without other threads or allocator locks.
- */
-class ChildPlan {
- public:
-  ChildPlan(std::string_view program, const std::vector<std::string>& arguments,
-            const SpawnSettings& settings) {
-    argument_storage_.reserve(arguments.size() + 1);
-    argument_storage_.emplace_back(program);
-    for (const std::string& argument : arguments) {
-      argument_storage_.push_back(argument);
-    }
-    argv_.reserve(argument_storage_.size() + 1);
-    for (std::string& argument : argument_storage_) {
-      argv_.push_back(argument.data());
-    }
-    argv_.push_back(nullptr);
-
-    for (const auto& [name, value] : settings.environment) {
-      environment_storage_.push_back(absl::StrCat(name, "=", value));
-    }
-    if (!settings.clear_environment) {
-      for (char** entry = environ; entry != nullptr && *entry != nullptr;
-           ++entry) {
-        const std::string_view existing(*entry);
-        const std::size_t equals = existing.find('=');
-        const std::string_view name = equals == std::string_view::npos
-                                          ? existing
-                                          : existing.substr(0, equals);
-        bool overridden = false;
-        for (const auto& [set_name, unused] : settings.environment) {
-          overridden = overridden || set_name == name;
-        }
-        if (!overridden) {
-          environment_storage_.emplace_back(existing);
-        }
-      }
-    }
-    envp_.reserve(environment_storage_.size() + 1);
-    for (std::string& entry : environment_storage_) {
-      envp_.push_back(entry.data());
-    }
-    envp_.push_back(nullptr);
-    cwd_ = settings.cwd;
-  }
-
-  /// Replaces the command with whatever entering the sandbox requires. Called
-  /// before the fork, like everything else here.
-  void WrapIn(const Sandbox& sandbox) {
-    const std::string program = argument_storage_.front();
-    const std::vector<std::string> rest(argument_storage_.begin() + 1,
-                                        argument_storage_.end());
-    const std::string wrapped_program = sandbox.WrapProgram(program);
-    const std::vector<std::string> wrapped_arguments =
-        sandbox.WrapCommand(program, rest);
-    if (wrapped_program == program && wrapped_arguments.size() == rest.size()) {
-      return;  // nothing to rewrite on this platform
-    }
-    argument_storage_.clear();
-    argument_storage_.push_back(wrapped_program);
-    for (const std::string& argument : wrapped_arguments) {
-      argument_storage_.push_back(argument);
-    }
-    argv_.clear();
-    argv_.reserve(argument_storage_.size() + 1);
-    for (std::string& argument : argument_storage_) {
-      argv_.push_back(argument.data());
-    }
-    argv_.push_back(nullptr);
-  }
-
-  [[nodiscard]] char* const* argv() const { return argv_.data(); }
-
-  [[nodiscard]] char** envp() const { return const_cast<char**>(envp_.data()); }
-
-  [[nodiscard]] const char* cwd() const {
-    return cwd_.empty() ? nullptr : cwd_.c_str();
-  }
-
-  [[nodiscard]] const char* program() const {
-    return argument_storage_.front().c_str();
-  }
-
- private:
-  std::vector<std::string> argument_storage_;
-  std::vector<char*> argv_;
-  std::vector<std::string> environment_storage_;
-  std::vector<char*> envp_;
-  std::string cwd_;
+// Action ports retain their existing line/byte semantics. The native resource
+// owns launch, bounded pipes, exit notification and cleanup, without JSON.
+struct ChildSlot {
+  thread::Mutex mutex;
+  std::weak_ptr<process::Process> child ABSL_GUARDED_BY(mutex);
 };
 
-/**
- * Launches a child and reports why execution could not start.
- *
- * On fork-based hosts the child writes errno to @p report when exec fails.
- */
-absl::StatusOr<pid_t> Spawn(const ChildPlan& plan, const Sandbox& sandbox,
-                            int stdin_fd, int stdout_fd, int stderr_fd,
-                            Pipe& report) {
-#if defined(__APPLE__)
-  // Darwin applies Seatbelt through the command prepared by WrapIn(). Launch
-  // directly through the kernel; allocator atfork callbacks cannot run from
-  // a worker fiber in the child of a multithreaded host.
-  (void)sandbox;
-  (void)report;
-  posix_spawn_file_actions_t files;
-  int error = posix_spawn_file_actions_init(&files);
-  if (error != 0) {
-    return ErrnoStatus(error, "cannot prepare process file actions");
-  }
-  const absl::Cleanup destroy_files = [&] {
-    (void)posix_spawn_file_actions_destroy(&files);
-  };
-  for (const auto& [source, destination] :
-       std::array<std::pair<int, int>, 3>{{{stdin_fd, STDIN_FILENO},
-                                           {stdout_fd, STDOUT_FILENO},
-                                           {stderr_fd, STDERR_FILENO}}}) {
-    error = posix_spawn_file_actions_adddup2(&files, source, destination);
-    if (error != 0) {
-      return ErrnoStatus(error, "cannot prepare a process pipe");
-    }
-  }
-  if (plan.cwd() != nullptr) {
-    error = posix_spawn_file_actions_addchdir_np(&files, plan.cwd());
-    if (error != 0) {
-      return ErrnoStatus(error, "cannot prepare the process directory");
-    }
-  }
-  posix_spawnattr_t attributes;
-  error = posix_spawnattr_init(&attributes);
-  if (error != 0) {
-    return ErrnoStatus(error, "cannot prepare process attributes");
-  }
-  const absl::Cleanup destroy_attributes = [&] {
-    (void)posix_spawnattr_destroy(&attributes);
-  };
-  error = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP);
-  if (error == 0) {
-    error = posix_spawnattr_setpgroup(&attributes, 0);
-  }
-  if (error != 0) {
-    return ErrnoStatus(error, "cannot prepare the process group");
-  }
-
-  // Search the child's PATH and cwd, including a deliberately empty PATH.
-  // posix_spawnp searches the parent's environment instead.
-  std::vector<std::string> candidates;
-  if (std::strchr(plan.program(), '/') != nullptr) {
-    candidates.emplace_back(plan.program());
-  } else {
-    std::string_view path = _PATH_DEFPATH;
-    for (auto* entry = plan.envp(); *entry != nullptr; ++entry) {
-      const std::string_view value(*entry);
-      if (absl::StartsWith(value, "PATH=")) {
-        path = value.substr(5);
-        break;
-      }
-    }
-    for (;;) {
-      const auto separator = path.find(':');
-      const auto directory = path.substr(0, separator);
-      candidates.push_back(absl::StrCat(directory.empty() ? "." : directory,
-                                        "/", plan.program()));
-      if (separator == std::string_view::npos) {
-        break;
-      }
-      path.remove_prefix(separator + 1);
-    }
-  }
-  bool denied = false;
-  for (auto& candidate : candidates) {
-    pid_t pid = -1;
-    error = posix_spawn(&pid, candidate.c_str(), &files, &attributes,
-                        plan.argv(), plan.envp());
-    if (error == ENOEXEC) {
-      // execvp accepts executable shell text without a shebang.
-      std::string shell = "/bin/sh";
-      std::vector<char*> arguments{shell.data(), candidate.data()};
-      for (auto* argument = plan.argv() + 1; *argument != nullptr; ++argument) {
-        arguments.push_back(*argument);
-      }
-      arguments.push_back(nullptr);
-      error = posix_spawn(&pid, shell.c_str(), &files, &attributes,
-                          arguments.data(), plan.envp());
-    }
-    if (error == 0) {
-      return pid;
-    }
-    denied |= error == EACCES;
-    if (error != ENOENT && error != ENOTDIR && error != EACCES) {
-      return ErrnoStatus(error, "cannot start the process");
-    }
-  }
-  return ErrnoStatus(denied ? EACCES : ENOENT,
-                     "cannot find the process program");
-#else
-  const pid_t pid = ::fork();
-  if (pid < 0) {
-    return ErrnoStatus(errno, "cannot fork");
-  }
-  if (pid == 0) {
-    const int report_fd = report.write_end();
-    const auto fail = [report_fd](int reason) {
-      // A short write here is not something the child can do anything about,
-      // and the parent treats a truncated report as "it failed, unclear why".
-      const ssize_t ignored = ::write(report_fd, &reason, sizeof(reason));
-      (void)ignored;
-      ::_exit(127);
-    };
-    if (::dup2(stdin_fd, STDIN_FILENO) < 0) {
-      fail(errno);
-    }
-    if (::dup2(stdout_fd, STDOUT_FILENO) < 0) {
-      fail(errno);
-    }
-    if (::dup2(stderr_fd, STDERR_FILENO) < 0) {
-      fail(errno);
-    }
-    if (plan.cwd() != nullptr && ::chdir(plan.cwd()) != 0) {
-      fail(errno);
-    }
-    // Its own process group, so signalling the child does not signal this
-    // process, and so a child that spawns children of its own can be stopped as
-    // a group rather than leaving orphans behind.
-    (void)::setpgid(0, 0);
-    // After chdir -- the working directory has to be resolvable before the
-    // ruleset takes effect -- and before exec, which is the only order in which
-    // the restriction covers the program rather than this frame.
-    if (const int reason = sandbox.Apply(); reason != 0) {
-      fail(reason);
-    }
-    // A pointer assignment, which is safe here where an allocation would not
-    // be: execvpe is not portable, and execvp reads this.
-    environ = plan.envp();
-    ::execvp(plan.program(), plan.argv());
-    fail(errno);
-  }
-  return pid;
-#endif
+template <typename T>
+std::shared_ptr<thread::PermanentEvent> WhenReady(const Future<T>& future) {
+  auto event = std::make_shared<thread::PermanentEvent>();
+  future.OnReady([event](const absl::StatusOr<T>&) { event->Notify(); });
+  return event;
 }
 
-/**
- * Signals the child's process group, falling back to its PID while group
- * creation races with cancellation. The parent also sets the child's group;
- * never signal the parent's process group.
- */
-void SignalChild(pid_t pid, int signal_number) {
-  if (::killpg(pid, signal_number) == 0) {
-    return;
-  }
-  if (errno == ESRCH) {
-    // Not in its own group yet: signal the process itself, which is always
-    // correct and is merely narrower than intended for a moment.
-    (void)::kill(pid, signal_number);
-  }
-}
-
-/// Reads the child's failure report, if it wrote one. Called once the write end
-/// is closed in the parent, so a child that exec'd successfully reads as EOF.
-std::optional<int> ReadSpawnFailure(int report_fd) {
-  int reason = 0;
-  const ssize_t got = ::read(report_fd, &reason, sizeof(reason));
-  if (got == static_cast<ssize_t>(sizeof(reason))) {
-    return reason;
-  }
-  return std::nullopt;
-}
-
-// ---------------------------------------------------------------------------
-// The run
-// ---------------------------------------------------------------------------
-
-/// What the poll loop needs to know about one of the child's output streams.
 struct OutputStream {
-  int fd = -1;
+  Future<std::string> pending;
+  std::shared_ptr<thread::PermanentEvent> ready;
   Sink bytes;
   LineSplitter lines;
   bool open = true;
@@ -610,7 +237,6 @@ struct OutputStream {
 
 absl::Status RunSpawnProcess(const std::shared_ptr<Action>& action,
                              const CapabilitiesPtr& capabilities) {
-  IgnoreSigpipeOnce();
   const ProcessPolicy& policy = capabilities->process;
 
   ABSL_ASSIGN_OR_RETURN(const std::optional<nlohmann::json> raw_options,
@@ -628,7 +254,7 @@ absl::Status RunSpawnProcess(const std::shared_ptr<Action>& action,
   ABSL_ASSIGN_OR_RETURN(const std::vector<std::string> arguments,
                         ReadArguments(action));
   for (const std::string& argument : arguments) {
-    if (argument.find('\0') != std::string::npos) {
+    if (absl::StrContains(argument, '\0')) {
       return absl::InvalidArgumentError(
           "process arguments must not contain NUL");
     }
@@ -652,12 +278,12 @@ absl::Status RunSpawnProcess(const std::shared_ptr<Action>& action,
 
   // The pid is not known until after the fork, and a control command naming a
   // signal may arrive before then. Shared, so the watcher can wait for one.
-  auto child_pid = std::make_shared<std::atomic<pid_t>>(-1);
+  auto child_slot = std::make_shared<ChildSlot>();
   ABSL_ASSIGN_OR_RETURN(
       const std::shared_ptr<StopSignal> stop,
       StopSignal::Create(
           action, kControlPort,
-          [child_pid](const nlohmann::json& command) -> absl::Status {
+          [child_slot](const nlohmann::json& command) -> absl::Status {
             if (!command.is_object() || !command.contains("command") ||
                 command.at("command") != "signal") {
               return absl::InvalidArgumentError(absl::StrCat(
@@ -676,15 +302,16 @@ absl::Status RunSpawnProcess(const std::shared_ptr<Action>& action,
               return absl::InvalidArgumentError(
                   absl::StrCat("no signal called ", name));
             }
-            const pid_t pid = child_pid->load(std::memory_order_acquire);
-            if (pid <= 0) {
-              return absl::FailedPreconditionError(
-                  "there is no process to signal yet");
+            std::shared_ptr<process::Process> child;
+            {
+              thread::MutexLock lock(&child_slot->mutex);
+              child = child_slot->child.lock();
             }
-            // The group where there is one, so a child that spawned children
-            // of its own does not leave them running.
-            SignalChild(pid, *number);
-            return absl::OkStatus();
+            if (!child) {
+              return absl::FailedPreconditionError(
+                  "There is no process to signal yet");
+            }
+            return child->Signal(*number);
           }));
 
   const auto give_up = [&](const absl::Status& reason) -> absl::Status {
@@ -693,120 +320,81 @@ absl::Status RunSpawnProcess(const std::shared_ptr<Action>& action,
     return reason;
   };
 
-  Pipe input;
-  Pipe output;
-  Pipe errors;
-  Pipe report;
-  for (Pipe* pipe : {&input, &output, &errors, &report}) {
-    if (const absl::Status opened = pipe->Open(); !opened.ok()) {
-      return give_up(opened);
-    }
-  }
-
-  // Prepared before the fork, because everything it needs to allocate has to be
-  // allocated before the fork. A policy with `required` fails here when
-  // confinement is unavailable.
-  absl::StatusOr<std::shared_ptr<Sandbox>> sandbox =
-      Sandbox::Prepare(*capabilities, program);
+  ABSL_ASSIGN_OR_RETURN(const auto stdin_node, action->GetInput("stdin"));
+  auto sandbox = Sandbox::Prepare(*capabilities, program);
   if (!sandbox.ok()) {
     return give_up(sandbox.status());
   }
-  if (const absl::Status written =
+  if (const auto written =
           outputs["sandbox"].PutOnlyText((*sandbox)->Describe());
       !written.ok()) {
     return give_up(written);
   }
-
-  ChildPlan plan(program, arguments, settings);
-  plan.WrapIn(**sandbox);
-  absl::StatusOr<pid_t> spawned =
-      Spawn(plan, **sandbox, input.read_end(), output.write_end(),
-            errors.write_end(), report);
-  if (!spawned.ok()) {
-    return give_up(spawned.status());
+  process::Options launch{
+      .program = (*sandbox)->WrapProgram(program),
+      .arguments = (*sandbox)->WrapCommand(program, arguments),
+      .cwd = std::move(settings.cwd),
+      .environment = std::move(settings.environment),
+      .clear_environment = settings.clear_environment};
+  process::ChildSetup setup;
+  if ((*sandbox)->kind() == SandboxKind::kLandlock) {
+    setup.context = sandbox->get();
+    setup.apply = [](const void* context) {
+      return static_cast<const Sandbox*>(context)->Apply();
+    };
   }
-  // The parent's half of the setpgid race described on SignalChild: whichever
-  // of the two runs first wins, and the loser fails harmlessly.
-  (void)::setpgid(*spawned, *spawned);
-  child_pid->store(*spawned, std::memory_order_release);
-
-  // The parent holds only its own ends. Closing the child's is what makes a
-  // read return EOF when the child exits, rather than blocking forever on a
-  // descriptor this process is still holding open.
-  input.CloseRead();
-  output.CloseWrite();
-  errors.CloseWrite();
-  report.CloseWrite();
-
-  if (const std::optional<int> failure = ReadSpawnFailure(report.read_end());
-      failure.has_value()) {
-    int discarded = 0;
-    (void)::waitpid(*spawned, &discarded, 0);
-    return give_up(
-        ErrnoStatus(*failure, absl::StrCat("cannot run '", program, "'")));
+  if (stop->stopped()) {
+    return give_up(stop->Check());
   }
-
-  // Before any output, so a flow can order something else behind the process
-  // having started.
-  if (const absl::Status written =
-          outputs["pid"].PutOnly(nlohmann::json(*spawned));
+  auto started = process::Process::Start(launch, setup);
+  if (!started.ok()) {
+    return give_up(started.status());
+  }
+  const std::shared_ptr<process::Process> child(std::move(*started));
+  {
+    thread::MutexLock lock(&child_slot->mutex);
+    child_slot->child = child;
+  }
+  if (const auto written = outputs["pid"].PutOnly(nlohmann::json(child->pid()));
       !written.ok()) {
     return give_up(written);
   }
 
-  // stdin is fed by a fiber of its own: feeding it means reading a port, which
-  // blocks, and the same fiber cannot also be polling for output. The fiber
-  // owns the pipe's write end and closes it when the content stream ends.
-  absl::StatusOr<std::shared_ptr<AsyncNode>> content =
-      action->GetInput("stdin");
-  if (!content.ok()) {
-    return give_up(content.status());
-  }
-  const std::shared_ptr<AsyncNode>& stdin_node = *content;
-  a11::Task feeder =
-      a11::SubmitTask([node = stdin_node, stdin_fd = input.ReleaseWrite(),
-                       stop]() -> absl::Status {
-        while (!stop->stopped()) {
-          absl::StatusOr<std::optional<data::Chunk>> chunk =
-              node->NextChunk().Await();
-          if (!chunk.ok() || !chunk->has_value() || (*chunk)->IsNull()) {
-            break;
-          }
-          absl::StatusOr<std::string> bytes = BytesOfChunk(**chunk);
-          if (!bytes.ok()) {
-            break;
-          }
-          const std::string& payload = *bytes;
-          std::size_t at = 0;
-          bool broken = false;
-          while (at < payload.size() && !broken) {
-            const ssize_t put =
-                ::write(stdin_fd, payload.data() + at, payload.size() - at);
-            if (put < 0) {
-              if (errno == EINTR) {
-                continue;
-              }
-              // EPIPE: the child stopped reading. Its business rather than an
-              // error -- `head -1` of a long stream is a correct program.
-              broken = true;
-              break;
-            }
-            at += static_cast<std::size_t>(put);
-          }
-          if (broken) {
-            break;
-          }
+  // Input and output suspend independently. A blocked native write retains at
+  // most one 64 KiB chunk; shutdown closes the endpoint before joining its fiber.
+  const Task feeder = SubmitTask([stdin_node, child, stop]() -> absl::Status {
+    while (!stop->stopped()) {
+      auto chunk = stdin_node->NextChunk().Await();
+      if (!chunk.ok() || !chunk->has_value() || (*chunk)->IsNull()) {
+        break;
+      }
+      auto bytes = BytesOfChunk(**chunk);
+      if (!bytes.ok()) {
+        break;
+      }
+      size_t at = 0;
+      while (at < bytes->size()) {
+        const size_t count = std::min(kPipeChunkBytes, bytes->size() - at);
+        if (!child->WriteStdin(bytes->substr(at, count)).Await().ok()) {
+          child->CloseStdin();
+          return absl::OkStatus();  // Early stdin closure (e.g. head) is valid.
         }
-        ::close(stdin_fd);
-        return absl::OkStatus();
-      });
-
-  OutputStream streams[2] = {
-      {output.read_end(), outputs["stdout"],
-       LineSplitter(outputs["stdout_lines"])},
-      {errors.read_end(), outputs["stderr"],
-       LineSplitter(outputs["stderr_lines"])},
-  };
+        at += count;
+      }
+    }
+    child->CloseStdin();
+    return absl::OkStatus();
+  });
+  const auto feeder_ready = WhenReady(feeder);
+  OutputStream streams[2] = {{.pending = child->ReadStdout(),
+                              .bytes = outputs["stdout"],
+                              .lines = LineSplitter(outputs["stdout_lines"])},
+                             {.pending = child->ReadStderr(),
+                              .bytes = outputs["stderr"],
+                              .lines = LineSplitter(outputs["stderr_lines"])}};
+  for (auto& stream : streams) {
+    stream.ready = WhenReady(stream.pending);
+  }
 
   absl::Status trouble = absl::OkStatus();
   std::uint64_t produced = 0;
@@ -815,183 +403,157 @@ absl::Status RunSpawnProcess(const std::shared_ptr<Action>& action,
   bool output_truncated = false;
   bool termed = false;
   absl::Time term_at = absl::InfiniteFuture();
-  // On the heap: a fiber's stack is measured in kilobytes, and 64 KiB of local
-  // buffer would run off the end of it.
-  std::string buffer(kPipeChunkBytes, '\0');
-
-  while ((streams[0].open || streams[1].open) && trouble.ok()) {
-    // Give this worker's fiber scheduler a turn. That is a deadlock, and it was
-    // one: `SpawnProcessTest.StopsALongRunningProcessAndSaysHow` failed about
-    // 40% of the time under load without this yield and not at all with it.
-    thread::SleepFor(absl::ZeroDuration());
-    if (stop->stopped() && !termed) {
-      // Asked nicely first: a program that flushes its output on SIGTERM gets
-      // the chance to, and the reading below carries on so that what it flushes
-      // is not thrown away.
+  bool killed = false;
+  const auto terminate = [&] {
+    if (!termed) {
       termed = true;
       term_at = absl::Now();
-      SignalChild(*spawned, SIGTERM);
-      // And unblock the feeder, which may be parked waiting for content that
-      // is not coming now.
+      child->Signal(SIGTERM).IgnoreError();
       stdin_node->CancelReader();
+      child->CloseStdin();
     }
-    if (termed && absl::Now() - term_at > settings.grace) {
-      SignalChild(*spawned, SIGKILL);
-      term_at = absl::InfiniteFuture();  // once is enough
+  };
+  const auto escalate = [&] {
+    if (termed && !killed && absl::Now() >= term_at + settings.grace) {
+      child->Signal(SIGKILL).IgnoreError();
+      killed = true;
     }
-
-    struct pollfd waiting[2] = {};
-    int count = 0;
-    for (const OutputStream& stream : streams) {
-      if (stream.open) {
-        waiting[count].fd = stream.fd;
-        waiting[count].events = POLLIN;
-        ++count;
-      }
+  };
+  while ((streams[0].open || streams[1].open) && trouble.ok()) {
+    if (stop->stopped() || thread::Cancelled()) {
+      terminate();
     }
-    const int ready =
-        ::poll(waiting, static_cast<nfds_t>(count), kPollMilliseconds);
-    if (ready < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      trouble = ErrnoStatus(errno, "cannot wait for the process's output");
+    escalate();
+    const auto deadline =
+        termed && !killed ? term_at + settings.grace : absl::InfiniteFuture();
+    const int selected = thread::SelectUntil(
+        deadline, {termed ? thread::NonSelectableCase() : stop->OnStop(),
+                   termed ? thread::NonSelectableCase() : thread::OnCancel(),
+                   streams[0].open ? streams[0].ready->OnEvent()
+                                   : thread::NonSelectableCase(),
+                   streams[1].open ? streams[1].ready->OnEvent()
+                                   : thread::NonSelectableCase()});
+    if (selected < 2) {
+      continue;
+    }
+    const auto index = static_cast<size_t>(selected - 2);
+    OutputStream* stream = &streams[index];
+    auto read =
+        stream->pending.Await();  // Ready; cancellation cannot discard it.
+    if (!read.ok()) {
+      trouble = read.status();
       break;
     }
-    if (ready == 0) {
-      continue;  // nothing said anything; round again to re-check the stop
+    if (read->empty()) {
+      stream->open = false;
+      trouble = stream->lines.Flush();
+      continue;
     }
-
-    for (int i = 0; i < count; ++i) {
-      if ((waiting[i].revents & (POLLIN | POLLHUP | POLLERR)) == 0) {
-        continue;
+    const std::string_view piece(*read);
+    if (line_limit_reached) {
+      output_truncated = true;
+      if (!termed) {
+        termed = true;
+        term_at = absl::Now();
+        child->Signal(SIGTERM).IgnoreError();
+        stdin_node->CancelReader();
+        child->CloseStdin();
       }
-      OutputStream* stream = nullptr;
-      for (OutputStream& candidate : streams) {
-        if (candidate.open && candidate.fd == waiting[i].fd) {
-          stream = &candidate;
+      stream->pending = index == 0 ? child->ReadStdout() : child->ReadStderr();
+      stream->ready = WhenReady(stream->pending);
+      continue;
+    }
+    std::string_view visible = piece;
+    if (settings.max_output_lines != 0) {
+      std::size_t at = 0;
+      while (at < piece.size() && output_lines < settings.max_output_lines) {
+        const std::size_t newline = piece.find('\n', at);
+        if (newline == std::string_view::npos) {
+          break;
         }
+        ++output_lines;
+        at = newline + 1;
       }
-      if (stream == nullptr) {
-        continue;
-      }
-      const ssize_t got = ::read(stream->fd, buffer.data(), buffer.size());
-      if (got < 0) {
-        if (errno == EINTR || errno == EAGAIN) {
-          continue;
-        }
-        trouble = ErrnoStatus(errno, "cannot read the process's output");
-        break;
-      }
-      if (got == 0) {
-        stream->open = false;  // the child closed it, or exited
-        if (const absl::Status flushed = stream->lines.Flush(); !flushed.ok()) {
-          trouble = flushed;
-        }
-        continue;
-      }
-      const std::string_view piece(buffer.data(),
-                                   static_cast<std::size_t>(got));
-      if (line_limit_reached) {
+      if (output_lines >= settings.max_output_lines) {
+        line_limit_reached = true;
+        visible = piece.substr(0, at);
         output_truncated = true;
         if (!termed) {
           termed = true;
           term_at = absl::Now();
-          SignalChild(*spawned, SIGTERM);
+          child->Signal(SIGTERM).IgnoreError();
           stdin_node->CancelReader();
+          child->CloseStdin();
         }
-        continue;
-      }
-      std::string_view visible = piece;
-      if (settings.max_output_lines != 0) {
-        std::size_t at = 0;
-        while (at < piece.size() && output_lines < settings.max_output_lines) {
-          const std::size_t newline = piece.find('\n', at);
-          if (newline == std::string_view::npos) {
-            break;
-          }
-          ++output_lines;
-          at = newline + 1;
-        }
-        if (output_lines >= settings.max_output_lines) {
-          line_limit_reached = true;
-          visible = piece.substr(0, at);
-          output_truncated = true;
-          if (!termed) {
-            termed = true;
-            term_at = absl::Now();
-            SignalChild(*spawned, SIGTERM);
-            stdin_node->CancelReader();
-          }
-        }
-      }
-      produced += visible.size();
-      if (settings.max_output_bytes != 0 &&
-          produced > settings.max_output_bytes) {
-        trouble = absl::ResourceExhaustedError(absl::StrCat(
-            "the process produced more than the ", settings.max_output_bytes,
-            " bytes of output this call allows"));
-        break;
-      }
-      if (const absl::Status written =
-              stream->bytes.PutBytes(std::string(visible));
-          !written.ok()) {
-        trouble = written;
-        break;
-      }
-      if (const absl::Status written = stream->lines.Feed(visible);
-          !written.ok()) {
-        trouble = written;
-        break;
       }
     }
+    produced += visible.size();
+    if (settings.max_output_bytes != 0 &&
+        produced > settings.max_output_bytes) {
+      trouble = absl::ResourceExhaustedError(absl::StrCat(
+          "the process produced more than the ", settings.max_output_bytes,
+          " bytes of output this call allows"));
+      break;
+    }
+    if (const absl::Status written =
+            stream->bytes.PutBytes(std::string(visible));
+        !written.ok()) {
+      trouble = written;
+      break;
+    }
+    if (const absl::Status written = stream->lines.Feed(visible);
+        !written.ok()) {
+      trouble = written;
+      break;
+    }
+    stream->pending = index == 0 ? child->ReadStdout() : child->ReadStderr();
+    stream->ready = WhenReady(stream->pending);
   }
 
   if (!trouble.ok()) {
-    // Whatever went wrong here, the child is this action's responsibility and
-    // must not outlive it.
-    SignalChild(*spawned, SIGKILL);
+    child->Signal(SIGKILL).IgnoreError();
   }
-
-  // The feeder is joined before the wait: both output pipes are at EOF by now,
-  // so the child has finished writing, and anything still owed to its standard
-  // input is owed to a process that is about to be reaped.
   stdin_node->CancelReader();
+  child->CloseStdin();
+  // Explicit readiness waits complete cleanup even on a cancelled owner fiber.
+  // Future::Await by itself must remain cancellable for ordinary consumers.
+  thread::Select({feeder_ready->OnEvent()});
   feeder.Await().IgnoreError();
-
-  int wait_status = 0;
-  struct rusage usage{};
-  const pid_t reaped = ::wait4(*spawned, &wait_status, 0, &usage);
+  const auto exit_future = child->Wait();
+  const auto exit_ready = WhenReady(exit_future);
+  while (!exit_ready->HasBeenNotified()) {
+    if (stop->stopped() || thread::Cancelled()) {
+      terminate();
+    }
+    escalate();
+    thread::SelectUntil(
+        termed && !killed ? term_at + settings.grace : absl::InfiniteFuture(),
+        {exit_ready->OnEvent(),
+         termed ? thread::NonSelectableCase() : stop->OnStop(),
+         termed ? thread::NonSelectableCase() : thread::OnCancel()});
+  }
+  const auto exit = exit_future.Await();
   stop->Join();
-
   if (!trouble.ok()) {
     outputs.Abort(trouble).IgnoreError();
     return trouble;
   }
-  if (reaped < 0) {
-    const absl::Status failed =
-        ErrnoStatus(errno, "cannot collect the process's exit status");
-    outputs.Abort(failed).IgnoreError();
-    return failed;
+  if (!exit.ok()) {
+    outputs.Abort(exit.status()).IgnoreError();
+    return exit.status();
   }
-
-  const bool signalled = WIFSIGNALED(wait_status);
-  const int code =
-      signalled ? 128 + WTERMSIG(wait_status) : WEXITSTATUS(wait_status);
-  ABSL_RETURN_IF_ERROR(outputs["exit_code"].PutOnly(nlohmann::json(code)));
-  // Report signal termination separately from the exit code.
+  ABSL_RETURN_IF_ERROR(
+      outputs["exit_code"].PutOnly(nlohmann::json(exit->code)));
   ABSL_RETURN_IF_ERROR(outputs["signal"].PutOnly(
-      signalled ? nlohmann::json(SignalName(WTERMSIG(wait_status)))
-                : nlohmann::json()));
+      exit->signal == 0 ? nlohmann::json()
+                        : nlohmann::json(SignalName(exit->signal))));
   ABSL_RETURN_IF_ERROR(
       outputs["output_truncated"].PutOnly(nlohmann::json(output_truncated)));
-  ABSL_RETURN_IF_ERROR(outputs["usage"].PutOnly(nlohmann::json{
-      {"user_ms", static_cast<std::int64_t>(usage.ru_utime.tv_sec) * 1000 +
-                      usage.ru_utime.tv_usec / 1000},
-      {"system_ms", static_cast<std::int64_t>(usage.ru_stime.tv_sec) * 1000 +
-                        usage.ru_stime.tv_usec / 1000},
-      {"max_rss_bytes", static_cast<std::int64_t>(usage.ru_maxrss)},
-      {"output_bytes", produced}}));
+  ABSL_RETURN_IF_ERROR(outputs["usage"].PutOnly(
+      nlohmann::json{{"user_ms", exit->user_ms},
+                     {"system_ms", exit->system_ms},
+                     {"max_rss_bytes", exit->max_rss_bytes},
+                     {"output_bytes", produced}}));
 
   // Publish terminal values before reporting a deadline or cancellation.
   absl::Status ended = outputs.Finish();

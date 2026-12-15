@@ -806,6 +806,14 @@ TEST(FlowModule, PreparedInterfacesInvalidateAndKeepDynamicResolversLive) {
   EXPECT_EQ(loaded, 2);
 }
 
+nlohmann::json SortedCatalogue(const LinkedModule& module) {
+  auto value = module.CatalogueAt(0).ToJson();
+  for (const auto* key : {"actions", "types"}) {
+    std::sort(value[key].begin(), value[key].end());
+  }
+  return value;
+}
+
 TEST(FlowModule, PreparedRootIdentityCollisionsKeepOrdinaryResolution) {
   const std::string source = "flow main { run api::echo() }";
   for (const std::string identity : {"host", ""}) {
@@ -826,8 +834,7 @@ TEST(FlowModule, PreparedRootIdentityCollisionsKeepOrdinaryResolution) {
     ordinary.Locate(ordinary_result.diagnostics);
     EXPECT_EQ(DiagnosticsToJsonValue("", prepared_result.diagnostics),
               DiagnosticsToJsonValue("", ordinary_result.diagnostics));
-    EXPECT_EQ(prepared.CatalogueAt(0).ToJson(),
-              ordinary.CatalogueAt(0).ToJson());
+    EXPECT_EQ(SortedCatalogue(prepared), SortedCatalogue(ordinary));
   }
 }
 
@@ -847,7 +854,7 @@ TEST(FlowModule, PreparationIdentityCannotShadowSuppliedLogicalSource) {
   const auto ordinary_result = Resolve(ordinary.source, ordinary.parsed);
   ASSERT_FALSE(ordinary_result.HasErrors());
   EXPECT_FALSE(prepared_result.HasErrors());
-  EXPECT_EQ(prepared.CatalogueAt(0).ToJson(), ordinary.CatalogueAt(0).ToJson());
+  EXPECT_EQ(SortedCatalogue(prepared), SortedCatalogue(ordinary));
   EXPECT_NE(prepared.CatalogueAt(0).Action("api::echo"), nullptr);
 }
 

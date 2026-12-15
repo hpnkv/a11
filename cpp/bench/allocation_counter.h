@@ -32,7 +32,9 @@ struct HeapSample {
 
 void BeginAllocationSample();
 AllocationSample EndAllocationSample();
+// Heap samples cover the system allocator on macOS; other builds return zero.
 HeapSample CurrentHeapSample();
+bool HeapSamplesAvailable();
 bool AllocationSamplesAvailable();
 }  // namespace a11::bench
 #endif  // A11_BENCH_ALLOCATION_COUNTER_H_

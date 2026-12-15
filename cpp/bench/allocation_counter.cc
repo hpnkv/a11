@@ -19,7 +19,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <new>
-#if defined(__APPLE__)
+#if defined(__APPLE__) && defined(A11_BENCH_ALLOCATION_SAMPLES)
 #include <malloc/malloc.h>
 #endif
 
@@ -28,12 +28,14 @@ std::atomic<bool> sampling{false};
 std::atomic<size_t> calls{0};
 std::atomic<size_t> requested_bytes{0};
 
+#if defined(A11_BENCH_ALLOCATION_SAMPLES)
 void Record(size_t size) {
   if (sampling.load(std::memory_order_relaxed)) {
     calls.fetch_add(1, std::memory_order_relaxed);
     requested_bytes.fetch_add(size, std::memory_order_relaxed);
   }
 }
+#endif
 }  // namespace
 
 #if defined(A11_BENCH_ALLOCATION_SAMPLES)
@@ -113,12 +115,20 @@ AllocationSample EndAllocationSample() {
 }
 
 HeapSample CurrentHeapSample() {
-#if defined(__APPLE__)
+#if defined(__APPLE__) && defined(A11_BENCH_ALLOCATION_SAMPLES)
   malloc_statistics_t stats{};
   malloc_zone_statistics(nullptr, &stats);
   return {stats.blocks_in_use, stats.size_in_use};
 #else
   return {};
+#endif
+}
+
+bool HeapSamplesAvailable() {
+#if defined(__APPLE__) && defined(A11_BENCH_ALLOCATION_SAMPLES)
+  return true;
+#else
+  return false;
 #endif
 }
 

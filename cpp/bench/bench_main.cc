@@ -3085,14 +3085,17 @@ void FlowSuite(Recorder& recorder, double scale) {
             },
             runs, absl::StrContains(kind, "loop") ? 3 : 10);
         const auto after = CurrentHeapSample();
-        metrics["heap_live_blocks_before"] =
-            static_cast<double>(before.live_blocks);
-        metrics["heap_live_blocks_after"] =
-            static_cast<double>(after.live_blocks);
-        metrics["heap_live_bytes_before"] =
-            static_cast<double>(before.live_bytes);
-        metrics["heap_live_bytes_after"] =
-            static_cast<double>(after.live_bytes);
+        metrics["heap_sample_available"] = HeapSamplesAvailable() ? 1 : 0;
+        if (HeapSamplesAvailable()) {
+          metrics["heap_live_blocks_before"] =
+              static_cast<double>(before.live_blocks);
+          metrics["heap_live_blocks_after"] =
+              static_cast<double>(after.live_blocks);
+          metrics["heap_live_bytes_before"] =
+              static_cast<double>(before.live_bytes);
+          metrics["heap_live_bytes_after"] =
+              static_cast<double>(after.live_bytes);
+        }
         metrics["rss_before_bytes"] = static_cast<double>(rss);
         metrics["rss_after_bytes"] = static_cast<double>(CurrentRssBytes());
         auto stats = std::make_shared<flow::TransportStats>();
@@ -3290,11 +3293,14 @@ void FlowSuite(Recorder& recorder, double scale) {
         {"rss_bytes_each", rss_slope},
         {"frame_bytes_each",
          static_cast<double>(stats->live_bytes.load()) / count},
-        {"heap_live_bytes_delta",
-         static_cast<double>(heap_after.live_bytes) -
-             static_cast<double>(heap_before.live_bytes)},
+        {"heap_sample_available", HeapSamplesAvailable() ? 1 : 0},
         {"frame_peak_reserved_bytes",
          static_cast<double>(stats->peak_reserved_bytes.load())}};
+    if (HeapSamplesAvailable()) {
+      metrics["heap_live_bytes_delta"] =
+          static_cast<double>(heap_after.live_bytes) -
+          static_cast<double>(heap_before.live_bytes);
+    }
     for (const auto& action : live) {
       CHECK_OK(action->Cancel());
     }

@@ -44,6 +44,17 @@ namespace a11 {
 absl::StatusOr<nlohmann::json> ParseJson(std::string_view encoded,
                                          std::string_view what);
 
+/**
+ * Parse configuration JSON rejecting duplicate object keys and deep nesting.
+ *
+ * Keys are compared after JSON escape decoding. The caller bounds input bytes;
+ * maximum_depth bounds nested containers and must be in [1, 256]. Scalar roots
+ * have depth zero. The permissive ParseJson contract remains unchanged.
+ */
+absl::StatusOr<nlohmann::json> ParseJsonStrict(std::string_view encoded,
+                                               std::string_view what,
+                                               int maximum_depth = 64);
+
 /** Parse host fields retaining their declared insertion order. */
 absl::StatusOr<nlohmann::ordered_json> ParseOrderedJson(
     std::string_view encoded, std::string_view what);

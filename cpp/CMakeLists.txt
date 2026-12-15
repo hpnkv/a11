@@ -369,6 +369,7 @@ target_link_libraries(
         PUBLIC $<BUILD_INTERFACE:absl::status> $<INSTALL_INTERFACE:absl::status> $<BUILD_INTERFACE:absl::status_macros> $<INSTALL_INTERFACE:absl::status_macros> $<BUILD_INTERFACE:absl::statusor> $<INSTALL_INTERFACE:absl::statusor> $<BUILD_INTERFACE:absl::strings> $<INSTALL_INTERFACE:absl::strings>
         $<BUILD_INTERFACE:absl::time> $<INSTALL_INTERFACE:absl::time>
         PUBLIC nlohmann_json::nlohmann_json
+        PRIVATE absl::flat_hash_set
         PRIVATE $<BUILD_INTERFACE:absl::log> $<INSTALL_INTERFACE:absl::log> a11::warnings
         $<BUILD_INTERFACE:absl::random_random> $<INSTALL_INTERFACE:absl::random_random>
         $<BUILD_INTERFACE:absl::str_format> $<INSTALL_INTERFACE:absl::str_format>)

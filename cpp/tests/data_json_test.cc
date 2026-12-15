@@ -20,9 +20,35 @@
 
 #include "a11/data/json.h"
 #include "a11/data/types.h"
+#include "a11/json_codec.h"
 
 namespace a11::data {
 namespace {
+
+TEST(DataJsonTest, StrictConfigurationRejectsDecodedDuplicateKeys) {
+  for (const std::string_view source :
+       {R"({"key":1,"key":2})", R"({"key":1,"\u006bey":2})",
+        R"({"nested":[{"key":1,"key":2}]})"}) {
+    EXPECT_TRUE(ParseJson(source, "permissive").ok());
+    EXPECT_TRUE(
+        absl::IsInvalidArgument(ParseJsonStrict(source, "strict").status()));
+  }
+  EXPECT_TRUE(ParseJsonStrict(R"({"one":{"key":1},"two":{"key":2}})",
+                              "separate objects")
+                  .ok());
+}
+
+TEST(DataJsonTest, StrictConfigurationBoundsNestingWithoutRestrictingScalars) {
+  EXPECT_TRUE(ParseJsonStrict("1", "scalar", 1).ok());
+  EXPECT_TRUE(ParseJsonStrict("[1]", "one container", 1).ok());
+  EXPECT_TRUE(absl::IsInvalidArgument(
+      ParseJsonStrict("[[1]]", "two containers", 1).status()));
+  EXPECT_TRUE(ParseJsonStrict("[[1]]", "two containers", 2).ok());
+  EXPECT_TRUE(
+      absl::IsInvalidArgument(ParseJsonStrict("[]", "bad limit", 0).status()));
+  EXPECT_TRUE(absl::IsInvalidArgument(
+      ParseJsonStrict("[]", "bad limit", 257).status()));
+}
 
 TEST(DataJsonTest, RoundTripsPythonSseRepresentation) {
   WireMessage message;

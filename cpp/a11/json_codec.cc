@@ -23,6 +23,7 @@
 #include <string_view>
 #include <vector>
 
+#include <absl/container/flat_hash_set.h>
 #include <absl/status/status.h>
 #include <absl/status/status_macros.h>
 #include <absl/status/statusor.h>
@@ -341,10 +342,43 @@ class StatusJsonParser final
     : public nlohmann::detail::json_sax_dom_parser<
           JsonValue, nlohmann::detail::iterator_input_adapter<const char*>> {
  public:
-  explicit StatusJsonParser(JsonValue& value)
+  explicit StatusJsonParser(JsonValue& value, int maximum_depth = 0)
       : nlohmann::detail::json_sax_dom_parser<
             JsonValue, nlohmann::detail::iterator_input_adapter<const char*>>(
-            value, false) {}
+            value, false),
+        maximum_depth_(maximum_depth) {}
+
+  bool start_object(size_t count) {
+    if (!StartContainer()) {
+      return false;
+    }
+    return Base::start_object(count);
+  }
+
+  bool end_object() {
+    EndContainer();
+    return Base::end_object();
+  }
+
+  bool start_array(size_t count) {
+    if (!StartContainer()) {
+      return false;
+    }
+    return Base::start_array(count);
+  }
+
+  bool end_array() {
+    EndContainer();
+    return Base::end_array();
+  }
+
+  bool key(typename JsonValue::string_t& value) {
+    if (maximum_depth_ != 0 && !containers_.back().keys.insert(value).second) {
+      diagnostic = "duplicate object key";
+      return false;
+    }
+    return Base::key(value);
+  }
 
   template <typename Exception>
   bool parse_error(size_t, const std::string&, const Exception& error) {
@@ -353,13 +387,43 @@ class StatusJsonParser final
   }
 
   std::string diagnostic;
+
+ private:
+  using Base = nlohmann::detail::json_sax_dom_parser<
+      JsonValue, nlohmann::detail::iterator_input_adapter<const char*>>;
+
+  struct Container {
+    absl::flat_hash_set<std::string> keys;
+  };
+
+  bool StartContainer() {
+    if (maximum_depth_ == 0) {
+      return true;
+    }
+    if (containers_.size() >= static_cast<size_t>(maximum_depth_)) {
+      diagnostic = "maximum container nesting depth exceeded";
+      return false;
+    }
+    containers_.push_back(Container{.keys = {}});
+    return true;
+  }
+
+  void EndContainer() {
+    if (maximum_depth_ != 0) {
+      containers_.pop_back();
+    }
+  }
+
+  int maximum_depth_;
+  std::vector<Container> containers_;
 };
 
 template <typename JsonValue>
 absl::StatusOr<JsonValue> ParseJsonImpl(std::string_view encoded,
-                                        std::string_view what) {
+                                        std::string_view what,
+                                        int maximum_depth = 0) {
   JsonValue value;
-  StatusJsonParser<JsonValue> parser(value);
+  StatusJsonParser<JsonValue> parser(value, maximum_depth);
   // The local SAX type keeps error handling independent of other translation
   // units' JSON_NOEXCEPTION instantiations and retains nlohmann's diagnostics.
   if (JsonValue::sax_parse(encoded.begin(), encoded.end(), &parser)) {
@@ -373,6 +437,14 @@ absl::StatusOr<JsonValue> ParseJsonImpl(std::string_view encoded,
 absl::StatusOr<Json> ParseJson(std::string_view encoded,
                                std::string_view what) {
   return ParseJsonImpl<Json>(encoded, what);
+}
+
+absl::StatusOr<Json> ParseJsonStrict(std::string_view encoded,
+                                     std::string_view what, int maximum_depth) {
+  if (maximum_depth < 1 || maximum_depth > 256) {
+    return absl::InvalidArgumentError("JSON maximum_depth must be in [1, 256]");
+  }
+  return ParseJsonImpl<Json>(encoded, what, maximum_depth);
 }
 
 absl::StatusOr<nlohmann::ordered_json> ParseOrderedJson(

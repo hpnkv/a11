@@ -99,7 +99,26 @@ jobs:
         env:
           A11_DEPS_PREFIX: ${{ runner.temp }}/a11-deps-${{ matrix.arch }}
           A11_WHEEL_ARCH: ${{ matrix.arch }}
+          # Python's fault handler reports the active Python frames.
+          # Each audited wheel remains available after a subprocess crash.
+          CIBW_TEST_COMMAND_LINUX: >-
+            mkdir -p /host${{ runner.temp }}/wheel-audit &&
+            cp {wheel} /host${{ runner.temp }}/wheel-audit/ &&
+            A11_DISABLE_FAILURE_SIGNAL_HANDLER=1
+            python -X faulthandler {project}/scripts/audit_wheel.py {wheel}
+          CIBW_TEST_COMMAND_MACOS: >-
+            mkdir -p ${{ runner.temp }}/wheel-audit &&
+            cp {wheel} ${{ runner.temp }}/wheel-audit/ &&
+            A11_DISABLE_FAILURE_SIGNAL_HANDLER=1
+            python -X faulthandler {project}/scripts/audit_wheel.py {wheel}
         run: python -m cibuildwheel --platform "${{ matrix.platform }}" --archs "${{ matrix.arch }}" --output-dir wheelhouse
+      - name: Preserve failed wheel audit inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failed-wheel-audit-${{ matrix.platform }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/wheel-audit/*.whl
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         if: matrix.platform != 'linux' || !inputs.reuse_linux_run
         with:

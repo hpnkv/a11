@@ -497,6 +497,10 @@ test environment. The audit:
 - rejects non-system dynamic dependencies; and
 - rejects absolute or otherwise non-relocatable RPATH/RUNPATH entries.
 
+Failed release jobs retain the audited wheels as
+`failed-wheel-audit-<platform>-<arch>` artifacts. Python's fault handler reports
+the active Python frames when an audit crashes.
+
 `build_wheels.py` audits every wheel it can execute on the build host: native
 wheels always, and an x86_64 wheel cross-built on Apple silicon when Rosetta 2
 is present. Only genuinely unrunnable wheels (an arm64 wheel on an x86_64 host)

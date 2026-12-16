@@ -1,268 +1,38 @@
-# Copyright 2026 The A11 Authors
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-
-name: Release A11
+name: Diagnose wheel audit
 
 on:
-  push:
-    tags: ["a11-v*"]
   workflow_dispatch:
-    inputs:
-      release_tag:
-        description: Existing A11 release tag to build and publish
-        required: true
-        type: string
-      macos_runner:
-        description: Native ARM runner image
-        type: choice
-        default: macos-15
-        options: [macos-15, macos-26]
-      reuse_linux_run:
-        description: Optional run ID supplying tested Linux artifacts and sdist
-        type: string
 
 permissions:
   contents: read
-  actions: read
-
-env:
-  A11_RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
-  A11_REUSE_LINUX_RUN: ${{ inputs.reuse_linux_run }}
 
 jobs:
-  validate:
-    runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.version.outputs.version }}
+  linux-x86-cp312:
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.release_tag || github.ref }}
-      - id: version
-        name: Validate A11 release tag
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          echo "version=$(python3 scripts/check_release_version.py a11 "$A11_RELEASE_TAG")" >> "$GITHUB_OUTPUT"
-          if [[ -n "$A11_REUSE_LINUX_RUN" ]]; then
-            [[ "$A11_REUSE_LINUX_RUN" =~ ^[0-9]+$ ]]
-            run="repos/$GITHUB_REPOSITORY/actions/runs/$A11_REUSE_LINUX_RUN"
-            test "$(gh api "$run" --jq .head_sha)" = "$(git rev-parse HEAD)"
-            test "$(gh api "$run" --jq .path)" = '.github/workflows/release.yml'
-          fi
-
-  wheels:
-    needs: validate
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            platform: linux
-            arch: x86_64
-          - runner: ubuntu-24.04-arm
-            platform: linux
-            arch: aarch64
-          # macOS x86 wheel releases are paused. Keep this entry ready to
-          # restore when Intel release builds are needed again.
-          # - runner: macos-15-intel
-          #   platform: macos
-          #   arch: x86_64
-          - runner: ${{ inputs.macos_runner || 'macos-15' }}
-            platform: macos
-            arch: arm64
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.release_tag || github.ref }}
+          ref: a11-v0.10.1
       - uses: actions/setup-python@v5
-        if: matrix.platform != 'linux' || !inputs.reuse_linux_run
         with:
           python-version: "3.12"
-      - name: Install wheel builder
-        if: matrix.platform != 'linux' || !inputs.reuse_linux_run
-        run: python -m pip install "cibuildwheel==4.1.1"
-      - name: Build and audit wheels
-        if: matrix.platform != 'linux' || !inputs.reuse_linux_run
+      - run: python -m pip install "cibuildwheel==4.1.1"
+      - run: mkdir -p debug-wheels
+      - name: Build and diagnose CPython 3.12 wheel
         env:
-          A11_DEPS_PREFIX: ${{ runner.temp }}/a11-deps-${{ matrix.arch }}
-          A11_WHEEL_ARCH: ${{ matrix.arch }}
-        run: python -m cibuildwheel --platform "${{ matrix.platform }}" --archs "${{ matrix.arch }}" --output-dir wheelhouse
+          A11_DEPS_PREFIX: ${{ runner.temp }}/a11-deps-x86_64
+          A11_WHEEL_ARCH: x86_64
+          CIBW_BUILD: cp312-manylinux_x86_64
+          CIBW_TEST_COMMAND: >-
+            cp {wheel} /host${{ github.workspace }}/debug-wheels/ &&
+            A11_DISABLE_FAILURE_SIGNAL_HANDLER=1 PYTHONFAULTHANDLER=1
+            python {project}/scripts/audit_wheel.py {wheel}
+        run: >-
+          python -m cibuildwheel --platform linux --archs x86_64
+          --output-dir wheelhouse
       - uses: actions/upload-artifact@v4
-        if: matrix.platform != 'linux' || !inputs.reuse_linux_run
+        if: always()
         with:
-          name: wheels-${{ matrix.platform }}-${{ matrix.arch }}
-          path: wheelhouse/*.whl
+          name: debug-cp312-linux-x86_64
+          path: debug-wheels/*.whl
           if-no-files-found: error
-
-  sdist:
-    needs: validate
-    if: ${{ !inputs.reuse_linux_run }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.release_tag || github.ref }}
-      - uses: astral-sh/setup-uv@v6
-      - run: uv build --sdist --out-dir dist
-      - uses: actions/upload-artifact@v4
-        with:
-          name: sdist
-          path: dist/*.tar.gz
-          if-no-files-found: error
-
-  cpp-archive:
-    needs: validate
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            platform: linux
-            arch: x86_64
-            cmake_arch_args: ""
-          - runner: ${{ inputs.macos_runner || 'macos-15' }}
-            platform: macos
-            arch: arm64
-            cmake_arch_args: >-
-              -DCMAKE_OSX_ARCHITECTURES=arm64
-              -DCMAKE_OSX_DEPLOYMENT_TARGET=14.4
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.release_tag || github.ref }}
-      - name: Install build tools
-        if: runner.os == 'Linux' && !inputs.reuse_linux_run
-        run: sudo apt-get update && sudo apt-get install -y ninja-build perl cmake
-      - name: Build static dependency prefix
-        if: matrix.platform != 'linux' || !inputs.reuse_linux_run
-        run: scripts/bootstrap_wheel_deps.sh
-        env:
-          A11_DEPS_PREFIX: ${{ runner.temp }}/a11-deps
-          A11_WHEEL_ARCH: ${{ matrix.arch }}
-          MACOSX_DEPLOYMENT_TARGET: "14.4"
-      - name: Build and install C++ SDK
-        if: matrix.platform != 'linux' || !inputs.reuse_linux_run
-        run: |
-          cmake -S cpp -B build-cpp -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/a11-sdk" \
-            -DA11_DEPS_PREFIX="$RUNNER_TEMP/a11-deps" \
-            -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/a11-deps" \
-            -DOPENSSL_ROOT_DIR="$RUNNER_TEMP/a11-deps" \
-            -DA11_BUILD_PYTHON=OFF \
-            -DA11_REQUIRE_STATIC_DEPS=ON \
-            -DBUILD_TESTING=OFF ${{ matrix.cmake_arch_args }}
-          cmake --build build-cpp --parallel 4
-          cmake --install build-cpp
-          scripts/smoke_cmake_install.sh build-cpp
-          tar -C "$RUNNER_TEMP/a11-sdk" -czf \
-            "a11-cpp-${{ needs.validate.outputs.version }}-${{ matrix.platform }}-${{ matrix.arch }}.tar.gz" .
-        env:
-          PKG_CONFIG_PATH: ${{ runner.temp }}/a11-deps/lib/pkgconfig
-          MACOSX_DEPLOYMENT_TARGET: "14.4"
-      - uses: actions/upload-artifact@v4
-        if: matrix.platform != 'linux' || !inputs.reuse_linux_run
-        with:
-          name: cpp-sdk-${{ matrix.platform }}-${{ matrix.arch }}
-          path: a11-cpp-*.tar.gz
-          if-no-files-found: error
-
-  publish:
-    needs: [validate, wheels, sdist, cpp-archive]
-    if: ${{ always() && !failure() && !cancelled() }}
-    runs-on: ubuntu-latest
-    environment: release
-    permissions:
-      contents: write
-      id-token: write
-      actions: read
-    steps:
-      - name: Require the complete reused artifact set
-        if: inputs.reuse_linux_run
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          gh api "repos/$GH_REPO/actions/runs/$A11_REUSE_LINUX_RUN/artifacts?per_page=100" \
-            --jq '[.artifacts[] | select(.expired == false) | .name]' \
-            > "$RUNNER_TEMP/reused-artifacts.json"
-          python3 - "$RUNNER_TEMP/reused-artifacts.json" <<'PY'
-          import json
-          import sys
-          with open(sys.argv[1]) as source:
-              available = set(json.load(source))
-          required = {
-              "wheels-linux-x86_64", "wheels-linux-aarch64",
-              "cpp-sdk-linux-x86_64", "sdist",
-          }
-          missing = required - available
-          if missing:
-              raise SystemExit(f"Missing tested release artifacts: {sorted(missing)}")
-          PY
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: wheels-*
-          path: dist
-          merge-multiple: true
-      - uses: actions/download-artifact@v4
-        if: ${{ !inputs.reuse_linux_run }}
-        with:
-          name: sdist
-          path: dist
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: cpp-sdk-*
-          path: release-assets
-          merge-multiple: true
-      - name: Reuse tested Linux wheels
-        if: inputs.reuse_linux_run
-        uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.reuse_linux_run }}
-          pattern: wheels-linux-*
-          path: dist
-          merge-multiple: true
-      - name: Reuse source distribution
-        if: inputs.reuse_linux_run
-        uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.reuse_linux_run }}
-          name: sdist
-          path: dist
-      - name: Reuse Linux SDK
-        if: inputs.reuse_linux_run
-        uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.reuse_linux_run }}
-          pattern: cpp-sdk-linux-*
-          path: release-assets
-          merge-multiple: true
-      - name: Publish Python distributions to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          packages-dir: dist
-      - name: Create GitHub release and attach all artifacts
-        env:
-          GH_TOKEN: ${{ github.token }}
-          # gh resolves the repository from GH_REPO, so no checkout is needed
-          # here -- a checkout would run `git clean` and wipe the downloaded
-          # dist/ and release-assets/ artifacts before they can be attached.
-          GH_REPO: ${{ github.repository }}
-        run: gh release create "$A11_RELEASE_TAG" dist/* release-assets/* --generate-notes --verify-tag

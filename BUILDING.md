@@ -469,6 +469,23 @@ ABI-specific `build/wheel/<wheel-tag>` directory, while editable builds use
 invalidate the editable rebuild tree, and a native module from one interpreter
 cannot leak into another wheel.
 
+### Resume a tagged release
+
+The Release A11 workflow supports manual dispatch after a runner-capacity
+failure. Select the existing release tag and an available native ARM image:
+
+```sh
+gh workflow run release.yml --ref main \
+  -f release_tag=a11-vX.Y.Z -f macos_runner=macos-26 \
+  -f reuse_linux_run=RUN_ID
+```
+
+Replace the tag and run ID with the release to resume. Reuse requires an earlier
+release-workflow run at the tagged commit. Its Linux wheels, Linux SDK and
+source distribution retain their original validation; missing artifacts stop
+publication. Omitting `reuse_linux_run` builds the complete matrix. The package
+source and existing tag remain unchanged.
+
 ### Audit
 
 Every wheel is tested by `scripts/audit_wheel.py` inside cibuildwheel's clean

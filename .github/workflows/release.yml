@@ -191,6 +191,28 @@ jobs:
       id-token: write
       actions: read
     steps:
+      - name: Require the complete reused artifact set
+        if: inputs.reuse_linux_run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh api "repos/$GH_REPO/actions/runs/$A11_REUSE_LINUX_RUN/artifacts?per_page=100" \
+            --jq '[.artifacts[] | select(.expired == false) | .name]' \
+            > "$RUNNER_TEMP/reused-artifacts.json"
+          python3 - "$RUNNER_TEMP/reused-artifacts.json" <<'PY'
+          import json
+          import sys
+          with open(sys.argv[1]) as source:
+              available = set(json.load(source))
+          required = {
+              "wheels-linux-x86_64", "wheels-linux-aarch64",
+              "cpp-sdk-linux-x86_64", "sdist",
+          }
+          missing = required - available
+          if missing:
+              raise SystemExit(f"Missing tested release artifacts: {sorted(missing)}")
+          PY
       - uses: actions/download-artifact@v4
         with:
           pattern: wheels-*

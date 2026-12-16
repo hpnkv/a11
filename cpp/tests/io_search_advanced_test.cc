@@ -175,6 +175,23 @@ TEST(IoByteHelpers, MaskOffsetsSegmentationAndAliases) {
   EXPECT_FALSE(io::IsAscii(bytes));
 }
 
+TEST(IoByteHelpers, PrintableAsciiChecksEveryLaneAndExactTail) {
+  for (size_t offset = 0; offset < 16; ++offset) {
+    for (size_t length = 0; length < 32; ++length) {
+      std::string storage(offset + length, '~');
+      const auto view = std::string_view(storage).substr(offset, length);
+      EXPECT_TRUE(io::IsPrintableAscii(view));
+      for (size_t at = 0; at < length; ++at) {
+        for (unsigned value = 0; value < 256; ++value) {
+          storage[offset + at] = static_cast<char>(value);
+          EXPECT_EQ(io::IsPrintableAscii(view), value >= 32 && value <= 126);
+        }
+        storage[offset + at] = '~';
+      }
+    }
+  }
+}
+
 #if defined(A11_TEST_HIGHWAY)
 TEST(IoByteHelpers, HighwayScalarTargetPreservesRepeatingMask) {
   hwy::SetSupportedTargetsForTest(HWY_SCALAR);

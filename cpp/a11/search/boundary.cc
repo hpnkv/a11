@@ -34,9 +34,6 @@ template absl::AnyInvocable<absl::StatusOr<search::WalkDecision>(
 template absl::AnyInvocable<absl::StatusOr<bool>(const search::ContextLine&)
                                 const noexcept>
     WrapNoexcept(search::ContextVisitor, std::string_view);
-template absl::AnyInvocable<absl::StatusOr<bool>(search::Range) const noexcept>
-    WrapNoexcept(std::function<absl::StatusOr<bool>(search::Range)>,
-                 std::string_view);
 template absl::AnyInvocable<absl::StatusOr<bool>(const search::Event&)
                                 const noexcept>
     WrapNoexcept(search::Visitor, std::string_view);

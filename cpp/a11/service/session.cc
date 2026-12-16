@@ -66,6 +66,13 @@
 namespace a11::service {
 namespace {
 
+bool IsLocalTerminalConflict(const std::shared_ptr<nodes::AsyncNode>& node,
+                             const absl::Status& status, bool normal_close) {
+  return absl::IsFailedPrecondition(status) &&
+         (node->WasWriterCancelled() ||
+          (normal_close && node->GetWriterAbortStatus().has_value()));
+}
+
 enum class Phase { kOpen, kClosing, kAborted };
 
 std::string NewSessionId() {
@@ -819,8 +826,8 @@ a11::Future<std::uint32_t> Session::DispatchNodeFragment(
       if (!writable.ok()) {
         return a11::FailedFuture<std::uint32_t>(writable.status());
       }
-      if (!*writable &&
-          (!close_marker || (*node)->GetWriterAbortStatus().has_value())) {
+      if ((*node)->GetWriterAbortStatus().has_value() ||
+          (!*writable && !close_marker)) {
         return a11::CompletedFuture<std::uint32_t>(seq);
       }
       const bool normal_close = close_marker && carried->ok();
@@ -834,9 +841,8 @@ a11::Future<std::uint32_t> Session::DispatchNodeFragment(
                            // Cancellation can win after IsWritable. Account for
                            // its marker; genuine storage closure failures have
                            // no writer abort status and still propagate.
-                           if (normal_close &&
-                               absl::IsFailedPrecondition(done.status()) &&
-                               mirror->GetWriterAbortStatus().has_value()) {
+                           if (IsLocalTerminalConflict(mirror, done.status(),
+                                                       normal_close)) {
                              return seq;
                            }
                            return done.status();
@@ -869,8 +875,8 @@ a11::Future<std::uint32_t> Session::DispatchNodeFragment(
       if (mirror == nullptr) {
         return seq;
       }
-      ABSL_ASSIGN_OR_RETURN(bool writable, mirror->IsWritable().Await());
-      if (!writable && mirror->GetWriterAbortStatus().has_value()) {
+      ABSL_RETURN_IF_ERROR(mirror->IsWritable().Await().status());
+      if (mirror->GetWriterAbortStatus().has_value()) {
         return seq;
       }
       const bool normal_close = closed.ok();
@@ -879,8 +885,7 @@ a11::Future<std::uint32_t> Session::DispatchNodeFragment(
                        : mirror->AbortWithStatus(std::move(closed));
       const absl::Status applied_status = applied.Await().status();
       if (!applied_status.ok() &&
-          !(normal_close && absl::IsFailedPrecondition(applied_status) &&
-            mirror->GetWriterAbortStatus().has_value())) {
+          !IsLocalTerminalConflict(mirror, applied_status, normal_close)) {
         return applied_status;
       }
       return seq;
@@ -922,8 +927,11 @@ a11::Future<std::uint32_t> Session::DispatchNodeFragment(
             "An ordinary node cannot be aborted with an OK status");
       }
       ABSL_ASSIGN_OR_RETURN(bool writable, node->IsWritable().Await());
-      if (writable) {
-        ABSL_RETURN_IF_ERROR(node->AbortWithStatus(decoded).Await().status());
+      if (writable && !node->GetWriterAbortStatus().has_value()) {
+        const auto applied = node->AbortWithStatus(decoded).Await().status();
+        if (!applied.ok() && !IsLocalTerminalConflict(node, applied, false)) {
+          return applied;
+        }
       }
       return fragment.seq.value_or(0);
     }

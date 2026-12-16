@@ -240,29 +240,35 @@ function isPlainJsonTree(value: unknown): boolean {
  * type is
  * the reader's job, and it does that from the chunk's `;type=`.
  */
+// A nested value may itself be a non-OK Status; box successful traversal.
 function toWire(
   value: unknown,
   binary: boolean,
   seen = new Set<object>(),
-): StatusOr<unknown> {
-  if (value === null || typeof value === 'boolean' || typeof value === 'string') return value;
-  if (typeof value === 'number') return value;
+): StatusOr<{value: unknown}> {
+  if (value === null || typeof value === 'boolean' || typeof value === 'string') return {value};
+  if (typeof value === 'number') {
+    // The encoder reserves 64-bit integer tags for bigint in useBigInt64 mode.
+    if (binary && Number.isSafeInteger(value) &&
+        (value > 0xffff_ffff || value < -0x8000_0000)) return {value: BigInt(value)};
+    return {value};
+  }
   if (typeof value === 'bigint') {
     // JSON writes an exact integer literal; MessagePack has nowhere to put one
     // wider than 64 bits, and says so rather than quietly re-spelling it.
-    if (!binary) return value;
+    if (!binary) return {value};
     if (value < -(2n ** 63n) || value > 2n ** 64n - 1n) {
       return invalidArgumentError(
         'MessagePack cannot represent integers outside the 64-bit range; use JSON for arbitrary-precision integers.',
       );
     }
-    return value;
+    return {value};
   }
-  if (value instanceof Uint8Array) return binary ? value : bytesToBase64(value);
+  if (value instanceof Uint8Array) return {value: binary ? value : bytesToBase64(value)};
   if (value instanceof ArrayBuffer) return toWire(new Uint8Array(value), binary, seen);
   if (value instanceof Date) {
     if (!Number.isFinite(value.getTime())) return invalidArgumentError('Cannot serialize an invalid Date.');
-    return value.toISOString();
+    return {value: value.toISOString()};
   }
   if (typeof value !== 'object') {
     return invalidArgumentError(`Values of type ${typeof value} cannot be serialized by the default codecs.`);
@@ -275,18 +281,18 @@ function toWire(
       for (const item of value) {
         const encoded = toWire(item, binary, seen);
         if (!isOk(encoded)) return encoded;
-        result.push(encoded);
+        result.push(encoded.value);
       }
-      return result;
+      return {value: result};
     }
     if (value instanceof Map) {
       const result: Record<string, unknown> = {};
       for (const [key, item] of value) {
         const encoded = toWire(item, binary, seen);
         if (!isOk(encoded)) return encoded;
-        result[String(key)] = encoded;
+        result[String(key)] = encoded.value;
       }
-      return result;
+      return {value: result};
     }
     // A registered class — a Chunk, a Status, an SDK model — is written as its
     // own fields. The chunk's `;type=` says which class produced them.
@@ -303,9 +309,9 @@ function toWire(
     for (const [key, item] of Object.entries(value)) {
       const encoded = toWire(item, binary, seen);
       if (!isOk(encoded)) return encoded;
-      result[key] = encoded;
+      result[key] = encoded.value;
     }
-    return result;
+    return {value: result};
   } finally {
     seen.delete(value);
   }
@@ -334,7 +340,7 @@ function jsonSerialize(value: unknown): StatusOr<Uint8Array> {
   const wire = toWire(value, false);
   if (!isOk(wire)) return wire;
   try {
-    return utf8Encode(JSON.stringify(wire, (_key, item: unknown) =>
+    return utf8Encode(JSON.stringify(wire.value, (_key, item: unknown) =>
       typeof item === 'bigint' ? Number(item) : item));
   } catch (error) {
     return invalidArgumentError('Failed to serialize JSON.', [], error);
@@ -355,7 +361,7 @@ function msgpackSerialize(value: unknown): StatusOr<Uint8Array> {
   const wire = toWire(value, true);
   if (!isOk(wire)) return wire;
   try {
-    return encode(wire, { useBigInt64: true });
+    return encode(wire.value, { useBigInt64: true });
   } catch (error) {
     return invalidArgumentError('Failed to serialize MessagePack.', [], error);
   }

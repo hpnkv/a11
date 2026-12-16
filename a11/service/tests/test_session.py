@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 
 from a11 import timing
+from a11.actions import is_close_status_chunk, status_from_chunk
 from a11.data import msgpack_utils, types
 from a11.net.wire_stream import OnDone, OnMessage, WireStream
 from a11.nodes.async_node import NodeMap
@@ -352,7 +353,21 @@ async def test_default_stream_reports_action_dispatch_failure_without_abort():
 
     assert stream.abort_statuses == []
     assert len(stream.sent) == 1
-    assert len(stream.sent[0].node_fragments) == 2
+    dispatch, completion, closed = stream.sent[0].node_fragments
+    assert [dispatch.id, completion.id, closed.id] == [
+        "action#__dispatch_status__",
+        "action#__status__",
+        "action#__status__",
+    ]
+    assert dispatch.data is not None
+    assert completion.data is not None
+    assert closed.data is not None
+    failure = status_from_chunk(dispatch.data)
+    assert failure.code == StatusCode.FAILED_PRECONDITION
+    assert status_from_chunk(completion.data) == failure
+    assert not is_close_status_chunk(completion.data)
+    assert is_close_status_chunk(closed.data)
+    assert status_from_chunk(closed.data).is_ok()
 
 
 @pytest.mark.asyncio

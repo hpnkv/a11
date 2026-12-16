@@ -111,6 +111,57 @@ test('native session delivers typed stream callbacks', {skip: !built},
     }
   });
 
+test('done-only native session keeps default message dispatch', {skip: !built},
+  async () => {
+    const runtime = await createA11Runtime({wasm: {moduleUrl, flowRuntimeUrl}});
+    assert.equal(isOk(runtime), true);
+    let pair;
+    try {
+      let finish;
+      const finished = new Promise(resolve => { finish = resolve; });
+      const session = await Session.create(runtime, {
+        id: 'done-only-session', noStreamTimeoutMs: null,
+        onStreamDone: (stream, owner) => {
+          assert.equal(stream, pair[0]);
+          assert.equal(owner, session);
+          finish();
+          return okStatus();
+        },
+      });
+      assert.ok(session instanceof Session);
+      pair = InProcessWireStream.createPair();
+      const [accepted, connected] = await Promise.all([
+        pair[1].accept(() => okStatus(), () => okStatus()),
+        session.addStream(pair[0]),
+      ]);
+      assert.equal(isOk(accepted), true);
+      assert.equal(isOk(connected), true);
+      const node = await AsyncNode.create('done-only-node', {runtime});
+      const received = node.next(2000);
+      assert.equal(isOk(await pair[1].send(new WireMessage({nodeFragments: [
+        new NodeFragment({id: 'done-only-node', data: new Chunk({
+          metadata: new ChunkMetadata({mimetype: 'application/octet-stream'}),
+          data: new TextEncoder().encode('native dispatch'),
+        })}),
+      ]}))), true);
+      assert.deepEqual(await received, new TextEncoder().encode('native dispatch'));
+      assert.equal(isOk(await pair[1].abort({code: StatusCode.UNAVAILABLE,
+        message: 'Owned callback test cut'})), true);
+      let timer;
+      try {
+        await Promise.race([finished, new Promise((_, reject) => {
+          timer = setTimeout(async () => {
+            const diagnostic = await runtime.nativeFlow.command({operation: 'fiber_report'});
+            reject(new Error('done-only callback timed out: ' + diagnostic.report));
+          }, 2000);
+        })]);
+      } finally { clearTimeout(timer); }
+    } finally {
+      if (pair) await pair[1].abort({code: StatusCode.CANCELLED, message: 'Test complete'});
+      assert.equal(isOk(await runtime.dispose()), true);
+    }
+  });
+
 test('familiar classes create C++ owned graph objects', {skip: !built},
   async () => {
     const runtime = await createA11Runtime({wasm: {moduleUrl, flowRuntimeUrl}});

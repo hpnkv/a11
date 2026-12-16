@@ -204,7 +204,11 @@ class Action : public std::enable_shared_from_this<Action> {
   absl::Status BindNodeMap(std::shared_ptr<nodes::NodeMap> node_map);
   /** @brief Returns the bound node map. */
   [[nodiscard]] std::shared_ptr<nodes::NodeMap> GetNodeMap() const;
-  /** @brief Binds the wire stream used to dispatch the action remotely. */
+  /** @brief Binds the wire stream used to dispatch the action remotely.
+   * A locally cancelled call repeats its cancellation on the replacement
+   * stream without rebinding payload mirrors. The caller must verify that
+   * the replacement belongs to the same logical Session.
+   */
   absl::Status BindStream(std::shared_ptr<net::WireStream> stream);
   /** @brief Returns the bound wire stream. */
   [[nodiscard]] std::shared_ptr<net::WireStream> GetStream() const;
@@ -439,6 +443,14 @@ class Action : public std::enable_shared_from_this<Action> {
    */
   a11::Future<std::shared_ptr<Action>> Wait(
       absl::Duration timeout = absl::InfiniteDuration());
+  /**
+   * @brief Joins execution cleanup before the caller releases its port nodes.
+   *
+   * A canceled Call's Wait() completes promptly. Cleanup additionally waits
+   * for peer completion or a terminal Session and local cancellation output
+   * finalization. Action failure is separate from this successful cleanup.
+   */
+  a11::Task WaitForCleanup(absl::Duration timeout = absl::InfiniteDuration());
   /** @brief Requests cancellation of the action (local or remote). */
   absl::Status Cancel();
   /** @brief Registers a callback invoked when the action is cancelled. */
@@ -518,6 +530,9 @@ class Action : public std::enable_shared_from_this<Action> {
     std::optional<absl::Status> status;
     std::shared_ptr<a11::Promise<a11::Unit>> promise;
     a11::Task future;
+    bool peer_finished = false;
+    bool cancellation_pending = false;
+    std::shared_ptr<a11::Promise<a11::Unit>> cleanup;
   };
 
   absl::Status ReceiveStreamReference(const StreamReference& reference);
@@ -584,6 +599,7 @@ class Action : public std::enable_shared_from_this<Action> {
   absl::Status SendRemoteCancel();
   void CompleteCall(const absl::Status& status, bool remove_from_session);
   void AbortLocalCallOutputs(const absl::Status& status);
+  void FinishCallCleanup(bool peer_finished, bool cancellation_finished);
   absl::Status TrackInSession(const std::shared_ptr<service::Session>& session);
   void UntrackFromSession();
   void SetDispatchStatus(absl::Status status);

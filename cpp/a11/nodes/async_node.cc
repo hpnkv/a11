@@ -494,6 +494,15 @@ std::optional<absl::Status> AsyncNode::GetWriterAbortStatus() const {
   return writer != nullptr ? writer->GetAbortStatus() : std::nullopt;
 }
 
+bool AsyncNode::WasWriterCancelled() const {
+  std::shared_ptr<stores::ChunkStoreWriter> writer;
+  {
+    thread::MutexLock lock(&mu_);
+    writer = writer_;
+  }
+  return writer != nullptr && writer->WasCancelled();
+}
+
 a11::Future<bool> AsyncNode::IsWritable() {
   // The writer is snapshotted *here*, on the caller's thread, rather than
   // inside the continuation.

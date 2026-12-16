@@ -874,6 +874,32 @@ def test_a_termination_signal_is_a_clean_exit(
     assert not _accepts(port), "still listening after exit"
 
 
+def test_a_termination_signal_during_startup_is_a_clean_exit(tmp_path):
+    _module(
+        tmp_path,
+        "serve_signal",
+        _REGISTRY_SOURCE + textwrap.dedent("""
+            import os
+            import signal
+            from a11.cli import console
+
+            def stop_when_listening(*args, **kwargs):
+                os.kill(os.getpid(), signal.SIGTERM)
+
+            console.print_fields = stop_when_listening
+        """),
+    )
+    process = _spawn_serve(tmp_path, 0)
+    try:
+        output = process.communicate(timeout=30)[0]
+    except BaseException:
+        process.kill()
+        raise
+
+    assert process.returncode == 0, output
+    assert "*** SIGTERM received" not in output
+
+
 @pytest.mark.asyncio
 async def test_serving_over_webrtc_through_a_signalling_server(
     tmp_path: Path,

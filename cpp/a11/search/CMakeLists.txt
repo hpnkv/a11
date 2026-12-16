@@ -14,6 +14,7 @@
 
 set(A11_SEARCH_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/query.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/query_boundary.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/keys.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/scan.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/native_tree.cc

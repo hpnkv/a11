@@ -339,12 +339,35 @@ def _resume_point(
     return None, list(conversation.messages)
 
 
+def _wire_block(block: Any) -> Any:
+    """Return an image block in Anthropic wire format."""
+    if (
+        isinstance(block, dict)
+        and block.get("type") == "image"
+        and "source" not in block
+        and isinstance(block.get("data"), str)
+    ):
+        return {
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": (
+                    block.get("mime_type")
+                    or block.get("mimeType")
+                    or "image/png"
+                ),
+                "data": block["data"],
+            },
+        }
+    return block
+
+
 def _prompt_content(
     messages: list[dict[str, Any]],
 ) -> str | list[dict[str, Any]]:
     """The pending turns as one user prompt.
 
-    A single user message is sent as written. Anything longer is rendered as a
+    A single user message retains its content blocks. Longer histories use a
     labelled transcript. Image blocks remain inline for a single turn and
     follow the transcript text when several pending turns are combined.
     """
@@ -353,7 +376,9 @@ def _prompt_content(
     if len(messages) == 1 and messages[0].get("role") == "user":
         content = messages[0].get("content")
         return (
-            content if isinstance(content, list) else _message_text(messages[0])
+            [_wire_block(block) for block in content]
+            if isinstance(content, list)
+            else _message_text(messages[0])
         )
 
     lines = ["<conversation>"]
@@ -364,7 +389,7 @@ def _prompt_content(
     lines.append(_message_text(messages[-1]))
     text = "\n".join(lines)
     images = [
-        block
+        _wire_block(block)
         for message in messages
         for block in (
             message.get("content")

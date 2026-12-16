@@ -169,10 +169,12 @@ async def wired():
                     # inside keeps whatever the provider calls it.
                     role=Role.ASSISTANT,
                     content=[
-                        a11.to_chunk({
-                            "role": "assistant",
-                            "content": [{"type": "text", "text": answer}],
-                        })
+                        a11.to_chunk(
+                            {
+                                "role": "assistant",
+                                "content": [{"type": "text", "text": answer}],
+                            }
+                        )
                     ],
                 ),
                 final=True,
@@ -228,8 +230,7 @@ async def test_the_first_full_sentence_becomes_the_question(playground, wired):
     client, stream, heard = wired
 
     call = (
-        a11
-        .Action(flow_tools.FLOW_RUN_SCHEMA)
+        a11.Action(flow_tools.FLOW_RUN_SCHEMA)
         .bind_node_map(client.node_map)
         .bind_session(client)
         .bind_stream(stream)
@@ -257,11 +258,13 @@ async def test_the_first_full_sentence_becomes_the_question(playground, wired):
     # Every input port of the call, including the ones it has nothing for: one
     # that is neither written nor closed is one the handler waits on.
     await call["source"].finalize(playground.FLOW_SOURCE)
-    await call["inputs"].finalize({
-        "asr": {"model": "fake.bin"},
-        "device": {},
-        "history": history.get_id(),
-    })
+    await call["inputs"].finalize(
+        {
+            "asr": {"model": "fake.bin"},
+            "device": {},
+            "history": history.get_id(),
+        }
+    )
     await call["flow"].finalize()
     await call["input_streams"].finalize()
 
@@ -287,7 +290,8 @@ async def test_the_first_full_sentence_becomes_the_question(playground, wired):
     # the `call`/`run` distinction doing the only job it exists for.
     assert heard["capture_ran_on"] == "client"
     assert heard["asr_ran_on"] == "gateway"
-    assert heard["buffers"] == 3
+    assert heard["buffers"] >= 3
+    assert heard["buffers"] == heard["written"]
 
     # The fragments are accumulated: the question is everything said up to and
     # including the piece that ended the sentence, and `first 1` means "never

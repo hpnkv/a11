@@ -40,6 +40,7 @@
 #include <absl/time/time.h>
 
 #include "a11/actions/authorization.h"
+#include "a11/actions/dispatch.h"
 #include "a11/actions/internal/exception_guarded_handlers.h"
 #include "a11/actions/log.h"
 #include "a11/actions/reference_mirror.h"
@@ -388,6 +389,7 @@ absl::Status Action::BindStream(std::shared_ptr<net::WireStream> stream) {
   std::shared_ptr<ReferenceMirrorRegistry> previous_registry;
   std::vector<std::string> direct;
   std::vector<std::shared_ptr<nodes::AsyncNode>> nodes;
+  bool cancelled_call = false;
   {
     thread::MutexLock lock(&mu_);
     previous = stream_;
@@ -395,6 +397,7 @@ absl::Status Action::BindStream(std::shared_ptr<net::WireStream> stream) {
     if (previous == stream) {
       return absl::OkStatus();
     }
+    cancelled_call = mode_ == Mode::kCall && cancel_requested_;
     nodes.assign(stream_bound_nodes_.begin(), stream_bound_nodes_.end());
     if (mode_ == Mode::kRun && parent_.expired()) {
       const auto found = headers_.find(std::string(kStreamStorageHeader));
@@ -407,7 +410,7 @@ absl::Status Action::BindStream(std::shared_ptr<net::WireStream> stream) {
       }
     }
   }
-  auto next_registry = stream == nullptr
+  auto next_registry = stream == nullptr || cancelled_call
                            ? std::shared_ptr<ReferenceMirrorRegistry>()
                            : std::make_shared<ReferenceMirrorRegistry>(
                                  stream, std::move(direct));
@@ -430,7 +433,7 @@ absl::Status Action::BindStream(std::shared_ptr<net::WireStream> stream) {
     if (previous != nullptr) {
       status = node->DetachStream(previous);
     }
-    if (status.ok() && stream != nullptr) {
+    if (status.ok() && stream != nullptr && !cancelled_call) {
       status = attach(node, stream, next_registry);
     }
     if (!status.ok()) {
@@ -438,7 +441,7 @@ absl::Status Action::BindStream(std::shared_ptr<net::WireStream> stream) {
         if (stream != nullptr) {
           completed->DetachStream(stream).IgnoreError();
         }
-        if (previous != nullptr) {
+        if (previous != nullptr && !cancelled_call) {
           if (previous_registry != nullptr) {
             attach(completed, previous, previous_registry).IgnoreError();
           } else {
@@ -450,13 +453,24 @@ absl::Status Action::BindStream(std::shared_ptr<net::WireStream> stream) {
     }
     rebound.push_back(node);
   }
-  thread::MutexLock lock(&mu_);
-  if (stream_ != previous) {
-    return absl::AbortedError("Action stream changed concurrently");
+  bool cancel_peer = false;
+  {
+    thread::MutexLock lock(&mu_);
+    if (stream_ != previous) {
+      return absl::AbortedError("Action stream changed concurrently");
+    }
+    stream_ = std::move(stream);
+    reference_mirrors_ = std::move(next_registry);
+    if (cancelled_call) {
+      stream_bound_nodes_.clear();
+    }
+    cancel_peer =
+        stream_ != nullptr && mode_ == Mode::kCall && cancel_requested_;
   }
-  stream_ = std::move(stream);
-  reference_mirrors_ = std::move(next_registry);
-  return absl::OkStatus();
+  // A cancellation can be lost with its former physical stream. Repeat only
+  // that idempotent control message on the same logical Session; a retired
+  // call must never remirror its input or other payload nodes here.
+  return cancel_peer ? SendRemoteCancel() : absl::OkStatus();
 }
 
 std::shared_ptr<net::WireStream> Action::GetStream() const {
@@ -1237,6 +1251,55 @@ a11::Future<std::shared_ptr<Action>> Action::Wait(absl::Duration timeout) {
       });
 }
 
+a11::Task Action::WaitForCleanup(absl::Duration timeout) {
+  if (timeout < absl::ZeroDuration()) {
+    return a11::FailedTask(
+        absl::InvalidArgumentError("timeout must not be negative"));
+  }
+  a11::Task cleanup;
+  {
+    thread::MutexLock lock(&mu_);
+    if (mode_ == Mode::kNone) {
+      return a11::FailedTask(
+          absl::FailedPreconditionError("Action has not been run or called"));
+    }
+    if (mode_ == Mode::kCall) {
+      if (dispatch_->peer_finished && !dispatch_->cancellation_pending) {
+        return a11::ReadyTask();
+      }
+      if (dispatch_->cleanup == nullptr) {
+        dispatch_->cleanup = std::make_shared<a11::Promise<a11::Unit>>();
+      }
+      cleanup = dispatch_->cleanup->future();
+    } else {
+      cleanup = done_future_;
+    }
+  }
+  return a11::ThenAfterWaiting(
+      std::move(cleanup), TimeoutDeadline(timeout),
+      [](const absl::StatusOr<a11::Unit>& done) { return done; });
+}
+
+void Action::FinishCallCleanup(bool peer_finished, bool cancellation_finished) {
+  std::shared_ptr<a11::Promise<a11::Unit>> cleanup;
+  {
+    thread::MutexLock lock(&mu_);
+    if (dispatch_ == nullptr) {
+      return;
+    }
+    dispatch_->peer_finished = dispatch_->peer_finished || peer_finished;
+    if (cancellation_finished) {
+      dispatch_->cancellation_pending = false;
+    }
+    if (dispatch_->peer_finished && !dispatch_->cancellation_pending) {
+      cleanup = std::exchange(dispatch_->cleanup, nullptr);
+    }
+  }
+  if (cleanup != nullptr) {
+    cleanup->SetValue(a11::Unit{}).IgnoreError();
+  }
+}
+
 absl::Status Action::Cancel() {
   std::vector<OnActionCancelled> callbacks;
   std::vector<std::shared_ptr<Action>> children;
@@ -1252,6 +1315,9 @@ absl::Status Action::Cancel() {
     callbacks = cancel_callbacks_;
     children.assign(children_.begin(), children_.end());
     mode = mode_;
+    if (mode == Mode::kCall) {
+      dispatch_->cancellation_pending = true;
+    }
     task = task_;
     acquired_limiter = std::exchange(acquired_limiter_, nullptr);
   }
@@ -1274,6 +1340,8 @@ absl::Status Action::Cancel() {
     std::shared_ptr<Action> self = shared_from_this();
     a11::Schedule([self, cancelled = std::move(cancelled)]() mutable {
       self->AbortLocalCallOutputs(cancelled);
+      self->FinishCallCleanup(/*peer_finished=*/false,
+                              /*cancellation_finished=*/true);
     });
   } else if (mode == Mode::kRun) {
     if (task.valid()) {
@@ -2114,26 +2182,38 @@ absl::Status Action::ReleaseNodesAfterRun() {
   absl::Status first = DetachBoundStreamNodes();
   std::shared_ptr<nodes::NodeMap> node_map;
   std::vector<std::string> inputs;
-  std::vector<std::string> outputs;
+  absl::flat_hash_set<std::string> outputs;
   std::string dispatch_status_id;
+  std::string disabled_streams_id;
+  std::string absent_log_id;
   bool clear_inputs = false;
   bool clear_outputs = false;
+  bool receiving_outputs = false;
   {
     thread::MutexLock lock(&mu_);
     node_map = node_map_;
     clear_inputs = settings_.clear_inputs_after_run;
     clear_outputs = settings_.clear_outputs_after_run;
+    receiving_outputs = mode_ == Mode::kCall;
     dispatch_status_id = OutputIdLocked(kActionDispatchStatusOutput);
+    if (!streams_enabled_) {
+      disabled_streams_id = OutputIdLocked(kActionStreamsOutput);
+    }
+    if (dispatch_ != nullptr && dispatch_->status.has_value() &&
+        !dispatch_->status->ok() && WasDispatchRejected(*dispatch_->status) &&
+        schema_.outputs.find(kActionLogOutput) == schema_.outputs.end()) {
+      absent_log_id = OutputIdLocked(kActionLogOutput);
+    }
     for (const auto& name : schema_.inputs | std::views::keys) {
       inputs.push_back(InputIdLocked(name));
     }
     for (const auto& name : schema_.outputs | std::views::keys) {
-      outputs.push_back(OutputIdLocked(name));
+      outputs.insert(OutputIdLocked(name));
     }
     for (const std::string_view name :
          {kActionStatusOutput, kActionDispatchStatusOutput, kActionLogOutput,
           kActionStreamsOutput}) {
-      outputs.push_back(OutputIdLocked(name));
+      outputs.insert(OutputIdLocked(name));
     }
     input_nodes_.clear();
     output_nodes_.clear();
@@ -2154,6 +2234,17 @@ absl::Status Action::ReleaseNodesAfterRun() {
       if (id == dispatch_status_id) {
         KeepFirstError(node_map->Discard(id).status(), &first);
       } else {
+        if (receiving_outputs && id != disabled_streams_id &&
+            id != absent_log_id) {
+          // Completion and output closure travel independently. Even an
+          // unread/empty output needs its mirror retained until peer closure;
+          // otherwise a later close marker recreates an unowned node.
+          const auto mirror = node_map->Get(id);
+          if (!mirror.ok()) {
+            KeepFirstError(mirror.status(), &first);
+            continue;
+          }
+        }
         (void)node_map->Retire(id);
       }
     }
@@ -2242,6 +2333,8 @@ void Action::CompleteCall(const absl::Status& status,
   }
   if (remove_from_session) {
     UntrackFromSession();
+    FinishCallCleanup(/*peer_finished=*/true,
+                      /*cancellation_finished=*/false);
   }
 }
 
@@ -2379,6 +2472,8 @@ void Action::SetCompletionStatus(const absl::Status& status) {
   if (late_after_cancellation) {
     ReleaseNodesAfterRun().IgnoreError();
     UntrackFromSession();
+    FinishCallCleanup(/*peer_finished=*/true,
+                      /*cancellation_finished=*/false);
   } else if (should_complete) {
     CompleteCall(status, true);
   }

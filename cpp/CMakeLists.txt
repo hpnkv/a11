@@ -457,7 +457,7 @@ set_target_properties(a11_search PROPERTIES EXPORT_NAME search)
 target_link_libraries(a11_search PUBLIC a11::search_headers a11::io a11::regex a11::blocking absl::flat_hash_map
     absl::flat_hash_set PRIVATE absl::strings absl::crc32c absl::cleanup a11::warnings)
 a11_disallow_exceptions(a11_search)
-a11_allow_exceptions(a11/search/boundary.cc)
+a11_allow_exceptions(a11/search/boundary.cc a11/search/query_boundary.cc)
 endif()
 if(A11_BUILD_SEARCH AND A11_SEARCH_GIT AND NOT EMSCRIPTEN AND (UNIX OR WIN32))
     include(cmake/Git.cmake)

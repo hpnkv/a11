@@ -240,6 +240,9 @@ class AsyncNode : public std::enable_shared_from_this<AsyncNode> {
    *   aborted. Use it to surface why a stream was cut short.
    */
   [[nodiscard]] std::optional<absl::Status> GetWriterAbortStatus() const;
+  /// Whether local writer cancellation won terminal admission. This is a
+  /// lifecycle fact, independent of status text or a peer's abort reason.
+  [[nodiscard]] bool WasWriterCancelled() const;
 
   /**
    * @brief Report whether the node can currently accept writes.

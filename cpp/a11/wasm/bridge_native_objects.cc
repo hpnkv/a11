@@ -1119,15 +1119,26 @@ absl::StatusOr<nlohmann::json> Command(
       with_recv = found->get<bool>();
     }
     bool with_callbacks = false;
-    if (auto found = request.find("withCallbacks");
-        found != request.end()) {
+    if (auto found = request.find("withCallbacks"); found != request.end()) {
       if (!found->is_boolean()) {
-        return absl::InvalidArgumentError(
-            "withCallbacks must be boolean");
+        return absl::InvalidArgumentError("withCallbacks must be boolean");
       }
       with_callbacks = found->get<bool>();
     }
-    if (with_recv && with_callbacks) {
+    bool with_message_callback = with_callbacks;
+    bool with_done_callback = with_callbacks;
+    for (const auto& [name, enabled] :
+         {std::pair{"withMessageCallback", &with_message_callback},
+          std::pair{"withDoneCallback", &with_done_callback}}) {
+      if (auto found = request.find(name); found != request.end()) {
+        if (!found->is_boolean()) {
+          return absl::InvalidArgumentError(
+              "callback selection must be boolean");
+        }
+        *enabled = found->get<bool>();
+      }
+    }
+    if (with_recv && (with_message_callback || with_done_callback)) {
       return absl::InvalidArgumentError(
           "receiving sessions cannot install stream callbacks");
     }
@@ -1141,29 +1152,30 @@ absl::StatusOr<nlohmann::json> Command(
     } else {
       a11::service::OnSessionStreamMessage on_message;
       a11::service::OnSessionStreamDone on_done;
-      if (with_callbacks) {
+      if (with_message_callback) {
         on_message = [id](std::optional<a11::data::WireMessage> message,
                           std::shared_ptr<a11::net::WireStream> stream,
                           std::shared_ptr<a11::service::Session>) {
-          return a11::SubmitTask(
-              [id, message = std::move(message),
-               stream = std::move(stream)]() -> absl::Status {
-                nlohmann::json event = {
-                    {"kind", "message"},
-                    {"streamId", stream->GetId()},
-                    {"message", nullptr},
-                };
-                if (message.has_value()) {
-                  ABSL_ASSIGN_OR_RETURN(
-                      event["message"],
-                      a11::data::WireMessageToJsonValue(*message));
-                }
-                ABSL_ASSIGN_OR_RETURN(
-                    auto payload,
-                    a11::DumpJson(event, "session message callback"));
-                return a11::wasm::HostInvokeSessionCallback(id, payload);
-              });
+          return a11::SubmitTask([id, message = std::move(message),
+                                  stream =
+                                      std::move(stream)]() -> absl::Status {
+            nlohmann::json event = {
+                {"kind", "message"},
+                {"streamId", stream->GetId()},
+                {"message", nullptr},
+            };
+            if (message.has_value()) {
+              ABSL_ASSIGN_OR_RETURN(
+                  event["message"],
+                  a11::data::WireMessageToJsonValue(*message));
+            }
+            ABSL_ASSIGN_OR_RETURN(
+                auto payload, a11::DumpJson(event, "session message callback"));
+            return a11::wasm::HostInvokeSessionCallback(id, payload);
+          });
         };
+      }
+      if (with_done_callback) {
         on_done = [id](std::shared_ptr<a11::net::WireStream> stream,
                        std::shared_ptr<a11::service::Session>) {
           return a11::SubmitTask(
@@ -1584,6 +1596,8 @@ absl::StatusOr<nlohmann::json> Command(
         return absl::FailedPreconditionError(
             "action must finish before release");
       }
+      ABSL_RETURN_IF_ERROR(
+          action->WaitForCleanup(absl::Seconds(30)).Await().status());
       thread::MutexLock lock(&state->graph->mu);
       state->graph->action_nodes.erase(id);
       state->graph->actions.erase(id);

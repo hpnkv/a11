@@ -17,6 +17,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <utility>
 
 #include <absl/base/thread_annotations.h>
@@ -358,6 +359,9 @@ TEST(SessionTest, CompletedCallRetiresOptedInPortsAfterStorageClosure) {
   port.type = "application/octet-stream";
   port.unary = true;
   schema.outputs.emplace(port.name, port);
+  auto unread = port;
+  unread.name = "unused";
+  schema.outputs.emplace(unread.name, unread);
   auto made = actions::Action::Create(schema, "call", {}, session->GetNodeMap(),
                                       pair.first, session);
   ASSERT_TRUE(made.ok()) << made.status();
@@ -392,6 +396,17 @@ TEST(SessionTest, CompletedCallRetiresOptedInPortsAfterStorageClosure) {
   ASSERT_TRUE(action->Wait(absl::Seconds(2)).Await().ok());
   EXPECT_FALSE(session->GetNodeMap()->Contains(output_id));
   EXPECT_TRUE(session->GetNodeMap()->Contains(status_id));
+  for (const std::string_view name :
+       {std::string_view("unused"), actions::kActionLogOutput}) {
+    const auto late_id = *actions::Action::MakeNodeId("call", name);
+    EXPECT_TRUE(session->GetNodeMap()->Contains(late_id));
+    ASSERT_TRUE(
+        session
+            ->DispatchNodeFragment({.id = late_id, .data = closing, .seq = 0})
+            .Await()
+            .ok());
+    EXPECT_FALSE(session->GetNodeMap()->Contains(late_id));
+  }
   ASSERT_TRUE(
       session
           ->DispatchNodeFragment({.id = status_id, .data = closing, .seq = 0})

@@ -126,10 +126,10 @@ TreeResult SearchTreeWithFork(TreeProvider& provider, const Query& query,
           return;
         }
         shared.next_progress = absl::Now() + options.progress_interval;
-        const auto& result = shared.result;
         const auto status =
-            progress({result.discovered, result.files_scanned,
-                      result.bytes_read, result.matches, result.issues});
+            progress({shared.result.discovered, shared.result.files_scanned,
+                      shared.result.bytes_read, shared.result.matches,
+                      shared.result.issues});
         if (!status.ok()) {
           shared.result.status = status;
           shared.result.stop = StopReason::kError;

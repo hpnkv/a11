@@ -114,6 +114,59 @@ async def test_prompt_stream_preserves_image_blocks():
     assert prompt[0]["message"]["content"] == content
 
 
+@pytest.mark.parametrize("with_history", [False, True])
+@pytest.mark.parametrize(
+    ("media_fields", "media_type"),
+    [
+        ({"mime_type": "image/jpeg"}, "image/jpeg"),
+        ({"mimeType": "image/webp"}, "image/webp"),
+        ({}, "image/png"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_prompt_images_use_anthropic_source(
+    with_history, media_fields, media_type
+):
+    image = {"type": "image", "data": "QUJD", **media_fields}
+    native_image = {
+        "type": "image",
+        "source": {"type": "url", "url": "https://example.com/image.png"},
+    }
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "inspect these"},
+                image,
+                native_image,
+            ],
+        }
+    ]
+    if with_history:
+        messages.append({"role": "user", "content": "compare them"})
+
+    prompt = [
+        message
+        async for message in mod._prompt_stream(mod._prompt_content(messages))
+    ]
+
+    content = prompt[0]["message"]["content"]
+    assert content[0]["type"] == "text"
+    assert "inspect these" in content[0]["text"]
+    assert content[1:] == [
+        {
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": media_type,
+                "data": "QUJD",
+            },
+        },
+        native_image,
+    ]
+    assert "source" not in image
+
+
 def _result(session_id="sess-1"):
     return cc.ResultMessage(
         subtype="success",

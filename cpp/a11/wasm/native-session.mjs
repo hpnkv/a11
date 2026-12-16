@@ -23,6 +23,10 @@ export function createNativeSession(command, action, attachStream,
     ready: () => command({operation: 'session_create', id, options,
       withRecv: options.withRecv ?? false,
       withCallbacks: options.withCallbacks ?? false,
+      ...(options.withMessageCallback === undefined ? {} :
+        {withMessageCallback: options.withMessageCallback}),
+      ...(options.withDoneCallback === undefined ? {} :
+        {withDoneCallback: options.withDoneCallback}),
       ...(options.headers === undefined ? {} : {headers: options.headers})}),
     state: options => command({operation: 'session_state', id}, options),
     setDeadline: deadlineMs => command({operation: 'session_set_deadline',

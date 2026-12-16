@@ -958,6 +958,11 @@ bool ChunkStoreWriter::IsWritable() const {
   return !state_->status.has_value() && !state_->closing;
 }
 
+bool ChunkStoreWriter::WasCancelled() const {
+  thread::MutexLock lock(&state_->mu);
+  return state_->lifecycle == State::Lifecycle::kCancel;
+}
+
 a11::Task ChunkStoreWriter::Cancel() {
   a11::Task lifecycle;
   a11::Future<std::vector<std::uint32_t>> active;

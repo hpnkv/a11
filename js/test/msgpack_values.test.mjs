@@ -28,3 +28,20 @@ test('public MessagePack values report malformed and out-of-range inputs', () =>
   assert.equal(unpackMsgpack(new Uint8Array([0xcf, 0])).code,
     StatusCode.INVALID_ARGUMENT);
 });
+
+test('safe number timestamps and offsets retain integer wire tags', () => {
+  for (const value of [Date.UTC(2026, 11, 15), 2 ** 32,
+    Number.MAX_SAFE_INTEGER, -(2 ** 31) - 1, Number.MIN_SAFE_INTEGER]) {
+    const encoded = packMsgpack(value);
+    assert.equal(isOk(encoded), true);
+    assert.equal(encoded[0], value >= 0 ? 0xcf : 0xd3);
+    assert.equal(unpackMsgpack(encoded), BigInt(value));
+    const nested = packMsgpack({last_opened_ms: value, offset: value});
+    assert.deepEqual(unpackMsgpack(nested), {
+      last_opened_ms: BigInt(value), offset: BigInt(value),
+    });
+  }
+  for (const value of [0, 0xffff_ffff, -0x8000_0000, 1.25]) {
+    assert.equal(unpackMsgpack(packMsgpack(value)), value);
+  }
+});

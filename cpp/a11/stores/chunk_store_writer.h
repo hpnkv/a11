@@ -204,6 +204,9 @@ class ChunkStoreWriter {
   [[nodiscard]] std::optional<absl::Status> GetStatus() const;
   /// @return The status the writer was aborted with, or empty if not aborted.
   [[nodiscard]] std::optional<absl::Status> GetAbortStatus() const;
+  /// True only when Cancel won terminal admission. Unlike GetAbortStatus,
+  /// this cannot be set by applying a peer's failed terminal status.
+  [[nodiscard]] bool WasCancelled() const;
   /// @return Whether the writer still accepts chunks (false once drained,
   ///         closed, or aborted).
   [[nodiscard]] bool IsWritable() const;

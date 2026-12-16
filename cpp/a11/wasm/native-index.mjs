@@ -643,7 +643,9 @@ export async function createA11WasmRuntime(options = {}) {
       (name, actionId, sessionId, streamId, settings, schema) =>
         api.action(name, actionId, sessionId, streamId, settings, schema),
       (sessionId, stream, mode) => api.attachWireStream(sessionId, stream, mode),
-      sessionId, {...options, withCallbacks: !!callbacks},
+      sessionId, {...options, withCallbacks: !!callbacks,
+        withMessageCallback: typeof callbacks?.onMessage === "function",
+        withDoneCallback: typeof callbacks?.onDone === "function"},
       (name, actionId) => api.actionExisting(name, actionId));
       return Object.freeze({...session, ready: async () => {
         const result = await session.ready();

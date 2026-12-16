@@ -51,6 +51,35 @@ inline bool IsAscii(std::string_view bytes) {
   return true;
 }
 
+/// Tests whether every byte is in [32, 126]. Empty input is printable ASCII.
+/// Uses portable word operations, permits unaligned spans and reads exact tails.
+inline bool IsPrintableAscii(std::string_view bytes) {
+  constexpr std::uint64_t high = 0x8080808080808080ULL;
+  constexpr std::uint64_t ones = 0x0101010101010101ULL;
+  const auto has_zero = [](std::uint64_t word) {
+    return ((word - ones) & ~word & high) != 0;
+  };
+  size_t at = 0;
+  for (; bytes.size() - at >= sizeof(std::uint64_t);
+       at += sizeof(std::uint64_t)) {
+    std::uint64_t word;
+    std::memcpy(&word, bytes.data() + at, sizeof(word));
+    // High bits reject non-ASCII; a zero masked lane detects a control byte.
+    // DEL is the remaining ASCII byte outside the printable range.
+    if ((word & high) != 0 || has_zero(word & 0x6060606060606060ULL) ||
+        has_zero(word ^ 0x7f7f7f7f7f7f7f7fULL)) {
+      return false;
+    }
+  }
+  for (; at < bytes.size(); ++at) {
+    const auto byte = static_cast<unsigned char>(bytes[at]);
+    if (byte < 32 || byte > 126) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /// Copies an owned string only when unused capacity exceeds both max_slack
 /// and its logical length. Invalidates borrowed views when a copy occurs.
 /// Useful before queuing a tiny payload in a reused large receive allocation.

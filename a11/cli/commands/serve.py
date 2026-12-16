@@ -910,48 +910,42 @@ async def serve(args: argparse.Namespace) -> int:
     service = served.service or a11.Service(action_registry=registry)
     out = console_module.console()
     try:
-        async with (
-            serving(service, *listeners.values()) as started,
-            _mcp_endpoint(args, registry) as mcp,
-        ):
-            live = dict(zip(listeners, started))
-            if endpoint is not None:
-                _follow_the_claim(endpoint, service, live)
-            urls = _endpoint_urls(
-                args, live, endpoint.identity if endpoint else ""
-            )
-            for name, url in urls.items():
-                logging.info("[serve] listening on %s (%s)", url, name)
-            if not args.mcp_stdio:
-                # Nothing on stdout while an MCP client owns it.
-                console_module.print_fields(
-                    {
-                        "module": served.module_path,
-                        (
-                            "service" if served.service else "registry"
-                        ): served.symbol,
-                        "actions": len(actions),
-                        **urls,
-                    },
-                    title="a11 serve",
-                    target=out,
+        with stop_on_signals() as stop:
+            async with (
+                serving(service, *listeners.values()) as started,
+                _mcp_endpoint(args, registry) as mcp,
+            ):
+                live = dict(zip(listeners, started))
+                if endpoint is not None:
+                    _follow_the_claim(endpoint, service, live)
+                urls = _endpoint_urls(
+                    args, live, endpoint.identity if endpoint else ""
                 )
-            with stop_on_signals() as stop:
-                # Three ways this ends: somebody signals, hosting stops for
-                # good, or an MCP client on stdio hangs up. Without the second
-                # the command outlives the thing it exists to do -- a revoked
-                # credential leaves the WebSocket listener up, the exit code
-                # zero, and the identity unreachable, which is a failure that
-                # looks like success to everything watching.
+                for name, url in urls.items():
+                    logging.info("[serve] listening on %s (%s)", url, name)
+                if not args.mcp_stdio:
+                    # Nothing on stdout while an MCP client owns it.
+                    console_module.print_fields(
+                        {
+                            "module": served.module_path,
+                            (
+                                "service" if served.service else "registry"
+                            ): served.symbol,
+                            "actions": len(actions),
+                            **urls,
+                        },
+                        title="a11 serve",
+                        target=out,
+                    )
                 halted = await _until_stopped_or_signalled(stop, endpoint, mcp)
-            logging.info("[serve] stopping")
-            if halted is not None:
-                console_module.console().print(
-                    f"error: stopped hosting: {halted.message}",
-                    style="red",
-                    markup=False,
-                )
-                return 1
+                logging.info("[serve] stopping")
+                if halted is not None:
+                    console_module.console().print(
+                        f"error: stopped hosting: {halted.message}",
+                        style="red",
+                        markup=False,
+                    )
+                    return 1
     finally:
         # After `serving`, which stopped the WebRTC server and with it this
         # transport; closing twice is harmless and closing never is a leak.

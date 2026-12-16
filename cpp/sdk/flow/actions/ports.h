@@ -58,6 +58,7 @@
 #include "a11/actions/schema.h"
 #include "a11/data/serialization.h"
 #include "a11/data/types.h"
+#include "a11/io/record_buffer.h"
 #include "sdk/flow/actions/options.h"
 
 namespace a11::nodes {
@@ -318,31 +319,19 @@ class LineSplitter {
     if (!sink_.present()) {
       return absl::OkStatus();
     }
-    pending_.append(piece);
-    std::size_t start = 0;
-    while (true) {
-      const std::size_t newline = pending_.find('\n', start);
-      if (newline == std::string::npos) {
-        break;
-      }
-      ABSL_RETURN_IF_ERROR(
-          Emit(std::string_view(pending_.data() + start, newline - start)));
-      start = newline + 1;
-    }
-    pending_.erase(0, start);
-    return absl::OkStatus();
+    return records_.Feed(piece,
+                         [&](std::string_view line) { return Emit(line); });
   }
 
   /// A last line with no newline after it is still a line.
   ///
   /// @param final Ends the port on the last line before the action finishes.
   absl::Status Flush(bool final = false) {
-    if (!sink_.present() || pending_.empty()) {
+    if (!sink_.present()) {
       return absl::OkStatus();
     }
-    const absl::Status written = Emit(pending_, final);
-    pending_.clear();
-    return written;
+    return records_.Flush(
+        [&](std::string_view line) { return Emit(line, final); });
   }
 
  private:
@@ -355,7 +344,7 @@ class LineSplitter {
   }
 
   Sink sink_;
-  std::string pending_;
+  io::RecordBuffer records_;
 };
 
 }  // namespace a11::sdk::flow

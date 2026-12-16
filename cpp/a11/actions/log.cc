@@ -92,23 +92,24 @@ std::string_view LogLevelName(LogLevel level) {
 }
 
 absl::StatusOr<LogLevel> ParseLogLevel(std::string_view name) {
-  if (name.empty()) {
+  if (name.empty() || name == "info") {
     return kDefaultLogLevel;
   }
-  const std::string lowered = absl::AsciiStrToLower(name);
-  if (lowered == "debug") {
+  if (absl::EqualsIgnoreCase(name, "debug")) {
     return LogLevel::kDebug;
   }
-  if (lowered == "info") {
+  if (absl::EqualsIgnoreCase(name, "info")) {
     return LogLevel::kInfo;
   }
-  if (lowered == "warning" || lowered == "warn") {
+  if (absl::EqualsIgnoreCase(name, "warning") ||
+      absl::EqualsIgnoreCase(name, "warn")) {
     return LogLevel::kWarning;
   }
-  if (lowered == "error") {
+  if (absl::EqualsIgnoreCase(name, "error")) {
     return LogLevel::kError;
   }
-  if (lowered == "critical" || lowered == "fatal") {
+  if (absl::EqualsIgnoreCase(name, "critical") ||
+      absl::EqualsIgnoreCase(name, "fatal")) {
     return LogLevel::kCritical;
   }
   return absl::InvalidArgumentError(

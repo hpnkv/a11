@@ -228,5 +228,17 @@ TEST(ByteChunkingTest, BoundsPendingMessagesAndRejectsMalformedPackets) {
   EXPECT_TRUE(absl::IsInvalidArgument(malformed.status()));
 }
 
+TEST(ByteChunkingTest, ReusedReceiveCapacityIsDetachedBeforeRetention) {
+  auto packets = SplitBytesIntoPackets("tiny", 77, 64);
+  ASSERT_TRUE(packets.ok());
+  ASSERT_EQ(packets->size(), 1);
+  auto packet = std::move(packets->front());
+  packet.reserve(16 * 1024 * 1024);
+  auto parsed = ParseOwnedBytePacket(std::move(packet));
+  ASSERT_TRUE(parsed.ok());
+  EXPECT_EQ(parsed->payload, "tiny");
+  EXPECT_LT(parsed->payload.capacity(), 4096);
+}
+
 }  // namespace
 }  // namespace a11::net

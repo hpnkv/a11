@@ -32,7 +32,7 @@
 #include <absl/types/span.h>
 
 #include "a11/flow/diagnostic.h"
-#include "absl/strings/match.h"
+#include "a11/io/read_all.h"
 
 namespace a11::flow::discover {
 namespace {
@@ -1270,9 +1270,20 @@ std::optional<std::string> ReadFile(const std::filesystem::path& path,
   if (!in) {
     return std::nullopt;
   }
-  std::ostringstream held;
-  held << in.rdbuf();
-  return held.str();
+  auto held = io::ReadAll(
+      [&](std::span<char> bytes) -> absl::StatusOr<size_t> {
+        in.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        if (in.bad()) {
+          return absl::DataLossError("Cannot read source file");
+        }
+        return static_cast<size_t>(in.gcount());
+      },
+      {.max_bytes = limit, .expected_bytes = static_cast<size_t>(size)});
+  if (!held.ok()) {
+    too_large = absl::IsResourceExhausted(held.status());
+    return std::nullopt;
+  }
+  return std::move(*held);
 }
 
 /// The constants of a `.cc` file's sibling header.

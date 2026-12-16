@@ -17,11 +17,13 @@ PROJECT_BRIEF          = "Native C++ implementation of the A11 streaming action 
 # promoted to the index via USE_MDFILE_AS_MAINPAGE below.
 INPUT                  = ../../cpp/a11 \
                          ../../cpp/sdk/llm_context \
+                         ../../cpp/sdk/search \
                          mainpage.md \
                          actions.md \
                          streaming.md \
                          remote-actions.md \
-                         telemetry.md
+                         telemetry.md \
+                         io-search.md
 USE_MDFILE_AS_MAINPAGE = mainpage.md
 RECURSIVE              = YES
 

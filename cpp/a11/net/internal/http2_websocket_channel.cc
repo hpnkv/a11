@@ -34,6 +34,7 @@
 
 #include "a11/concurrency/executor.h"
 #include "a11/concurrency/future.h"
+#include "a11/io/buffer.h"
 #include "a11/net/http2.h"
 #include "a11/net/internal/binary_channel.h"
 #include "a11/status.h"
@@ -61,35 +62,10 @@ void AppendBigEndian64(std::string* output, std::uint64_t value) {
   }
 }
 
-/**
- * XORs `length` bytes at `data` with a repeating 4-byte WebSocket mask.
- *
- * A word at a time, because this runs over every byte a client sends and every
- * byte a server receives: RFC 6455 masking is not optional and not negotiable.
- * The obvious `data[i] ^= mask[i % 4]` costs a division per byte and defeats
- * vectorisation, which at 64 KiB per message is a real fraction of the
- * message's whole cost. Reading the mask as one 32-bit word and XORing
- * word-wise leaves the compiler free to widen it further.
- *
- * Always from the start of the mask, which is all RFC 6455 needs: every frame
- * carries its own masking key and applies it from its own first payload byte,
- * so a fragmented message's continuations do not continue the previous frame's
- * mask.
- */
+// Each WebSocket frame restarts its own four-byte masking key.
 void MaskInPlace(char* data, size_t length, const char (&mask)[4]) {
-  std::uint32_t word = 0;
-  std::memcpy(&word, mask, sizeof(word));
-  size_t index = 0;
-  for (; length - index >= sizeof(word); index += sizeof(word)) {
-    std::uint32_t chunk = 0;
-    std::memcpy(&chunk, data + index, sizeof(chunk));
-    chunk ^= word;
-    std::memcpy(data + index, &chunk, sizeof(chunk));
-  }
-  for (; index < length; ++index) {
-    data[index] = static_cast<char>(static_cast<unsigned char>(data[index]) ^
-                                    mask[index % 4]);
-  }
+  io::XorMask(io::MutableBytes(data, length),
+              {mask[0], mask[1], mask[2], mask[3]});
 }
 
 std::uint16_t ReadBigEndian16(std::string_view input, size_t offset) {

@@ -14,6 +14,7 @@
 
 #include "a11/flow/catalogue.h"
 
+#include <algorithm>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -26,9 +27,19 @@
 
 #include "a11/flow/catalogue_data.h"
 #include "a11/flow/syntax.h"
+#include "a11/search/sorted_table.h"
 
 namespace a11::flow::catalogue {
+struct Catalogue::Lookups {
+  using Table = search::SortedTable<std::string, size_t, std::less<>>;
+  Table actions;
+  Table types;
+  Table aliases;
+};
+
 namespace {
+// Preparation amortizes over repeated queries in larger catalogues.
+constexpr size_t kIndexedEntries = 128;
 
 using syntax::Constant;
 
@@ -292,12 +303,14 @@ Catalogue Catalogue::Of(
   built.actions_ = std::move(actions);
   built.types_ = std::move(types);
   built.intrinsics_ = std::move(intrinsics);
+  built.PrepareLookups();
   return built;
 }
 
 Catalogue Catalogue::FromJson(const nlohmann::json& value) {
   Catalogue built;
   if (!value.is_object()) {
+    built.PrepareLookups();
     return built;
   }
 
@@ -354,6 +367,7 @@ Catalogue Catalogue::FromJson(const nlohmann::json& value) {
       }
     }
   }
+  built.PrepareLookups();
   return built;
 }
 
@@ -484,10 +498,45 @@ Catalogue Catalogue::MergedWith(const Catalogue& other) const {
   for (const auto& [name, canonical] : other.intrinsics_) {
     merged.intrinsics_[name] = canonical;
   }
+  merged.PrepareLookups();
   return merged;
 }
 
+void Catalogue::PrepareLookups() {
+  lookups_.reset();
+  if (actions_.size() < kIndexedEntries && types_.size() < kIndexedEntries) {
+    return;
+  }
+  // Owned keys and positional IDs let value copies share immutable lookups.
+  auto prepared = std::make_shared<Lookups>();
+  using Entry = Lookups::Table::Entry;
+  if (actions_.size() >= kIndexedEntries) {
+    std::vector<Entry> entries;
+    entries.reserve(actions_.size());
+    for (size_t i = 0; i < actions_.size(); ++i) {
+      entries.push_back({actions_[i].name, i});
+    }
+    prepared->actions = Lookups::Table::Build(std::move(entries));
+  }
+  if (types_.size() >= kIndexedEntries) {
+    std::vector<Entry> entries, aliases;
+    entries.reserve(types_.size());
+    aliases.reserve(types_.size());
+    for (size_t i = 0; i < types_.size(); ++i) {
+      entries.push_back({types_[i].tag, i});
+      aliases.push_back({syntax::SourceTypeName(types_[i].tag), i});
+    }
+    prepared->types = Lookups::Table::Build(std::move(entries));
+    prepared->aliases = Lookups::Table::Build(std::move(aliases));
+  }
+  lookups_ = std::move(prepared);
+}
+
 const ActionInfo* absl_nullable Catalogue::Action(std::string_view name) const {
+  if (lookups_ != nullptr && actions_.size() >= kIndexedEntries) {
+    const auto found = lookups_->actions.Equal(name);
+    return found.empty() ? nullptr : &actions_[found.front().id];
+  }
   for (const ActionInfo& action : actions_) {
     if (action.name == name) {
       return &action;
@@ -497,6 +546,18 @@ const ActionInfo* absl_nullable Catalogue::Action(std::string_view name) const {
 }
 
 const TypeInfo* absl_nullable Catalogue::Type(std::string_view tag) const {
+  if (lookups_ != nullptr && types_.size() >= kIndexedEntries) {
+    const auto exact = lookups_->types.Equal(tag);
+    const auto alias = lookups_->aliases.Equal(tag);
+    if (exact.empty() && alias.empty()) {
+      return nullptr;
+    }
+    const auto index = exact.empty() ? alias.front().id
+                       : alias.empty()
+                           ? exact.front().id
+                           : std::min(exact.front().id, alias.front().id);
+    return &types_[index];
+  }
   for (const TypeInfo& type : types_) {
     if (type.tag == tag || syntax::SourceTypeName(type.tag) == tag) {
       return &type;

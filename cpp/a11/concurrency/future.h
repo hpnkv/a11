@@ -37,6 +37,7 @@
 
 #include <absl/base/nullability.h>
 #include <absl/functional/any_invocable.h>
+#include <absl/log/check.h>
 #include <absl/log/log.h>
 #include <absl/status/status.h>
 #include <absl/status/statusor.h>
@@ -136,6 +137,23 @@ class Future {
     }
     thread::MutexLock lock(&state_->mu);
     return state_->result.has_value();
+  }
+
+  /// Borrow a level-triggered Thread selection case for completion. This Future
+  /// must be valid and a copy must retain its state until selection returns.
+  /// The same lazy event serves all selectors and Await calls. The case can
+  /// compose readiness with caller-owned cancellation events without a fiber
+  /// or callback per wait. Read the published result with Await after selection.
+  thread::Case OnReadyCase() const {
+    CHECK(state_ != nullptr);
+    thread::MutexLock lock(&state_->mu);
+    if (state_->event == nullptr) {
+      state_->event = std::make_unique<thread::PermanentEvent>();
+      if (state_->result.has_value()) {
+        state_->event->Notify();
+      }
+    }
+    return state_->event->OnEvent();
   }
 
   /**

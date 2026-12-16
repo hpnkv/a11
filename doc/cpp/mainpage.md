@@ -13,6 +13,10 @@ A11 is a stack of independently linkable components:
 - **concurrency** — the fiber-aware task/future primitives (`a11::Task`,
   executors, schedulers) every asynchronous operation is built on. Awaitables
   returned across the runtime "resolve when ..." some work completes.
+- **io** — native files, buffers, completion batches, shared memory and bounded
+  processing without the application runtime.
+- **search** — prepared queries, tree search, projected keys and revision-aware
+  content indexing, built on I/O.
 - **data** — the wire value types (`a11::data::Chunk`, `a11::data::NodeFragment`,
   `a11::data::WireMessage`) and the `a11::data::SerializationRegistry` that maps
   application objects to and from chunks.
@@ -43,6 +47,10 @@ A11 is a stack of independently linkable components:
 - Networking: `a11::net::WireStream`, `a11::service::Session`.
 
 ## C++ guides
+
+- [Process bytes and build indexes](@ref cpp_io_search) covers ownership,
+  completion, indexing budgets and native extension points.
+
 
 - [Build and run an action](@ref cpp_actions) defines a schema, registers a
   handler, and drives its ports locally.

@@ -37,6 +37,7 @@
 #include "a11/actions/action.h"
 #include "a11/actions/registry.h"
 #include "a11/actions/schema.h"
+#include "a11/concurrency/blocking_pool.h"
 #include "a11/concurrency/future.h"
 #include "a11/data/msgpack.h"
 #include "a11/data/serialization.h"
@@ -501,6 +502,30 @@ std::shared_ptr<Action> MakeReadFile(const Workspace& workspace,
     return nullptr;
   }
   return *created;
+}
+
+TEST(ReadFileTest, CallerOwnedBlockingPoolPreservesLongRecords) {
+  Workspace workspace;
+  const std::string content = std::string(2 * 1024 * 1024, 'x') + "\r\nlast";
+  const auto path = workspace.Write("large", content);
+  auto pool = BlockingPool::Create(2);
+  ASSERT_TRUE(pool.ok());
+  auto capabilities = WorkspaceCapabilities({workspace.root().string()});
+  capabilities->filesystem.io_pool = std::move(*pool);
+  auto action = Action::Create(ReadFileSchema(), a11::NewUuid(),
+                               ReadFileHandler(capabilities));
+  ASSERT_TRUE(action.ok());
+  ASSERT_TRUE(PutInput(*action, "path", path).ok());
+  ASSERT_TRUE(
+      PutInput(*action, "options",
+               {{"chunk_bytes", 17}, {"omit", {"info", "bytes", "text"}}})
+          .ok());
+  ASSERT_TRUE((*action)->Run().ok());
+  const auto lines = ReadAll(*action, "lines");
+  ASSERT_EQ(lines.size(), 2);
+  EXPECT_EQ(lines[0], std::string(2 * 1024 * 1024, 'x'));
+  EXPECT_EQ(lines[1], "last");
+  EXPECT_TRUE((*action)->Wait(kPatience).Await().ok());
 }
 
 TEST(ReadFileTest, WritesInfoBeforeAnyContent) {

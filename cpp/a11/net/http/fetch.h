@@ -44,6 +44,7 @@
 #include <absl/time/time.h>
 
 #include "a11/concurrency/future.h"
+#include "a11/io/source.h"
 #include "a11/net/http2.h"
 
 namespace a11::net {
@@ -87,6 +88,10 @@ struct FetchOptions {
   Http2Options transport;
   /// Send a default `user-agent` when @c headers does not carry one.
   bool default_user_agent = true;
+  /// Optional borrowed cancellation/deadline controls, retained by the caller
+  /// until completion. Native Future readiness composes with these events;
+  /// cancellation closes the active HTTP stream and preserves delivered bytes.
+  io::Control control = {};
 
   /** @return OK when the options are self-consistent. */
   absl::Status Validate() const;

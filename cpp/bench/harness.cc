@@ -30,13 +30,36 @@
 
 #if defined(__APPLE__)
 #include <libproc.h>
+#include <sys/resource.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 #elif defined(__linux__)
+#include <sys/resource.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 #endif
 
 namespace a11::bench {
 namespace {
+
+struct ProcessSample {
+  double cpu_us = 0;
+  long voluntary_switches = 0;
+  long involuntary_switches = 0;
+};
+
+ProcessSample SampleProcess() {
+#if defined(__APPLE__) || defined(__linux__)
+  rusage usage{};
+  if (getrusage(RUSAGE_SELF, &usage) == 0) {
+    const auto seconds = usage.ru_utime.tv_sec + usage.ru_stime.tv_sec;
+    const auto micros = usage.ru_utime.tv_usec + usage.ru_stime.tv_usec;
+    return {static_cast<double>(seconds) * 1e6 + static_cast<double>(micros),
+            usage.ru_nvcsw, usage.ru_nivcsw};
+  }
+#endif
+  return {};
+}
 
 using Clock = std::chrono::steady_clock;
 
@@ -73,10 +96,16 @@ constexpr struct {
   const char* label;
   const char* metric;
 } kColumns[] = {
-    {"ops/s", "ops_per_s"},  {"items/s", "items_per_s"},
-    {"p50 us", "p50_us"},    {"p99 us", "p99_us"},
-    {"MiB/s", "mib_per_s"},  {"bytes ea", "bytes_each"},
-    {"cores", "cores_busy"}, {"cpu us/op", "cpu_us_per_op"},
+    {"ops/s", "ops_per_s"},
+    {"items/s", "items_per_s"},
+    {"p50 us", "p50_us"},
+    {"p99 us", "p99_us"},
+    {"MiB/s", "mib_per_s"},
+    {"bytes ea", "bytes_each"},
+    {"cores", "cores_busy"},
+    {"cpu us/op", "cpu_us_per_op"},
+    {"vcsw", "voluntary_context_switches"},
+    {"ivcsw", "involuntary_context_switches"},
 };
 
 std::string RenderCell(double value, const std::string& metric) {
@@ -209,6 +238,17 @@ bool Recorder::WriteJson(const std::string& path) const {
       {"build", "debug"},
 #endif
   };
+#if defined(__VERSION__)
+  payload["environment"]["compiler"] = __VERSION__;
+#endif
+#if defined(__APPLE__) || defined(__linux__)
+  utsname host{};
+  if (uname(&host) == 0) {
+    payload["environment"]["os"] = host.sysname;
+    payload["environment"]["os_release"] = host.release;
+    payload["environment"]["architecture"] = host.machine;
+  }
+#endif
   payload["recorded_at"] =
       std::chrono::duration_cast<std::chrono::seconds>(
           std::chrono::system_clock::now().time_since_epoch())
@@ -262,11 +302,23 @@ std::map<std::string, double> Throughput(
   for (std::int64_t index = 0; index < warmup; ++index) {
     operation(index);
   }
+  const auto before = SampleProcess();
   const std::int64_t started = NowNs();
   for (std::int64_t index = 0; index < iterations; ++index) {
     operation(warmup + index);
   }
-  return RateMetrics(NowNs() - started, iterations, per_op_items, per_op_bytes);
+  const auto elapsed = NowNs() - started;
+  const auto after = SampleProcess();
+  auto metrics = RateMetrics(elapsed, iterations, per_op_items, per_op_bytes);
+  const auto cpu = after.cpu_us - before.cpu_us;
+  metrics["cpu_us_per_op"] = cpu / static_cast<double>(iterations);
+  metrics["cores_busy"] =
+      elapsed > 0 ? cpu * 1000 / static_cast<double>(elapsed) : 0;
+  metrics["voluntary_context_switches"] = static_cast<double>(
+      std::max(0L, after.voluntary_switches - before.voluntary_switches));
+  metrics["involuntary_context_switches"] = static_cast<double>(
+      after.involuntary_switches - before.involuntary_switches);
+  return metrics;
 }
 
 std::map<std::string, double> Latency(

@@ -17,6 +17,7 @@
 #ifndef A11_FLOW_CATALOGUE_H_
 #define A11_FLOW_CATALOGUE_H_
 
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -94,7 +95,9 @@ class Catalogue {
   /// configured.
   static const Catalogue& Builtin();
 
-  /// Builds a catalogue from action and type entries.
+  /// Builds a catalogue from action and type entries. Larger catalogues prepare
+  /// immutable lookup metadata; reuse the value to amortize construction.
+  /// Copies own their entries and share only lookup metadata.
   static Catalogue Of(
       std::vector<ActionInfo> actions, std::vector<TypeInfo> types = {},
       absl::flat_hash_map<std::string, std::string> intrinsics = {});
@@ -136,6 +139,9 @@ class Catalogue {
   [[nodiscard]] nlohmann::json ToJson() const;
 
  private:
+  struct Lookups;
+  void PrepareLookups();
+  std::shared_ptr<const Lookups> lookups_;
   std::vector<ActionInfo> actions_;
   std::vector<TypeInfo> types_;
   absl::flat_hash_map<std::string, std::string> intrinsics_;

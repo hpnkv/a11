@@ -78,6 +78,18 @@ std::function<Result(Args...)> Wrap(std::function<Result(Args...)> callable,
 }
 
 template <typename Result, typename... Args>
+absl::AnyInvocable<Result(Args...) const noexcept> WrapNoexcept(
+    std::function<Result(Args...)> callable, std::string_view what) {
+  if (!callable) {
+    return {};
+  }
+  return [guarded = Wrap(std::move(callable), what)](
+             Args... args) noexcept -> Result {
+    return guarded(std::forward<Args>(args)...);
+  };
+}
+
+template <typename Result, typename... Args>
 absl::AnyInvocable<Result(Args...)> WrapOnce(
     absl::AnyInvocable<Result(Args...)> callable, std::string_view what) {
   if (!callable) {

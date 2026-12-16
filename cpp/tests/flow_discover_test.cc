@@ -105,6 +105,49 @@ const catalogue::Catalogue& Scanned() {
   return *found;
 }
 
+TEST(FlowCatalogue, IndexedLookupsPreserveAliasesDuplicatesCopiesAndMerges) {
+  std::vector<catalogue::ActionInfo> actions;
+  std::vector<catalogue::TypeInfo> types;
+  for (int i = 0; i < 128; ++i) {
+    catalogue::ActionInfo action;
+    action.name = absl::StrCat("action", i);
+    action.description = absl::StrCat("description", i);
+    actions.push_back(std::move(action));
+    catalogue::TypeInfo type;
+    type.tag = absl::StrCat("a11.Type", i);
+    types.push_back(std::move(type));
+  }
+  actions.back().name = actions.front().name;
+  types[0].tag = "a11.Pair";
+  types[1].tag = "a11::Pair";
+  types[2].tag = "integer";
+  types[3].tag = "int";
+  auto base = catalogue::Catalogue::Of(std::move(actions), std::move(types));
+  auto copy = base;
+  base = {};
+  EXPECT_EQ(copy.Action("action0"), &copy.actions()[0]);
+  EXPECT_EQ(copy.Type("a11::Pair"), &copy.types()[0]);
+  EXPECT_EQ(copy.Type("a11.Pair"), &copy.types()[0]);
+  EXPECT_EQ(copy.Type("int"), &copy.types()[2]);
+  EXPECT_EQ(copy.Action("absent"), nullptr);
+  EXPECT_EQ(copy.Type("absent"), nullptr);
+  const auto restored = catalogue::Catalogue::FromJson(copy.ToJson());
+  for (const auto& action : copy.actions()) {
+    ASSERT_NE(restored.Action(action.name), nullptr);
+    EXPECT_EQ(restored.Action(action.name)->description,
+              copy.Action(action.name)->description);
+  }
+  catalogue::ActionInfo replacement;
+  replacement.name = "action0";
+  replacement.description = "replacement";
+  auto merged = copy.MergedWith(catalogue::Catalogue::Of({replacement}));
+  ASSERT_NE(merged.Action("action0"), nullptr);
+  EXPECT_EQ(merged.Action("action0")->description, "replacement");
+  EXPECT_EQ(copy.Action("action0")->description, "description0");
+  auto moved = std::move(copy);
+  EXPECT_EQ(moved.Type("a11::Pair"), &moved.types()[0]);
+}
+
 TEST(FlowDiscover, PartialDiscoveryRetainsCompleteRuntimeSchemas) {
   const auto live = catalogue::Catalogue::FromJson(nlohmann::json::parse(R"({
     "actions": [{"name": "read_stdin", "inputs": [

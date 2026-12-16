@@ -34,6 +34,7 @@
 
 #include "a11/concurrency/executor.h"
 #include "a11/concurrency/future.h"
+#include "a11/data/json.h"
 #include "a11/data/types.h"
 #include "a11/net/server_headers.h"
 #include "a11/net/wire_stream_with_recv.h"
@@ -43,10 +44,8 @@ namespace a11::net {
 namespace {
 
 std::string TestDataPath(std::string_view name) {
-  return ((std::filesystem::path(A11_CPP_SOURCE_ROOT).parent_path() /
-           std::filesystem::path(__FILE__))
-              .parent_path() /
-          "testdata" / name)
+  return (std::filesystem::path(A11_CPP_SOURCE_ROOT) / "tests" / "testdata" /
+          name)
       .string();
 }
 
@@ -74,6 +73,70 @@ OnDone RecordDone(const std::shared_ptr<SseRecorder>& recorder) {
     (void)recorder->done_promise.SetValue(a11::Unit{});
     return a11::ReadyTask();
   };
+}
+
+TEST(HttpSseWireStreamTest, FragmentedRecordsPreserveCrlfFieldsAndFinalData) {
+  for (const size_t fragment :
+       {size_t{1}, size_t{3}, size_t{17}, size_t{4096}}) {
+    data::WireMessage message{
+        .node_fragments = {data::NodeFragment{
+            .id = "source", .data = data::Chunk{.data = "payload"}}}};
+    auto encoded = data::WireMessageToJson(message);
+    auto terminal = data::WireMessageToJson(data::MakeHalfCloseMessage());
+    ASSERT_TRUE(encoded.ok());
+    ASSERT_TRUE(terminal.ok());
+    const auto body = absl::StrCat(
+        ": comment\r\nid: ignored\r\nunknown\r\ndata: ", encoded->substr(0, 1),
+        "\r\ndata:", encoded->substr(1), "\r\n\r\ndata: ", *terminal);
+    auto server = Http2Server::Create(
+        "127.0.0.1", 0,
+        [body, fragment](const HttpRequest& request,
+                         const std::shared_ptr<Http2ResponseWriter>& response) {
+          return SubmitTask([body, fragment, request,
+                             response]() -> absl::Status {
+            if (request.path != "/connect") {
+              return response->SendResponse(204, {}, "");
+            }
+            ABSL_RETURN_IF_ERROR(response->SendHeaders(
+                200, {{"content-type", "text/event-stream"},
+                      {"x-a11-stream-id", "fragmented"}}));
+            for (size_t at = 0; at < body.size(); at += fragment) {
+              ABSL_RETURN_IF_ERROR(response->Write(body.substr(at, fragment)));
+            }
+            return response->Finish();
+          });
+        });
+    ASSERT_TRUE(server.ok());
+    auto client = HttpSseClientWireStream::Create(
+        absl::StrCat("http://127.0.0.1:", (*server)->port()));
+    ASSERT_TRUE(client.ok());
+    auto recorder = std::make_shared<SseRecorder>();
+    auto half_closed = std::make_shared<Promise<Unit>>();
+    auto started = (*client)->Start(
+        [recorder,
+         half_closed](std::optional<data::WireMessage> received) mutable {
+          if (!received) {
+            half_closed->SetValue(Unit{}).IgnoreError();
+          } else {
+            thread::MutexLock lock(&recorder->mu);
+            recorder->messages.push_back(std::move(*received));
+          }
+          return ReadyTask();
+        },
+        [] { return ReadyTask(); });
+    ASSERT_TRUE(started.Await(absl::Now() + absl::Seconds(5)).ok());
+    ASSERT_TRUE(
+        half_closed->future().Await(absl::Now() + absl::Seconds(5)).ok());
+    {
+      thread::MutexLock lock(&recorder->mu);
+      ASSERT_EQ(recorder->messages.size(), 1);
+      const auto& chunk =
+          std::get<data::Chunk>(recorder->messages[0].node_fragments[0].data);
+      EXPECT_EQ(chunk.data, "payload");
+    }
+    (*client)->Abort(absl::CancelledError("Test finished")).IgnoreError();
+    EXPECT_TRUE((*server)->Stop().ok());
+  }
 }
 
 TEST(HttpSseWireStreamTest, AnswersCorsPreflight) {

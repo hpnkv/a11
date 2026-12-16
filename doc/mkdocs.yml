@@ -233,4 +233,6 @@ nav:
       - LLM client utilities: guides/typescript-llm.md
       - API reference: https://docs.a11.to/typescript/index.html
   - Link C++ projects: guides/cpp-dependencies.md
+  - Search native data: guides/io-search.md
+  - Adapt native byte sources: guides/io-search-recipes.md
   - C++ reference: cpp.md

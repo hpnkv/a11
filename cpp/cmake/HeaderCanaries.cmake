@@ -1,0 +1,13 @@
+# Compile each explicitly listed public header as the first include.
+function(a11_header_checks target)
+  foreach(header IN LISTS ARGN)
+    string(MAKE_C_IDENTIFIER "${header}" name)
+    set(source "${CMAKE_CURRENT_BINARY_DIR}/header-checks/${name}.cc")
+    get_property(generated DIRECTORY PROPERTY A11_HEADER_CHECK_SOURCES)
+    if(NOT source IN_LIST generated)
+      file(GENERATE OUTPUT "${source}" CONTENT "#include \"${header}\"\n")
+      set_property(DIRECTORY APPEND PROPERTY A11_HEADER_CHECK_SOURCES "${source}")
+    endif()
+    target_sources(${target} PRIVATE "${source}")
+  endforeach()
+endfunction()

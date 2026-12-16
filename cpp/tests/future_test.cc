@@ -42,6 +42,31 @@ TEST(FutureTest, CompletesAcrossFiberAndExternalThread) {
   EXPECT_EQ(*result, 42);
 }
 
+TEST(FutureTest, ReadyCasesComposeAndSurviveCompletionRaces) {
+  for (unsigned i = 0; i < 500; ++i) {
+    Promise<int> producer;
+    const auto future = producer.future();
+    std::thread setter([producer = std::move(producer)]() mutable {
+      EXPECT_TRUE(producer.SetValue(42).ok());
+    });
+    const auto selected = thread::SelectUntil(absl::Now() + absl::Seconds(5),
+                                              {future.OnReadyCase()});
+    setter.join();
+    ASSERT_EQ(selected, 0);
+    ASSERT_TRUE(future.Await().ok());
+    EXPECT_EQ(*future.Await(), 42);
+    EXPECT_EQ(thread::SelectUntil(absl::Now(), {future.OnReadyCase()}), 0);
+  }
+  Promise<int> pending;
+  thread::PermanentEvent cancel;
+  cancel.Notify();
+  EXPECT_EQ(thread::Select({pending.future().OnReadyCase(), cancel.OnEvent()}),
+            1);
+  EXPECT_FALSE(pending.future().IsReady());
+  ASSERT_TRUE(pending.SetStatus(absl::CancelledError("producer stopped")).ok());
+  EXPECT_EQ(thread::Select({pending.future().OnReadyCase()}), 0);
+}
+
 TEST(FutureTest, PropagatesStatus) {
   Future<int> value = Submit<int>(
       []() -> absl::StatusOr<int> { return absl::DataLossError("bad data"); });

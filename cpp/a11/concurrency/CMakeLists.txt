@@ -18,3 +18,8 @@ set(A11_CONCURRENCY_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/executor.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/parallel.cc
     PARENT_SCOPE)
+
+set(A11_BLOCKING_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/blocking_pool.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/blocking_boundary.cc
+    PARENT_SCOPE)

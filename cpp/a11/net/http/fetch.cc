@@ -22,6 +22,7 @@
 #include <string_view>
 #include <utility>
 
+#include <absl/cleanup/cleanup.h>
 #include <absl/status/status.h>
 #include <absl/status/status_macros.h>
 #include <absl/status/statusor.h>
@@ -52,6 +53,41 @@ constexpr std::string_view kDefaultUserAgent = "a11-net/1";
  * covers a gigabit path at 100 ms.
  */
 constexpr size_t kBulkTransferBufferSize = 16 * 1024 * 1024;
+
+template <class T>
+absl::StatusOr<T> AwaitControlled(const Future<T>& future,
+                                  const io::Control& control,
+                                  absl::Time deadline) {
+  ABSL_RETURN_IF_ERROR(control.Check());
+  if (future.IsReady()) {
+    return future.Await(deadline);
+  }
+  thread::CaseArray cases{future.OnReadyCase()};
+  for (const auto* current = &control; current != nullptr;
+       current = current->parent) {
+    deadline = std::min(deadline, current->deadline);
+    if (current->cancel != nullptr) {
+      cases.push_back(current->cancel->OnEvent());
+    }
+  }
+  if (cases.size() == 1) {
+    return future.Await(deadline);
+  }
+  if (thread::GetPerThreadFiberPtr() != nullptr) {
+    cases.push_back(thread::OnCancel());
+  }
+  const int selected = thread::SelectUntil(deadline, cases);
+  if (selected == 0) {
+    return future.Await(deadline);
+  }
+  future.Cancel().IgnoreError();
+  auto status = control.Check();
+  if (!status.ok()) {
+    return status;
+  }
+  return selected < 0 ? absl::DeadlineExceededError("Fetch deadline expired")
+                      : absl::CancelledError("Fetch cancelled");
+}
 
 bool IsRedirect(int status) {
   return status == 301 || status == 302 || status == 303 || status == 307 ||
@@ -95,6 +131,7 @@ absl::StatusOr<HttpResponseHead> RunFetch(std::string_view url_text,
                                           const FetchSink& sink,
                                           const OnFetchProgress& on_progress,
                                           absl::Time deadline) {
+  ABSL_RETURN_IF_ERROR(options.control.Check());
   ABSL_ASSIGN_OR_RETURN(ParsedUrl target, ParseUrl(url_text));
   if (target.scheme != "http" && target.scheme != "https") {
     return absl::InvalidArgumentError(
@@ -120,6 +157,7 @@ absl::StatusOr<HttpResponseHead> RunFetch(std::string_view url_text,
     }
   };
 
+  absl::Cleanup cleanup = close_client;
   for (int followed = 0;; ++followed) {
     Http2Options transport = options.transport;
     transport.tls.enabled = target.secure();
@@ -127,8 +165,9 @@ absl::StatusOr<HttpResponseHead> RunFetch(std::string_view url_text,
 
     close_client();
     ABSL_ASSIGN_OR_RETURN(
-        client, Http2Client::Connect(target.host, target.port, transport)
-                    .Await(deadline));
+        client, AwaitControlled(
+                    Http2Client::Connect(target.host, target.port, transport),
+                    options.control, deadline));
 
     HttpHeaders headers = options.headers;
     NormalizeHttpHeaders(&headers);
@@ -140,8 +179,9 @@ absl::StatusOr<HttpResponseHead> RunFetch(std::string_view url_text,
     ABSL_ASSIGN_OR_RETURN(std::shared_ptr<Http2ResponseStream> stream,
                           client->RequestStream(method, target.target(),
                                                 headers, body, target.scheme));
-    ABSL_ASSIGN_OR_RETURN(HttpResponseHead head,
-                          stream->Headers().Await(deadline));
+    ABSL_ASSIGN_OR_RETURN(
+        HttpResponseHead head,
+        AwaitControlled(stream->Headers(), options.control, deadline));
 
     if (IsRedirect(head.status) && options.max_redirects > 0) {
       const std::optional<std::string> location =
@@ -189,8 +229,9 @@ absl::StatusOr<HttpResponseHead> RunFetch(std::string_view url_text,
       on_progress(0, total);
     }
     while (true) {
-      ABSL_ASSIGN_OR_RETURN(std::optional<std::string> chunk,
-                            stream->Read().Await(deadline));
+      ABSL_ASSIGN_OR_RETURN(
+          std::optional<std::string> chunk,
+          AwaitControlled(stream->Read(), options.control, deadline));
       if (!chunk.has_value()) {
         break;
       }
@@ -204,7 +245,8 @@ absl::StatusOr<HttpResponseHead> RunFetch(std::string_view url_text,
         on_progress(done, total);
       }
     }
-    ABSL_RETURN_IF_ERROR(stream->Done().Await(deadline).status());
+    ABSL_RETURN_IF_ERROR(
+        AwaitControlled(stream->Done(), options.control, deadline).status());
     close_client();
     return head;
   }

@@ -45,6 +45,8 @@
 #include <unistd.h>
 
 #include "a11/concurrency/future.h"
+#include "a11/io/file.h"
+#include "a11/io/read_all.h"
 #include "a11/uuid.h"
 #include "thread/boost_primitives.h"
 #include "thread/executor.h"
@@ -776,14 +778,20 @@ absl::StatusOr<std::string> SqliteDatabase::WriteBlob(
 absl::StatusOr<std::string> SqliteDatabase::ReadBlob(
     std::string_view name) const {
   const std::filesystem::path path = blobs_directory() / std::string(name);
-  std::ifstream input(path, std::ios::binary);
-  if (!input) {
+  auto input = io::File::Adopt(::open(path.c_str(), O_RDONLY | O_CLOEXEC),
+                               io::OpenMode::kRead);
+  if (input.descriptor() < 0) {
     return absl::DataLossError(absl::StrCat(
         "Chunk store blob ", name, " is missing from ", path.string()));
   }
-  std::string contents((std::istreambuf_iterator<char>(input)),
-                       std::istreambuf_iterator<char>());
-  if (input.bad()) {
+  auto info = input.Stat();
+  const size_t hint = info.ok() ? static_cast<size_t>(std::min<io::Offset>(
+                                      info->size, 16 * 1024 * 1024))
+                                : 0;
+  auto contents =
+      io::ReadAll([&](std::span<char> bytes) { return input.Read(bytes); },
+                  {.expected_bytes = hint});
+  if (!contents.ok()) {
     return absl::DataLossError(
         absl::StrCat("Cannot read chunk store blob ", path.string()));
   }

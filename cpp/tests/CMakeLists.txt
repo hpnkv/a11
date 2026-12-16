@@ -227,3 +227,7 @@ if(TARGET a11_process)
   target_link_libraries(a11_native_process_test PRIVATE a11::process GTest::gtest_main absl::time)
   add_test(NAME a11_native_process_test COMMAND a11_native_process_test)
 endif()
+
+if(A11_BUILD_SEARCH)
+  include(IoSearch.cmake)
+endif()

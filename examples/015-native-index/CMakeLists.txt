@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.28)
+project(a11_native_index_example LANGUAGES CXX)
+find_package(a11 CONFIG REQUIRED COMPONENTS search)
+add_executable(native_index main.cc)
+target_link_libraries(native_index PRIVATE a11::search)

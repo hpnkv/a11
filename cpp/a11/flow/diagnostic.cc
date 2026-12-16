@@ -22,6 +22,7 @@
 
 #include <absl/types/span.h>
 
+#include "a11/io/bytes.h"
 #include "a11/utf8.h"
 
 namespace a11::flow {
@@ -453,10 +454,16 @@ const CodeInfo* absl_nullable FindCode(std::string_view code) {
 LineIndex::LineIndex(std::string_view source)
     : length_(source.size()), source_(source) {
   line_starts_.push_back(0);
-  for (size_t index = 0; index < source.size(); ++index) {
-    if (source[index] == '\n') {
-      line_starts_.push_back(index + 1);
+  size_t start = 0;
+  while (true) {
+    const auto end = source.find('\n', start);
+    const auto stop = end == std::string_view::npos ? source.size() : end;
+    line_ascii_.push_back(io::IsAscii(source.substr(start, stop - start)));
+    if (end == std::string_view::npos) {
+      break;
     }
+    start = end + 1;
+    line_starts_.push_back(start);
   }
 }
 
@@ -472,6 +479,10 @@ Position LineIndex::At(size_t offset) const {
   position.line = static_cast<int>(index) + 1;
   // Columns count characters because `a11.flow.lexer` reports positions in a
   // Python string. UTF-8 continuation bytes do not advance the column.
+  if (line_ascii_[index]) {
+    position.column = static_cast<int>(clamped - line_starts_[index]) + 1;
+    return position;
+  }
   int column = 1;
   for (size_t at = line_starts_[index]; at < clamped; ++at) {
     if (!utf8::IsContinuation(source_[at])) {

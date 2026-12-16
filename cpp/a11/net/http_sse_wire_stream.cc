@@ -44,6 +44,7 @@
 #include "a11/data/json.h"
 #include "a11/data/msgpack.h"
 #include "a11/data/types.h"
+#include "a11/io/record_buffer.h"
 #include "a11/net/http/url.h"
 #include "a11/net/http2.h"
 #include "a11/net/in_process_wire_stream.h"
@@ -1011,18 +1012,16 @@ void HttpSseClientWireStream::ReceiveSseLoop(
         absl::InternalError("SSE response stream is not initialized"));
     return;
   }
-  std::string line_buffer;
+  io::RecordBuffer lines;
   std::vector<std::string> data_lines;
   bool saw_terminal = false;
   auto process_event = [&]() -> absl::Status {
     if (data_lines.empty()) {
       return absl::OkStatus();
     }
-    std::string payload;
-    for (size_t index = 0; index < data_lines.size(); ++index) {
-      if (index != 0) {
-        payload.push_back('\n');
-      }
+    std::string payload = std::move(data_lines.front());
+    for (size_t index = 1; index < data_lines.size(); ++index) {
+      payload.push_back('\n');
       payload.append(data_lines[index]);
     }
     data_lines.clear();
@@ -1036,9 +1035,34 @@ void HttpSseClientWireStream::ReceiveSseLoop(
     return self->ReceiveTransportMessage(std::move(message)).Await().status();
   };
 
+  auto process_line = [&](std::string_view line,
+                          bool terminated) -> absl::Status {
+    if (!line.empty() && line.back() == '\r') {
+      line.remove_suffix(1);
+    }
+    if (!terminated && !absl::StartsWith(line, "data:")) {
+      return absl::OkStatus();
+    }
+    if (line.empty()) {
+      return process_event();
+    }
+    if (line.front() == ':') {
+      return absl::OkStatus();
+    }
+    const size_t colon = line.find(':');
+    const auto field = line.substr(0, colon);
+    auto value = colon == std::string_view::npos ? std::string_view{}
+                                                 : line.substr(colon + 1);
+    if (!value.empty() && value.front() == ' ') {
+      value.remove_prefix(1);
+    }
+    if (field == "data") {
+      data_lines.emplace_back(value);
+    }
+    return absl::OkStatus();
+  };
   while (true) {
-    absl::StatusOr<std::optional<std::string>> chunk =
-        response->Read().Await(self->deadline());
+    auto chunk = response->Read().Await(self->deadline());
     if (!chunk.ok()) {
       self->FailTransport(chunk.status());
       return;
@@ -1046,55 +1070,20 @@ void HttpSseClientWireStream::ReceiveSseLoop(
     if (!chunk->has_value()) {
       break;
     }
-    line_buffer.append(**chunk);
-    while (true) {
-      const size_t newline = line_buffer.find('\n');
-      if (newline == std::string::npos) {
-        break;
-      }
-      std::string line = line_buffer.substr(0, newline);
-      line_buffer.erase(0, newline + 1);
-      if (!line.empty() && line.back() == '\r') {
-        line.pop_back();
-      }
-      if (line.empty()) {
-        absl::Status status = process_event();
-        if (!status.ok()) {
-          self->FailTransport(status);
-          return;
-        }
-        continue;
-      }
-      if (line.front() == ':') {
-        continue;
-      }
-      const size_t colon = line.find(':');
-      std::string_view field = colon == std::string::npos
-                                   ? std::string_view(line)
-                                   : std::string_view(line).substr(0, colon);
-      std::string_view value = colon == std::string::npos
-                                   ? std::string_view()
-                                   : std::string_view(line).substr(colon + 1);
-      if (!value.empty() && value.front() == ' ') {
-        value.remove_prefix(1);
-      }
-      if (field == "data") {
-        data_lines.emplace_back(value);
-      }
+    // Chunk storage remains alive through callbacks, including a fiber wait.
+    const auto status = lines.Feed(**chunk, [&](std::string_view line) {
+      return process_line(line, true);
+    });
+    if (!status.ok()) {
+      self->FailTransport(status);
+      return;
     }
   }
-  if (!line_buffer.empty()) {
-    if (!line_buffer.empty() && line_buffer.back() == '\r') {
-      line_buffer.pop_back();
-    }
-    if (absl::StartsWith(line_buffer, "data:")) {
-      std::string_view value(line_buffer);
-      value.remove_prefix(5);
-      if (!value.empty() && value.front() == ' ') {
-        value.remove_prefix(1);
-      }
-      data_lines.emplace_back(value);
-    }
+  const auto flushed = lines.Flush(
+      [&](std::string_view line) { return process_line(line, false); });
+  if (!flushed.ok()) {
+    self->FailTransport(flushed);
+    return;
   }
   if (!data_lines.empty()) {
     absl::Status status = process_event();

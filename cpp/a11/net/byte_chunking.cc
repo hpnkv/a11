@@ -33,6 +33,7 @@
 #include <absl/status/statusor.h>
 #include <absl/strings/str_cat.h>
 
+#include "a11/io/bytes.h"
 #include "thread/boost_primitives.h"
 
 namespace a11::net {
@@ -246,6 +247,8 @@ absl::StatusOr<BytePacket> ParseOwnedBytePacket(std::string packet) {
   ABSL_ASSIGN_OR_RETURN(const size_t metadata_size,
                         ParseBytePacketMetadata(packet, &result));
   packet.resize(packet.size() - metadata_size);
+  // A reused receive string can have megabytes of unused backing capacity.
+  io::DetachExcessCapacity(packet);
   result.payload = std::move(packet);
   return result;
 }

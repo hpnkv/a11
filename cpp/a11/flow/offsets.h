@@ -40,7 +40,8 @@ namespace a11::flow {
 /// conversion.
 class TextIndex {
  public:
-  TextIndex() = default;
+  TextIndex() : TextIndex(std::string{}) {}
+
   explicit TextIndex(std::string text);
 
   [[nodiscard]] const std::string& Text() const { return text_; }
@@ -78,6 +79,7 @@ class TextIndex {
   /// walk
   /// along that line rather than along the file.
   std::vector<size_t> line_utf16_starts_;
+  std::vector<bool> line_ascii_;
 };
 
 /// Which basis the offsets in a request and its answer are counted in.

@@ -30,12 +30,17 @@
 #define A11_NET_HTTP_DOWNLOAD_H_
 
 #include <filesystem>
+#include <memory>
 #include <string>
 
 #include <absl/status/statusor.h>
 
 #include "a11/concurrency/future.h"
 #include "a11/net/http/fetch.h"
+
+namespace a11 {
+class BlockingPool;
+}
 
 namespace a11::net {
 
@@ -50,6 +55,11 @@ struct DownloadOptions {
   std::string expected_sha1;
   OnFetchProgress on_progress;  ///< Optional progress callback.
   FetchOptions fetch;           ///< Request settings; see FetchOptions.
+  /// Optional caller-owned pool isolating cache reads, hashing and file writes
+  /// from cooperative workers. The host retains it through completion. The
+  /// accepted operation drains before its Future becomes ready; network waits
+  /// occupy this dedicated worker and retain ordinary HTTP/TLS processing.
+  std::shared_ptr<BlockingPool> io_pool;
 };
 
 /**

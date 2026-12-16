@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include "a11/concurrency/executor.h"
+#include "a11/process/internal/pipe.h"
 #include "a11/process/internal/working_directory.h"
 #include "a11/process/process.h"
 #include "thread/boost_primitives.h"
@@ -40,6 +41,30 @@ Future<std::string> Drain(Process* absl_nonnull process, bool errors = false) {
       }
     }
   });
+}
+
+TEST(NativeProcessTest, ReusedPipeStoragePreservesOwnedResultsAndDrainsClose) {
+  int descriptors[2];
+  ASSERT_EQ(::pipe(descriptors), 0);
+  auto reader = internal::Pipe::Adopt(descriptors[0], true);
+  auto writer = internal::Pipe::Adopt(descriptors[1], false);
+  ASSERT_TRUE(reader.ok());
+  ASSERT_TRUE(writer.ok());
+  auto first = (*reader)->Read();
+  ASSERT_TRUE((*writer)->Write("first").Await(absl::Now() + kPatience).ok());
+  auto retained = first.Await(absl::Now() + kPatience);
+  ASSERT_TRUE(retained.ok());
+  ASSERT_TRUE((*writer)->Write("second").Await(absl::Now() + kPatience).ok());
+  auto next = (*reader)->Read().Await(absl::Now() + kPatience);
+  ASSERT_TRUE(next.ok());
+  EXPECT_EQ(*next, "second");
+  EXPECT_EQ(*retained, "first");
+  auto pending = (*reader)->Read();
+  EXPECT_TRUE((*reader)->Close().Await(absl::Now() + kPatience).ok());
+  EXPECT_TRUE(
+      absl::IsCancelled(pending.Await(absl::Now() + kPatience).status()));
+  EXPECT_TRUE((*reader)->Close().Await(absl::Now() + kPatience).ok());
+  EXPECT_TRUE((*writer)->Close().Await(absl::Now() + kPatience).ok());
 }
 
 TEST(NativeProcessTest, PreservesBinaryDuplexAndSeparatesErrors) {

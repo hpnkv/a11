@@ -26,5 +26,5 @@ target_include_directories(a11_process PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../..>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_link_libraries(a11_process PUBLIC a11::concurrency
-    absl::status absl::statusor PRIVATE a11::uv absl::strings a11::warnings)
+    absl::status absl::statusor PRIVATE a11::uv a11::io_read absl::strings a11::warnings)
 a11_disallow_exceptions(a11_process)

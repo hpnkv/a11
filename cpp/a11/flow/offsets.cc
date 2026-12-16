@@ -38,15 +38,19 @@ bool IsOffsetField(std::string_view name) {
 TextIndex::TextIndex(std::string text) : text_(std::move(text)) {
   line_starts_.push_back(0);
   line_utf16_starts_.push_back(0);
+  line_ascii_.push_back(true);
   size_t units = 0;
   size_t at = 0;
   while (at < text_.size()) {
+    line_ascii_.back() =
+        line_ascii_.back() && static_cast<unsigned char>(text_[at]) < 128;
     const auto [width, size] = Step(at);
     at += width;
     units += size;
     if (text_[at - width] == '\n') {
       line_starts_.push_back(at);
       line_utf16_starts_.push_back(units);
+      line_ascii_.push_back(true);
     }
   }
 }
@@ -73,6 +77,9 @@ size_t TextIndex::Utf16Of(size_t byte_offset) const {
   const auto found =
       std::upper_bound(line_starts_.begin(), line_starts_.end(), wanted);
   const size_t line = static_cast<size_t>(found - line_starts_.begin()) - 1;
+  if (line_ascii_[line]) {
+    return line_utf16_starts_[line] + wanted - line_starts_[line];
+  }
   size_t units = line_utf16_starts_[line];
   size_t at = line_starts_[line];
   while (at < wanted) {
@@ -88,6 +95,11 @@ size_t TextIndex::ByteOf(size_t utf16_offset) const {
                                       line_utf16_starts_.end(), utf16_offset);
   const size_t line =
       static_cast<size_t>(found - line_utf16_starts_.begin()) - 1;
+  if (line_ascii_[line]) {
+    return line_starts_[line] +
+           std::min(text_.size() - line_starts_[line],
+                    utf16_offset - line_utf16_starts_[line]);
+  }
   size_t units = line_utf16_starts_[line];
   size_t at = line_starts_[line];
   while (at < text_.size() && units < utf16_offset) {
@@ -103,6 +115,10 @@ std::pair<int, int> TextIndex::PositionOf(size_t byte_offset) const {
   const auto found =
       std::upper_bound(line_starts_.begin(), line_starts_.end(), wanted);
   const size_t line = static_cast<size_t>(found - line_starts_.begin()) - 1;
+  if (line_ascii_[line]) {
+    return {static_cast<int>(line),
+            static_cast<int>(wanted - line_starts_[line])};
+  }
   size_t units = 0;
   size_t at = line_starts_[line];
   while (at < wanted) {
@@ -120,6 +136,10 @@ size_t TextIndex::ByteOfSourcePosition(int line, int column) const {
   }
   size_t offset = line_starts_[row];
   const size_t end = LineEnd(row);
+  if (line_ascii_[row]) {
+    return offset + std::min(end - offset,
+                             static_cast<size_t>(column > 1 ? column - 1 : 0));
+  }
   for (int character = 1; character < column && offset < end; ++character) {
     offset += Step(offset).first;
   }
@@ -135,6 +155,9 @@ size_t TextIndex::ByteOfPosition(int line, int character) const {
   }
   size_t at = line_starts_[static_cast<size_t>(line)];
   const size_t end = LineEnd(static_cast<size_t>(line));
+  if (line_ascii_[static_cast<size_t>(line)]) {
+    return at + std::min(end - at, static_cast<size_t>(character));
+  }
   size_t units = 0;
   while (at < end && units < static_cast<size_t>(character)) {
     const auto [width, size] = Step(at);

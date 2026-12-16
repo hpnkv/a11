@@ -25,6 +25,7 @@
 #include <unistd.h>
 #include <uv.h>
 
+#include "a11/io/read_buffer.h"
 #include "a11/uv/loop.h"
 
 namespace a11::process::internal {
@@ -47,6 +48,8 @@ struct Pipe::State {
   bool closing = false;
   bool readable = false;
   bool eof = false;
+  // Only the UV thread accesses this storage; close completion releases it.
+  io::ReadBuffer read_buffer;
   std::shared_ptr<Promise<std::string>> reader;
   Promise<Unit> closed;
   // Accessed only on the A11 UV thread. The handle retains the state until its
@@ -82,6 +85,7 @@ struct Pipe::State {
     uv_close(reinterpret_cast<uv_handle_t*>(&pipe), [](uv_handle_t* handle) {
       auto* state = static_cast<State*>(handle->data);
       auto retained = std::move(state->keep_alive);
+      state->read_buffer.Release();
       state->closed.SetValue(Unit{}).IgnoreError();
     });
   }
@@ -146,13 +150,14 @@ Future<std::string> Pipe::Read() {
         state->reader = promise;
         const int started = uv_read_start(
             reinterpret_cast<uv_stream_t*>(&state->pipe),
-            [](uv_handle_t*, size_t suggested, uv_buf_t* buffer) {
-              const size_t bytes = std::min(suggested, kChunkBytes);
-              *buffer = uv_buf_init(new char[bytes],
-                                    static_cast<unsigned int>(bytes));
+            [](uv_handle_t* handle, size_t suggested, uv_buf_t* buffer) {
+              auto* current = static_cast<State*>(handle->data);
+              auto bytes = current->read_buffer.Prepare(
+                  std::min(suggested, kChunkBytes));
+              *buffer = uv_buf_init(bytes.data(),
+                                    static_cast<unsigned int>(bytes.size()));
             },
             [](uv_stream_t* stream, ssize_t bytes, const uv_buf_t* buffer) {
-              const std::unique_ptr<char[]> storage(buffer->base);
               if (bytes == 0) {
                 return;
               }
@@ -164,6 +169,7 @@ Future<std::string> Pipe::Read() {
                 return;
               }
               if (bytes == UV_EOF) {
+                current->read_buffer.Release();
                 current->eof = true;
                 reader->SetValue("").IgnoreError();
               } else if (bytes < 0) {
@@ -172,6 +178,12 @@ Future<std::string> Pipe::Read() {
                                             "Read process pipe"))
                     .IgnoreError();
               } else {
+                const auto committed =
+                    current->read_buffer.Commit(static_cast<size_t>(bytes));
+                if (!committed.ok()) {
+                  reader->SetStatus(committed).IgnoreError();
+                  return;
+                }
                 reader
                     ->SetValue(
                         std::string(buffer->base, static_cast<size_t>(bytes)))

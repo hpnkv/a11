@@ -47,6 +47,28 @@ include(CMakePackageConfigHelpers)
 include(FetchContent)
 include(GNUInstallDirs)
 
+option(A11_IO_URING "Use native Linux io_uring when available" ON)
+option(A11_IO_HIGHWAY "Use pinned Highway for byte processing" ON)
+set(A11_IO_USE_HIGHWAY ${A11_IO_HIGHWAY})
+if(A11_IO_USE_HIGHWAY)
+    string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" A11_IO_ARCH)
+    if(NOT CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin|Windows|Emscripten|Android|FreeBSD|iOS)$" OR
+       NOT CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang|MSVC)$" OR
+       NOT A11_IO_ARCH MATCHES "^(arm64|aarch64|x86_64|amd64|x86|i.86|armv[78].*|ppc64.*|powerpc64.*|riscv64|wasm32|wasm64|loongarch64)$" OR
+       (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 11) OR
+       (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 14) OR
+       (MSVC AND MSVC_VERSION LESS 1930))
+        set(A11_IO_USE_HIGHWAY OFF)
+        message(STATUS "A11 byte processing: portable backend for this toolchain")
+    endif()
+endif()
+option(A11_USE_SYSTEM_HIGHWAY "Discover Highway through standard package paths" OFF)
+option(A11_BUILD_IO_SHM "Build optional named shared memory administration" OFF)
+option(A11_BUILD_SEARCH_ACTIONS "Build optional search and I/O Actions" ON)
+option(A11_BUILD_SEARCH "Build reusable search facilities" ON)
+option(A11_SEARCH_GIT "Build the optional native Git tree adapter" ON)
+option(A11_BUILD_SEARCH_EXAMPLE "Build native search consumption example" ${A11_IS_TOP_LEVEL})
+option(A11_BUILD_RUNTIME "Build application runtime and its dependencies" ON)
 option(A11_BUILD_PYTHON "Build the pybind11 extension" OFF)
 option(A11_BUILD_JVM "Build the JNI bindings for JVM languages" OFF)
 # Standalone native builds include the language tools. Embedded and wheel
@@ -253,8 +275,9 @@ include(cmake/Dependencies.cmake)
 # Each A11 component owns its source list beside the implementation. Targets
 # remain here so their public dependency graph is visible in one place.
 add_subdirectory(a11)
-add_subdirectory(a11/actions)
 add_subdirectory(a11/concurrency)
+if(A11_BUILD_RUNTIME)
+add_subdirectory(a11/actions)
 add_subdirectory(a11/data)
 add_subdirectory(a11/flow)
 add_subdirectory(a11/net)
@@ -279,6 +302,7 @@ if (A11_BUILD_BENCH)
 endif ()
 add_subdirectory(sdk/llm_context)
 add_subdirectory(python)
+endif()
 
 # The bundled thread library is the scheduling substrate for every A11 task.
 add_subdirectory(thread)
@@ -342,6 +366,7 @@ if (A11_WARNINGS_AS_ERRORS)
 endif ()
 
 
+if(A11_BUILD_RUNTIME OR A11_BUILD_SEARCH)
 add_library(a11_regex STATIC ${A11_REGEX_SOURCES})
 add_library(a11::regex ALIAS a11_regex)
 set_target_properties(a11_regex PROPERTIES EXPORT_NAME regex)
@@ -357,6 +382,132 @@ target_link_libraries(
         $<BUILD_INTERFACE:absl::strings> $<INSTALL_INTERFACE:absl::strings>
         a11::warnings)
 
+a11_disallow_exceptions(a11_regex)
+endif()
+
+add_library(a11_exception_guard STATIC a11/exception_guard.cc)
+add_library(a11::exception_guard ALIAS a11_exception_guard)
+set_target_properties(a11_exception_guard PROPERTIES EXPORT_NAME exception_guard)
+target_include_directories(a11_exception_guard PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_link_libraries(a11_exception_guard PUBLIC absl::status
+    PRIVATE absl::strings absl::log a11::warnings)
+a11_disallow_exceptions(a11_exception_guard)
+
+if(A11_IO_USE_HIGHWAY)
+    include(cmake/Highway.cmake)
+endif()
+add_library(a11_blocking STATIC ${A11_BLOCKING_SOURCES})
+add_library(a11::blocking ALIAS a11_blocking)
+set_target_properties(a11_blocking PROPERTIES EXPORT_NAME blocking)
+target_link_libraries(a11_blocking PUBLIC a11::exception_guard Thread absl::statusor
+    PRIVATE a11::warnings)
+a11_disallow_exceptions(a11_blocking)
+# std::thread construction throws system_error; callback adoption uses Wrap.
+a11_allow_exceptions(a11/concurrency/blocking_pool.cc
+    a11/concurrency/blocking_boundary.cc)
+add_subdirectory(a11/io)
+if(A11_BUILD_SEARCH)
+add_subdirectory(a11/search)
+endif()
+add_library(a11_io_bytes INTERFACE)
+add_library(a11::io_bytes ALIAS a11_io_bytes)
+set_target_properties(a11_io_bytes PROPERTIES EXPORT_NAME io_bytes)
+target_include_directories(a11_io_bytes INTERFACE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_compile_features(a11_io_bytes INTERFACE cxx_std_20)
+
+add_library(a11_search_headers INTERFACE)
+add_library(a11::search_headers ALIAS a11_search_headers)
+set_target_properties(a11_search_headers PROPERTIES EXPORT_NAME search_headers)
+target_link_libraries(a11_search_headers INTERFACE a11::io_bytes)
+
+add_library(a11_io_read INTERFACE)
+add_library(a11::io_read ALIAS a11_io_read)
+set_target_properties(a11_io_read PROPERTIES EXPORT_NAME io_read)
+target_link_libraries(a11_io_read INTERFACE a11::io_bytes
+    a11::exception_guard absl::statusor absl::status_macros)
+
+add_library(a11_io STATIC ${A11_IO_SOURCES})
+add_library(a11::io ALIAS a11_io)
+set_target_properties(a11_io PROPERTIES EXPORT_NAME io)
+target_include_directories(a11_io PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_link_libraries(a11_io PUBLIC a11::io_bytes a11::io_read Thread a11::exception_guard absl::cord
+    absl::statusor absl::status_macros absl::span
+    PRIVATE a11::blocking absl::strings absl::flat_hash_map a11::warnings)
+if(WIN32)
+    target_link_libraries(a11_io PRIVATE ws2_32 mswsock)
+endif()
+if(A11_IO_USE_URING)
+    target_compile_definitions(a11_io PRIVATE A11_IO_URING=1)
+endif()
+if(A11_IO_USE_HIGHWAY)
+    target_compile_definitions(a11_io PRIVATE A11_IO_HIGHWAY=1)
+    target_link_libraries(a11_io PRIVATE
+        $<BUILD_INTERFACE:hwy::hwy> $<INSTALL_INTERFACE:hwy::hwy>)
+endif()
+if(A11_BUILD_SEARCH)
+add_library(a11_search STATIC ${A11_SEARCH_SOURCES})
+add_library(a11::search ALIAS a11_search)
+set_target_properties(a11_search PROPERTIES EXPORT_NAME search)
+target_link_libraries(a11_search PUBLIC a11::search_headers a11::io a11::regex a11::blocking absl::flat_hash_map
+    absl::flat_hash_set PRIVATE absl::strings absl::crc32c absl::cleanup a11::warnings)
+a11_disallow_exceptions(a11_search)
+a11_allow_exceptions(a11/search/boundary.cc)
+endif()
+if(A11_BUILD_SEARCH AND A11_SEARCH_GIT AND NOT EMSCRIPTEN AND (UNIX OR WIN32))
+    include(cmake/Git.cmake)
+    add_library(a11_search_git STATIC a11/search/git_tree.cc)
+    add_library(a11::search_git ALIAS a11_search_git)
+    set_target_properties(a11_search_git PROPERTIES EXPORT_NAME search_git)
+    target_include_directories(a11_search_git SYSTEM PRIVATE ${A11_GIT_INCLUDE_DIRS})
+    target_link_libraries(a11_search_git PUBLIC a11::search PRIVATE
+        $<BUILD_INTERFACE:libgit2package> $<INSTALL_INTERFACE:libgit2::libgit2package>
+        a11::warnings)
+    a11_disallow_exceptions(a11_search_git)
+endif()
+a11_disallow_exceptions(a11_io)
+a11_allow_exceptions(a11/io/boundary.cc)
+if(A11_BUILD_IO_SHM)
+    if(NOT UNIX OR EMSCRIPTEN)
+        message(FATAL_ERROR "Named shared memory administration requires native POSIX")
+    endif()
+    add_subdirectory(a11/io/shm)
+    add_library(a11_io_shm STATIC ${A11_IO_SHM_SOURCES})
+    add_library(a11::io_shm ALIAS a11_io_shm)
+    set_target_properties(a11_io_shm PROPERTIES EXPORT_NAME io_shm)
+    target_link_libraries(a11_io_shm PUBLIC a11::io
+        PRIVATE absl::flat_hash_map absl::strings a11::warnings)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_link_libraries(a11_io_shm PRIVATE rt)
+    endif()
+    a11_disallow_exceptions(a11_io_shm)
+    add_executable(a11_shm_manager a11/io/shm/manager_main.cc)
+    set_target_properties(a11_shm_manager PROPERTIES OUTPUT_NAME a11-shm-manager)
+    target_link_libraries(a11_shm_manager PRIVATE a11::io_shm absl::log)
+    a11_disallow_exceptions(a11_shm_manager)
+    install(TARGETS a11_shm_manager RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
+
+if(A11_BUILD_SEARCH AND A11_BUILD_SEARCH_EXAMPLE)
+    add_executable(a11_search_example ../examples/014-native-search/main.cc)
+    set_target_properties(a11_search_example PROPERTIES OUTPUT_NAME a11-search-example)
+    target_link_libraries(a11_search_example PRIVATE a11::search)
+    a11_disallow_exceptions(a11_search_example)
+    add_executable(a11_index_example ../examples/015-native-index/main.cc)
+    set_target_properties(a11_index_example PROPERTIES OUTPUT_NAME a11-index-example)
+    target_link_libraries(a11_index_example PRIVATE a11::search)
+    a11_disallow_exceptions(a11_index_example)
+endif()
+if(NOT A11_BUILD_RUNTIME)
+    include(cmake/Foundations.cmake)
+    return()
+endif()
+
 add_library(a11_core STATIC ${A11_CORE_SOURCES})
 add_library(a11::core ALIAS a11_core)
 set_target_properties(a11_core PROPERTIES EXPORT_NAME core)
@@ -368,7 +519,7 @@ target_link_libraries(
         a11_core
         PUBLIC $<BUILD_INTERFACE:absl::status> $<INSTALL_INTERFACE:absl::status> $<BUILD_INTERFACE:absl::status_macros> $<INSTALL_INTERFACE:absl::status_macros> $<BUILD_INTERFACE:absl::statusor> $<INSTALL_INTERFACE:absl::statusor> $<BUILD_INTERFACE:absl::strings> $<INSTALL_INTERFACE:absl::strings>
         $<BUILD_INTERFACE:absl::time> $<INSTALL_INTERFACE:absl::time>
-        PUBLIC nlohmann_json::nlohmann_json
+        PUBLIC nlohmann_json::nlohmann_json a11::exception_guard
         PRIVATE absl::flat_hash_set
         PRIVATE $<BUILD_INTERFACE:absl::log> $<INSTALL_INTERFACE:absl::log> a11::warnings
         $<BUILD_INTERFACE:absl::random_random> $<INSTALL_INTERFACE:absl::random_random>
@@ -376,6 +527,7 @@ target_link_libraries(
 
 add_library(a11_data STATIC ${A11_DATA_SOURCES})
 add_library(a11::data ALIAS a11_data)
+target_link_libraries(a11_data PRIVATE a11::io_bytes)
 set_target_properties(a11_data PROPERTIES EXPORT_NAME data)
 target_link_libraries(
         a11_data
@@ -396,6 +548,7 @@ target_include_directories(
 # dependencies.
 add_library(a11_flow_lang STATIC ${A11_FLOW_LANG_SOURCES})
 add_library(a11::flow_lang ALIAS a11_flow_lang)
+target_link_libraries(a11_flow_lang PRIVATE a11::io_bytes a11::io_read a11::search_headers)
 set_target_properties(a11_flow_lang PROPERTIES EXPORT_NAME flow_lang)
 target_include_directories(
         a11_flow_lang PUBLIC
@@ -468,7 +621,7 @@ target_include_directories(
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_link_libraries(
-        a11_concurrency PUBLIC a11::core Thread $<BUILD_INTERFACE:absl::any_invocable> $<INSTALL_INTERFACE:absl::any_invocable> $<BUILD_INTERFACE:absl::status> $<INSTALL_INTERFACE:absl::status>
+        a11_concurrency PUBLIC a11::core a11::blocking Thread $<BUILD_INTERFACE:absl::any_invocable> $<INSTALL_INTERFACE:absl::any_invocable> $<BUILD_INTERFACE:absl::status> $<INSTALL_INTERFACE:absl::status>
         $<BUILD_INTERFACE:absl::statusor> $<INSTALL_INTERFACE:absl::statusor>
         PRIVATE $<BUILD_INTERFACE:absl::log> $<INSTALL_INTERFACE:absl::log> a11::warnings)
 
@@ -551,7 +704,7 @@ target_include_directories(
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_link_libraries(
         a11_stores PUBLIC a11::concurrency a11::data $<BUILD_INTERFACE:absl::status> $<INSTALL_INTERFACE:absl::status> $<BUILD_INTERFACE:absl::statusor> $<INSTALL_INTERFACE:absl::statusor>
-        PRIVATE absl::btree
+        PRIVATE a11::io absl::btree
         PRIVATE $<BUILD_INTERFACE:absl::strings> $<INSTALL_INTERFACE:absl::strings> a11::warnings)
 if (A11_BUILD_REDIS)
     target_link_libraries(a11_stores PUBLIC a11::redis)
@@ -604,7 +757,7 @@ if (A11_BUILD_WEBRTC)
     target_link_libraries(a11_net PUBLIC LibDataChannel::LibDataChannel)
 endif ()
 if (A11_BUILD_HTTP)
-    target_link_libraries(a11_net PRIVATE a11::nghttp2 uvw::uvw a11::uv $<BUILD_INTERFACE:absl::log> $<INSTALL_INTERFACE:absl::log>
+    target_link_libraries(a11_net PRIVATE a11::io a11::blocking a11::nghttp2 uvw::uvw a11::uv $<BUILD_INTERFACE:absl::log> $<INSTALL_INTERFACE:absl::log>
             OpenSSL::SSL OpenSSL::Crypto)
 endif ()
 # ChunkStoreWriter tees persisted fragments through this transport interface.
@@ -838,8 +991,21 @@ if (A11_BUILD_FLOW_ACTIONS)
     # The loop. Unconditional: a deadline, a directory watch and a listening
     # socket all want it, and an action that has it only in some builds is an
     # action with two implementations, one of which nothing ever runs.
-    target_link_libraries(a11_flow_actions PRIVATE a11::uv a11::process)
+    target_link_libraries(a11_flow_actions PRIVATE a11::uv a11::process a11::blocking a11::io)
 endif ()
+
+if(A11_BUILD_SEARCH AND A11_BUILD_FLOW_ACTIONS AND A11_BUILD_SEARCH_ACTIONS)
+    add_subdirectory(sdk/search)
+    add_library(a11_search_actions STATIC ${A11_SEARCH_ACTION_SOURCES})
+    add_library(a11::search_actions ALIAS a11_search_actions)
+    set_target_properties(a11_search_actions PROPERTIES EXPORT_NAME search_actions)
+    target_link_libraries(a11_search_actions PUBLIC a11::search a11::flow_actions
+        PRIVATE a11::warnings)
+    a11_disallow_exceptions(a11_search_actions)
+    a11_allow_exceptions(sdk/search/boundary.cc)
+    install(DIRECTORY sdk/search/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/sdk/search
+        FILES_MATCHING PATTERN "*.h")
+endif()
 
 if (A11_BUILD_FLOW_ACTIONS)
     # The interpreter: a11-flow-run, which runs a .flow file as a program.
@@ -1282,7 +1448,7 @@ if (A11_BUILD_FLOW_TOOL)
 endif ()
 
 set(A11_INSTALL_TARGETS
-        a11_warnings a11_regex a11_core a11_data a11_concurrency a11_obs a11_flow_lang a11_flow_module_codec a11_stores
+        a11_warnings a11_regex a11_exception_guard a11_blocking a11_io_bytes a11_io_read a11_search_headers a11_io a11_core a11_data a11_concurrency a11_obs a11_flow_lang a11_flow_module_codec a11_stores
         a11_net a11_nodes a11_actions a11_service a11_flow_runtime Thread)
 if (A11_BUILD_REDIS)
     list(APPEND A11_INSTALL_TARGETS a11_redis)
@@ -1305,6 +1471,18 @@ if (TARGET a11_process)
     list(APPEND A11_INSTALL_TARGETS a11_process)
 endif ()
 list(APPEND A11_INSTALL_TARGETS a11_llm_context a11_uv)
+if(A11_BUILD_SEARCH)
+    list(APPEND A11_INSTALL_TARGETS a11_search)
+endif()
+if(TARGET a11_search_actions)
+    list(APPEND A11_INSTALL_TARGETS a11_search_actions)
+endif()
+if(TARGET a11_search_git)
+    list(APPEND A11_INSTALL_TARGETS a11_search_git)
+endif()
+if(A11_BUILD_IO_SHM)
+    list(APPEND A11_INSTALL_TARGETS a11_io_shm)
+endif()
 include(cmake/Package.cmake)
 set(A11_INSTALL_FLOW_TOOLS)
 if (A11_BUILD_FLOW_TOOL)
@@ -1381,5 +1559,23 @@ endif()
 target_link_libraries(
         a11_header_canary PRIVATE
         a11::actions a11::concurrency a11::core a11::data a11::net a11::nodes
-        a11::obs a11::service a11::stores a11::regex a11::warnings)
+        a11::obs a11::service a11::stores a11::regex a11::io a11::warnings)
+if(A11_BUILD_SEARCH)
+    target_link_libraries(a11_header_canary PRIVATE a11::search)
+else()
+    target_compile_definitions(a11_header_canary PRIVATE A11_CANARY_IO_ONLY=1)
+endif()
 a11_disallow_exceptions(a11_header_canary)
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/HeaderCanaries.cmake")
+a11_header_checks(a11_header_canary ${A11_IO_PUBLIC_HEADERS}
+    a11/search/sorted_table.h)
+if(A11_BUILD_SEARCH)
+    a11_header_checks(a11_header_canary ${A11_SEARCH_PUBLIC_HEADERS})
+endif()
+
+
+if(TARGET a11_search_actions)
+    a11_header_checks(a11_header_canary sdk/search/actions.h sdk/search/log_tree.h)
+    target_link_libraries(a11_header_canary PRIVATE a11::search_actions)
+    target_compile_definitions(a11_header_canary PRIVATE A11_CANARY_SEARCH_ACTIONS=1)
+endif()

@@ -86,8 +86,12 @@
 #include "a11/service/session.h"
 #include "a11/stores/local_chunk_store.h"
 #include "absl/strings/match.h"
+#include "bench/adoption_suites.h"
 #include "bench/allocation_counter.h"
+#include "bench/consumer_suites.h"
 #include "bench/harness.h"
+#include "bench/io_search_suites.h"
+#include "bench/search_perf_suites.h"
 #include "thread/boost_primitives.h"
 #include "thread/executor.h"
 
@@ -1322,10 +1326,17 @@ void MeasureRoundTrip(Recorder& recorder, double scale,
   }
   metrics["mib_per_s"] =
       metrics["ops_per_s"] * static_cast<double>(size) / 1048576.0;
-  recorder.Add({.suite = "wire",
-                .name = "message_round_trip",
-                .metrics = metrics,
-                .params = {{"transport", transport}, {"size", Human(size)}}});
+  recorder.Add(
+      {.suite = "wire",
+       .name = "message_round_trip",
+       .metrics = metrics,
+       .params = {
+           {"transport", transport},
+           {"size", Human(size)},
+           {"network", transport == "websocket" &&
+                               std::getenv("A11_BENCH_WEBSOCKET_URL") != nullptr
+                           ? std::getenv("A11_BENCH_WEBSOCKET_URL")
+                           : "loopback"}}});
   pair->close();
 }
 
@@ -1397,12 +1408,18 @@ void MeasureStreamThroughput(Recorder& recorder, double scale,
   // Throughput() reports the rate of its `operation`, which here is one whole
   // pass; the per-message figures are the ones in items_per_s / mib_per_s.
   metrics["ops_per_s"] = metrics["items_per_s"];
-  recorder.Add({.suite = "wire",
-                .name = "stream_throughput",
-                .metrics = metrics,
-                .params = {{"transport", transport},
-                           {"size", Human(size)},
-                           {"window", absl::StrCat(window)}}});
+  recorder.Add(
+      {.suite = "wire",
+       .name = "stream_throughput",
+       .metrics = metrics,
+       .params = {
+           {"transport", transport},
+           {"size", Human(size)},
+           {"window", absl::StrCat(window)},
+           {"network", transport == "websocket" &&
+                               std::getenv("A11_BENCH_WEBSOCKET_URL") != nullptr
+                           ? std::getenv("A11_BENCH_WEBSOCKET_URL")
+                           : "loopback"}}});
   pair->close();
 }
 
@@ -1437,6 +1454,25 @@ std::optional<BenchPair> InProcessPair(
 std::optional<BenchPair> WebSocketPair(
     std::weak_ptr<net::WireStream>* peer_slot, net::OnMessage on_server,
     net::OnDone on_done) {
+  if (const char* remote = std::getenv("A11_BENCH_WEBSOCKET_URL");
+      remote != nullptr) {
+    net::WebSocketClientOptions options;
+    options.http2_options.enable_h2 = false;
+    options.http2_options.enable_h2c = false;
+    if (const auto split = EnvironmentInt("A11_BENCH_WS_SPLIT")) {
+      options.framing.split_size = static_cast<size_t>(std::max(1024, *split));
+    }
+    auto client = net::WebSocketWireStream::CreateClient(remote, {}, options);
+    if (!client.ok()) {
+      std::fprintf(stderr, "remote WebSocket: %s\n",
+                   client.status().ToString().c_str());
+      return std::nullopt;
+    }
+    return BenchPair{.client = *client, .close = [stream = *client] {
+                       stream->HalfClose().IgnoreError();
+                       (void)stream->DrainOutgoingMessages().Await(Deadline());
+                     }};
+  }
   net::WebSocketServerOptions options;
   options.path = "/bench";
   options.bind_address = "127.0.0.1";
@@ -1987,7 +2023,8 @@ void MeasureLoopbackThroughput(Recorder& recorder, double scale,
                   .metrics = metrics,
                   .params = {{"transport", "raw-tcp"},
                              {"size", Human(size)},
-                             {"window", absl::StrCat(window)}}});
+                             {"window", absl::StrCat(window)},
+                             {"network", "loopback"}}});
   }
   stop.store(true, std::memory_order_release);
   ::shutdown(client, SHUT_RDWR);
@@ -2237,7 +2274,8 @@ void MeasureRawWebRtc(Recorder& recorder, double scale, std::int64_t size,
                   .metrics = metrics,
                   .params = {{"transport", "raw-webrtc"},
                              {"size", Human(size)},
-                             {"window", absl::StrCat(window)}}});
+                             {"window", absl::StrCat(window)},
+                             {"network", "loopback"}}});
   } else {
     std::fprintf(stderr, "  skip raw-webrtc throughput at %s: no credit\n",
                  Human(size).c_str());
@@ -3780,6 +3818,14 @@ using SuiteFn = std::function<void(Recorder&, double)>;
 
 const std::vector<std::pair<std::string, SuiteFn>>& Suites() {
   static const auto* suites = new std::vector<std::pair<std::string, SuiteFn>>{
+      {"io", IoSuite},
+      {"consumers", ConsumerSuite},
+      {"adoption", AdoptionSuite},
+#if !defined(A11_BENCH_IO_ONLY)
+      {"search", SearchSuite},
+      {"search_files", SearchFilesSuite},
+      {"search_scan", SearchScanSuite},
+#endif
       {"data", DataSuite},
       {"stores", StoresSuite},
       {"nodes", NodesSuite},

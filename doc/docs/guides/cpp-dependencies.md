@@ -226,3 +226,13 @@ submodules are not part of A11's telemetry dependency graph. This also avoids
 cloning a second JSON library during a fresh IDE configuration. The dependency
 fetch regression test runs against a local Git fixture with an unavailable JSON
 submodule: `python3 -m unittest scripts.tests.test_dependency_fetch`.
+
+## Build I/O and search without the runtime
+
+`-DA11_BUILD_RUNTIME=OFF` configures `a11::io`, `a11::search` and their low-level
+dependencies. It omits discovery and configuration of application transports,
+telemetry, JSON, Actions and language bindings. `-DA11_BUILD_SEARCH=OFF` also
+omits RE2. Highway acceleration is enabled by default on supported toolchains;
+`-DA11_IO_HIGHWAY=OFF` selects the portable path. See
+[Search and process native byte sources](io-search.md) for source adapters,
+indexes, shared execution resources and optional shared-memory administration.

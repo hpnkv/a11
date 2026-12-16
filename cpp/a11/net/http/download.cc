@@ -15,6 +15,7 @@
 #include "a11/net/http/download.h"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -34,8 +35,10 @@
 #include <openssl/evp.h>
 #include <unistd.h>
 
+#include "a11/concurrency/blocking_pool.h"
 #include "a11/concurrency/executor.h"
 #include "a11/concurrency/future.h"
+#include "a11/io/atomic_file.h"
 #include "a11/net/http/fetch.h"
 
 namespace a11::net {
@@ -66,13 +69,6 @@ absl::StatusOr<std::string> FinishSha1(EVP_MD_CTX* absl_nonnull context) {
   return hex;
 }
 
-/** A hidden sibling of the destination, so the rename cannot cross a device. */
-std::filesystem::path TemporaryFor(const std::filesystem::path& destination) {
-  return destination.parent_path() /
-         absl::StrCat(".", destination.filename().string(), ".", ::getpid(),
-                      ".download");
-}
-
 absl::Status EnsureParentDirectory(const std::filesystem::path& destination) {
   const std::filesystem::path parent = destination.parent_path();
   if (parent.empty()) {
@@ -80,9 +76,12 @@ absl::Status EnsureParentDirectory(const std::filesystem::path& destination) {
   }
   std::error_code error;
   std::filesystem::create_directories(parent, error);
-  if (error && !std::filesystem::is_directory(parent)) {
-    return absl::UnavailableError(absl::StrCat(
-        "could not create ", parent.string(), ": ", error.message()));
+  if (error) {
+    std::error_code inspected;
+    if (!std::filesystem::is_directory(parent, inspected)) {
+      return absl::UnavailableError(absl::StrCat(
+          "could not create ", parent.string(), ": ", error.message()));
+    }
   }
   return absl::OkStatus();
 }
@@ -99,7 +98,14 @@ absl::StatusOr<std::filesystem::path> RunDownload(std::string_view url,
   }
   std::filesystem::path destination = options.destination;
 
-  if (std::filesystem::exists(destination)) {
+  ABSL_RETURN_IF_ERROR(options.fetch.control.Check());
+  std::error_code inspected;
+  const bool exists = std::filesystem::exists(destination, inspected);
+  if (inspected) {
+    return absl::UnavailableError(absl::StrCat(
+        "could not inspect ", destination.string(), ": ", inspected.message()));
+  }
+  if (exists) {
     if (options.expected_sha1.empty()) {
       return destination;
     }
@@ -112,37 +118,27 @@ absl::StatusOr<std::filesystem::path> RunDownload(std::string_view url,
   }
 
   ABSL_RETURN_IF_ERROR(EnsureParentDirectory(destination));
-  const std::filesystem::path temporary = TemporaryFor(destination);
+  auto temporary = io::AtomicFile::Create(destination.string(), 0666);
+  if (!temporary.ok()) {
+    return absl::UnavailableError(
+        absl::StrCat("could not open temporary download for writing: ",
+                     temporary.status().message()));
+  }
+  auto out = std::move(*temporary);
 
   EvpContext digest = NewSha1Context();
   if (digest == nullptr) {
     return absl::InternalError("could not initialise a SHA-1 context");
   }
 
-  std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
-  if (!out) {
-    return absl::UnavailableError(
-        absl::StrCat("could not open ", temporary.string(), " for writing"));
-  }
-
-  // One exit point for every failure after the temporary exists, so a partial
-  // file is never left in the cache.
-  const auto fail = [&temporary, &out](absl::Status status) -> absl::Status {
-    out.close();
-    std::error_code ignored;
-    std::filesystem::remove(temporary, ignored);
-    return status;
-  };
-
   FetchSink sink = [&out, &digest](std::string_view chunk) -> absl::Status {
     if (EVP_DigestUpdate(digest.get(), chunk.data(), chunk.size()) != 1) {
       return absl::InternalError("SHA-1 update failed");
     }
-    out.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
-    if (!out) {
-      return absl::UnavailableError("writing the downloaded body failed");
-    }
-    return absl::OkStatus();
+    auto status = io::WriteAll(*out, chunk);
+    return status.ok()
+               ? status
+               : absl::UnavailableError("writing the downloaded body failed");
   };
 
   // The blocking core, not FetchToSink: this already runs on the fiber Download
@@ -151,32 +147,26 @@ absl::StatusOr<std::filesystem::path> RunDownload(std::string_view url,
   const absl::StatusOr<HttpResponseHead> head = internal::FetchBlocking(
       url, std::move(options.fetch), sink, options.on_progress);
   if (!head.ok()) {
-    return fail(head.status());
-  }
-  out.flush();
-  out.close();
-  if (!out) {
-    return fail(absl::UnavailableError(
-        absl::StrCat("could not finish writing ", temporary.string())));
+    return head.status();
   }
 
   if (!options.expected_sha1.empty()) {
     const absl::StatusOr<std::string> actual = FinishSha1(digest.get());
     if (!actual.ok()) {
-      return fail(actual.status());
+      return actual.status();
     }
     if (!DigestsMatch(options.expected_sha1, *actual)) {
-      return fail(absl::DataLossError(absl::StrCat(
+      return absl::DataLossError(absl::StrCat(
           "downloaded ", destination.filename().string(), " has SHA-1 ",
-          *actual, ", expected ", options.expected_sha1)));
+          *actual, ", expected ", options.expected_sha1));
     }
   }
 
-  std::error_code error;
-  std::filesystem::rename(temporary, destination, error);
-  if (error) {
-    return fail(absl::UnavailableError(absl::StrCat(
-        "could not move the download into place: ", error.message())));
+  ABSL_RETURN_IF_ERROR(options.fetch.control.Check());
+  const auto published = out->Commit(false);
+  if (!published.ok()) {
+    return absl::UnavailableError(absl::StrCat(
+        "could not move the download into place: ", published.message()));
   }
   return destination;
 }
@@ -215,11 +205,39 @@ absl::StatusOr<std::string> FileSha1(const std::filesystem::path& path) {
 
 a11::Future<std::filesystem::path> Download(std::string url,
                                             DownloadOptions options) {
-  return a11::Submit<std::filesystem::path>(
-      [url = std::move(url), options = std::move(options)]() mutable
-          -> absl::StatusOr<std::filesystem::path> {
+  struct Cancellation {
+    std::atomic_flag requested = ATOMIC_FLAG_INIT;
+    thread::PermanentEvent event;
+
+    void Request() {
+      if (!requested.test_and_set()) {
+        event.Notify();
+      }
+    }
+  };
+
+  auto cancellation = std::make_shared<Cancellation>();
+  return a11::SubmitWithCancellationHook<std::filesystem::path>(
+      [url = std::move(url), options = std::move(options),
+       cancellation]() mutable -> absl::StatusOr<std::filesystem::path> {
+        const auto caller_control = options.fetch.control;
+        options.fetch.control.cancel = &cancellation->event;
+        options.fetch.control.parent = &caller_control;
+        auto pool = options.io_pool;
+        if (pool) {
+          absl::StatusOr<std::filesystem::path> result;
+          auto status = pool->Execute([&] {
+            result = RunDownload(url, std::move(options));
+            return result.status();
+          });
+          if (!status.ok()) {
+            return status;
+          }
+          return result;
+        }
         return RunDownload(std::move(url), std::move(options));
-      });
+      },
+      [cancellation] { cancellation->Request(); }, {});
 }
 
 }  // namespace a11::net

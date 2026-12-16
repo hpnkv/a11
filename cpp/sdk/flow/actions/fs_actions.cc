@@ -43,9 +43,11 @@
 #include "a11/actions/action.h"
 #include "a11/actions/registry.h"
 #include "a11/actions/schema.h"
+#include "a11/concurrency/blocking_pool.h"
 #include "a11/concurrency/executor.h"
 #include "a11/concurrency/future.h"
 #include "a11/data/types.h"
+#include "a11/io/file.h"
 #include "a11/nodes/async_node.h"
 #include "a11/uuid.h"
 #include "sdk/flow/actions/options.h"
@@ -104,44 +106,6 @@ absl::Status ErrorCodeStatus(const std::error_code& error,
                              std::string_view what, std::string_view path) {
   return ErrnoStatus(error.value(), what, path);
 }
-
-/// Closes a file descriptor on every return path, including fiber failures.
-class Fd {
- public:
-  Fd() = default;
-
-  explicit Fd(int fd) : fd_(fd) {}
-
-  Fd(const Fd&) = delete;
-  Fd& operator=(const Fd&) = delete;
-
-  Fd(Fd&& other) noexcept : fd_(other.fd_) { other.fd_ = -1; }
-
-  Fd& operator=(Fd&& other) noexcept {
-    if (this != &other) {
-      Close();
-      fd_ = other.fd_;
-      other.fd_ = -1;
-    }
-    return *this;
-  }
-
-  ~Fd() { Close(); }
-
-  [[nodiscard]] bool valid() const { return fd_ >= 0; }
-
-  [[nodiscard]] int get() const { return fd_; }
-
-  void Close() {
-    if (fd_ >= 0) {
-      ::close(fd_);
-      fd_ = -1;
-    }
-  }
-
- private:
-  int fd_ = -1;
-};
 
 // ---------------------------------------------------------------------------
 // Metadata
@@ -364,12 +328,14 @@ absl::Status RunReadFile(const std::shared_ptr<Action>& action,
     return finish(written);
   }
 
-  Fd fd(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
-  if (!fd.valid()) {
+  auto fd = io::File::Adopt(::open(path.c_str(), O_RDONLY | O_CLOEXEC),
+                            io::OpenMode::kRead);
+  if (fd.descriptor() < 0) {
     return finish(ErrnoStatus(errno, "open", path.string()));
   }
   if (settings.offset > 0 &&
-      ::lseek(fd.get(), static_cast<off_t>(settings.offset), SEEK_SET) < 0) {
+      ::lseek(fd.descriptor(), static_cast<off_t>(settings.offset), SEEK_SET) <
+          0) {
     return finish(ErrnoStatus(errno, "seek in", path.string()));
   }
 
@@ -397,7 +363,7 @@ absl::Status RunReadFile(const std::shared_ptr<Action>& action,
       }
       want = static_cast<std::size_t>(std::min<std::uint64_t>(want, left));
     }
-    const ssize_t got = ::read(fd.get(), buffer.data(), want);
+    const ssize_t got = ::read(fd.descriptor(), buffer.data(), want);
     if (got < 0) {
       if (errno == EINTR) {
         continue;
@@ -520,15 +486,17 @@ absl::Status RunWriteFile(const std::shared_ptr<Action>& action,
   const fs::path target = atomic ? TemporaryBeside(path) : path;
   int flags = O_WRONLY | O_CREAT | O_CLOEXEC;
   flags |= settings.append ? O_APPEND : (atomic ? O_EXCL : O_TRUNC);
-  Fd fd(::open(target.c_str(), flags, static_cast<mode_t>(settings.mode)));
-  if (!fd.valid()) {
+  auto fd = io::File::Adopt(
+      ::open(target.c_str(), flags, static_cast<mode_t>(settings.mode)),
+      io::OpenMode::kReadWrite);
+  if (fd.descriptor() < 0) {
     return ErrnoStatus(errno, "open", target.string());
   }
 
   // Every failing path below has to remove the temporary: a cancelled write
   // that left one behind would litter the destination's own directory.
   const auto give_up = [&](const absl::Status& reason) -> absl::Status {
-    fd.Close();
+    fd.Close().IgnoreError();
     if (atomic) {
       std::error_code ignored;
       fs::remove(target, ignored);
@@ -568,22 +536,25 @@ absl::Status RunWriteFile(const std::shared_ptr<Action>& action,
     std::size_t at = 0;
     while (at < payload.size()) {
       const ssize_t put =
-          ::write(fd.get(), payload.data() + at, payload.size() - at);
+          ::write(fd.descriptor(), payload.data() + at, payload.size() - at);
       if (put < 0) {
         if (errno == EINTR) {
           continue;
         }
         return give_up(ErrnoStatus(errno, "write to", target.string()));
       }
+      if (put == 0) {
+        return give_up(absl::UnavailableError("File write made no progress"));
+      }
       at += static_cast<std::size_t>(put);
     }
     written += payload.size();
   }
 
-  if (settings.sync && ::fsync(fd.get()) != 0) {
+  if (settings.sync && ::fsync(fd.descriptor()) != 0) {
     return give_up(ErrnoStatus(errno, "flush", target.string()));
   }
-  fd.Close();
+  fd.Close().IgnoreError();
 
   if (atomic) {
     std::error_code error;
@@ -960,8 +931,10 @@ absl::Status RunMakeTemp(const std::shared_ptr<Action>& action,
   } else {
     // O_EXCL, so a name that somehow already exists is an error rather than a
     // file somebody else is using.
-    Fd fd(::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600));
-    if (!fd.valid()) {
+    auto fd = io::File::Adopt(
+        ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600),
+        io::OpenMode::kReadWrite);
+    if (fd.descriptor() < 0) {
       return ErrnoStatus(errno, "create", path.string());
     }
   }
@@ -986,6 +959,10 @@ ActionHandler Handler(PolicyRun run, CapabilitiesPtr capabilities) {
           if (capabilities == nullptr) {
             return absl::FailedPreconditionError(
                 "this action was registered without a policy");
+          }
+          if (capabilities->filesystem.io_pool) {
+            return capabilities->filesystem.io_pool->Execute(
+                [&] { return run(action, capabilities); });
           }
           return run(action, capabilities);
         });

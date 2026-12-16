@@ -37,6 +37,10 @@
 #include <absl/status/status.h>
 #include <absl/status/statusor.h>
 
+namespace a11 {
+class BlockingPool;
+}
+
 namespace a11::sdk::flow {
 
 /** @brief What the filesystem actions may reach. */
@@ -69,6 +73,10 @@ struct FilesystemPolicy {
   std::uint64_t max_write_bytes = 0;
   /** Most entries `list_directory` will report, or 0 for no limit. */
   std::uint64_t max_entries = 0;
+  /// Optional shared resources for blocking filesystem handlers. The host
+  /// retains the pool until all actions finish; final destruction occurs off
+  /// its workers. Empty preserves the existing fiber execution path.
+  std::shared_ptr<BlockingPool> io_pool;
 };
 
 /**

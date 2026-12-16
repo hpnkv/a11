@@ -180,6 +180,7 @@ class LineIndex {
   std::string_view source_;
   /// Offset of the first byte of each line, `line_starts_[0] == 0`.
   std::vector<size_t> line_starts_;
+  std::vector<bool> line_ascii_;
 };
 
 /// Sorts diagnostics into the order every frontend presents them in: by

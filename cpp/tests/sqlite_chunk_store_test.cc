@@ -35,6 +35,7 @@
 
 #include "a11/data/types.h"
 #include "a11/stores/chunk_store_writer.h"
+#include "a11/stores/internal/sqlite_database.h"
 #include "temp_dir.h"
 #include "thread/boost_primitives.h"
 
@@ -91,6 +92,33 @@ class DurableValue final : public data::ChunkObject {
  private:
   std::shared_ptr<int> encodes_;
 };
+
+TEST(SQLiteChunkStoreTest, BlobReadsObserveActualEofAfterGrowthOrTruncation) {
+  TempDir root;
+  auto database = internal::SqliteDatabase::Open(root.path(), {});
+  ASSERT_TRUE(database.ok());
+  auto name = (*database)->WriteBlob(std::string(65536, 'a'));
+  ASSERT_TRUE(name.ok());
+  const auto path = (*database)->blobs_directory() / *name;
+  {
+    std::ofstream append(path, std::ios::binary | std::ios::app);
+    append << "tail";
+  }
+  auto read = (*database)->ReadBlob(*name);
+  ASSERT_TRUE(read.ok()) << read.status();
+  EXPECT_EQ(read->size(), 65540);
+  EXPECT_EQ(read->substr(65536), "tail");
+  std::filesystem::resize_file(path, 3);
+  read = (*database)->ReadBlob(*name);
+  ASSERT_TRUE(read.ok());
+  EXPECT_EQ(*read, "aaa");
+  std::filesystem::resize_file(path, 0);
+  read = (*database)->ReadBlob(*name);
+  ASSERT_TRUE(read.ok());
+  EXPECT_TRUE(read->empty());
+  (*database)->RemoveBlob(*name);
+  EXPECT_TRUE(absl::IsDataLoss((*database)->ReadBlob(*name).status()));
+}
 
 TEST(SQLiteChunkStoreTest, WriterMaterializesObjectsForDurableStorage) {
   TempDir root("a11-sqlite-object");

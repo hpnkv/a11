@@ -18,8 +18,10 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include "a11/flow/diagnostic.h"
 #include "a11/flow/offsets.h"
 #include "a11/flow/service.h"
+#include "a11/utf8.h"
 
 namespace a11::flow {
 namespace {
@@ -77,6 +79,47 @@ TEST(FlowOffsets, AnEmptyDocumentIsStillIndexable) {
   EXPECT_EQ(index.Utf16Of(50), 0u);
   EXPECT_EQ(index.ByteOf(50), 0u);
   EXPECT_EQ(index.PositionOf(0), std::make_pair(0, 0));
+}
+
+TEST(FlowOffsets, FastAsciiLinesPreserveMixedAndMalformedPositions) {
+  for (const std::string source :
+       {std::string("ascii\r\nsecond\n"), std::string("🙂 §\nascii\r\n"),
+        std::string("abc\x80\xF0\ntruncated\xF0", 17),
+        std::string(65536, 'a') + "\n§"}) {
+    TextIndex index(source);
+    LineIndex lines(source);
+    for (size_t offset = 0; offset <= source.size();
+         offset += source.size() > 1000 ? 173 : 1) {
+      size_t at = 0, units = 0;
+      while (at < offset) {
+        auto width = utf8::SequenceWidth(source[at]);
+        if (width > source.size() - at) {
+          width = 1;
+        }
+        units += utf8::Utf16Units(source[at]);
+        at += width;
+      }
+      EXPECT_EQ(index.Utf16Of(offset), units) << offset;
+      size_t start = 0, line = 1;
+      for (size_t i = 0; i < offset; ++i) {
+        if (source[i] == '\n') {
+          start = i + 1;
+          ++line;
+        }
+      }
+      int column = 1;
+      for (size_t i = start; i < offset; ++i) {
+        if (!utf8::IsContinuation(source[i])) {
+          ++column;
+        }
+      }
+      EXPECT_EQ(lines.At(offset).line, line);
+      EXPECT_EQ(lines.At(offset).column, column);
+    }
+  }
+  TextIndex empty;
+  EXPECT_EQ(empty.Utf16Of(10), 0);
+  EXPECT_EQ(empty.ByteOf(10), 0);
 }
 
 /// One request to the service, at a basis.

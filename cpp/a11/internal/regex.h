@@ -21,6 +21,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <absl/status/statusor.h>
@@ -44,6 +45,12 @@ struct RegexMatch {
   std::vector<RegexCapture> groups;
 };
 
+struct RegexOptions {
+  bool case_sensitive = true;
+  bool utf8 = true;
+  bool literal = false;
+};
+
 /// A compiled regular expression. Link a11::regex to use it.
 class Regex {
  public:
@@ -56,12 +63,23 @@ class Regex {
   /// Whether the pattern matches anywhere in the text.
   [[nodiscard]] bool PartialMatch(std::string_view text) const;
   [[nodiscard]] size_t CaptureCount() const;
+  /// Common prefix of RE2's possible full-match bounds, or empty if unavailable.
+  /// Context-sensitive assertions require a caller-specific conservative policy.
+  [[nodiscard]] std::string PossiblePrefix() const;
+  /// A necessary disjunction of FilteredRE2 atoms, or empty when unavailable.
+  /// Atoms are lowercased: discover them with RE2's insensitive matching in
+  /// this expression's encoding. Each atom alone need not be mandatory.
+  [[nodiscard]] std::vector<std::string> RequiredLiteralAlternatives() const;
   [[nodiscard]] std::string_view CaptureName(size_t group) const;
+  /// Allocation-free whole-match offsets. Captures remain available in Find.
+  [[nodiscard]] absl::StatusOr<std::optional<std::pair<size_t, size_t>>>
+  FindRange(std::string_view text, size_t start = 0, size_t capture = 0) const;
   [[nodiscard]] absl::StatusOr<std::optional<RegexMatch>> Find(
       std::string_view text, size_t start = 0) const;
 
  private:
-  friend absl::StatusOr<Regex> CompileRegex(std::string_view pattern);
+  friend absl::StatusOr<Regex> CompileRegex(std::string_view pattern,
+                                            RegexOptions settings);
   explicit Regex(std::unique_ptr<re2::RE2> expression);
 
   std::unique_ptr<re2::RE2> expression_;
@@ -70,6 +88,8 @@ class Regex {
 
 /// Compiles an RE2 pattern, reporting invalid syntax without logging it.
 absl::StatusOr<Regex> CompileRegex(std::string_view pattern);
+absl::StatusOr<Regex> CompileRegex(std::string_view pattern,
+                                   RegexOptions settings);
 
 }  // namespace a11::internal
 

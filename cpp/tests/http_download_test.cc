@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -20,12 +21,14 @@
 #include <utility>
 #include <vector>
 
+#include <absl/cleanup/cleanup.h>
 #include <absl/status/status.h>
 #include <absl/strings/str_cat.h>
 #include <absl/time/clock.h>
 #include <absl/time/time.h>
 #include <gtest/gtest.h>
 
+#include "a11/concurrency/blocking_pool.h"
 #include "a11/concurrency/future.h"
 #include "a11/net/http/download.h"
 #include "a11/net/http2.h"
@@ -76,7 +79,7 @@ class DownloadTestServer {
 
  private:
   absl::StatusOr<std::shared_ptr<Http2Server>> server_;
-  int served_ = 0;
+  std::atomic<int> served_{0};
 };
 
 /// A directory of its own per test, so a cache hit is never another test's
@@ -134,6 +137,66 @@ TEST_F(HttpDownloadTest, DownloadsVerifiesAndCreatesParentDirectories) {
   EXPECT_EQ(written, kBody);
   // Nothing but the finished file: the temporary was renamed, not left.
   EXPECT_EQ(SiblingsOf(destination), (std::vector<std::string>{"model.bin"}));
+}
+
+TEST_F(HttpDownloadTest, PoolCancellationWakesIdleResponseAndRemovesTemporary) {
+  Promise<Unit> release;
+  auto cleanup =
+      absl::MakeCleanup([&] { release.SetValue(Unit{}).IgnoreError(); });
+  thread::PermanentEvent started;
+  auto server = Http2Server::Create(
+      "127.0.0.1", 0,
+      [&](const HttpRequest&,
+          const std::shared_ptr<Http2ResponseWriter>& response) {
+        auto status =
+            response->SendHeaders(200, {{"content-length", "1000000"}});
+        if (!status.ok()) {
+          return FailedTask(status);
+        }
+        started.Notify();
+        return release.future();
+      });
+  ASSERT_TRUE(server.ok());
+  auto pool = BlockingPool::Create(1);
+  ASSERT_TRUE(pool.ok());
+  DownloadOptions options;
+  options.destination = root_ / "cancelled";
+  options.io_pool = std::move(*pool);
+  auto downloading = Download(
+      absl::StrCat("http://127.0.0.1:", (*server)->port(), "/"), options);
+  ASSERT_EQ(thread::SelectUntil(Soon(), {started.OnEvent()}), 0);
+  ASSERT_TRUE(downloading.Cancel().ok());
+  auto result = downloading.Await(Soon());
+  EXPECT_TRUE(absl::IsCancelled(result.status())) << result.status();
+  options.io_pool->WaitIdle();
+  EXPECT_FALSE(std::filesystem::exists(options.destination));
+  EXPECT_TRUE(SiblingsOf(options.destination).empty());
+  release.SetValue(Unit{}).IgnoreError();
+  EXPECT_TRUE((*server)->Stop().ok());
+}
+
+TEST_F(HttpDownloadTest, ConcurrentDownloadsUseIndependentTemporaries) {
+  DownloadTestServer server;
+  ASSERT_TRUE(server.ok());
+  DownloadOptions options;
+  options.destination = root_ / "shared.bin";
+  options.expected_sha1 = std::string(kBodySha1);
+  auto pool = BlockingPool::Create(3);
+  ASSERT_TRUE(pool.ok());
+  options.io_pool = std::move(*pool);
+  std::vector<Future<std::filesystem::path>> downloads;
+  for (unsigned i = 0; i < 12; ++i) {
+    downloads.push_back(Download(server.Url("/model.bin"), options));
+  }
+  for (auto& result : downloads) {
+    auto complete = result.Await(Soon());
+    ASSERT_TRUE(complete.ok()) << complete.status();
+  }
+  auto digest = FileSha1(options.destination);
+  ASSERT_TRUE(digest.ok());
+  EXPECT_EQ(*digest, kBodySha1);
+  EXPECT_EQ(SiblingsOf(options.destination),
+            (std::vector<std::string>{"shared.bin"}));
 }
 
 TEST_F(HttpDownloadTest, AVerifiedCacheHitDoesNotReachTheNetwork) {
@@ -213,6 +276,28 @@ TEST_F(HttpDownloadTest, ADigestMismatchFailsAndLeavesNothingBehind) {
   // worse than an empty one.
   EXPECT_FALSE(std::filesystem::exists(destination));
   EXPECT_TRUE(SiblingsOf(destination).empty());
+}
+
+TEST_F(HttpDownloadTest, UnavailableCacheMetadataReturnsStatus) {
+  const auto directory = root_ / "private";
+  ASSERT_TRUE(std::filesystem::create_directories(directory));
+  std::error_code error;
+  std::filesystem::permissions(directory, std::filesystem::perms::none, error);
+  ASSERT_FALSE(error);
+  absl::Cleanup restore = [&] {
+    std::filesystem::permissions(directory, std::filesystem::perms::owner_all,
+                                 error);
+  };
+  const auto destination = directory / "model.bin";
+  (void)std::filesystem::exists(destination, error);
+  if (!error) {
+    GTEST_SKIP() << "Host can inspect directories without search permission";
+  }
+  DownloadOptions options;
+  options.destination = destination;
+  const auto result =
+      Download("http://127.0.0.1:1/unused", options).Await(Soon());
+  EXPECT_TRUE(absl::IsUnavailable(result.status())) << result.status();
 }
 
 TEST_F(HttpDownloadTest, AFailedRequestLeavesNoTemporary) {

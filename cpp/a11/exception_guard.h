@@ -146,6 +146,12 @@ template <typename Result, typename... Args>
 std::function<Result(Args...)> Wrap(std::function<Result(Args...)> callable,
                                     std::string_view what);
 
+/// Adopts a copyable callback behind a noexcept invoker. The std::function
+/// invocation stays in the exception-enabled boundary translation unit.
+template <typename Result, typename... Args>
+absl::AnyInvocable<Result(Args...) const noexcept> WrapNoexcept(
+    std::function<Result(Args...)> callable, std::string_view what);
+
 /** @brief `Wrap` for a move-only callable. */
 template <typename Result, typename... Args>
 absl::AnyInvocable<Result(Args...)> WrapOnce(

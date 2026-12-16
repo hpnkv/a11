@@ -30,6 +30,7 @@
 #include <absl/strings/str_cat.h>
 #include <nlohmann/json.hpp>
 
+#include "a11/io/bytes.h"
 #include "a11/json_codec.h"
 #include "a11/status.h"
 
@@ -256,10 +257,7 @@ absl::Status ScanValue(std::string_view bytes, size_t* position, int depth) {
 template <typename T>
 void AppendBigEndian(std::string* absl_nonnull out, T value) {
   static_assert(std::is_unsigned_v<T>);
-  for (int shift = static_cast<int>(sizeof(T)) * 8 - 8; shift >= 0;
-       shift -= 8) {
-    out->push_back(static_cast<char>((value >> shift) & 0xffU));
-  }
+  io::AppendBigEndian(*out, value);
 }
 
 void AppendByte(std::string* absl_nonnull out, std::uint8_t byte) {
@@ -385,27 +383,22 @@ absl::Status MsgpackWriter::PackString(std::string_view value) {
   if (value.size() > std::numeric_limits<std::uint32_t>::max()) {
     return absl::OutOfRangeError("MessagePack string is too large");
   }
-  const size_t header_size = value.size() < 32U       ? 1
-                             : value.size() <= 255U   ? 2
-                             : value.size() <= 65535U ? 3
-                                                      : 5;
-  if (value.size() > bytes_->max_size() - header_size ||
-      !Reserve(value.size() + header_size)) {
+  std::string header;
+  if (value.size() < 32U) {  // fixstr
+    AppendByte(&header, static_cast<std::uint8_t>(0xa0U | value.size()));
+  } else if (value.size() <= std::numeric_limits<std::uint8_t>::max()) {
+    AppendByte(&header, 0xd9U);
+    AppendByte(&header, static_cast<std::uint8_t>(value.size()));
+  } else if (value.size() <= std::numeric_limits<std::uint16_t>::max()) {
+    AppendByte(&header, 0xdaU);
+    AppendBigEndian(&header, static_cast<std::uint16_t>(value.size()));
+  } else {
+    AppendByte(&header, 0xdbU);
+    AppendBigEndian(&header, static_cast<std::uint32_t>(value.size()));
+  }
+  if (!io::AppendPrefixed(*bytes_, header, value)) {
     return absl::OutOfRangeError("MessagePack record is too large");
   }
-  if (value.size() < 32U) {  // fixstr
-    AppendByte(bytes_, static_cast<std::uint8_t>(0xa0U | value.size()));
-  } else if (value.size() <= std::numeric_limits<std::uint8_t>::max()) {
-    AppendByte(bytes_, 0xd9U);
-    AppendByte(bytes_, static_cast<std::uint8_t>(value.size()));
-  } else if (value.size() <= std::numeric_limits<std::uint16_t>::max()) {
-    AppendByte(bytes_, 0xdaU);
-    AppendBigEndian(bytes_, static_cast<std::uint16_t>(value.size()));
-  } else {
-    AppendByte(bytes_, 0xdbU);
-    AppendBigEndian(bytes_, static_cast<std::uint32_t>(value.size()));
-  }
-  bytes_->append(value);
   return absl::OkStatus();
 }
 
@@ -413,24 +406,20 @@ absl::Status MsgpackWriter::PackBinary(std::string_view value) {
   if (value.size() > std::numeric_limits<std::uint32_t>::max()) {
     return absl::OutOfRangeError("MessagePack binary is too large");
   }
-  const size_t header_size = value.size() <= 255U     ? 2
-                             : value.size() <= 65535U ? 3
-                                                      : 5;
-  if (value.size() > bytes_->max_size() - header_size ||
-      !Reserve(value.size() + header_size)) {
+  std::string header;
+  if (value.size() <= std::numeric_limits<std::uint8_t>::max()) {
+    AppendByte(&header, 0xc4U);
+    AppendByte(&header, static_cast<std::uint8_t>(value.size()));
+  } else if (value.size() <= std::numeric_limits<std::uint16_t>::max()) {
+    AppendByte(&header, 0xc5U);
+    AppendBigEndian(&header, static_cast<std::uint16_t>(value.size()));
+  } else {
+    AppendByte(&header, 0xc6U);
+    AppendBigEndian(&header, static_cast<std::uint32_t>(value.size()));
+  }
+  if (!io::AppendPrefixed(*bytes_, header, value)) {
     return absl::OutOfRangeError("MessagePack record is too large");
   }
-  if (value.size() <= std::numeric_limits<std::uint8_t>::max()) {
-    AppendByte(bytes_, 0xc4U);
-    AppendByte(bytes_, static_cast<std::uint8_t>(value.size()));
-  } else if (value.size() <= std::numeric_limits<std::uint16_t>::max()) {
-    AppendByte(bytes_, 0xc5U);
-    AppendBigEndian(bytes_, static_cast<std::uint16_t>(value.size()));
-  } else {
-    AppendByte(bytes_, 0xc6U);
-    AppendBigEndian(bytes_, static_cast<std::uint32_t>(value.size()));
-  }
-  bytes_->append(value);
   return absl::OkStatus();
 }
 

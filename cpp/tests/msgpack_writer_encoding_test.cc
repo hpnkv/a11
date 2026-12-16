@@ -238,5 +238,21 @@ TEST(MsgpackWriterEncodingTest, BorrowedBufferAppendsRatherThanReplaces) {
   EXPECT_EQ(target, std::string("existing\x01", 9));
 }
 
+TEST(MsgpackWriterEncodingTest, FieldsMayBorrowTheGrowingOutput) {
+  for (bool binary : {false, true}) {
+    MsgpackWriter writer;
+    ASSERT_TRUE(writer.PackString(std::string(500, 'x')).ok());
+    auto borrowed = std::string_view(writer.bytes()).substr(1, 400);
+    const auto copy = std::string(borrowed);
+    MsgpackWriter expected;
+    ASSERT_TRUE(expected.PackString(std::string(500, 'x')).ok());
+    ASSERT_TRUE(binary ? expected.PackBinary(copy).ok()
+                       : expected.PackString(copy).ok());
+    ASSERT_TRUE(binary ? writer.PackBinary(borrowed).ok()
+                       : writer.PackString(borrowed).ok());
+    EXPECT_EQ(writer.bytes(), expected.bytes());
+  }
+}
+
 }  // namespace
 }  // namespace a11::data

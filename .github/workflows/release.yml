@@ -17,9 +17,28 @@ name: Release A11
 on:
   push:
     tags: ["a11-v*"]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing A11 release tag to build and publish
+        required: true
+        type: string
+      macos_runner:
+        description: Native ARM runner image
+        type: choice
+        default: macos-15
+        options: [macos-15, macos-26]
+      reuse_linux_run:
+        description: Optional run ID supplying tested Linux artifacts and sdist
+        type: string
 
 permissions:
   contents: read
+  actions: read
+
+env:
+  A11_RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+  A11_REUSE_LINUX_RUN: ${{ inputs.reuse_linux_run }}
 
 jobs:
   validate:
@@ -29,10 +48,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.ref }}
+          ref: ${{ inputs.release_tag || github.ref }}
       - id: version
         name: Validate A11 release tag
-        run: echo "version=$(python3 scripts/check_release_version.py a11 "$GITHUB_REF_NAME")" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "version=$(python3 scripts/check_release_version.py a11 "$A11_RELEASE_TAG")" >> "$GITHUB_OUTPUT"
+          if [[ -n "$A11_REUSE_LINUX_RUN" ]]; then
+            [[ "$A11_REUSE_LINUX_RUN" =~ ^[0-9]+$ ]]
+            run="repos/$GITHUB_REPOSITORY/actions/runs/$A11_REUSE_LINUX_RUN"
+            test "$(gh api "$run" --jq .head_sha)" = "$(git rev-parse HEAD)"
+            test "$(gh api "$run" --jq .path)" = '.github/workflows/release.yml'
+          fi
 
   wheels:
     needs: validate
@@ -51,25 +79,29 @@ jobs:
           # - runner: macos-15-intel
           #   platform: macos
           #   arch: x86_64
-          - runner: macos-15
+          - runner: ${{ inputs.macos_runner || 'macos-15' }}
             platform: macos
             arch: arm64
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.ref }}
+          ref: ${{ inputs.release_tag || github.ref }}
       - uses: actions/setup-python@v5
+        if: matrix.platform != 'linux' || !inputs.reuse_linux_run
         with:
           python-version: "3.12"
       - name: Install wheel builder
+        if: matrix.platform != 'linux' || !inputs.reuse_linux_run
         run: python -m pip install "cibuildwheel==4.1.1"
       - name: Build and audit wheels
+        if: matrix.platform != 'linux' || !inputs.reuse_linux_run
         env:
           A11_DEPS_PREFIX: ${{ runner.temp }}/a11-deps-${{ matrix.arch }}
           A11_WHEEL_ARCH: ${{ matrix.arch }}
         run: python -m cibuildwheel --platform "${{ matrix.platform }}" --archs "${{ matrix.arch }}" --output-dir wheelhouse
       - uses: actions/upload-artifact@v4
+        if: matrix.platform != 'linux' || !inputs.reuse_linux_run
         with:
           name: wheels-${{ matrix.platform }}-${{ matrix.arch }}
           path: wheelhouse/*.whl
@@ -77,11 +109,12 @@ jobs:
 
   sdist:
     needs: validate
+    if: ${{ !inputs.reuse_linux_run }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.ref }}
+          ref: ${{ inputs.release_tag || github.ref }}
       - uses: astral-sh/setup-uv@v6
       - run: uv build --sdist --out-dir dist
       - uses: actions/upload-artifact@v4
@@ -100,7 +133,7 @@ jobs:
             platform: linux
             arch: x86_64
             cmake_arch_args: ""
-          - runner: macos-15
+          - runner: ${{ inputs.macos_runner || 'macos-15' }}
             platform: macos
             arch: arm64
             cmake_arch_args: >-
@@ -110,17 +143,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.ref }}
+          ref: ${{ inputs.release_tag || github.ref }}
       - name: Install build tools
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && !inputs.reuse_linux_run
         run: sudo apt-get update && sudo apt-get install -y ninja-build perl cmake
       - name: Build static dependency prefix
+        if: matrix.platform != 'linux' || !inputs.reuse_linux_run
         run: scripts/bootstrap_wheel_deps.sh
         env:
           A11_DEPS_PREFIX: ${{ runner.temp }}/a11-deps
           A11_WHEEL_ARCH: ${{ matrix.arch }}
           MACOSX_DEPLOYMENT_TARGET: "14.4"
       - name: Build and install C++ SDK
+        if: matrix.platform != 'linux' || !inputs.reuse_linux_run
         run: |
           cmake -S cpp -B build-cpp -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
@@ -140,6 +175,7 @@ jobs:
           PKG_CONFIG_PATH: ${{ runner.temp }}/a11-deps/lib/pkgconfig
           MACOSX_DEPLOYMENT_TARGET: "14.4"
       - uses: actions/upload-artifact@v4
+        if: matrix.platform != 'linux' || !inputs.reuse_linux_run
         with:
           name: cpp-sdk-${{ matrix.platform }}-${{ matrix.arch }}
           path: a11-cpp-*.tar.gz
@@ -147,11 +183,13 @@ jobs:
 
   publish:
     needs: [validate, wheels, sdist, cpp-archive]
+    if: ${{ always() && !failure() && !cancelled() }}
     runs-on: ubuntu-latest
     environment: release
     permissions:
       contents: write
       id-token: write
+      actions: read
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -159,12 +197,39 @@ jobs:
           path: dist
           merge-multiple: true
       - uses: actions/download-artifact@v4
+        if: ${{ !inputs.reuse_linux_run }}
         with:
           name: sdist
           path: dist
       - uses: actions/download-artifact@v4
         with:
           pattern: cpp-sdk-*
+          path: release-assets
+          merge-multiple: true
+      - name: Reuse tested Linux wheels
+        if: inputs.reuse_linux_run
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.reuse_linux_run }}
+          pattern: wheels-linux-*
+          path: dist
+          merge-multiple: true
+      - name: Reuse source distribution
+        if: inputs.reuse_linux_run
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.reuse_linux_run }}
+          name: sdist
+          path: dist
+      - name: Reuse Linux SDK
+        if: inputs.reuse_linux_run
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.reuse_linux_run }}
+          pattern: cpp-sdk-linux-*
           path: release-assets
           merge-multiple: true
       - name: Publish Python distributions to PyPI
@@ -178,4 +243,4 @@ jobs:
           # here -- a checkout would run `git clean` and wipe the downloaded
           # dist/ and release-assets/ artifacts before they can be attached.
           GH_REPO: ${{ github.repository }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* release-assets/* --generate-notes --verify-tag
+        run: gh release create "$A11_RELEASE_TAG" dist/* release-assets/* --generate-notes --verify-tag

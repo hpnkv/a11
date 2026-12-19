@@ -98,25 +98,29 @@ foreach ($program in $required) {
         throw "LLVM provisioning did not supply $program"
     }
 }
-# The pinned LLDB binary imports python311.dll. Its private debugger runtime
-# follows the LLVM host architecture; it does not select A11's wheel Python.
+# The pinned LLDB binary imports python311.dll on ARM64 and python310.dll on
+# x64 (matching upstream LLVM 21.1.8 Windows release builds). Its private
+# debugger runtime follows the LLVM host architecture; it does not select A11's
+# wheel Python.
+$pythonVersion = if ($hostArchitecture -eq 'arm64') { '3.11.9' } else { '3.10.11' }
+$pythonTag = if ($hostArchitecture -eq 'arm64') { 'python311' } else { 'python310' }
 $pythonArchitecture = if ($hostArchitecture -eq 'arm64') { 'arm64' } else { 'amd64' }
 $pythonHash = if ($hostArchitecture -eq 'arm64') {
     '1a6dae49d15320270a7141f93b574ff7686a7a526efa65e63ddbebf9b409929a'
 } else {
-    '009d6bf7e3b2ddca3d784fa09f90fe54336d5b60f0e0f305c37f400bf83cfd3b'
+    '608619f8619075629c9c69f361352a0da6ed7e62f83a0e19c63e0ea32eb7629d'
 }
 $pythonRoot = Join-Path $Prefix 'python'
-if (!(Test-Path -LiteralPath "$pythonRoot\python311.dll")) {
+if (!(Test-Path -LiteralPath "$pythonRoot\$pythonTag.dll")) {
     if (Test-Path -LiteralPath $pythonRoot) { throw 'The private LLDB Python directory is incomplete.' }
     if (!$ArchiveDirectory) { $ArchiveDirectory = Join-Path $env:LOCALAPPDATA 'a11\archives' }
     New-Item -ItemType Directory -Force $ArchiveDirectory | Out-Null
-    $pythonName = "python-3.11.9-embed-$pythonArchitecture.zip"
+    $pythonName = "python-$pythonVersion-embed-$pythonArchitecture.zip"
     $pythonArchive = Join-Path ([IO.Path]::GetFullPath($ArchiveDirectory)) $pythonName
     if (!(Test-Path -LiteralPath $pythonArchive)) {
         if ($NoDownload -eq 'ON') { throw "Missing offline LLDB Python archive: $pythonArchive" }
         & "$env:SystemRoot\System32\curl.exe" --fail --silent --show-error --location --retry 3 `
-            "https://www.python.org/ftp/python/3.11.9/$pythonName" --output "$pythonArchive.partial"
+            "https://www.python.org/ftp/python/$pythonVersion/$pythonName" --output "$pythonArchive.partial"
         if ($LASTEXITCODE) { throw "LLDB Python download failed: $LASTEXITCODE" }
         Move-Item -LiteralPath "$pythonArchive.partial" -Destination $pythonArchive
     }
@@ -127,31 +131,32 @@ if (!(Test-Path -LiteralPath "$pythonRoot\python311.dll")) {
     $pythonStaging = "$pythonRoot.partial-" + [Guid]::NewGuid().ToString('N')
     try {
         [IO.Compression.ZipFile]::ExtractToDirectory($pythonArchive, $pythonStaging)
-        @('python311.zip', '.', '..\lib\site-packages') |
-            Set-Content -Encoding ASCII -LiteralPath "$pythonStaging\python311._pth"
+        @("$pythonTag.zip", '.', '..\lib\site-packages') |
+            Set-Content -Encoding ASCII -LiteralPath "$pythonStaging\$pythonTag._pth"
         Move-Item -LiteralPath $pythonStaging -Destination $pythonRoot
     } finally {
         if (Test-Path -LiteralPath $pythonStaging) { Remove-Item -LiteralPath $pythonStaging -Recurse -Force }
     }
 }
-$pythonDll = Join-Path $Prefix 'bin\python311.dll'
-$privatePythonHash = (Get-FileHash -LiteralPath "$pythonRoot\python311.dll" -Algorithm SHA256).Hash
+$pythonDll = Join-Path $Prefix "bin\$pythonTag.dll"
+$privatePythonHash = (Get-FileHash -LiteralPath "$pythonRoot\$pythonTag.dll" -Algorithm SHA256).Hash
 if (Test-Path -LiteralPath $pythonDll) {
     if ((Get-FileHash -LiteralPath $pythonDll -Algorithm SHA256).Hash -ne $privatePythonHash) {
-        throw 'The LLVM directory contains a different Python 3.11 DLL.'
+        throw "The LLVM directory contains a different $pythonTag.dll."
     }
 } else {
-    Copy-Item -LiteralPath "$pythonRoot\python311.dll" -Destination $pythonDll
+    Copy-Item -LiteralPath "$pythonRoot\$pythonTag.dll" -Destination $pythonDll
 }
 # Resolve LLDB's matching Python DLL beside liblldb without putting a second
 # python.exe on PATH or letting a cross-target Python DLL win loader search.
-@('..\python\python311.zip', '..\python', '..\lib\site-packages') |
-    Set-Content -Encoding ASCII -LiteralPath "$Prefix\bin\python311._pth"
+@("..\python\$pythonTag.zip", '..\python', '..\lib\site-packages') |
+    Set-Content -Encoding ASCII -LiteralPath "$Prefix\bin\$pythonTag._pth"
 $env:PATH = "$Prefix\bin;$env:PATH"
 & "$Prefix\bin\lldb.exe" --version
 if ($LASTEXITCODE) {
     $lldbCode = $LASTEXITCODE
-    Write-Host ("LLDB exit code: $lldbCode (0x{0:X8})" -f ([uint32]($lldbCode -band 0xFFFFFFFF)))
+    $lldbHex = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$lldbCode), 0)
+    Write-Host ("LLDB exit code: $lldbCode (0x{0:X8})" -f $lldbHex)
     if (Test-Path -LiteralPath "$Prefix\bin\llvm-readobj.exe") {
         foreach ($bin in @("$Prefix\bin\lldb.exe", "$Prefix\bin\liblldb.dll")) {
             if (Test-Path -LiteralPath $bin) {
@@ -177,8 +182,8 @@ foreach ($program in $required) {
     version = $version; architecture = $hostArchitecture
     installedThisRunFromVerifiedArchive = $installed
     expectedArchiveSha256 = $hash; binarySha256 = $binaries
-    lldbPythonVersion = '3.11.9'; lldbPythonArchiveSha256 = $pythonHash
-    lldbPythonDllSha256 = (Get-FileHash -LiteralPath "$pythonRoot\python311.dll" -Algorithm SHA256).Hash.ToLowerInvariant()
+    lldbPythonVersion = $pythonVersion; lldbPythonArchiveSha256 = $pythonHash
+    lldbPythonDllSha256 = (Get-FileHash -LiteralPath "$pythonRoot\$pythonTag.dll" -Algorithm SHA256).Hash.ToLowerInvariant()
     clang = ($actual -join "`n")
 } | ConvertTo-Json | Set-Content -Encoding UTF8 (Join-Path $Prefix '.a11-llvm.json')
 $env:A11_LLVM_ROOT = $Prefix

@@ -20,8 +20,10 @@
 #include <fstream>
 #include <numeric>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include <absl/log/check.h>
 #include <absl/strings/str_cat.h>
 #include <absl/strings/str_format.h>
 #include <absl/strings/str_join.h>
@@ -37,15 +39,22 @@
 #include <sys/resource.h>
 #include <sys/utsname.h>
 #include <unistd.h>
+#elif defined(_WIN32)
+#include <windows.h>
+#endif
+
+#if defined(_WIN32)
+#include <psapi.h>
 #endif
 
 namespace a11::bench {
 namespace {
 
 struct ProcessSample {
-  double cpu_us = 0;
+  absl::Duration cpu = absl::ZeroDuration();
   long voluntary_switches = 0;
   long involuntary_switches = 0;
+  bool switches_supported = false;
 };
 
 ProcessSample SampleProcess() {
@@ -54,9 +63,27 @@ ProcessSample SampleProcess() {
   if (getrusage(RUSAGE_SELF, &usage) == 0) {
     const auto seconds = usage.ru_utime.tv_sec + usage.ru_stime.tv_sec;
     const auto micros = usage.ru_utime.tv_usec + usage.ru_stime.tv_usec;
-    return {static_cast<double>(seconds) * 1e6 + static_cast<double>(micros),
-            usage.ru_nvcsw, usage.ru_nivcsw};
+    return {absl::Seconds(seconds) + absl::Microseconds(micros), usage.ru_nvcsw,
+            usage.ru_nivcsw, true};
   }
+#elif defined(_WIN32)
+  FILETIME created{};
+  FILETIME finished{};
+  FILETIME kernel{};
+  FILETIME user{};
+  CHECK(GetProcessTimes(GetCurrentProcess(), &created, &finished, &kernel,
+                        &user));
+  const auto duration = [](FILETIME value) {
+    ULARGE_INTEGER ticks{};
+    ticks.LowPart = value.dwLowDateTime;
+    ticks.HighPart = value.dwHighDateTime;
+    return absl::Seconds(ticks.QuadPart / 10000000) +
+           absl::Nanoseconds((ticks.QuadPart % 10000000) * 100);
+  };
+  return {.cpu = duration(kernel) + duration(user),
+          .voluntary_switches = 0,
+          .involuntary_switches = 0,
+          .switches_supported = false};
 #endif
   return {};
 }
@@ -146,7 +173,24 @@ std::string Label(const Result& result) {
 
 }  // namespace
 
+std::int64_t MonotonicNanos() {
+  return NowNs();
+}
+
 void Recorder::Add(Result result) {
+#if defined(_WIN32)
+  PROCESS_MEMORY_COUNTERS_EX memory{};
+  memory.cb = sizeof(memory);
+  CHECK(GetProcessMemoryInfo(
+      GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory),
+      sizeof(memory)));
+  result.metrics.try_emplace("process_private_commit_bytes",
+                             static_cast<double>(memory.PrivateUsage));
+  result.metrics.try_emplace("process_peak_commit_bytes",
+                             static_cast<double>(memory.PeakPagefileUsage));
+  result.metrics.try_emplace("process_working_set_bytes",
+                             static_cast<double>(memory.WorkingSetSize));
+#endif
   results_.push_back(std::move(result));
 }
 
@@ -248,6 +292,21 @@ bool Recorder::WriteJson(const std::string& path) const {
     payload["environment"]["os_release"] = host.release;
     payload["environment"]["architecture"] = host.machine;
   }
+#elif defined(_WIN32)
+  payload["environment"]["os"] = "Windows";
+  payload["environment"]["cpu_count"] = std::thread::hardware_concurrency();
+#if defined(_M_ARM64) || defined(__aarch64__)
+  payload["environment"]["architecture"] = "arm64";
+#elif defined(_M_X64) || defined(__x86_64__)
+  payload["environment"]["architecture"] = "x86_64";
+#endif
+  SYSTEM_INFO host{};
+  GetNativeSystemInfo(&host);
+  payload["environment"]["native_processor_architecture"] =
+      host.wProcessorArchitecture;
+  payload["environment"]["rss_source"] = "GetProcessMemoryInfo.WorkingSetSize";
+  payload["environment"]["cpu_source"] = "GetProcessTimes";
+  payload["environment"]["context_switch_counts"] = "unavailable";
 #endif
   payload["recorded_at"] =
       std::chrono::duration_cast<std::chrono::seconds>(
@@ -286,6 +345,7 @@ std::map<std::string, double> Percentiles(std::vector<double> samples_ns) {
   std::map<std::string, double> stats{
       {"p50_us", at(0.50)},
       {"p90_us", at(0.90)},
+      {"p95_us", at(0.95)},
       {"p99_us", at(0.99)},
       {"max_us", samples_ns.back() / 1000.0},
       {"mean_us", total / static_cast<double>(samples_ns.size()) / 1000.0},
@@ -310,14 +370,16 @@ std::map<std::string, double> Throughput(
   const auto elapsed = NowNs() - started;
   const auto after = SampleProcess();
   auto metrics = RateMetrics(elapsed, iterations, per_op_items, per_op_bytes);
-  const auto cpu = after.cpu_us - before.cpu_us;
+  const double cpu = absl::ToDoubleMicroseconds(after.cpu - before.cpu);
   metrics["cpu_us_per_op"] = cpu / static_cast<double>(iterations);
   metrics["cores_busy"] =
       elapsed > 0 ? cpu * 1000 / static_cast<double>(elapsed) : 0;
-  metrics["voluntary_context_switches"] = static_cast<double>(
-      std::max(0L, after.voluntary_switches - before.voluntary_switches));
-  metrics["involuntary_context_switches"] = static_cast<double>(
-      after.involuntary_switches - before.involuntary_switches);
+  if (before.switches_supported && after.switches_supported) {
+    metrics["voluntary_context_switches"] = static_cast<double>(
+        std::max(0L, after.voluntary_switches - before.voluntary_switches));
+    metrics["involuntary_context_switches"] = static_cast<double>(
+        after.involuntary_switches - before.involuntary_switches);
+  }
   return metrics;
 }
 
@@ -357,9 +419,18 @@ std::uint64_t CurrentRssBytes() {
   }
   return static_cast<std::uint64_t>(pages_resident) *
          static_cast<std::uint64_t>(sysconf(_SC_PAGE_SIZE));
+#elif defined(_WIN32)
+  PROCESS_MEMORY_COUNTERS memory{};
+  memory.cb = sizeof(memory);
+  CHECK(GetProcessMemoryInfo(GetCurrentProcess(), &memory, sizeof(memory)));
+  return static_cast<std::uint64_t>(memory.WorkingSetSize);
 #else
   return 0;
 #endif
+}
+
+absl::Duration CurrentProcessCpuTime() {
+  return SampleProcess().cpu;
 }
 
 double MemorySlope(const std::function<void(std::int64_t)>& make,

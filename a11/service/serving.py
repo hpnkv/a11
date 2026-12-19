@@ -130,6 +130,11 @@ def webrtc(
     """
 
     def bind(service: Service):
+        if not hasattr(net, "WebRtcWireServer"):
+            from a11.status import Status, StatusCode
+
+            raise Status(code=StatusCode.UNIMPLEMENTED,
+                         message="This A11 native build does not include WebRTC").to_exception()
         return net.WebRtcWireServer.create(
             signalling,
             service.accept,

@@ -513,6 +513,7 @@ class ChatScreen:
         console = Console(
             file=stream,
             force_terminal=True,
+            legacy_windows=False,
             color_system="truecolor",
             no_color=False,
             width=width,

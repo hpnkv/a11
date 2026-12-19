@@ -55,6 +55,43 @@ TEST(InProcessWireStreamTest, ObjectAdmissionWeightCannotOverflow) {
             absl::StatusCode::kOutOfRange);
 }
 
+TEST(InProcessWireStreamTest, DoneWaitsForTheTerminalMessageCallback) {
+  auto pair = *InProcessWireStream::CreatePair();
+  auto entered = std::make_shared<a11::Promise<a11::Unit>>();
+  auto released = std::make_shared<a11::Promise<a11::Unit>>();
+  absl::Cleanup unblock = [released] {
+    released->SetValue(a11::Unit{}).IgnoreError();
+  };
+  ASSERT_TRUE(pair.first
+                  ->Start([](auto) { return a11::ReadyTask(); },
+                          [] { return a11::ReadyTask(); })
+                  .Await()
+                  .ok());
+  ASSERT_TRUE(pair.second
+                  ->Accept(
+                      [entered, released](auto message) {
+                        if (!message.has_value()) {
+                          entered->SetValue(a11::Unit{}).IgnoreError();
+                          return released->future();
+                        }
+                        return a11::ReadyTask();
+                      },
+                      [] { return a11::ReadyTask(); })
+                  .Await()
+                  .ok());
+  ASSERT_TRUE(pair.first->HalfClose().ok());
+  ASSERT_TRUE(entered->future().Await(absl::Now() + absl::Seconds(5)).ok());
+  ASSERT_TRUE(pair.second->HalfClose().ok());
+  ASSERT_TRUE(pair.first->Done().Await(absl::Now() + absl::Seconds(5)).ok());
+  EXPECT_EQ(pair.second->Done()
+                .Await(absl::Now() + absl::Milliseconds(20))
+                .status()
+                .code(),
+            absl::StatusCode::kDeadlineExceeded);
+  released->SetValue(a11::Unit{}).IgnoreError();
+  EXPECT_TRUE(pair.second->Done().Await(absl::Now() + absl::Seconds(5)).ok());
+}
+
 class ReleaseObservedObject final : public data::ChunkObject {
  public:
   ReleaseObservedObject(std::shared_ptr<const data::ChunkObject> value,

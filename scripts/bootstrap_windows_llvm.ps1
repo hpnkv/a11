@@ -1,0 +1,174 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)][string]$Prefix,
+    [string]$ArchiveDirectory = $env:A11_ARCHIVE_CACHE,
+    [ValidateSet('ON', 'OFF')][string]$NoDownload = 'OFF'
+)
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$Prefix = [IO.Path]::GetFullPath($Prefix)
+$version = '21.1.8'
+$hostArchitecture = if ([Environment]::GetEnvironmentVariable('PROCESSOR_ARCHITECTURE', 'Machine') -eq 'ARM64') { 'arm64' } else { 'x64' }
+$target = if ($hostArchitecture -eq 'arm64') { 'aarch64' } else { 'x86_64' }
+$hash = if ($hostArchitecture -eq 'arm64') {
+    'f214b1226d8de005b5f691dd29d9dfea2b49e22d0de445429916173dbb626f7f'
+} else {
+    '749d22f565fcd5718dbed06512572d0e5353b502c03fe1f7f17ee8b8aca21a47'
+}
+$required = @('clang.exe', 'clang++.exe', 'clang-cl.exe', 'lld-link.exe', 'llvm-lib.exe',
+    'llvm-ar.exe', 'llvm-ranlib.exe', 'llvm-objdump.exe',
+    'llvm-nm.exe', 'llvm-readobj.exe', 'clang-format.exe', 'clang-tidy.exe',
+    'llvm-symbolizer.exe', 'lldb.exe')
+$missing = @($required | Where-Object { !(Test-Path (Join-Path $Prefix "bin\$_")) })
+$installed = $false
+if ($missing.Count) {
+    if ((Test-Path -LiteralPath $Prefix) -and (Get-ChildItem -Force -LiteralPath $Prefix)) {
+        throw "Use a new LLVM prefix; the existing directory lacks: $($missing -join ', ')"
+    }
+    if (!$ArchiveDirectory) { $ArchiveDirectory = Join-Path $env:LOCALAPPDATA 'a11\archives' }
+    New-Item -ItemType Directory -Force $ArchiveDirectory | Out-Null
+    $name = "clang+llvm-$version-$target-pc-windows-msvc.tar.xz"
+    $archive = Join-Path ([IO.Path]::GetFullPath($ArchiveDirectory)) $name
+    if (!(Test-Path -LiteralPath $archive)) {
+        if ($NoDownload -eq 'ON') { throw "Missing offline LLVM archive: $archive" }
+        & "$env:SystemRoot\System32\curl.exe" --fail --silent --show-error --location --retry 3 `
+            "https://github.com/llvm/llvm-project/releases/download/llvmorg-$version/$name" --output "$archive.partial"
+        if ($LASTEXITCODE) { throw "LLVM download failed: $LASTEXITCODE" }
+        Move-Item -LiteralPath "$archive.partial" -Destination $archive
+    }
+    if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $hash) {
+        throw 'LLVM archive checksum mismatch.'
+    }
+    $staging = "$Prefix.partial-" + [Guid]::NewGuid().ToString('N')
+    New-Item -ItemType Directory -Force $staging | Out-Null
+    try {
+        $stem = $name.Substring(0, $name.Length - '.tar.xz'.Length)
+        $entries = @($required | ForEach-Object { "$stem/bin/$_" })
+        $entries += @("$stem/bin/*.dll", "$stem/lib/clang", "$stem/lib/site-packages/lldb")
+        # Inbox tar's narrow -C argument loses non-ACP characters. Open the
+        # archive with .NET's Unicode API and give tar a native working
+        # directory and a byte stream; its arguments remain ASCII.
+        $process = New-Object Diagnostics.Process
+        $process.StartInfo.FileName = "$env:SystemRoot\System32\tar.exe"
+        $process.StartInfo.Arguments = (@('-xf', '-', '--strip-components', '1') + $entries) -join ' '
+        $process.StartInfo.WorkingDirectory = $staging
+        $process.StartInfo.UseShellExecute = $false
+        $process.StartInfo.RedirectStandardInput = $true
+        $inputStream = $null
+        $started = $false
+        try {
+            $started = $process.Start()
+            if (!$started) { throw 'LLVM extractor did not start.' }
+            $handle = $process.Handle
+            if ($handle -eq [IntPtr]::Zero) { throw 'LLVM extractor has no process handle.' }
+            $inputStream = [IO.File]::OpenRead($archive)
+            $inputStream.CopyTo($process.StandardInput.BaseStream)
+            $process.StandardInput.Close()
+            $process.WaitForExit()
+            $code = $process.ExitCode
+            if ($null -eq $code -or $code -ne 0) { throw "LLVM extraction failed: $code" }
+        } finally {
+            if ($inputStream) { $inputStream.Dispose() }
+            if ($started -and !$process.HasExited) {
+                $process.Kill()
+                $process.WaitForExit()
+            }
+            $process.Dispose()
+        }
+        foreach ($program in $required) {
+            if (!(Test-Path -LiteralPath (Join-Path $staging "bin\$program"))) {
+                throw "LLVM archive does not supply $program"
+            }
+        }
+        $license = Join-Path $PSScriptRoot 'windows\llvm-LICENSE.TXT'
+        if ((Get-FileHash -LiteralPath $license -Algorithm SHA256).Hash.ToLowerInvariant() -ne
+            '8d85c1057d742e597985c7d4e6320b015a9139385cff4cbae06ffc0ebe89afee') {
+            throw 'The pinned LLVM 21.1.8 license changed.'
+        }
+        Copy-Item -LiteralPath $license -Destination (Join-Path $staging 'LICENSE.TXT')
+        if (Test-Path -LiteralPath $Prefix) { Remove-Item -LiteralPath $Prefix }
+        Move-Item -LiteralPath $staging -Destination $Prefix
+    } finally {
+        if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force }
+    }
+    $installed = $true
+}
+foreach ($program in $required) {
+    if (!(Test-Path -LiteralPath (Join-Path $Prefix "bin\$program"))) {
+        throw "LLVM provisioning did not supply $program"
+    }
+}
+# The pinned LLDB binary imports python311.dll. Its private debugger runtime
+# follows the LLVM host architecture; it does not select A11's wheel Python.
+$pythonArchitecture = if ($hostArchitecture -eq 'arm64') { 'arm64' } else { 'amd64' }
+$pythonHash = if ($hostArchitecture -eq 'arm64') {
+    '1a6dae49d15320270a7141f93b574ff7686a7a526efa65e63ddbebf9b409929a'
+} else {
+    '009d6bf7e3b2ddca3d784fa09f90fe54336d5b60f0e0f305c37f400bf83cfd3b'
+}
+$pythonRoot = Join-Path $Prefix 'python'
+if (!(Test-Path -LiteralPath "$pythonRoot\python311.dll")) {
+    if (Test-Path -LiteralPath $pythonRoot) { throw 'The private LLDB Python directory is incomplete.' }
+    if (!$ArchiveDirectory) { $ArchiveDirectory = Join-Path $env:LOCALAPPDATA 'a11\archives' }
+    New-Item -ItemType Directory -Force $ArchiveDirectory | Out-Null
+    $pythonName = "python-3.11.9-embed-$pythonArchitecture.zip"
+    $pythonArchive = Join-Path ([IO.Path]::GetFullPath($ArchiveDirectory)) $pythonName
+    if (!(Test-Path -LiteralPath $pythonArchive)) {
+        if ($NoDownload -eq 'ON') { throw "Missing offline LLDB Python archive: $pythonArchive" }
+        & "$env:SystemRoot\System32\curl.exe" --fail --silent --show-error --location --retry 3 `
+            "https://www.python.org/ftp/python/3.11.9/$pythonName" --output "$pythonArchive.partial"
+        if ($LASTEXITCODE) { throw "LLDB Python download failed: $LASTEXITCODE" }
+        Move-Item -LiteralPath "$pythonArchive.partial" -Destination $pythonArchive
+    }
+    if ((Get-FileHash -LiteralPath $pythonArchive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $pythonHash) {
+        throw 'LLDB Python archive checksum mismatch.'
+    }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $pythonStaging = "$pythonRoot.partial-" + [Guid]::NewGuid().ToString('N')
+    try {
+        [IO.Compression.ZipFile]::ExtractToDirectory($pythonArchive, $pythonStaging)
+        @('python311.zip', '.', '..\lib\site-packages') |
+            Set-Content -Encoding ASCII -LiteralPath "$pythonStaging\python311._pth"
+        Move-Item -LiteralPath $pythonStaging -Destination $pythonRoot
+    } finally {
+        if (Test-Path -LiteralPath $pythonStaging) { Remove-Item -LiteralPath $pythonStaging -Recurse -Force }
+    }
+}
+$pythonDll = Join-Path $Prefix 'bin\python311.dll'
+$privatePythonHash = (Get-FileHash -LiteralPath "$pythonRoot\python311.dll" -Algorithm SHA256).Hash
+if (Test-Path -LiteralPath $pythonDll) {
+    if ((Get-FileHash -LiteralPath $pythonDll -Algorithm SHA256).Hash -ne $privatePythonHash) {
+        throw 'The LLVM directory contains a different Python 3.11 DLL.'
+    }
+} else {
+    Copy-Item -LiteralPath "$pythonRoot\python311.dll" -Destination $pythonDll
+}
+# Resolve LLDB's matching Python DLL beside liblldb without putting a second
+# python.exe on PATH or letting a cross-target Python DLL win loader search.
+@('..\python\python311.zip', '..\python', '..\lib\site-packages') |
+    Set-Content -Encoding ASCII -LiteralPath "$Prefix\bin\python311._pth"
+$env:PATH = "$Prefix\bin;$env:PATH"
+& "$Prefix\bin\lldb.exe" --version
+if ($LASTEXITCODE) { throw 'The pinned LLDB runtime did not start.' }
+$actual = & "$Prefix\bin\clang.exe" --version
+if ($LASTEXITCODE -or ($actual -join "`n") -notmatch 'clang version 21\.1\.8(?:\s|$)') {
+    throw "Expected LLVM $version; received $actual"
+}
+if (($actual -join "`n") -notmatch "Target: $target-pc-windows-msvc") {
+    throw 'LLVM does not match the native host architecture.'
+}
+$binaries = [ordered]@{}
+foreach ($program in $required) {
+    $binaries[$program] = (Get-FileHash -LiteralPath (Join-Path $Prefix "bin\$program") -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+[ordered]@{
+    version = $version; architecture = $hostArchitecture
+    installedThisRunFromVerifiedArchive = $installed
+    expectedArchiveSha256 = $hash; binarySha256 = $binaries
+    lldbPythonVersion = '3.11.9'; lldbPythonArchiveSha256 = $pythonHash
+    lldbPythonDllSha256 = (Get-FileHash -LiteralPath "$pythonRoot\python311.dll" -Algorithm SHA256).Hash.ToLowerInvariant()
+    clang = ($actual -join "`n")
+} | ConvertTo-Json | Set-Content -Encoding UTF8 (Join-Path $Prefix '.a11-llvm.json')
+$env:A11_LLVM_ROOT = $Prefix
+Write-Host "LLVM $version ready in $Prefix (host $hostArchitecture)."

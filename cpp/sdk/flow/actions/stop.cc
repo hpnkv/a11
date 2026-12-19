@@ -24,6 +24,7 @@
 #include <absl/status/status.h>
 #include <absl/status/status_macros.h>
 #include <absl/status/statusor.h>
+#include <absl/strings/cord.h>
 #include <absl/strings/str_cat.h>
 #include <absl/time/clock.h>
 #include <absl/time/time.h>
@@ -45,6 +46,16 @@ namespace a11::sdk::flow {
 namespace {
 
 using ::a11::nodes::AsyncNode;
+
+constexpr std::string_view kDeadlinePayload = "a11.flow.deadline";
+
+absl::Status DeadlineStatus(absl::Time deadline, std::string_view message) {
+  absl::Status status = absl::DeadlineExceededError(message);
+  status.SetPayload(kDeadlinePayload,
+                    absl::Cord(absl::FormatTime(absl::RFC3339_full, deadline,
+                                                absl::UTCTimeZone())));
+  return status;
+}
 
 /// Reads `x-a11-deadline`, or InfiniteFuture when the caller set none.
 absl::StatusOr<absl::Time> DeadlineFromAction(
@@ -95,13 +106,33 @@ void StopSignal::Shared::Finish() {
 absl::StatusOr<std::shared_ptr<StopSignal>> StopSignal::Create(
     const std::shared_ptr<actions::Action>& action,
     std::string_view control_port, OnControlCommand on_command) {
+  return CreateImpl(action, control_port, std::move(on_command),
+                    /*is_source=*/false);
+}
+
+absl::StatusOr<std::shared_ptr<StopSignal>> StopSignal::CreateSource(
+    const std::shared_ptr<actions::Action>& action,
+    std::string_view control_port, OnControlCommand on_command) {
+  return CreateImpl(action, control_port, std::move(on_command),
+                    /*is_source=*/true);
+}
+
+absl::StatusOr<std::shared_ptr<StopSignal>> StopSignal::CreateImpl(
+    const std::shared_ptr<actions::Action>& action,
+    std::string_view control_port, OnControlCommand on_command,
+    bool is_source) {
   if (action == nullptr) {
     return absl::InvalidArgumentError("an action is required");
   }
   auto signal = std::shared_ptr<StopSignal>(new StopSignal());
   ABSL_ASSIGN_OR_RETURN(signal->deadline_, DeadlineFromAction(action));
   if (signal->deadline_ <= absl::Now()) {
-    return absl::DeadlineExceededError("x-a11-deadline has already passed");
+    if (is_source) {
+      signal->shared_->Stop(StopReason::kDeadline);
+      return signal;
+    }
+    return DeadlineStatus(signal->deadline_,
+                          "x-a11-deadline has already passed");
   }
   const std::shared_ptr<Shared> shared = signal->shared_;
 
@@ -173,9 +204,8 @@ absl::StatusOr<std::shared_ptr<StopSignal>> StopSignal::Create(
 
 absl::Status StopSignal::ArmDeadlineTimer() {
   const std::shared_ptr<Shared> shared = shared_;
-  // Create() has already refused a deadline in the past, so this is positive --
-  // except for the sliver between that check and this line, which rounds to a
-  // zero-millisecond timer.
+  // Only future deadlines reach timer setup. Expiration during setup rounds
+  // to a zero-millisecond timer.
   const absl::Duration remaining = deadline_ - absl::Now();
   const uvw::timer_handle::time delay{static_cast<std::uint64_t>(
       remaining > absl::ZeroDuration() ? absl::ToInt64Milliseconds(remaining)
@@ -261,11 +291,19 @@ absl::Status StopSignal::Check() const {
     case StopReason::kControl:
       return absl::CancelledError("stopped by a control command");
     case StopReason::kDeadline:
-      return absl::DeadlineExceededError("x-a11-deadline passed");
+      return DeadlineStatus(deadline_, "x-a11-deadline passed");
     case StopReason::kCancelled:
       return absl::CancelledError("cancelled");
   }
   return absl::OkStatus();
+}
+
+bool StopSignal::IsDeadlineStatus(const absl::Status& status,
+                                  absl::Time deadline) {
+  const auto payload = status.GetPayload(kDeadlinePayload);
+  return absl::IsDeadlineExceeded(status) && payload.has_value() &&
+         *payload == absl::Cord(absl::FormatTime(absl::RFC3339_full, deadline,
+                                                 absl::UTCTimeZone()));
 }
 
 absl::Status StopSignal::ExitStatus() const {

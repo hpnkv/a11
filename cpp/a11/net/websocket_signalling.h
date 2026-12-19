@@ -70,6 +70,8 @@ struct WebSocketSignallingClientOptions {
    * only place to put one is the URL's query string, where it ends up in logs.
    */
   HttpHeaders headers;
+  size_t max_pending_messages = 128;  ///< Queued inbound signalling limit.
+  size_t max_pending_bytes = 8 * 1024 * 1024;  ///< Queued inbound JSON bytes.
 
   /** @return OK if the options are internally consistent. */
   absl::Status Validate() const;
@@ -98,6 +100,7 @@ class WebSocketSignallingClient final
    * @param url The ws:// or wss:// signalling server URL.
    * @param identity Identity to register under.
    * @param on_message Optional callback for inbound signalling messages.
+   *        Messages wait in the bounded queue until SetOnMessage installs one.
    * @param options Transport tuning and deadline.
    * @return An awaitable resolving to the connected client once registered.
    */

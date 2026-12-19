@@ -816,6 +816,9 @@ def _spawn_serve(tmp_path: Path, port: int) -> subprocess.Popen:
         stderr=subprocess.STDOUT,
         text=True,
         env=environment,
+        creationflags=(
+            subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+        ),
     )
 
 
@@ -841,10 +844,15 @@ def _await_listening(process: subprocess.Popen, port: int) -> None:
 
 
 @pytest.mark.parametrize(
-    "number", [signal.SIGTERM, signal.SIGINT], ids=["sigterm", "sigint"]
+    "number",
+    (
+        [signal.CTRL_BREAK_EVENT]
+        if os.name == "nt"
+        else [signal.SIGTERM, signal.SIGINT]
+    ),
 )
 def test_a_termination_signal_is_a_clean_exit(
-    tmp_path: Path, number: signal.Signals
+    tmp_path: Path, number: signal.Signals, native_console
 ) -> None:
     """Exit 0 and no crash dump.
 
@@ -884,7 +892,7 @@ def test_a_termination_signal_during_startup_is_a_clean_exit(tmp_path):
             from a11.cli import console
 
             def stop_when_listening(*args, **kwargs):
-                os.kill(os.getpid(), signal.SIGTERM)
+                signal.raise_signal(signal.SIGTERM)
 
             console.print_fields = stop_when_listening
         """),

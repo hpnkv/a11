@@ -48,6 +48,7 @@
 #include "a11/concurrency/executor.h"
 #include "a11/concurrency/future.h"
 #include "a11/data/types.h"
+#include "a11/internal/environment.h"
 #include "a11/net/channel_wire_stream.h"
 #include "a11/net/internal/binary_channel.h"
 #include "a11/net/internal/multiplexed_binary_channel.h"
@@ -75,6 +76,9 @@ absl::Status InitializeSctp() {
   static absl::Status status;
   absl::call_once(once, []() {
     try {
+      if (a11::internal::EnvironmentValue("A11_WEBRTC_TRACE") == "1") {
+        rtc::InitLogger(rtc::LogLevel::Debug);
+      }
       rtc::SctpSettings settings;
       settings.recvBufferSize = 32 * 1024 * 1024;
       settings.sendBufferSize = 32 * 1024 * 1024;
@@ -581,8 +585,13 @@ WebRtcWireStream::CreateClient(
     }
     // Replenishment reopens a data channel on the same peer connection.
     std::weak_ptr<rtc::PeerConnection> weak_connection = connection;
-    internal::MemberChannelFactory factory = [weak_connection]()
-        -> absl::StatusOr<std::shared_ptr<internal::BinaryChannel>> {
+    internal::MemberChannelFactory factory =
+        [weak_connection,
+         weak]() -> absl::StatusOr<std::shared_ptr<internal::BinaryChannel>> {
+      if (std::shared_ptr<ClientPeerContext> held_context = weak.lock();
+          held_context != nullptr) {
+        ABSL_RETURN_IF_ERROR(ClientStatus(held_context));
+      }
       std::shared_ptr<rtc::PeerConnection> held_connection =
           weak_connection.lock();
       if (held_connection == nullptr) {
@@ -871,21 +880,42 @@ absl::StatusOr<std::shared_ptr<WebRtcWireServer>> WebRtcWireServer::Create(
     std::string identity, const std::shared_ptr<SignallingService>& signalling,
     OnWebRtcStream on_stream, WebRtcConfiguration configuration,
     WireStreamOptions stream_options) {
-  ABSL_RETURN_IF_ERROR(data::ValidateName(identity));
   if (signalling == nullptr) {
     return absl::InvalidArgumentError(
         "WebRTC signalling service must not be null");
   }
-  // Registered with a callback that does nothing, then replaced below by the
-  // transport overload's own. Nothing can be delivered in between: a message
-  // for this identity could not have been addressed before it existed.
-  ABSL_ASSIGN_OR_RETURN(
-      std::shared_ptr<SignallingEndpoint> endpoint,
-      signalling->Connect(std::move(identity), [](const SignallingMessage&) {
-        return a11::ReadyTask();
-      }));
-  return Create(std::move(endpoint), std::move(on_stream),
-                std::move(configuration), stream_options);
+  ABSL_RETURN_IF_ERROR(data::ValidateName(identity));
+  if (!on_stream) {
+    return absl::InvalidArgumentError("WebRTC on_stream must be callable");
+  }
+  ABSL_RETURN_IF_ERROR(configuration.Validate());
+  ABSL_RETURN_IF_ERROR(stream_options.Validate());
+  auto state = std::make_shared<State>(
+      identity, std::move(on_stream), std::move(configuration), stream_options);
+  std::weak_ptr<State> weak = state;
+  {
+    // Hold state->mu across Connect so immediate offers see the real callback
+    // and populated endpoint rather than a placeholder.
+    thread::MutexLock lock(&state->mu);
+    ABSL_ASSIGN_OR_RETURN(
+        std::shared_ptr<SignallingEndpoint> endpoint,
+        signalling->Connect(std::move(identity),
+                            [weak](const SignallingMessage& message) {
+                              std::shared_ptr<State> held_state = weak.lock();
+                              if (held_state == nullptr) {
+                                return a11::ReadyTask();
+                              }
+                              return OnSignal(held_state, message);
+                            }));
+    state->endpoint = std::move(endpoint);
+  }
+
+  struct MakeSharedEnabler final : WebRtcWireServer {
+    explicit MakeSharedEnabler(std::shared_ptr<State> state)
+        : WebRtcWireServer(std::move(state)) {}
+  };
+
+  return std::make_shared<MakeSharedEnabler>(std::move(state));
 }
 
 absl::StatusOr<std::shared_ptr<WebRtcWireServer>> WebRtcWireServer::Create(

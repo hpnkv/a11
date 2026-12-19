@@ -21,6 +21,8 @@ payload externalization, node-reference traversal, and the options surface.
 """
 
 import asyncio
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -254,20 +256,37 @@ async def test_backs_an_async_node_and_persists_the_stream(tmp_path):
     assert await store.get_final_seq() == 3
 
 
-def test_default_root_follows_the_cache_convention(monkeypatch):
+def test_default_root_follows_the_cache_convention(monkeypatch, tmp_path):
     monkeypatch.delenv("A11_SQLITE_CHUNK_STORE_ROOT", raising=False)
     monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
-    monkeypatch.setenv("HOME", "/home/example")
+    home = tmp_path / "home 雪"
+    monkeypatch.setenv("HOME", str(home))
     assert (
-        SQLiteChunkStoreFactory.default_root()
-        == "/home/example/.cache/a11/chunks"
+        Path(SQLiteChunkStoreFactory.default_root())
+        == home / ".cache/a11/chunks"
     )
 
-    monkeypatch.setenv("XDG_CACHE_HOME", "/cache")
-    assert SQLiteChunkStoreFactory.default_root() == "/cache/a11/chunks"
+    cache = tmp_path / "cache 文件"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
+    assert Path(SQLiteChunkStoreFactory.default_root()) == cache / "a11/chunks"
 
-    monkeypatch.setenv("A11_SQLITE_CHUNK_STORE_ROOT", "/explicit")
-    assert SQLiteChunkStoreFactory.default_root() == "/explicit"
+    explicit = tmp_path / "explicit λ"
+    monkeypatch.setenv("A11_SQLITE_CHUNK_STORE_ROOT", str(explicit))
+    assert Path(SQLiteChunkStoreFactory.default_root()) == explicit
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="Windows profile convention"
+)
+def test_default_root_uses_the_windows_profile_without_home(
+    monkeypatch, tmp_path
+):
+    for name in ("A11_SQLITE_CHUNK_STORE_ROOT", "XDG_CACHE_HOME", "HOME"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "profile 文件"))
+    assert Path(SQLiteChunkStoreFactory.default_root()) == (
+        tmp_path / "profile 文件/.cache/a11/chunks"
+    )
 
 
 def test_options_validate_and_read_the_environment(monkeypatch):

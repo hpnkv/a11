@@ -16,6 +16,7 @@
 
 #include "a11/io/file.h"
 #include "a11/io/internal/windows_path.h"
+#include "a11/io/internal/windows_security.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -37,42 +38,7 @@ namespace a11::io {
 namespace {
 absl::Status WinError(std::string_view operation,
                       DWORD error = GetLastError()) {
-  absl::StatusCode code = absl::StatusCode::kUnknown;
-  switch (error) {
-    case ERROR_FILE_NOT_FOUND:
-    case ERROR_PATH_NOT_FOUND:
-      code = absl::StatusCode::kNotFound;
-      break;
-    case ERROR_ACCESS_DENIED:
-      code = absl::StatusCode::kPermissionDenied;
-      break;
-    case ERROR_SHARING_VIOLATION:
-    case ERROR_LOCK_VIOLATION:
-      code = absl::StatusCode::kFailedPrecondition;
-      break;
-    case ERROR_DISK_FULL:
-    case ERROR_NOT_ENOUGH_MEMORY:
-    case ERROR_TOO_MANY_OPEN_FILES:
-      code = absl::StatusCode::kResourceExhausted;
-      break;
-    case ERROR_ALREADY_EXISTS:
-    case ERROR_FILE_EXISTS:
-      code = absl::StatusCode::kAlreadyExists;
-      break;
-    case ERROR_OPERATION_ABORTED:
-      code = absl::StatusCode::kCancelled;
-      break;
-    case ERROR_INVALID_PARAMETER:
-    case ERROR_INVALID_NAME:
-      code = absl::StatusCode::kInvalidArgument;
-      break;
-    case ERROR_INVALID_HANDLE:
-      code = absl::StatusCode::kFailedPrecondition;
-      break;
-    default:
-      break;
-  }
-  return absl::Status(code, absl::StrCat(operation, ": Win32 error ", error));
+  return a11::internal::WindowsError(operation, error);
 }
 
 HANDLE Handle(const File& file) {
@@ -161,13 +127,22 @@ absl::Status File::Close() {
 }
 
 absl::StatusOr<File> File::Open(std::string_view path, OpenMode mode,
-                                [[maybe_unused]] unsigned permissions) {
-  ABSL_ASSIGN_OR_RETURN(auto wide, internal::ToWindowsPath(path));
+                                unsigned permissions) {
+  a11::internal::ScopedWindowsErrorMode errors;
+  if (!errors.valid()) {
+    return WinError("Set file-open error mode");
+  }
+  ABSL_ASSIGN_OR_RETURN(auto wide, internal::WindowsPathFromBytes(path));
+  internal::CreationSecurity security;
+  if (mode == OpenMode::kCreateExclusive) {
+    ABSL_RETURN_IF_ERROR(security.Initialize(permissions));
+  }
   const DWORD access =
       mode == OpenMode::kRead ? GENERIC_READ : GENERIC_READ | GENERIC_WRITE;
   HANDLE handle = CreateFileW(
       wide.c_str(), access,
-      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+      mode == OpenMode::kCreateExclusive ? security.get() : nullptr,
       mode == OpenMode::kCreateExclusive ? CREATE_NEW : OPEN_EXISTING,
       FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED |
           FILE_FLAG_OPEN_REPARSE_POINT,
@@ -218,9 +193,12 @@ absl::StatusOr<FileInfo> File::Stat() const {
   result.device = info.dwVolumeSerialNumber;
   result.inode =
       (static_cast<Offset>(info.nFileIndexHigh) << 32U) | info.nFileIndexLow;
-  result.modified_seconds = basic.LastWriteTime.QuadPart / 10000000;
+  constexpr std::int64_t kWindowsToUnixSeconds = 11644473600LL;
+  result.modified_seconds =
+      basic.LastWriteTime.QuadPart / 10000000 - kWindowsToUnixSeconds;
   result.modified_nanoseconds = (basic.LastWriteTime.QuadPart % 10000000) * 100;
-  result.changed_seconds = basic.ChangeTime.QuadPart / 10000000;
+  result.changed_seconds =
+      basic.ChangeTime.QuadPart / 10000000 - kWindowsToUnixSeconds;
   result.changed_nanoseconds = (basic.ChangeTime.QuadPart % 10000000) * 100;
   return result;
 }

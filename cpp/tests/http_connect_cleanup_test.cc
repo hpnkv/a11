@@ -12,16 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <cstdint>
 #include <memory>
 #include <vector>
 
 #include <absl/cleanup/cleanup.h>
 #include <absl/time/clock.h>
-#include <arpa/inet.h>
 #include <gtest/gtest.h>
+
+#if defined(_WIN32)
+#include <winsock2.h>
+#else
+#include <arpa/inet.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
 
 #include "a11/net/http2.h"
 #include "a11/uv/loop.h"
@@ -29,26 +35,59 @@
 namespace a11::net {
 namespace {
 
+#if defined(_WIN32)
+using Socket = SOCKET;
+using SocketLength = int;
+constexpr Socket kInvalidSocket = INVALID_SOCKET;
+
+int CloseSocket(Socket socket) {
+  return closesocket(socket);
+}
+
+int PollSocket(pollfd* absl_nonnull ready, int milliseconds) {
+  return WSAPoll(ready, 1, milliseconds);
+}
+#else
+using Socket = int;
+using SocketLength = socklen_t;
+constexpr Socket kInvalidSocket = -1;
+
+int CloseSocket(Socket socket) {
+  return close(socket);
+}
+
+int PollSocket(pollfd* absl_nonnull ready, int milliseconds) {
+  return poll(ready, 1, milliseconds);
+}
+#endif
+
 class HttpConnectCleanupTest : public testing::Test {
  protected:
   void SetUp() override {
+#if defined(_WIN32)
+    WSADATA data{};
+    ASSERT_EQ(WSAStartup(MAKEWORD(2, 2), &data), 0);
+#endif
     fd_ = socket(AF_INET, SOCK_STREAM, 0);
-    ASSERT_GE(fd_, 0);
+    ASSERT_NE(fd_, kInvalidSocket);
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     ASSERT_EQ(bind(fd_, reinterpret_cast<sockaddr*>(&address), sizeof(address)),
               0);
-    socklen_t length = sizeof(address);
+    SocketLength length = sizeof(address);
     ASSERT_EQ(getsockname(fd_, reinterpret_cast<sockaddr*>(&address), &length),
               0);
     port_ = ntohs(address.sin_port);
   }
 
   void TearDown() override {
-    if (fd_ >= 0) {
-      close(fd_);
+    if (fd_ != kInvalidSocket) {
+      CloseSocket(fd_);
     }
+#if defined(_WIN32)
+    EXPECT_EQ(WSACleanup(), 0);
+#endif
   }
 
   static size_t TcpHandles() {
@@ -68,15 +107,15 @@ class HttpConnectCleanupTest : public testing::Test {
     return count.ok() ? *count : 0;
   }
 
-  int fd_ = -1;
+  Socket fd_ = kInvalidSocket;
   std::uint16_t port_ = 0;
 };
 
 TEST_F(HttpConnectCleanupTest, RepeatedRefusalsCloseEveryTcpHandle) {
   // Release a locally allocated port. A bound non-listening socket can leave
   // SYNs unanswered on macOS instead of refusing the connection.
-  ASSERT_EQ(close(fd_), 0);
-  fd_ = -1;
+  ASSERT_EQ(CloseSocket(fd_), 0);
+  fd_ = kInvalidSocket;
   const size_t before = TcpHandles();
   for (int index = 0; index < 32; ++index) {
     auto result = Http2Client::Connect("127.0.0.1", port_)
@@ -125,8 +164,8 @@ TEST_F(HttpConnectCleanupTest, CancelBeforeResolutionDoesNotLeaveAConnection) {
 
 TEST_F(HttpConnectCleanupTest,
        ConcurrentRefusalsAndCancellationReleaseHandles) {
-  ASSERT_EQ(close(fd_), 0);
-  fd_ = -1;
+  ASSERT_EQ(CloseSocket(fd_), 0);
+  fd_ = kInvalidSocket;
   const size_t before = TcpHandles();
   std::vector<a11::Future<std::shared_ptr<Http2Client>>> attempts;
   for (int index = 0; index < 32; ++index) {
@@ -151,11 +190,11 @@ TEST_F(HttpConnectCleanupTest, CancelStalledTlsHandshakeClosesConnectedHandle) {
   options.tls.verify_peer = false;
   auto attempt = Http2Client::Connect("127.0.0.1", port_, options);
   pollfd ready{fd_, POLLIN, 0};
-  ASSERT_EQ(poll(&ready, 1, 3000), 1);
-  const int accepted = accept(fd_, nullptr, nullptr);
-  ASSERT_GE(accepted, 0);
+  ASSERT_EQ(PollSocket(&ready, 3000), 1);
+  const Socket accepted = accept(fd_, nullptr, nullptr);
+  ASSERT_NE(accepted, kInvalidSocket);
   const absl::Cleanup release = [accepted] {
-    close(accepted);
+    CloseSocket(accepted);
   };
   ASSERT_TRUE(attempt.Cancel().ok());
   EXPECT_EQ(attempt.Await(absl::Now() + absl::Seconds(3)).status().code(),
@@ -172,11 +211,11 @@ TEST_F(HttpConnectCleanupTest, DeadlineClosesStalledTlsHandshake) {
   options.deadline = absl::Now() + absl::Milliseconds(100);
   auto attempt = Http2Client::Connect("127.0.0.1", port_, options);
   pollfd ready{fd_, POLLIN, 0};
-  ASSERT_EQ(poll(&ready, 1, 3000), 1);
-  const int accepted = accept(fd_, nullptr, nullptr);
-  ASSERT_GE(accepted, 0);
+  ASSERT_EQ(PollSocket(&ready, 3000), 1);
+  const Socket accepted = accept(fd_, nullptr, nullptr);
+  ASSERT_NE(accepted, kInvalidSocket);
   const absl::Cleanup release = [accepted] {
-    close(accepted);
+    CloseSocket(accepted);
   };
   EXPECT_EQ(attempt.Await(absl::Now() + absl::Seconds(3)).status().code(),
             absl::StatusCode::kDeadlineExceeded);

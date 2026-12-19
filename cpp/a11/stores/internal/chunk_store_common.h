@@ -50,6 +50,7 @@
 #include "a11/concurrency/future.h"
 #include "a11/data/types.h"
 #include "a11/exception_guard.h"
+#include "a11/internal/environment.h"
 #include "thread/select.h"
 #include "thread/selectables.h"
 
@@ -158,13 +159,7 @@ a11::Future<std::uint32_t> PutOneViaPutMany(PutManyFn&& put_many,
  * @return
  *   The value, or nullopt when the variable is not present.
  */
-inline std::optional<std::string> EnvironmentValue(const char* name) {
-  const char* value = std::getenv(name);
-  if (value == nullptr) {
-    return std::nullopt;
-  }
-  return std::string(value);
-}
+using ::a11::internal::EnvironmentValue;
 
 /**
  * @brief Parse a whole environment value as a non-negative size.

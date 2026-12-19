@@ -53,6 +53,7 @@
 #include "sdk/flow/actions/stop.h"
 #include "sdk/flow/actions/system_actions.h"
 #include "sdk/flow/actions/time_actions.h"
+#include "thread/introspect.h"
 
 namespace a11::sdk::flow {
 namespace {
@@ -295,6 +296,22 @@ TEST(StopSignalTest, RefusesADeadlineThatHasAlreadyPassed) {
   EXPECT_TRUE(absl::IsDeadlineExceeded(signal.status())) << signal.status();
 }
 
+TEST(StopSignalTest, AnExpiredSourceStartsStoppedAndFinishesNormally) {
+  const std::shared_ptr<Action> action =
+      MakeActionDueIn(-absl::Milliseconds(10));
+  ASSERT_NE(action, nullptr);
+  const absl::StatusOr<std::shared_ptr<StopSignal>> signal =
+      StopSignal::CreateSource(action);
+  ASSERT_TRUE(signal.ok()) << signal.status();
+  EXPECT_TRUE((*signal)->stopped());
+  EXPECT_EQ((*signal)->reason(), StopReason::kDeadline);
+  EXPECT_TRUE(absl::IsDeadlineExceeded((*signal)->Check()));
+  EXPECT_TRUE((*signal)->ExitStatus().ok());
+  EXPECT_TRUE((*signal)->WaitFor(absl::ZeroDuration()));
+  (*signal)->Join();
+  (*signal)->Join();
+}
+
 TEST(StopSignalTest, ManyDeadlinesShareTheOneLoop) {
   std::vector<std::shared_ptr<StopSignal>> signals;
   for (int index = 0; index < 50; ++index) {
@@ -352,10 +369,13 @@ TEST(FlowPolicyTest, ResolvesDotDotBeforeCheckingContainment) {
 
 TEST(FlowPolicyTest, ResolvesASymlinkOutOfARootAndRefusesIt) {
   Workspace workspace;
+  Workspace outside;
+  outside.Write("passwd", "outside bytes");
   FilesystemPolicy policy;
   policy.roots = {workspace.root().string()};
   std::error_code error;
-  fs::create_symlink("/etc", workspace.root() / "escape", error);
+  fs::create_directory_symlink(outside.root(), workspace.root() / "escape",
+                               error);
   if (error) {
     GTEST_SKIP() << "this filesystem does not do symlinks";
   }
@@ -984,6 +1004,19 @@ TEST(TickerTest, DeliversTheCountItWasAskedFor) {
   EXPECT_EQ(*count, 3);
 }
 
+TEST(TickerTest, AnAlreadyExpiredSourceFinishesWithoutProducingTicks) {
+  const std::shared_ptr<Action> action =
+      MakeTicker({{"every", "10ms"}, {"count", 1}, {"immediate", true}});
+  ASSERT_NE(action, nullptr);
+  ASSERT_TRUE(action->SetHeader("x-a11-deadline", "0").ok());
+  ASSERT_TRUE(action->Run().ok());
+  ASSERT_TRUE(action->Wait(kPatience).Await().ok());
+  EXPECT_TRUE(ReadAll(action, "ticks").empty());
+  const std::optional<nlohmann::json> count = ReadOne(action, "count");
+  ASSERT_TRUE(count.has_value());
+  EXPECT_EQ(*count, 0);
+}
+
 TEST(TickerTest, TicksAtRoughlyTheIntervalItWasGiven) {
   const absl::Time started = absl::Now();
   const std::shared_ptr<Action> action =
@@ -1005,7 +1038,12 @@ TEST(TickerTest, StopsGracefullyRatherThanFailing) {
   absl::StatusOr<std::shared_ptr<AsyncNode>> control =
       action->GetInput(std::string(kControlPort));
   ASSERT_TRUE(control.ok());
-  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  auto ticks = action->GetOutput("ticks");
+  ASSERT_TRUE(ticks.ok()) << ticks.status();
+  auto first_tick = (*ticks)->NextChunk(kPatience).Await();
+  ASSERT_TRUE(first_tick.ok()) << first_tick.status();
+  ASSERT_TRUE(first_tick->has_value());
+  ASSERT_FALSE((*first_tick)->IsNull());
   data::Chunk chunk;
   chunk.metadata = data::ChunkMetadata{.mimetype = "application/json"};
   chunk.data = nlohmann::json{{"command", "stop"}}.dump();
@@ -1015,18 +1053,19 @@ TEST(TickerTest, StopsGracefullyRatherThanFailing) {
   // A source asked to finish has finished: the stream ends, and the run is a
   // success rather than a cancellation.
   ASSERT_TRUE(action->Wait(kPatience).Await().ok());
-  EXPECT_FALSE(ReadAll(action, "ticks").empty());
 }
 
 TEST(TickerTest, EndsOnItsOwnDurationBound) {
+  const auto started = absl::Now();
   const std::shared_ptr<Action> action =
-      MakeTicker({{"every", "10ms"}, {"for", "60ms"}});
+      MakeTicker({{"every", "10ms"}, {"for", "60ms"}, {"immediate", true}});
   ASSERT_NE(action, nullptr);
   ASSERT_TRUE(action->Run().ok());
   ASSERT_TRUE(action->Wait(kPatience).Await().ok());
   const std::size_t ticks = ReadAll(action, "ticks").size();
-  EXPECT_GE(ticks, 3u);
+  EXPECT_GE(ticks, 1u);
   EXPECT_LE(ticks, 7u);
+  EXPECT_GE(absl::Now() - started, absl::Milliseconds(60));
 }
 
 TEST(TickerTest, DeliversOneImmediatelyWhenAsked) {
@@ -1253,14 +1292,11 @@ TEST(SpawnProcessTest, SetsTheEnvironmentItWasGiven) {
 TEST(SpawnProcessTest,
      ConcurrentChildrenUseTheirOwnPathDirectoryAndEnvironment) {
   Workspace workspace;
-  const auto script = workspace.Write(
-      "a11-spawn-probe", "printf '%s:%s\\n' \"$A11_TEST\" \"$PWD\"\n");
+  const auto source = fs::u8path(A11_TEST_PROCESS_CHILD);
+  const auto program = "a11-spawn-probe" + source.extension().string();
   std::error_code error;
-  fs::permissions(
-      script,
-      fs::perms::owner_exec | fs::perms::owner_read | fs::perms::owner_write,
-      fs::perm_options::replace, error);
-  ASSERT_FALSE(error);
+  fs::copy_file(source, workspace.root() / program, error);
+  ASSERT_FALSE(error) << error.message();
   auto capabilities = std::make_shared<Capabilities>();
   capabilities->filesystem.roots = {workspace.root().string()};
   capabilities->process.enabled = true;
@@ -1269,7 +1305,8 @@ TEST(SpawnProcessTest,
   std::vector<std::shared_ptr<Action>> children;
   for (int i = 0; i < 8; ++i) {
     auto child = MakeSpawn(
-        capabilities, "a11-spawn-probe", {},
+        capabilities, program,
+        nlohmann::json::array({"launch-context", "A11_TEST"}),
         {{"cwd", workspace.root().string()},
          {"clear_environment", true},
          {"environment", {{"PATH", "."}, {"A11_TEST", std::to_string(i)}}}});
@@ -1442,12 +1479,13 @@ TEST(SandboxTest, ReadOnlyWorkspaceStillAllowsProcessScratchWrites) {
   capabilities->process.any_program = true;
   capabilities->process.sandbox = SandboxRequest::kRequired;
   capabilities->process.write_roots = {scratch.root().string()};
-  const std::shared_ptr<Action> action =
-      MakeSpawn(capabilities, "/usr/bin/touch",
-                nlohmann::json::array({scratch.path("made.txt")}));
+  const std::shared_ptr<Action> action = MakeSpawn(
+      capabilities, A11_TEST_PROCESS_CHILD,
+      nlohmann::json::array({"write-file", scratch.path("made.txt")}));
   ASSERT_NE(action, nullptr);
   ASSERT_TRUE(action->Run().ok());
-  ASSERT_TRUE(action->Wait(kPatience).Await().ok());
+  const auto completed = action->Wait(kPatience).Await();
+  ASSERT_TRUE(completed.ok()) << completed.status();
   const std::optional<nlohmann::json> exit_code = ReadOne(action, "exit_code");
   ASSERT_TRUE(exit_code.has_value());
   EXPECT_EQ(*exit_code, nlohmann::json(0));
@@ -1491,8 +1529,8 @@ TEST(SandboxTest, TheKernelStopsAWriteThePolicyOnlyChecked) {
   const fs::path escaped =
       fs::current_path() / absl::StrCat("a11-escaped-", a11::NewUuid());
   const std::shared_ptr<Action> reaching_out =
-      MakeSpawn(ConfinedIn(workspace.root()), "/usr/bin/touch",
-                nlohmann::json::array({escaped.string()}));
+      MakeSpawn(ConfinedIn(workspace.root()), A11_TEST_PROCESS_CHILD,
+                nlohmann::json::array({"write-file", escaped.string()}));
   ASSERT_NE(reaching_out, nullptr);
   ASSERT_TRUE(reaching_out->Run().ok());
   ASSERT_TRUE(reaching_out->Wait(kPatience).Await().ok());
@@ -1516,9 +1554,9 @@ TEST(SandboxTest, AWriteInsideTheRootStillWorks) {
     GTEST_SKIP() << "no write confinement here: " << Availability().why_not;
   }
   Workspace workspace;
-  const std::shared_ptr<Action> inside =
-      MakeSpawn(ConfinedIn(workspace.root()), "/usr/bin/touch",
-                nlohmann::json::array({workspace.path("made.txt")}));
+  const std::shared_ptr<Action> inside = MakeSpawn(
+      ConfinedIn(workspace.root()), A11_TEST_PROCESS_CHILD,
+      nlohmann::json::array({"write-file", workspace.path("made.txt")}));
   ASSERT_NE(inside, nullptr);
   ASSERT_TRUE(inside->Run().ok());
   ASSERT_TRUE(inside->Wait(kPatience).Await().ok());
@@ -1536,9 +1574,20 @@ TEST(SandboxTest, StopsAReadOutsideTheRootWhereThePlatformCan) {
     GTEST_SKIP() << "no sandbox here: " << Availability().why_not;
   }
   Workspace workspace;
+  Workspace outside;
+  // A confined host must refuse an owned file outside the grant. The macOS
+  // base profile permits OS files such as passwd beyond these roots, while it
+  // may still deny arbitrary user files; retain that declared limitation probe.
+  const auto secret = Availability().confines_reads
+                          ? outside.Write("secret", "outside bytes")
+                          : std::string("/etc/passwd");
+  auto capabilities = ConfinedIn(workspace.root());
+  // Both fixtures can live beneath the host's default process scratch root.
+  // This read probe needs no scratch grant, which would also allow the secret.
+  capabilities->process.write_roots.clear();
   const std::shared_ptr<Action> reading_out =
-      MakeSpawn(ConfinedIn(workspace.root()), "/bin/cat",
-                nlohmann::json::array({"/etc/passwd"}));
+      MakeSpawn(capabilities, A11_TEST_PROCESS_CHILD,
+                nlohmann::json::array({"read-file", secret}));
   ASSERT_NE(reading_out, nullptr);
   ASSERT_TRUE(reading_out->Run().ok());
   ASSERT_TRUE(reading_out->Wait(kPatience).Await().ok());
@@ -1569,9 +1618,9 @@ TEST(SandboxTest, ConfinementDoesNotStopTheProgramDoingItsJob) {
   }
   Workspace workspace;
   workspace.Write("mine.txt", "readable");
-  const std::shared_ptr<Action> inside =
-      MakeSpawn(ConfinedIn(workspace.root()), "/bin/cat",
-                nlohmann::json::array({workspace.path("mine.txt")}));
+  const std::shared_ptr<Action> inside = MakeSpawn(
+      ConfinedIn(workspace.root()), A11_TEST_PROCESS_CHILD,
+      nlohmann::json::array({"read-file", workspace.path("mine.txt")}));
   ASSERT_NE(inside, nullptr);
   ASSERT_TRUE(inside->Run().ok());
   ASSERT_TRUE(inside->Wait(kPatience).Await().ok());
@@ -1666,7 +1715,13 @@ TEST(EncodingTest, RefusesAnUnknownEncoding) {
 TEST(EncodingTest, ANonUtf8NameIsAStatusUnderJsonAndAValueUnderMsgpack) {
   // A filename is a byte string, and nothing obliges it to be UTF-8.
   Workspace workspace;
+#if defined(_WIN32)
+  const fs::path awkward =
+      workspace.root() /
+      (L"bad-" + std::wstring(1, static_cast<wchar_t>(0xd800)) + L"-name.txt");
+#else
   const std::string awkward = workspace.path("bad-\xff\xfe-name.txt");
+#endif
   {
     std::ofstream out(awkward, std::ios::binary);
     if (!out) {
@@ -1808,6 +1863,31 @@ TEST(WriteStdoutTest, TakesAStreamAndCountsWhatItWrote) {
       ReadOne(*created, "bytes_written");
   ASSERT_TRUE(written.has_value());
   EXPECT_EQ(*written, 0);
+}
+
+TEST(WriteStdoutTest, DeadlineReleasesAnInputThatNeverCloses) {
+  const absl::StatusOr<std::shared_ptr<Action>> created =
+      Action::Create(WriteStderrSchema(), a11::NewUuid(), WriteStderrHandler());
+  ASSERT_TRUE(created.ok());
+  const absl::StatusOr<std::shared_ptr<AsyncNode>> content =
+      (*created)->GetInput("content");
+  ASSERT_TRUE(content.ok());
+  ASSERT_TRUE((*created)
+                  ->SetHeader("x-a11-deadline",
+                              absl::StrCat(absl::ToUnixMillis(
+                                  absl::Now() + absl::Milliseconds(100))))
+                  .ok());
+  ASSERT_TRUE((*created)->Run().ok());
+  const auto finished = (*created)->Wait(kPatience);
+  const auto result = finished.Await(absl::Now() + absl::Seconds(2));
+  const bool completed = finished.IsReady();
+  EXPECT_TRUE(completed) << thread::FormatFiberReport();
+  if (!completed) {
+    (*created)->Cancel().IgnoreError();
+    (*content)->CancelReader();
+    finished.Await().IgnoreError();
+  }
+  EXPECT_TRUE(absl::IsDeadlineExceeded(result.status())) << result.status();
 }
 
 // --- sleep_for ---------------------------------------------------------------

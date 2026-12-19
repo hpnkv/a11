@@ -1,0 +1,70 @@
+--- a/boost/context/fiber_fcontext.hpp
++++ b/boost/context/fiber_fcontext.hpp
+@@ -119,6 +119,30 @@
+     return { nullptr, nullptr };
+ }
+ 
++#if defined(_WIN32)
++#define BOOST_CONTEXT_A11_WINDOWS_STACK_LIFECYCLE 1
++
++// A11's Windows stack allocator tracks the committed range without querying
++// virtual memory on each reuse. Hooks execute on the context's own stack.
++template< typename Alloc >
++auto a11_windows_stack_enter( Alloc & alloc, stack_context const& sctx, int) noexcept
++    -> decltype( alloc.A11WindowsEnterStack( sctx), void() ) {
++    alloc.A11WindowsEnterStack( sctx);
++}
++
++template< typename Alloc >
++void a11_windows_stack_enter( Alloc &, stack_context const&, long) noexcept {}
++
++template< typename Alloc >
++auto a11_windows_stack_leave( Alloc & alloc, stack_context const& sctx, int) noexcept
++    -> decltype( alloc.A11WindowsLeaveStack( sctx), void() ) {
++    alloc.A11WindowsLeaveStack( sctx);
++}
++
++template< typename Alloc >
++void a11_windows_stack_leave( Alloc &, stack_context const&, long) noexcept {}
++#endif
++
+ template< typename Rec >
+ transfer_t fiber_exit( transfer_t t) noexcept {
+     Rec * rec = static_cast< Rec * >( t.data);
+@@ -139,6 +163,9 @@
+     Rec * rec = static_cast< Rec * >( t.data);
+     BOOST_ASSERT( nullptr != t.fctx);
+     BOOST_ASSERT( nullptr != rec);
++#if defined(_WIN32)
++    rec->a11_windows_enter_stack();
++#endif
+     try {
+         // jump back to `create_context()`
+         t = jump_fcontext( t.fctx, nullptr);
+@@ -148,6 +175,9 @@
+         t = { ex.fctx, nullptr };
+     }
+     BOOST_ASSERT( nullptr != t.fctx);
++#if defined(_WIN32)
++    rec->a11_windows_leave_stack();
++#endif
+     // destroy context-stack of `this`context on next context
+     ontop_fcontext( t.fctx, rec, fiber_exit< Rec >);
+     BOOST_ASSERT_MSG( false, "context already terminated");
+@@ -193,6 +223,16 @@
+ 
+     fiber_record( fiber_record const&) = delete;
+     fiber_record & operator=( fiber_record const&) = delete;
++
++#if defined(_WIN32)
++    void a11_windows_enter_stack() noexcept {
++        a11_windows_stack_enter( salloc_, sctx_, 0);
++    }
++
++    void a11_windows_leave_stack() noexcept {
++        a11_windows_stack_leave( salloc_, sctx_, 0);
++    }
++#endif
+ 
+     void deallocate() noexcept {
+         destroy( this);

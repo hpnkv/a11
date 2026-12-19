@@ -742,6 +742,13 @@ void BindWebRtc(py::module_& module) {
       .def_readwrite("max_message_size",
                      &net::WebSocketSignallingClientOptions::max_message_size,
                      "Maximum inbound signalling message size in bytes.")
+      .def_readwrite(
+          "max_pending_messages",
+          &net::WebSocketSignallingClientOptions::max_pending_messages,
+          "Maximum inbound messages awaiting callback delivery.")
+      .def_readwrite("max_pending_bytes",
+                     &net::WebSocketSignallingClientOptions::max_pending_bytes,
+                     "Maximum inbound JSON bytes awaiting callback delivery.")
       .def_property(
           "headers",
           [](const net::WebSocketSignallingClientOptions& options)

@@ -150,6 +150,11 @@ class Http2WebSocketChannel final
     {
       thread::MutexLock lock(&mu_);
       opening_ = false;
+      if (closed_) {
+        return status_.ok()
+                   ? absl::FailedPreconditionError("HTTP/2 WebSocket is closed")
+                   : status_;
+      }
       open_ = true;
       callback = callbacks_.on_open;
     }

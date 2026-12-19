@@ -44,6 +44,7 @@
 #include "a11/service/session.h"
 #include "sdk/flow/actions/flow_actions.h"
 #include "sdk/flow/actions/policy.h"
+#include "sdk/flow/actions/stop.h"
 #include "sdk/flow/actions/system_actions.h"
 
 namespace a11::flow::interpreter {
@@ -263,10 +264,13 @@ absl::StatusOr<RunOutcome> Run(const Source& source,
       actions::Action::Create(schema, "main", handler, node_map, nullptr,
                               options.session, registry));
 
+  std::optional<absl::Time> run_deadline;
   if (options.timeout.has_value()) {
-    ABSL_RETURN_IF_ERROR((action)->SetHeader(
-        "x-a11-deadline",
-        absl::StrCat(absl::ToUnixMillis(absl::Now() + *options.timeout))));
+    const int64_t deadline_ms =
+        absl::ToUnixMillis(absl::Now() + *options.timeout);
+    run_deadline = absl::FromUnixMillis(deadline_ms);
+    ABSL_RETURN_IF_ERROR(
+        (action)->SetHeader("x-a11-deadline", absl::StrCat(deadline_ms)));
   }
   ABSL_RETURN_IF_ERROR(WriteArguments(action, options.arguments));
   ABSL_RETURN_IF_ERROR(action->Run().status());
@@ -274,7 +278,13 @@ absl::StatusOr<RunOutcome> Run(const Source& source,
   // Drained before the wait, because a port nobody reads holds the flow that is
   // writing it and the wait would then never finish.
   const int exit_code = DrainOutputs(action, entry->plan);
-  ABSL_RETURN_IF_ERROR(action->Wait(absl::InfiniteDuration()).Await().status());
+  const absl::Status status =
+      action->Wait(absl::InfiniteDuration()).Await().status();
+  if (!status.ok() &&
+      !(run_deadline.has_value() &&
+        sdk::flow::StopSignal::IsDeadlineStatus(status, *run_deadline))) {
+    return status;
+  }
   return RunOutcome{.exit_code = exit_code,
                     .diagnostics = WarningsOf(*program)};
 }

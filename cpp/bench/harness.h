@@ -32,7 +32,15 @@
 #include <string>
 #include <vector>
 
+#include <absl/time/time.h>
+
 namespace a11::bench {
+
+/// Monotonic integer timestamp; subtract before converting units.
+std::int64_t MonotonicNanos();
+
+/// User plus kernel CPU across every thread, preserving native counter precision.
+absl::Duration CurrentProcessCpuTime();
 
 /** @brief One measured thing, in units a person can act on. */
 struct Result {
@@ -67,7 +75,7 @@ class Recorder {
   std::vector<Result> results_;
 };
 
-/** @brief p50/p90/p99/max/mean in microseconds, from nanosecond samples. */
+/** @brief p50/p90/p95/p99/max/mean in microseconds, from nanosecond samples. */
 std::map<std::string, double> Percentiles(std::vector<double> samples_ns);
 
 /** Times `iterations` calls as one batch and reports a rate.

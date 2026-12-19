@@ -17,6 +17,9 @@
 # gain a dependency on the actions and nodes layers above it.
 set(A11_HTTP_ACTIONS_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/actions/http_actions.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/render/protocol.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/render/web_render.cc
-    PARENT_SCOPE)
+    ${CMAKE_CURRENT_SOURCE_DIR}/render/web_render.cc)
+if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  list(APPEND A11_HTTP_ACTIONS_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/render/protocol.cc)
+endif()
+set(A11_HTTP_ACTIONS_SOURCES ${A11_HTTP_ACTIONS_SOURCES} PARENT_SCOPE)

@@ -17,12 +17,11 @@
 from __future__ import annotations
 
 import json
-import os
 import pathlib
-import uuid
 from dataclasses import asdict, dataclass
 from dataclasses import field
 
+from a11._private_files import atomic_write
 from a11.client.credentials import config_home
 
 
@@ -66,20 +65,8 @@ class ChatSettingsStore:
     def save(self, settings: ChatSettings) -> None:
         """Persist settings in a user-private file."""
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        temporary = self.root / f".chat.{uuid.uuid4().hex}.tmp"
-        descriptor = os.open(
-            temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
-        )
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-                json.dump(asdict(settings), stream, indent=2)
-                stream.write("\n")
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, self.path)
-        finally:
-            if temporary.exists():
-                temporary.unlink()
+        data = json.dumps(asdict(settings), indent=2) + "\n"
+        atomic_write(self.path, data.encode("utf-8"))
 
 
 __all__ = ["ChatSettings", "ChatSettingsStore"]

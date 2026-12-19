@@ -46,3 +46,33 @@ def fiber_watchdog():
         abort_on_stall=os.environ.get("A11_FIBER_WATCHDOG_ABORT", "0") != "0",
     )
     yield
+
+
+@pytest.fixture
+def native_console():
+    """Give Windows console-control tests a console while preserving capture."""
+    if os.name != "nt":
+        yield
+        return
+    import ctypes
+
+    api = ctypes.WinDLL("kernel32", use_last_error=True)
+    api.GetConsoleCP.restype = ctypes.c_uint32
+    api.GetStdHandle.argtypes = [ctypes.c_uint32]
+    api.GetStdHandle.restype = ctypes.c_void_p
+    api.SetStdHandle.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+    api.SetStdHandle.restype = ctypes.c_int
+    if api.GetConsoleCP() != 0:
+        yield
+        return
+    streams = {number: api.GetStdHandle(number) for number in (-10, -11, -12)}
+    if not api.AllocConsole():
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        for number, handle in streams.items():
+            if not api.SetStdHandle(number, handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+        yield
+    finally:
+        if not api.FreeConsole():
+            raise ctypes.WinError(ctypes.get_last_error())

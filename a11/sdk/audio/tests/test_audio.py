@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+from pathlib import Path
+import tempfile
 import weakref
 
 import pytest
@@ -41,6 +43,18 @@ from a11.sdk.audio.client import (
 from a11.status import StatusCode, StatusException
 
 
+def test_model_cache_uses_the_native_home_directory():
+    from a11 import _native
+
+    profile = os.environ.get("HOME")
+    if not profile and os.name == "nt":
+        profile = os.environ.get("USERPROFILE")
+    expected = (
+        Path(profile or tempfile.gettempdir()) / ".cache" / "a11" / "audio"
+    )
+    assert Path(_native.audio_model_cache_dir()) == expected
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("name", ["resolve_asr_model", "resolve_vad_model"])
 async def test_model_resolution_releases_progress_callback_safely(
@@ -48,7 +62,7 @@ async def test_model_resolution_releases_progress_callback_safely(
 ):
     from a11 import _native
 
-    model = tmp_path / "local-model.bin"
+    model = tmp_path / "local-model-λ-雪-😀.bin"
     model.write_bytes(b"local model")
 
     class Progress:
@@ -179,6 +193,7 @@ async def test_read_after_close_stops_iteration():
     audio_input = AudioInput()
     subscription = audio_input.subscribe(256)
     subscription.close()
-    with pytest.raises(StatusException) as excinfo:
-        await asyncio.wait_for(subscription.read(), timeout=2.0)
-    assert excinfo.value.status.code == StatusCode.OUT_OF_RANGE
+    for _ in range(32):
+        with pytest.raises(StatusException) as excinfo:
+            await asyncio.wait_for(subscription.read(), timeout=2.0)
+        assert excinfo.value.status.code == StatusCode.OUT_OF_RANGE

@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<WindowsPerformanceRecorder Version="1.0" Author="A11">
+  <Profiles>
+    <SystemCollector Id="A11WaitCollector" Name="A11 native wait events">
+      <BufferSize Value="64" />
+      <Buffers Value="64" />
+    </SystemCollector>
+    <SystemProvider Id="A11WaitProvider">
+      <Keywords>
+        <Keyword Value="ProcessThread" />
+        <Keyword Value="Loader" />
+        <Keyword Value="CSwitch" />
+        <Keyword Value="ReadyThread" />
+        <Keyword Value="ThreadPriority" />
+        <Keyword Value="DPC" />
+        <Keyword Value="Interrupt" />
+        <Keyword Value="Power" />
+      </Keywords>
+    </SystemProvider>
+    <Profile Id="A11NativeWaits.Verbose.File" Name="A11NativeWaits"
+             Description="Native timer, scheduling, interrupt and DPC events"
+             LoggingMode="File" DetailLevel="Verbose">
+      <Collectors>
+        <SystemCollectorId Value="A11WaitCollector">
+          <SystemProviderId Value="A11WaitProvider" />
+        </SystemCollectorId>
+      </Collectors>
+    </Profile>
+  </Profiles>
+</WindowsPerformanceRecorder>

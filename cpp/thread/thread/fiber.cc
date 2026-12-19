@@ -348,6 +348,8 @@ void Fiber::RetireUnstarted() ABSL_NO_THREAD_SAFETY_ANALYSIS {
       << "F " << this << " RetireUnstarted() with live child fibers.";
   CHECK_EQ(state_, RUNNING)
       << "F " << this << " RetireUnstarted() on a started fiber.";
+  cancellation_.RetireUnobserved();
+  joinable_.RetireUnobserved();
   state_ = JOINED;
 }
 

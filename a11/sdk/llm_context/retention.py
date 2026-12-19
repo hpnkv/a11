@@ -17,9 +17,9 @@
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import hashlib
 import json
+import os
 import sqlite3
 import time
 import uuid
@@ -29,6 +29,63 @@ from pathlib import Path
 import a11
 from a11.status import Status, StatusCode
 from a11.stores.sqlite_chunk_store import SQLiteChunkStoreFactory
+
+
+@contextmanager
+def _initialization_lock(file):
+    """Hold an exclusive OS lock through native connection initialization."""
+    if os.name != "nt":
+        import fcntl
+
+        fcntl.flock(file, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(file, fcntl.LOCK_UN)
+        return
+
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    class Overlapped(ctypes.Structure):
+        _fields_ = [
+            ("internal", ctypes.c_size_t),
+            ("internal_high", ctypes.c_size_t),
+            ("offset", wintypes.DWORD),
+            ("offset_high", wintypes.DWORD),
+            ("event", wintypes.HANDLE),
+        ]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    lock = kernel.LockFileEx
+    lock.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(Overlapped),
+    ]
+    lock.restype = wintypes.BOOL
+    unlock = kernel.UnlockFileEx
+    unlock.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(Overlapped),
+    ]
+    unlock.restype = wintypes.BOOL
+    handle = msvcrt.get_osfhandle(file.fileno())
+    position = Overlapped()
+    if not lock(handle, 2, 0, 1, 0, ctypes.byref(position)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        yield
+    finally:
+        if not unlock(handle, 0, 1, 0, ctypes.byref(position)):
+            raise ctypes.WinError(ctypes.get_last_error())
 
 
 class RetainedContentStore:
@@ -70,11 +127,8 @@ class RetainedContentStore:
         self.ttl_seconds = ttl_seconds
         self.max_records = max_records
         with (self.root / ".initialize.lock").open("a+b") as initialization:
-            fcntl.flock(initialization, fcntl.LOCK_EX)
-            try:
+            with _initialization_lock(initialization):
                 self.factory = SQLiteChunkStoreFactory(self.root / "nodes")
-            finally:
-                fcntl.flock(initialization, fcntl.LOCK_UN)
         self.index = self.root / "context-index.sqlite"
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")

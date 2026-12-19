@@ -480,13 +480,13 @@ class ChatUI:
         cwd = cwd.expanduser().resolve()
         try:
             relative = cwd.relative_to(Path.home())
-            directory = "~" if str(relative) == "." else f"~/{relative}"
+            directory = str(Path("~") / relative)
         except ValueError:
             directory = str(cwd)
-        parts = directory.split("/")
+        parts = list(Path(directory).parts)
         while len(directory) > 60 and len(parts) > 2:
             parts.pop(1)
-            directory = parts[0] + "/.../" + "/".join(parts[1:])
+            directory = str(Path(parts[0], "...", *parts[1:]))
         content = Text("A11 Chat\n\n", style="bold")
         content.append("model:     ", style="dim")
         content.append(self._model, style="bold #b4e6ed")
@@ -541,7 +541,7 @@ class ChatUI:
         try:
             resolved = cwd.resolve()
             relative = resolved.relative_to(Path.home())
-            workdir = f"~/{relative}" if str(relative) != "." else "~"
+            workdir = str(Path("~") / relative)
         except (OSError, ValueError):
             workdir = str(cwd)
         task = (

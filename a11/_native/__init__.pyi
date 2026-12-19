@@ -219,6 +219,8 @@ __all__: list[str] = [
     "audio_buffer_from_msgpack",
     "audio_buffer_to_msgpack",
     "audio_device_info",
+    "audio_device_info_from_json",
+    "audio_device_info_to_json",
     "audio_model_cache_dir",
     "builtin_action_names",
     "create_in_process_wire_stream_pair",
@@ -3136,6 +3138,7 @@ class ChunkStoreReaderOptions:
         follow_node_refs: bool = True,
         max_ref_depth: typing.SupportsInt = 8,
         max_ref_breadth: typing.SupportsInt = 2,
+        preserve_popped_metadata: bool = True,
     ) -> None:
         """
         Construct validated options for a ChunkStoreReader.
@@ -3217,6 +3220,14 @@ class ChunkStoreReaderOptions:
         """
     @pop_chunks.setter
     def pop_chunks(self, arg0: bool) -> None: ...
+
+    @property
+    def preserve_popped_metadata(self) -> bool:
+        """
+        Preserve consumed sequence metadata. False requires ordered destructive reads from offset zero and bounds both payload and metadata retention.
+        """
+    @preserve_popped_metadata.setter
+    def preserve_popped_metadata(self, arg0: bool) -> None: ...
 
     @property
     def sticky_mimetype(self) -> bool:
@@ -8649,6 +8660,22 @@ class WebSocketSignallingClientOptions:
     @max_message_size.setter
     def max_message_size(self, arg0: typing.SupportsInt) -> None: ...
 
+    @property
+    def max_pending_bytes(self) -> int:
+        """
+        Maximum inbound JSON bytes awaiting callback delivery.
+        """
+    @max_pending_bytes.setter
+    def max_pending_bytes(self, arg0: typing.SupportsInt) -> None: ...
+
+    @property
+    def max_pending_messages(self) -> int:
+        """
+        Maximum inbound messages awaiting callback delivery.
+        """
+    @max_pending_messages.setter
+    def max_pending_messages(self, arg0: typing.SupportsInt) -> None: ...
+
 class WebSocketSignallingServer:
     @staticmethod
     def create(
@@ -9834,6 +9861,60 @@ class _PortVectorView:
         Reverse the elements of the vector in place.
         """
 
+class _Process:
+    @staticmethod
+    def start(
+        program: str,
+        arguments: collections.abc.Sequence[str],
+        cwd: str = "",
+        merge_stderr: bool = False,
+    ) -> asyncio.Future[_Process]:
+        """
+        Acquire an owned process tree without blocking the Python loop.
+        """
+
+    def close_stdin(self) -> asyncio.Future[None]:
+        """
+        Close input after previously admitted writes complete.
+        """
+
+    def read_stderr(self) -> asyncio.Future[bytes]:
+        """
+        Read the next stderr bytes; empty bytes mean EOF.
+        """
+
+    def read_stdout(self) -> asyncio.Future[bytes]:
+        """
+        Read the next stdout bytes; empty bytes mean EOF.
+        """
+
+    def signal(self, number: typing.SupportsInt) -> None:
+        """
+        Signal the still-owned process tree.
+        """
+
+    def wait(self) -> asyncio.Future[_ProcessExit]:
+        """
+        Observe process exit and owned descendant cleanup.
+        """
+
+    def write_stdin(self, data: bytes) -> asyncio.Future[None]:
+        """
+        Write bounded binary input with backpressure.
+        """
+
+    @property
+    def pid(self) -> int:
+        """
+        Native identifier of the owned child process.
+        """
+
+class _ProcessExit:
+    @property
+    def code(self) -> int: ...
+    @property
+    def signal(self) -> int: ...
+
 class _Span:
     def end(self) -> None:
         """
@@ -9946,6 +10027,13 @@ class _StringSchemaMapView:
         Return a view of the map's values.
         """
 
+def _append_private_file(
+    path: str, data: bytes, max_bytes: typing.SupportsInt
+) -> bool:
+    """
+    Append within a size limit; the caller serializes writers to this path.
+    """
+
 def _authorization_from_text(arg0: str) -> AuthorizationEnvelope: ...
 def _authorization_to_text(arg0: AuthorizationEnvelope) -> str: ...
 def _callback_scheduler_defaults() -> dict: ...
@@ -9965,12 +10053,22 @@ def _peek_local_object_chunk(chunk: Chunk) -> typing.Any:
     Inspect a Python object attached to a local chunk.
     """
 
+def _read_private_file(path: str, max_bytes: typing.SupportsInt) -> bytes:
+    """
+    Read bounded bytes without following a final symlink; share atomic replacement handles on Windows.
+    """
+
 def _set_authorization(
     action: Action, envelope: AuthorizationEnvelope | None
 ) -> Action: ...
 def _set_authorization_reference(
     action: Action, context_id: bytes | None
 ) -> Action: ...
+def _write_private_file(path: str, data: bytes) -> None:
+    """
+    Atomically replace a file with creator-private bytes and durable commit.
+    """
+
 def asr_model_shorthands() -> list[str]:
     """
     The accepted transcription-model shorthands, in a stable order.
@@ -9996,6 +10094,16 @@ def audio_buffer_to_msgpack(buffer: AudioBuffer) -> bytes:
 def audio_device_info(index: typing.SupportsInt) -> AudioDeviceInfo:
     """
     Return metadata for the audio device at `index`.
+    """
+
+def audio_device_info_from_json(text: str) -> AudioDeviceInfo:
+    """
+    Decode device metadata with A11's native JSON codec.
+    """
+
+def audio_device_info_to_json(device: AudioDeviceInfo) -> str:
+    """
+    Encode device metadata with A11's native JSON codec.
     """
 
 def audio_model_cache_dir() -> str:
@@ -10117,7 +10225,7 @@ def install_fiber_dump_signal_handler(
     signal_number: typing.SupportsInt = 0,
 ) -> bool:
     """
-    Installs a handler that logs a fiber report on a signal, default SIGUSR2 or A11_FIBER_DUMP_SIGNAL. Returns whether it was installed.
+    Installs a handler that logs a fiber report on a signal, default SIGUSR2 (POSIX), SIGBREAK (Windows), or A11_FIBER_DUMP_SIGNAL. Returns whether it was installed.
     """
 
 def install_fiber_watchdog(

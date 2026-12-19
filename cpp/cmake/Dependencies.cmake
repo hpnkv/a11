@@ -150,6 +150,23 @@ if(A11_BUILD_RUNTIME AND A11_USE_SYSTEM_OPENSSL)
   find_package(OpenSSL REQUIRED)
 endif()
 
+# Abseil sets its own CRT default after entering its source directory.
+# Restore an explicit toolchain choice so STL types have one ABI throughout.
+function(a11_honor_msvc_runtime directory)
+  if(NOT WIN32 OR NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
+    return()
+  endif()
+  get_property(targets DIRECTORY "${directory}" PROPERTY BUILDSYSTEM_TARGETS)
+  foreach(target IN LISTS targets)
+    set_property(TARGET ${target} PROPERTY MSVC_RUNTIME_LIBRARY
+      "${CMAKE_MSVC_RUNTIME_LIBRARY}")
+  endforeach()
+  get_property(children DIRECTORY "${directory}" PROPERTY SUBDIRECTORIES)
+  foreach(child IN LISTS children)
+    a11_honor_msvc_runtime("${child}")
+  endforeach()
+endfunction()
+
 set(_a11_managed_components)
 foreach(pair IN ITEMS "BOOST|boost" "NLOHMANN_JSON|json" "UVW|uvw")
   string(REPLACE "|" ";" pair "${pair}")
@@ -202,6 +219,40 @@ if(_a11_managed_components)
   if(NOT A11_FETCH_MISSING_DEPS)
     set(_a11_no_download ON)
   endif()
+  if(WIN32)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+      "${CMAKE_CURRENT_LIST_DIR}/../../scripts/bootstrap_windows_deps.ps1"
+      "${CMAKE_CURRENT_LIST_DIR}/../../scripts/relocate_cmake_prefix.cmake"
+      "${CMAKE_CURRENT_LIST_DIR}/../../scripts/enter_windows_toolchain.ps1"
+      "${CMAKE_CURRENT_LIST_DIR}/../../scripts/patches/boost-context-windows-arm64-fcontext.patch"
+      "${CMAKE_CURRENT_LIST_DIR}/../../scripts/patches/boost-context-windows-stack-lifecycle.patch"
+      "${CMAKE_CURRENT_LIST_DIR}/../../scripts/patches/whisper-windows-utf16-paths.patch"
+      "${CMAKE_CURRENT_LIST_DIR}/../../scripts/windows/vcpkg.json"
+      "${CMAKE_CURRENT_LIST_DIR}/../../scripts/windows/build-whisper.ps1"
+      "${CMAKE_CURRENT_LIST_DIR}/../../scripts/windows/arm64-windows-static-md.cmake"
+      "${CMAKE_CURRENT_LIST_DIR}/../../scripts/windows/x64-windows-static-md.cmake"
+      "${CMAKE_CURRENT_LIST_DIR}/../../scripts/windows/nghttp2Config.cmake")
+    set(A11_WINDOWS_CONTEXT_BACKEND fcontext CACHE STRING
+      "Windows Boost.Context implementation: fcontext or winfib")
+    if(NOT A11_WINDOWS_ARCHITECTURE)
+      string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _a11_windows_architecture)
+      if(_a11_windows_architecture MATCHES "^(arm64|aarch64)$")
+        set(A11_WINDOWS_ARCHITECTURE arm64)
+      elseif(_a11_windows_architecture MATCHES "^(amd64|x86_64)$")
+        set(A11_WINDOWS_ARCHITECTURE x64)
+      else()
+        message(FATAL_ERROR "Unsupported Windows architecture: ${CMAKE_SYSTEM_PROCESSOR}")
+      endif()
+    endif()
+    execute_process(
+      COMMAND powershell -NoProfile -ExecutionPolicy Bypass -File
+        "${CMAKE_CURRENT_LIST_DIR}/../../scripts/bootstrap_windows_deps.ps1"
+        -Prefix "${A11_DEPS_PREFIX}" -Components "${_a11_components}"
+        -NoDownload "${_a11_no_download}"
+        -ContextBackend "${A11_WINDOWS_CONTEXT_BACKEND}"
+        -Architecture "${A11_WINDOWS_ARCHITECTURE}" -Jobs "${A11_DEPS_JOBS}"
+      COMMAND_ERROR_IS_FATAL ANY)
+  else()
   execute_process(
     COMMAND
       "${CMAKE_COMMAND}" -E env "A11_DEPS_PREFIX=${A11_DEPS_PREFIX}"
@@ -215,6 +266,7 @@ if(_a11_managed_components)
       "A11_DEPS_OPENSSL_CRYPTO=${OPENSSL_CRYPTO_LIBRARY}" bash
       "${CMAKE_CURRENT_LIST_DIR}/../../scripts/bootstrap_wheel_deps.sh"
       COMMAND_ERROR_IS_FATAL ANY)
+  endif()
 endif()
 
 block(SCOPE_FOR VARIABLES)
@@ -235,6 +287,7 @@ block(SCOPE_FOR VARIABLES)
       GIT_SHALLOW TRUE
       SYSTEM)
     FetchContent_MakeAvailable(abseil-cpp)
+    a11_honor_msvc_runtime("${abseil-cpp_SOURCE_DIR}")
     install(
       FILES "${abseil-cpp_SOURCE_DIR}/LICENSE"
       DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/a11"
@@ -269,6 +322,9 @@ block(SCOPE_FOR VARIABLES)
   endif()
   endif()
   if(A11_BUILD_RUNTIME)
+  # OpenTelemetry also consumes JSON; give it the selected dependency before
+  # its configure step can create an independent download/target.
+  a11_find_package(NLOHMANN_JSON nlohmann_json 3.12.0 EXACT CONFIG REQUIRED)
   set(WITH_STL CXX20)
   set(WITH_ABSEIL OFF)
   set(WITH_OTLP_HTTP OFF)
@@ -358,14 +414,26 @@ endforeach()
 if(NOT A11_USE_SYSTEM_OPENSSL)
   set(OPENSSL_ROOT_DIR "${A11_DEPS_PREFIX}")
   set(OPENSSL_INCLUDE_DIR "${A11_DEPS_PREFIX}/include")
-  set(OPENSSL_SSL_LIBRARY "${A11_DEPS_PREFIX}/lib/libssl.a")
-  set(OPENSSL_CRYPTO_LIBRARY "${A11_DEPS_PREFIX}/lib/libcrypto.a")
+  if(WIN32)
+    set(OPENSSL_SSL_LIBRARY "${A11_DEPS_PREFIX}/lib/libssl.lib")
+    set(OPENSSL_CRYPTO_LIBRARY "${A11_DEPS_PREFIX}/lib/libcrypto.lib")
+    # FindOpenSSL's GNU-driver Windows branch uses these legacy inputs.
+    set(SSL_EAY "${OPENSSL_SSL_LIBRARY}")
+    set(LIB_EAY "${OPENSSL_CRYPTO_LIBRARY}")
+  else()
+    set(OPENSSL_SSL_LIBRARY "${A11_DEPS_PREFIX}/lib/libssl.a")
+    set(OPENSSL_CRYPTO_LIBRARY "${A11_DEPS_PREFIX}/lib/libcrypto.a")
+  endif()
 endif()
 find_package(OpenSSL REQUIRED)
 a11_require_static_target(OpenSSL::SSL)
 a11_require_static_target(OpenSSL::Crypto)
 a11_require_managed_targets(OPENSSL OpenSSL::SSL OpenSSL::Crypto)
 if(A11_WITH_OTLP_HTTP)
+  if(WIN32 AND NOT A11_USE_SYSTEM_CURL)
+    set(ZLIB_LIBRARY "${A11_DEPS_PREFIX}/lib/libzs.lib")
+    set(ZLIB_INCLUDE_DIR "${A11_DEPS_PREFIX}/include")
+  endif()
   set(CURL_USE_STATIC_LIBS TRUE)
   a11_find_package(CURL CURL REQUIRED)
   a11_require_static_target(CURL::libcurl)
@@ -402,6 +470,10 @@ if(A11_BUILD_AUDIO)
   a11_find_package(WHISPER whisper CONFIG REQUIRED)
   a11_require_static_target(whisper)
   a11_require_managed_targets(WHISPER whisper)
+  if(NOT TARGET ggml::ggml-cpu)
+    message(FATAL_ERROR
+      "Whisper requires its CPU backend (ggml::ggml-cpu). Reprovision audio dependencies; a backend-free build aborts when loading a model.")
+  endif()
   foreach(target IN ITEMS ggml ggml-base ggml-cpu ggml-blas ggml-metal)
     a11_require_static_target(ggml::${target})
   endforeach()
@@ -477,6 +549,10 @@ if(A11_BUILD_WEBRTC)
       set(A11_USRSCTP_PATCH
           "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/patches/usrsctp-raise-association-mtu.patch"
       )
+      set(A11_USRSCTP_DRIVER_PATCH
+          "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/patches/usrsctp-windows-clang-driver.patch")
+      set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+          "${A11_USRSCTP_DRIVER_PATCH}")
       set(A11_LIBDATACHANNEL_DTLS_PATCH
           "${CMAKE_CURRENT_SOURCE_DIR}/../scripts/patches/libdatachannel-dtls-buffer.patch"
       )
@@ -498,6 +574,8 @@ if(A11_BUILD_WEBRTC)
           "git -C deps/libjuice apply --reverse --check '${A11_LIBJUICE_PATCH}' || git -C deps/libjuice apply '${A11_LIBJUICE_PATCH}'"
           && sh -c
           "git -C deps/usrsctp apply --reverse --check '${A11_USRSCTP_PATCH}' || git -C deps/usrsctp apply '${A11_USRSCTP_PATCH}'"
+          && sh -c
+          "git -C deps/usrsctp apply --reverse --check '${A11_USRSCTP_DRIVER_PATCH}' || git -C deps/usrsctp apply '${A11_USRSCTP_DRIVER_PATCH}'"
       )
       FetchContent_MakeAvailable(libdatachannel)
       foreach(pair IN ITEMS "LICENSE|libdatachannel"

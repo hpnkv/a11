@@ -22,8 +22,13 @@
 
 #include <absl/status/status.h>
 #include <absl/status/status_macros.h>
-#include <unistd.h>
 #include <uv.h>
+
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "a11/io/read_buffer.h"
 #include "a11/uv/loop.h"
@@ -38,16 +43,23 @@ struct Pipe::State {
 
   ~State() {
     if (unadopted >= 0) {
+#if defined(_WIN32)
+      ::_close(unadopted);
+#else
       ::close(unadopted);
+#endif
     }
   }
 
   int unadopted = -1;
   uv_pipe_t pipe{};
+  uv_tty_t terminal{};
+  uv_stream_t* absl_nullable stream = nullptr;
   bool initialized = false;
   bool closing = false;
   bool readable = false;
   bool eof = false;
+  size_t read_limit = kChunkBytes;
   // Only the UV thread accesses this storage; close completion releases it.
   io::ReadBuffer read_buffer;
   std::shared_ptr<Promise<std::string>> reader;
@@ -72,7 +84,7 @@ struct Pipe::State {
     }
     closing = true;
     if (reader) {
-      uv_read_stop(reinterpret_cast<uv_stream_t*>(&pipe));
+      uv_read_stop(stream);
       auto pending = std::move(reader);
       reading.store(false, std::memory_order_release);
       pending->SetStatus(absl::CancelledError("Process pipe closed"))
@@ -82,7 +94,7 @@ struct Pipe::State {
       closed.SetValue(Unit{}).IgnoreError();
       return;
     }
-    uv_close(reinterpret_cast<uv_handle_t*>(&pipe), [](uv_handle_t* handle) {
+    uv_close(reinterpret_cast<uv_handle_t*>(stream), [](uv_handle_t* handle) {
       auto* state = static_cast<State*>(handle->data);
       auto retained = std::move(state->keep_alive);
       state->read_buffer.Release();
@@ -103,16 +115,24 @@ absl::StatusOr<std::unique_ptr<Pipe>> Pipe::Adopt(int descriptor,
   auto owner = std::unique_ptr<Pipe>(new Pipe(state));
   const auto ready = uv::RunStatusOnUv(
       [state, descriptor, readable] {
-        const int initialized = uv_pipe_init(
-            uv::UvExecutor::Instance().loop()->raw(), &state->pipe, 0);
+        auto* loop = uv::UvExecutor::Instance().loop()->raw();
+        const bool terminal = uv_guess_handle(descriptor) == UV_TTY;
+        const int initialized = terminal
+                                    ? uv_tty_init(loop, &state->terminal,
+                                                  descriptor, readable ? 1 : 0)
+                                    : uv_pipe_init(loop, &state->pipe, 0);
         if (initialized < 0) {
           return uv::UvError(initialized, "Initialize process pipe");
         }
         state->initialized = true;
         state->readable = readable;
-        state->pipe.data = state.get();
+        state->stream = terminal
+                            ? reinterpret_cast<uv_stream_t*>(&state->terminal)
+                            : reinterpret_cast<uv_stream_t*>(&state->pipe);
+        state->stream->data = state.get();
         state->keep_alive = state;
-        const int opened = uv_pipe_open(&state->pipe, descriptor);
+        const int opened =
+            terminal ? 0 : uv_pipe_open(&state->pipe, descriptor);
         if (opened < 0) {
           return uv::UvError(opened, "Adopt process pipe");
         }
@@ -124,7 +144,11 @@ absl::StatusOr<std::unique_ptr<Pipe>> Pipe::Adopt(int descriptor,
   return owner;
 }
 
-Future<std::string> Pipe::Read() {
+Future<std::string> Pipe::Read(size_t max_bytes) {
+  if (max_bytes == 0 || max_bytes > kChunkBytes) {
+    return FailedFuture<std::string>(
+        absl::InvalidArgumentError("Pipe reads require 1 to 65536 bytes"));
+  }
   if (state_->reading.exchange(true, std::memory_order_acq_rel)) {
     return FailedFuture<std::string>(
         absl::FailedPreconditionError("Process read already pending"));
@@ -133,7 +157,7 @@ Future<std::string> Pipe::Read() {
   auto result = promise->future();
   auto state = state_;
   const auto posted = uv::UvExecutor::Instance().Post(
-      [state, promise]() mutable {
+      [state, promise, max_bytes]() mutable {
         if (state->closing || !state->readable) {
           state->reading.store(false, std::memory_order_release);
           promise
@@ -148,12 +172,13 @@ Future<std::string> Pipe::Read() {
           return;
         }
         state->reader = promise;
+        state->read_limit = max_bytes;
         const int started = uv_read_start(
-            reinterpret_cast<uv_stream_t*>(&state->pipe),
+            state->stream,
             [](uv_handle_t* handle, size_t suggested, uv_buf_t* buffer) {
               auto* current = static_cast<State*>(handle->data);
               auto bytes = current->read_buffer.Prepare(
-                  std::min(suggested, kChunkBytes));
+                  std::min(suggested, current->read_limit));
               *buffer = uv_buf_init(bytes.data(),
                                     static_cast<unsigned int>(bytes.size()));
             },
@@ -241,8 +266,8 @@ Task Pipe::Write(std::string bytes) {
             uv_buf_init(pending->bytes.data(),
                         static_cast<unsigned int>(pending->bytes.size()));
         const int written = uv_write(
-            &pending->request, reinterpret_cast<uv_stream_t*>(&state->pipe),
-            &buffer, 1, [](uv_write_t* request, int status) {
+            &pending->request, state->stream, &buffer, 1,
+            [](uv_write_t* request, int status) {
               const std::unique_ptr<State::Write> write(
                   static_cast<State::Write*>(request->data));
               write->state->writing.store(false, std::memory_order_release);

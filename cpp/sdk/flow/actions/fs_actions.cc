@@ -38,7 +38,14 @@
 #include <absl/time/time.h>
 #include <fcntl.h>
 #include <nlohmann/json.hpp>
+#if defined(_WIN32)
+#include <io.h>
+#include <windows.h>
+
+#include "a11/internal/windows_error.h"
+#else
 #include <unistd.h>
+#endif
 
 #include "a11/actions/action.h"
 #include "a11/actions/registry.h"
@@ -47,10 +54,12 @@
 #include "a11/concurrency/executor.h"
 #include "a11/concurrency/future.h"
 #include "a11/data/types.h"
+#include "a11/io/atomic_file.h"
 #include "a11/io/file.h"
 #include "a11/nodes/async_node.h"
 #include "a11/uuid.h"
 #include "sdk/flow/actions/options.h"
+#include "sdk/flow/actions/paths.h"
 #include "sdk/flow/actions/policy.h"
 #include "sdk/flow/actions/ports.h"
 #include "sdk/flow/actions/stop.h"
@@ -63,6 +72,9 @@ using ::a11::actions::ActionHandler;
 using ::a11::actions::ActionSchema;
 
 namespace fs = std::filesystem;
+using internal::DisplayPath;
+using internal::DisplayPathBytes;
+using internal::PathUtf8;
 
 /// Maximum streamed chunk size: 8 MiB.
 constexpr std::int64_t kMaxChunkBytes = 8 * 1024 * 1024;
@@ -75,7 +87,8 @@ constexpr std::int64_t kMaxChunkBytes = 8 * 1024 * 1024;
 absl::Status ErrnoStatus(int code, std::string_view what,
                          std::string_view path) {
   const std::string message =
-      absl::StrCat("cannot ", what, " '", path, "': ", std::strerror(code));
+      absl::StrCat("cannot ", what, " '", DisplayPathBytes(path),
+                   "': ", std::strerror(code));
   switch (code) {
     case ENOENT:
       return absl::NotFoundError(message);
@@ -89,7 +102,9 @@ absl::Status ErrnoStatus(int code, std::string_view what,
     case ENOTEMPTY:
       return absl::FailedPreconditionError(message);
     case ENOSPC:
+#if defined(EDQUOT)
     case EDQUOT:
+#endif
     case EFBIG:
     case EMFILE:
     case ENFILE:
@@ -104,6 +119,13 @@ absl::Status ErrnoStatus(int code, std::string_view what,
 
 absl::Status ErrorCodeStatus(const std::error_code& error,
                              std::string_view what, std::string_view path) {
+#if defined(_WIN32)
+  if (error.category() == std::system_category()) {
+    return a11::internal::WindowsError(
+        absl::StrCat("cannot ", what, " '", DisplayPathBytes(path), "'"),
+        static_cast<DWORD>(error.value()));
+  }
+#endif
   return ErrnoStatus(error.value(), what, path);
 }
 
@@ -155,8 +177,8 @@ nlohmann::json PathInfo(const fs::path& path, bool follow_symlinks) {
                                      ? fs::status(path, error)
                                      : fs::symlink_status(path, error);
   nlohmann::json info{
-      {"path", path.string()},
-      {"name", path.filename().string()},
+      {"path", PathUtf8(path)},
+      {"name", PathUtf8(path.filename())},
       {"kind", KindOf(status)},
       {"exists", !error && fs::exists(status)},
   };
@@ -309,15 +331,15 @@ absl::Status RunReadFile(const std::shared_ptr<Action>& action,
                                      ? fs::status(path, error)
                                      : fs::symlink_status(path, error);
   if (error) {
-    return finish(ErrorCodeStatus(error, "read", path.string()));
+    return finish(ErrorCodeStatus(error, "read", PathUtf8(path)));
   }
   if (status.type() == fs::file_type::directory) {
     return finish(absl::FailedPreconditionError(absl::StrCat(
-        "'", path.string(), "' is a directory; use list_directory")));
+        "'", DisplayPath(path), "' is a directory; use list_directory")));
   }
   if (status.type() == fs::file_type::symlink && !policy.follow_symlinks) {
     return finish(absl::FailedPreconditionError(
-        absl::StrCat("'", path.string(),
+        absl::StrCat("'", DisplayPath(path),
                      "' is a symlink and this host does not follow them")));
   }
 
@@ -328,16 +350,11 @@ absl::Status RunReadFile(const std::shared_ptr<Action>& action,
     return finish(written);
   }
 
-  auto fd = io::File::Adopt(::open(path.c_str(), O_RDONLY | O_CLOEXEC),
-                            io::OpenMode::kRead);
-  if (fd.descriptor() < 0) {
-    return finish(ErrnoStatus(errno, "open", path.string()));
+  auto opened = io::File::Open(PathUtf8(path));
+  if (!opened.ok()) {
+    return finish(opened.status());
   }
-  if (settings.offset > 0 &&
-      ::lseek(fd.descriptor(), static_cast<off_t>(settings.offset), SEEK_SET) <
-          0) {
-    return finish(ErrnoStatus(errno, "seek in", path.string()));
-  }
+  auto fd = std::move(*opened);
 
   const bool wants_text = text_out.present();
   const bool wants_bytes = bytes_out.present();
@@ -363,21 +380,19 @@ absl::Status RunReadFile(const std::shared_ptr<Action>& action,
       }
       want = static_cast<std::size_t>(std::min<std::uint64_t>(want, left));
     }
-    const ssize_t got = ::read(fd.descriptor(), buffer.data(), want);
-    if (got < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      return finish(ErrnoStatus(errno, "read", path.string()));
+    const auto got = fd.ReadAt(settings.offset + total,
+                               std::span<char>(buffer.data(), want));
+    if (!got.ok()) {
+      return finish(got.status());
     }
-    if (got == 0) {
+    if (*got == 0) {
       break;
     }
-    const std::string_view piece(buffer.data(), static_cast<std::size_t>(got));
+    const std::string_view piece(buffer.data(), *got);
     total += piece.size();
     if (settings.max_bytes != 0 && total > settings.max_bytes) {
       return finish(absl::ResourceExhaustedError(
-          absl::StrCat("'", path.string(), "' is larger than the ",
+          absl::StrCat("'", DisplayPath(path), "' is larger than the ",
                        settings.max_bytes, " bytes this read allows")));
     }
 
@@ -449,11 +464,46 @@ absl::StatusOr<WriteSettings> ReadWriteSettings(
   return settings;
 }
 
-/// Creates a temporary beside the destination for an atomic rename.
-fs::path TemporaryBeside(const fs::path& destination) {
-  return destination.parent_path() /
-         absl::StrCat(".", destination.filename().string(), ".a11-",
-                      a11::NewUuid());
+absl::StatusOr<io::File> OpenWritable(const fs::path& path, bool append,
+                                      unsigned permissions) {
+#if defined(_WIN32)
+  HANDLE handle =
+      CreateFileW(path.c_str(), append ? FILE_APPEND_DATA : GENERIC_WRITE,
+                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                  nullptr, append ? OPEN_ALWAYS : CREATE_ALWAYS,
+                  FILE_FLAG_OVERLAPPED | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (handle == INVALID_HANDLE_VALUE) {
+    return a11::internal::WindowsError("Open writable file");
+  }
+  FILE_ATTRIBUTE_TAG_INFO info{};
+  if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &info,
+                                    sizeof(info)) ||
+      (info.FileAttributes &
+       (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0 ||
+      GetFileType(handle) != FILE_TYPE_DISK) {
+    CloseHandle(handle);
+    return absl::FailedPreconditionError(
+        "Writable target must be a regular file");
+  }
+  const int descriptor = _open_osfhandle(reinterpret_cast<intptr_t>(handle),
+                                         _O_BINARY | _O_NOINHERIT);
+  if (descriptor < 0) {
+    CloseHandle(handle);
+    return absl::ResourceExhaustedError(
+        "Cannot allocate writable file descriptor");
+  }
+  (void)
+      permissions;  // Windows creation inherits the directory security descriptor.
+#else
+  const int descriptor =
+      ::open(path.c_str(),
+             O_WRONLY | O_CREAT | O_CLOEXEC | (append ? O_APPEND : O_TRUNC),
+             static_cast<mode_t>(permissions));
+  if (descriptor < 0) {
+    return ErrnoStatus(errno, "open", PathUtf8(path));
+  }
+#endif
+  return io::File::Adopt(descriptor, io::OpenMode::kReadWrite);
 }
 
 absl::Status RunWriteFile(const std::shared_ptr<Action>& action,
@@ -478,29 +528,25 @@ absl::Status RunWriteFile(const std::shared_ptr<Action>& action,
     fs::create_directories(path.parent_path(), error);
     if (error && !fs::is_directory(path.parent_path())) {
       return ErrorCodeStatus(error, "create the parent directory of",
-                             path.string());
+                             PathUtf8(path));
     }
   }
 
-  const bool atomic = settings.atomic;
-  const fs::path target = atomic ? TemporaryBeside(path) : path;
-  int flags = O_WRONLY | O_CREAT | O_CLOEXEC;
-  flags |= settings.append ? O_APPEND : (atomic ? O_EXCL : O_TRUNC);
-  auto fd = io::File::Adopt(
-      ::open(target.c_str(), flags, static_cast<mode_t>(settings.mode)),
-      io::OpenMode::kReadWrite);
-  if (fd.descriptor() < 0) {
-    return ErrnoStatus(errno, "open", target.string());
+  std::unique_ptr<io::AtomicFile> atomic;
+  io::File file;
+  if (settings.atomic) {
+    ABSL_ASSIGN_OR_RETURN(
+        atomic, io::AtomicFile::Create(PathUtf8(path),
+                                       static_cast<unsigned>(settings.mode)));
+  } else {
+    ABSL_ASSIGN_OR_RETURN(file,
+                          OpenWritable(path, settings.append,
+                                       static_cast<unsigned>(settings.mode)));
   }
-
-  // Every failing path below has to remove the temporary: a cancelled write
-  // that left one behind would litter the destination's own directory.
+  io::Sink* sink = atomic ? static_cast<io::Sink*>(atomic.get()) : &file;
   const auto give_up = [&](const absl::Status& reason) -> absl::Status {
-    fd.Close().IgnoreError();
-    if (atomic) {
-      std::error_code ignored;
-      fs::remove(target, ignored);
-    }
+    atomic.reset();
+    file.Close().IgnoreError();
     stop->Join();
     outputs.Abort(reason).IgnoreError();
     return reason;
@@ -535,42 +581,38 @@ absl::Status RunWriteFile(const std::shared_ptr<Action>& action,
     }
     std::size_t at = 0;
     while (at < payload.size()) {
-      const ssize_t put =
-          ::write(fd.descriptor(), payload.data() + at, payload.size() - at);
-      if (put < 0) {
-        if (errno == EINTR) {
-          continue;
-        }
-        return give_up(ErrnoStatus(errno, "write to", target.string()));
+      const auto put = sink->Write(std::string_view(payload).substr(at));
+      if (!put.ok()) {
+        return give_up(put.status());
       }
-      if (put == 0) {
+      if (*put == 0) {
         return give_up(absl::UnavailableError("File write made no progress"));
       }
-      at += static_cast<std::size_t>(put);
+      at += *put;
     }
     written += payload.size();
   }
 
-  if (settings.sync && ::fsync(fd.descriptor()) != 0) {
-    return give_up(ErrnoStatus(errno, "flush", target.string()));
-  }
-  fd.Close().IgnoreError();
-
   if (atomic) {
-    std::error_code error;
-    // Atomic by the filesystem's own guarantee: a reader sees the old contents
-    // or the new ones, never a prefix of the new ones.
-    fs::rename(target, path, error);
-    if (error) {
-      std::error_code ignored;
-      fs::remove(target, ignored);
-      return give_up(
-          ErrorCodeStatus(error, "rename into place", path.string()));
+    const auto published = atomic->Commit(settings.sync);
+    if (!published.ok()) {
+      return give_up(published);
+    }
+  } else {
+    if (settings.sync) {
+      const auto flushed = file.Sync();
+      if (!flushed.ok()) {
+        return give_up(flushed);
+      }
+    }
+    const auto closed = file.Close();
+    if (!closed.ok()) {
+      return give_up(closed);
     }
   }
 
   stop->Join();
-  ABSL_RETURN_IF_ERROR(outputs["resolved"].PutOnlyText(path.string()));
+  ABSL_RETURN_IF_ERROR(outputs["resolved"].PutOnlyText(PathUtf8(path)));
   ABSL_RETURN_IF_ERROR(
       outputs["bytes_written"].PutOnly(nlohmann::json(written)));
   ABSL_RETURN_IF_ERROR(outputs["info"].PutOnly(PathInfo(path, true)));
@@ -635,7 +677,7 @@ absl::Status RunListDirectory(const std::shared_ptr<Action>& action,
   std::error_code error;
   if (!fs::is_directory(root, error) || error) {
     return finish(absl::FailedPreconditionError(
-        absl::StrCat("'", root.string(), "' is not a directory")));
+        absl::StrCat("'", DisplayPath(root), "' is not a directory")));
   }
 
   const Sink entries = outputs["entries"];
@@ -651,7 +693,7 @@ absl::Status RunListDirectory(const std::shared_ptr<Action>& action,
   // entry should arrive before the walk has finished.
   const auto emit = [&](const fs::path& path,
                         int depth) -> absl::StatusOr<bool> {
-    const std::string name = path.filename().string();
+    const std::string name = PathUtf8(path.filename());
     if (!settings.hidden && absl::StartsWith(name, ".")) {
       return true;
     }
@@ -682,7 +724,7 @@ absl::Status RunListDirectory(const std::shared_ptr<Action>& action,
   if (settings.recursive) {
     fs::recursive_directory_iterator walk(root, options_for_walk, error);
     if (error) {
-      return finish(ErrorCodeStatus(error, "list", root.string()));
+      return finish(ErrorCodeStatus(error, "list", PathUtf8(root)));
     }
     const fs::recursive_directory_iterator end;
     while (walk != end) {
@@ -708,7 +750,7 @@ absl::Status RunListDirectory(const std::shared_ptr<Action>& action,
   } else {
     fs::directory_iterator walk(root, options_for_walk, error);
     if (error) {
-      return finish(ErrorCodeStatus(error, "list", root.string()));
+      return finish(ErrorCodeStatus(error, "list", PathUtf8(root)));
     }
     const fs::directory_iterator end;
     while (walk != end) {
@@ -785,9 +827,9 @@ absl::Status RunMakeDirectory(const std::shared_ptr<Action>& action,
   const bool created = parents ? fs::create_directories(path, error)
                                : fs::create_directory(path, error);
   if (error && !fs::is_directory(path)) {
-    return ErrorCodeStatus(error, "create", path.string());
+    return ErrorCodeStatus(error, "create", PathUtf8(path));
   }
-  ABSL_RETURN_IF_ERROR(outputs["resolved"].PutOnlyText(path.string()));
+  ABSL_RETURN_IF_ERROR(outputs["resolved"].PutOnlyText(PathUtf8(path)));
   // False when it was already there, which is the difference between "made it"
   // and "found it" and the only thing a caller cannot see for itself.
   ABSL_RETURN_IF_ERROR(outputs["created"].PutOnly(nlohmann::json(created)));
@@ -810,7 +852,7 @@ absl::Status RunRemovePath(const std::shared_ptr<Action>& action,
   if (!fs::exists(fs::symlink_status(path, error))) {
     if (!missing_ok) {
       return absl::NotFoundError(
-          absl::StrCat("'", path.string(), "' is not there to remove"));
+          absl::StrCat("'", DisplayPath(path), "' is not there to remove"));
     }
     ABSL_RETURN_IF_ERROR(outputs["removed"].PutOnly(nlohmann::json(0)));
     return outputs.Finish();
@@ -818,13 +860,13 @@ absl::Status RunRemovePath(const std::shared_ptr<Action>& action,
   if (fs::is_directory(path, error) && !recursive) {
     // Directory removal requires explicit recursive permission.
     return absl::FailedPreconditionError(
-        absl::StrCat("'", path.string(),
+        absl::StrCat("'", DisplayPath(path),
                      "' is a directory; set options.recursive to remove it"));
   }
   const std::uintmax_t removed = recursive ? fs::remove_all(path, error)
                                            : (fs::remove(path, error) ? 1 : 0);
   if (error) {
-    return ErrorCodeStatus(error, "remove", path.string());
+    return ErrorCodeStatus(error, "remove", PathUtf8(path));
   }
   ABSL_RETURN_IF_ERROR(outputs["removed"].PutOnly(
       nlohmann::json(static_cast<std::uint64_t>(removed))));
@@ -846,17 +888,18 @@ absl::Status RunMovePath(const std::shared_ptr<Action>& action,
   std::error_code error;
   if (!overwrite && fs::exists(fs::symlink_status(to, error))) {
     return absl::AlreadyExistsError(absl::StrCat(
-        "'", to.string(), "' is already there; set options.overwrite"));
+        "'", DisplayPath(to), "' is already there; set options.overwrite"));
   }
   fs::rename(from, to, error);
   if (error) {
     // Across filesystems a rename is not available, and copy-then-remove is
     // what the caller meant. Said here rather than silently: the result is no
     // longer atomic, and `copy_path` is where a caller who cares should be.
-    return ErrorCodeStatus(
-        error, absl::StrCat("move to '", to.string(), "' from"), from.string());
+    return ErrorCodeStatus(error,
+                           absl::StrCat("move to '", DisplayPath(to), "' from"),
+                           PathUtf8(from));
   }
-  ABSL_RETURN_IF_ERROR(outputs["resolved"].PutOnlyText(to.string()));
+  ABSL_RETURN_IF_ERROR(outputs["resolved"].PutOnlyText(PathUtf8(to)));
   return outputs.Finish();
 }
 
@@ -882,10 +925,11 @@ absl::Status RunCopyPath(const std::shared_ptr<Action>& action,
   std::error_code error;
   fs::copy(from, to, flags, error);
   if (error) {
-    return ErrorCodeStatus(
-        error, absl::StrCat("copy to '", to.string(), "' from"), from.string());
+    return ErrorCodeStatus(error,
+                           absl::StrCat("copy to '", DisplayPath(to), "' from"),
+                           PathUtf8(from));
   }
-  ABSL_RETURN_IF_ERROR(outputs["resolved"].PutOnlyText(to.string()));
+  ABSL_RETURN_IF_ERROR(outputs["resolved"].PutOnlyText(PathUtf8(to)));
   return outputs.Finish();
 }
 
@@ -911,7 +955,8 @@ absl::Status RunMakeTemp(const std::shared_ptr<Action>& action,
         return ErrorCodeStatus(error, "find a temporary directory for", "");
       }
     } else {
-      parent = fs::path(policy.roots.front());
+      ABSL_ASSIGN_OR_RETURN(parent,
+                            internal::PathFromUtf8(policy.roots.front()));
     }
   } else {
     ABSL_ASSIGN_OR_RETURN(parent,
@@ -919,26 +964,22 @@ absl::Status RunMakeTemp(const std::shared_ptr<Action>& action,
   }
   ABSL_ASSIGN_OR_RETURN(
       const fs::path path,
-      ResolvePath(
-          policy,
-          (parent / absl::StrCat(prefix, a11::NewUuid(), suffix)).string(),
-          /*for_write=*/true));
+      ResolvePath(policy,
+                  PathUtf8(parent / fs::u8path(absl::StrCat(
+                                        prefix, a11::NewUuid(), suffix))),
+                  /*for_write=*/true));
 
   if (directory) {
     if (!fs::create_directory(path, error) || error) {
-      return ErrorCodeStatus(error, "create", path.string());
+      return ErrorCodeStatus(error, "create", PathUtf8(path));
     }
   } else {
-    // O_EXCL, so a name that somehow already exists is an error rather than a
-    // file somebody else is using.
-    auto fd = io::File::Adopt(
-        ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600),
-        io::OpenMode::kReadWrite);
-    if (fd.descriptor() < 0) {
-      return ErrnoStatus(errno, "create", path.string());
-    }
+    ABSL_ASSIGN_OR_RETURN(
+        auto file,
+        io::File::Open(PathUtf8(path), io::OpenMode::kCreateExclusive));
+    ABSL_RETURN_IF_ERROR(file.Close());
   }
-  ABSL_RETURN_IF_ERROR(outputs["path"].PutOnlyText(path.string()));
+  ABSL_RETURN_IF_ERROR(outputs["path"].PutOnlyText(PathUtf8(path)));
   return outputs.Finish();
 }
 

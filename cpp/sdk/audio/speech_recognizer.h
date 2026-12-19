@@ -62,7 +62,7 @@ struct SpeechRecognizerOptions {
   /// Path to the whisper.cpp GGML/GGUF model. The low-level SpeechRecognizer
   /// takes its model path directly through Create() and ignores this field; it
   /// exists so the action layer can carry the model choice inside a single
-  /// serializable options value (empty is rejected there, not here).
+  /// serializable options value (empty selects its default model).
   std::string model;
   /// Whisper language code, or "auto" to detect it per utterance.
   std::string language = "auto";

@@ -28,37 +28,31 @@ import pytest_asyncio
 
 from a11 import _native
 from a11 import flow
-from a11.actions import Action, ActionRegistry, ActionSchema
+from a11.actions import Action, ActionPortSchema, ActionRegistry, ActionSchema
 from a11.sdk import flow_tools
 from a11.sdk.llm import LlmHeaders
 from a11.status import StatusCode, StatusException
 
-UPPER = ActionSchema.model_validate(
-    {
-        "name": "text-upper",
-        "description": "Upper-case each value.",
-        "inputs": {"text": {"name": "text", "type": str}},
-        "outputs": {"upper": {"name": "upper", "type": str}},
-    }
-)
-SIZE = ActionSchema.model_validate(
-    {
-        "name": "text-size",
-        "description": "Count the characters of one value.",
-        "inputs": {
-            "text": {"name": "text", "type": str, "unary": True},
-        },
-        "outputs": {"size": {"name": "size", "type": int, "unary": True}},
-    }
-)
-SECRET = ActionSchema.model_validate(
-    {
-        "name": "launch-missiles",
-        "description": "Something the caller is not allowed to reach.",
-        "inputs": {"text": {"name": "text", "type": str}},
-        "outputs": {"done": {"name": "done", "type": str}},
-    }
-)
+UPPER = ActionSchema.model_validate({
+    "name": "text-upper",
+    "description": "Upper-case each value.",
+    "inputs": {"text": {"name": "text", "type": str}},
+    "outputs": {"upper": {"name": "upper", "type": str}},
+})
+SIZE = ActionSchema.model_validate({
+    "name": "text-size",
+    "description": "Count the characters of one value.",
+    "inputs": {
+        "text": {"name": "text", "type": str, "unary": True},
+    },
+    "outputs": {"size": {"name": "size", "type": int, "unary": True}},
+})
+SECRET = ActionSchema.model_validate({
+    "name": "launch-missiles",
+    "description": "Something the caller is not allowed to reach.",
+    "inputs": {"text": {"name": "text", "type": str}},
+    "outputs": {"done": {"name": "done", "type": str}},
+})
 
 
 @pytest_asyncio.fixture
@@ -144,12 +138,24 @@ async def test_flow_actions_reports_the_ports_a_flow_needs(registry):
     # The output ports are the point: they are what a pipe needs on the left of
     # a `->`, and a tool definition does not carry them.
     assert by_name["text-upper"]["outputs"] == [
-        {"port": "upper", "type": "str", "stream": True}
+        {
+            "port": "upper",
+            "type": "str",
+            "stream": True,
+            "json_schema": {"type": "string"},
+        }
     ]
     assert by_name["text-upper"]["inputs"] == [
-        {"port": "text", "type": "str", "stream": True}
+        {
+            "port": "text",
+            "type": "str",
+            "stream": True,
+            "json_schema": {"type": "string"},
+        }
     ]
-    assert by_name["text-size"]["inputs"] == [{"port": "text", "type": "str"}]
+    assert by_name["text-size"]["inputs"] == [
+        {"port": "text", "type": "str", "json_schema": {"type": "string"}}
+    ]
     assert by_name["text-upper"]["description"] == "Upper-case each value."
     # A run log is for the person watching, not for a flow to pipe -- and it
     # cannot be offered here even by accident, because it is not a schema port.
@@ -159,6 +165,43 @@ async def test_flow_actions_reports_the_ports_a_flow_needs(registry):
         assert _native.ACTION_LOG_OUTPUT not in ports
     # The flow tools are not composable into a flow.
     assert not set(by_name) & set(flow_tools.FLOW_TOOL_NAMES)
+
+
+@pytest.mark.asyncio
+async def test_discovery_preserves_nested_payload_contracts(registry):
+    schema = ActionSchema(
+        name="typed-request",
+        inputs={
+            "request": ActionPortSchema(
+                "request",
+                "application/json",
+                unary=True,
+                required=True,
+                json_schema='{"type":"object","properties":{"resource":{"$ref":"#/$defs/Resource"}},"required":["resource"],"$defs":{"Resource":{"type":"object","properties":{"root_id":{"type":"string"}},"required":["root_id"]}}}',
+            )
+        },
+    )
+    registry.register(schema.name, schema, lambda action: None)
+    action = await drive(registry, "flow_actions", names=[schema.name])
+    described = await result_of(action, "actions")
+    contract = described[0]["inputs"][0]["json_schema"]
+    assert contract["required"] == ["resource"]
+    assert contract["$defs"]["Resource"]["required"] == ["root_id"]
+    assert contract["properties"]["resource"]["$ref"] == "#/$defs/Resource"
+
+
+@pytest.mark.asyncio
+async def test_summary_discovery_filters_names_without_full_port_contracts(
+    registry,
+):
+    action = await drive(
+        registry, "flow_actions", summary=True, query="UPPER", allowed="text-.*"
+    )
+    described = await result_of(action, "actions")
+    assert [entry["action"] for entry in described] == ["text-upper"]
+    assert described[0]["runnable"]
+    assert "inputs" not in described[0]
+    assert "outputs" not in described[0]
 
 
 @pytest.mark.asyncio
@@ -605,7 +648,9 @@ def test_the_skill_md_reads_back_as_the_skill_it_came_from():
     pytest.importorskip("yaml")
     from a11.sdk.skill import Skill
 
-    parsed = Skill.from_text(flow_tools.SKILL_MD_PATH.read_text())
+    parsed = Skill.from_text(
+        flow_tools.SKILL_MD_PATH.read_text(encoding="utf-8")
+    )
     assert parsed.name == flow_tools.SKILL_NAME
     assert parsed.description == flow_tools.SKILL_DESCRIPTION
     assert parsed.body.strip() == flow_tools.get_system_prompt().strip()

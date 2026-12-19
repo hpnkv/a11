@@ -12,6 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+if(TARGET a11_flow_tool)
+  set(flow_cli_interpreter)
+  if(TARGET a11_flow_interpreter)
+    set(flow_cli_interpreter "$<TARGET_FILE:a11_flow_interpreter>")
+  endif()
+  add_test(NAME a11_flow_cli_contract
+    COMMAND ${CMAKE_COMMAND}
+      "-DA11_FLOW_TOOL=$<TARGET_FILE:a11_flow_tool>"
+      "-DA11_FLOW_INTERPRETER=${flow_cli_interpreter}"
+      "-DA11_TEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/flow-cli-contract"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/flow_cli_contract.cmake")
+  set_tests_properties(a11_flow_cli_contract PROPERTIES TIMEOUT 60)
+endif()
+
 add_executable(a11_core_test
   activity_contract_test.cc
   byte_chunking_test.cc
@@ -125,6 +139,7 @@ add_test(NAME a11_flow_runtime_test COMMAND a11_flow_runtime_test)
 
 if (A11_BUILD_REDIS)
   add_executable(a11_redis_test
+    redis_test_environment.h
     redis_client_test.cc
     redis_chunk_store_test.cc)
   target_link_libraries(
@@ -156,6 +171,7 @@ if (A11_BUILD_HTTP)
   add_test(NAME a11_http_actions_test COMMAND a11_http_actions_test)
 
   # Pins the renderer pipe wait to cooperative behavior with one worker.
+  if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
   add_executable(a11_web_render_concurrency_test
     web_render_concurrency_test.cc)
   target_link_libraries(
@@ -163,6 +179,7 @@ if (A11_BUILD_HTTP)
                                             GTest::gtest a11::warnings)
   add_test(NAME a11_web_render_concurrency_test
            COMMAND a11_web_render_concurrency_test)
+  endif()
 endif ()
 
 if (A11_BUILD_FLOW_ACTIONS)
@@ -176,6 +193,11 @@ if (A11_BUILD_FLOW_ACTIONS)
                                   a11::concurrency a11::data a11::nodes
                                   a11::stores GTest::gtest_main a11::warnings)
   add_test(NAME a11_flow_actions_test COMMAND a11_flow_actions_test)
+  add_executable(a11_flow_interpreter_test flow_interpreter_test.cc)
+  target_link_libraries(a11_flow_interpreter_test PRIVATE
+    a11::flow_interpreter_lib GTest::gtest_main a11::warnings)
+  add_test(NAME a11_flow_interpreter_test COMMAND a11_flow_interpreter_test)
+  set_tests_properties(a11_flow_interpreter_test PROPERTIES TIMEOUT 20)
 endif ()
 
 if (A11_BUILD_AUDIO)
@@ -222,10 +244,37 @@ if(Python3_Interpreter_FOUND)
   set_tests_properties(a11_dependency_fetch PROPERTIES TIMEOUT 30)
 endif()
 
-if(TARGET a11_process)
+if(TARGET a11_process AND UNIX)
   add_executable(a11_native_process_test native_process_test.cc)
   target_link_libraries(a11_native_process_test PRIVATE a11::process GTest::gtest_main absl::time)
   add_test(NAME a11_native_process_test COMMAND a11_native_process_test)
+endif()
+
+if(TARGET a11_process)
+  add_executable(a11_native_process_child native_process_child.cc)
+  target_include_directories(a11_native_process_child PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
+  target_link_libraries(a11_native_process_child PRIVATE absl::statusor)
+  if(WIN32)
+    target_link_libraries(a11_native_process_child PRIVATE Ws2_32.lib Gdi32.lib)
+  endif()
+  add_executable(a11_process_contract_test process_contract_test.cc)
+  target_link_libraries(a11_process_contract_test PRIVATE a11::process a11::core GTest::gtest absl::time)
+  add_test(NAME a11_process_contract_test COMMAND a11_process_contract_test
+      "$<TARGET_FILE:a11_native_process_child>")
+  set_tests_properties(a11_process_contract_test PROPERTIES TIMEOUT 90
+      ENVIRONMENT "A11_FIBER_WATCHDOG=5")
+  if(A11_BUILD_FLOW_ACTIONS)
+    target_compile_definitions(a11_flow_actions_test PRIVATE
+        A11_TEST_PROCESS_CHILD="$<TARGET_FILE:a11_native_process_child>")
+    add_dependencies(a11_flow_actions_test a11_native_process_child)
+    add_executable(a11_sandbox_process_test sandbox_process_test.cc)
+    target_link_libraries(a11_sandbox_process_test PRIVATE a11::flow_actions
+        a11::process a11::core GTest::gtest absl::time)
+    add_test(NAME a11_sandbox_process_test COMMAND a11_sandbox_process_test
+        "$<TARGET_FILE:a11_native_process_child>")
+    set_tests_properties(a11_sandbox_process_test PROPERTIES TIMEOUT 90
+        ENVIRONMENT "A11_FIBER_WATCHDOG=5")
+  endif()
 endif()
 
 if(A11_BUILD_SEARCH)

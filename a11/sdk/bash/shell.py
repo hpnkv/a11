@@ -39,6 +39,8 @@ import signal
 import uuid
 from collections.abc import AsyncIterator
 
+from a11 import _native
+from a11.sdk.bash.platform import bash_executable
 from a11.status import Status, StatusCode
 
 #: How long, in seconds, to wait for a signalled command to release the shell
@@ -62,14 +64,16 @@ class BashShell:
     """
 
     def __init__(self, bash_path: str = "bash") -> None:
-        self._bash_path = bash_path
-        self._proc: asyncio.subprocess.Process | None = None
+        self._bash_path = bash_executable(bash_path)
+        self._proc: _native._Process | None = None
+        self._exit: asyncio.Future | None = None
+        self._pending_read: asyncio.Future | None = None
         self._exec_lock = asyncio.Lock()
         self._last_exit_code: int | None = None
 
     # -- lifecycle ---------------------------------------------------------
 
-    async def _spawn(self) -> asyncio.subprocess.Process:
+    async def _spawn(self) -> _native._Process:
         """Launch the ``bash`` process. The single sandbox seam.
 
         A future sandboxed variant swaps only this method (e.g. prefixing the
@@ -77,14 +81,10 @@ class BashShell:
         contract is a process with stdin/stdout pipes, stderr folded into
         stdout, and its own session so the whole tree is signallable as a group.
         """
-        return await asyncio.create_subprocess_exec(
+        return await _native._Process.start(
             self._bash_path,
-            "--noprofile",
-            "--norc",
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-            start_new_session=True,
+            ["--noprofile", "--norc"],
+            merge_stderr=True,
         )
 
     async def start(self) -> None:
@@ -96,14 +96,21 @@ class BashShell:
             ).to_exception()
 
         self._proc = await self._spawn()
+        self._exit = self._proc.wait()
         # Job control makes each external command its own process group, so a
         # timed-out command can be signalled without hitting the shell.
-        self._proc.stdin.write(b"set -m\n")
-        await self._proc.stdin.drain()
+        setup = b"set -m\n"
+        if os.name == "nt":
+            setup += b"export PATH=/usr/bin:/bin:$PATH\n"
+        await self._proc.write_stdin(setup)
 
     @property
     def is_alive(self) -> bool:
-        return self._proc is not None and self._proc.returncode is None
+        return (
+            self._proc is not None
+            and self._exit is not None
+            and not self._exit.done()
+        )
 
     @property
     def last_exit_code(self) -> int | None:
@@ -113,12 +120,12 @@ class BashShell:
     def terminate(self) -> None:
         """Terminate the whole shell process group (SIGTERM)."""
         if self._proc is not None:
-            _kill_process_group(self._proc.pid, signal.SIGTERM)
+            self._proc.signal(signal.SIGTERM)
 
     def kill(self) -> None:
         """Hard-kill the whole shell process group (SIGKILL)."""
         if self._proc is not None:
-            _kill_process_group(self._proc.pid, signal.SIGKILL)
+            self._proc.signal(9)
 
     async def close(self) -> None:
         """Gracefully shut the shell down and release its resources.
@@ -129,27 +136,27 @@ class BashShell:
         if self._proc is None:
             return
 
-        if self._proc.returncode is None:
+        if self.is_alive:
             try:
-                if self._proc.stdin is not None and not (
-                    self._proc.stdin.is_closing()
-                ):
-                    self._proc.stdin.close()
+                await self._proc.close_stdin()
             except (BrokenPipeError, OSError):
                 pass
             try:
-                await asyncio.wait_for(self._proc.wait(), timeout=1.0)
+                await asyncio.wait_for(asyncio.shield(self._exit), timeout=1.0)
             except (asyncio.TimeoutError, asyncio.CancelledError):
                 self.terminate()
                 try:
-                    await asyncio.wait_for(self._proc.wait(), timeout=1.0)
+                    await asyncio.wait_for(
+                        asyncio.shield(self._exit), timeout=1.0
+                    )
                 except (asyncio.TimeoutError, asyncio.CancelledError):
                     self.kill()
+                    await asyncio.shield(self._exit)
 
     async def wait_closed(self) -> None:
         """Wait for the shell process to fully exit."""
         if self._proc is not None:
-            await self._proc.wait()
+            await asyncio.shield(self._exit)
 
     # -- execution ---------------------------------------------------------
 
@@ -245,24 +252,26 @@ class BashShell:
             + token
             + b' %d\\n\' "$?"\n'
         )
-        self._proc.stdin.write(wrapper)
-        await self._proc.stdin.drain()
+        for offset in range(0, len(wrapper), 65536):
+            await self._proc.write_stdin(wrapper[offset : offset + 65536])
 
     async def _read_stdout(self, timeout: float | None) -> bytes:
         """Read the next stdout chunk within the remaining timeout budget."""
         if timeout is not None and timeout <= 0:
             raise asyncio.TimeoutError
-        read = self._proc.stdout.read(65536)
-        if timeout is None:
-            return await read
-        return await asyncio.wait_for(read, timeout=timeout)
+        if self._pending_read is None:
+            self._pending_read = self._proc.read_stdout()
+        read = self._pending_read
+        try:
+            return await asyncio.wait_for(asyncio.shield(read), timeout=timeout)
+        finally:
+            if read.done():
+                self._pending_read = None
 
     async def _read_exit_code(self, trailing: bytes) -> int:
         """Parse the exit code that follows the end-sentinel."""
         while b"\n" not in trailing:
-            more = await asyncio.wait_for(
-                self._proc.stdout.read(4096), timeout=TERMINATION_GRACE_SECONDS
-            )
+            more = await self._read_stdout(TERMINATION_GRACE_SECONDS)
             if more == b"":
                 break
             trailing += more
@@ -283,9 +292,18 @@ class BashShell:
         if not self.is_alive:
             return
 
-        for sig in (signal.SIGTERM, signal.SIGKILL):
-            for pgid in await self._command_process_groups():
-                _kill_process_group(pgid, sig)
+        for sig in (signal.SIGTERM, 9):
+            groups = await self._command_process_groups()
+            if os.name == "nt" and groups:
+                await self._windows_helper(
+                    "kill -s "
+                    + ("KILL" if sig == 9 else "TERM")
+                    + " -- "
+                    + " ".join(f"-{group}" for group in sorted(groups))
+                )
+            else:
+                for pgid in groups:
+                    _kill_process_group(pgid, sig)
             if await self._drain_to_token(token, TERMINATION_GRACE_SECONDS):
                 return
 
@@ -304,31 +322,53 @@ class BashShell:
         if self._proc is None:
             return set()
         shell_pid = self._proc.pid
-        shell_pgid = os.getpgid(shell_pid)
+        if os.name == "nt":
+            stdout = await self._windows_helper("/usr/bin/ps -l -a")
+            records = []
+            matched = None
+            for line in stdout.decode("utf-8", "replace").splitlines():
+                fields = line.split()
+                # MSYS ps: PID PPID PGID WINPID TTY UID STIME COMMAND.
+                if fields and fields[0] in ("I", "S", "O"):
+                    fields = fields[1:]
+                if len(fields) < 4:
+                    continue
+                try:
+                    pid, ppid, pgid, native_pid = map(int, fields[:4])
+                except ValueError:
+                    continue
+                records.append((pid, pgid, ppid))
+                if native_pid == shell_pid:
+                    matched = (pid, pgid)
+            if matched is None:
+                return set()
+            shell_pid, shell_pgid = matched
+        else:
+            shell_pgid = os.getpgid(shell_pid)
 
-        try:
-            ps = await asyncio.create_subprocess_exec(
-                "ps",
-                "-A",
-                "-o",
-                "pid=,pgid=,ppid=",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            stdout, _ = await ps.communicate()
-        except (OSError, asyncio.CancelledError):
-            return set()
+            try:
+                ps = await asyncio.create_subprocess_exec(
+                    "ps",
+                    "-A",
+                    "-o",
+                    "pid=,pgid=,ppid=",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                stdout, _ = await ps.communicate()
+            except (OSError, asyncio.CancelledError):
+                return set()
+            records = []
+            for line in stdout.decode("utf-8", "replace").splitlines():
+                try:
+                    pid, pgid, ppid = map(int, line.split())
+                except ValueError:
+                    continue
+                records.append((pid, pgid, ppid))
 
         children: dict[int, list[int]] = {}
         pgid_of: dict[int, int] = {}
-        for line in stdout.decode("utf-8", "replace").splitlines():
-            parts = line.split()
-            if len(parts) < 3:
-                continue
-            try:
-                pid, pgid, ppid = int(parts[0]), int(parts[1]), int(parts[2])
-            except ValueError:
-                continue
+        for pid, pgid, ppid in records:
             children.setdefault(ppid, []).append(pid)
             pgid_of[pid] = pgid
 
@@ -346,6 +386,25 @@ class BashShell:
                     groups.add(group)
         return groups
 
+    async def _windows_helper(self, command: str) -> bytes:
+        helper = await _native._Process.start(
+            self._bash_path,
+            ["--noprofile", "--norc", "-c", command],
+            merge_stderr=True,
+        )
+        try:
+            await helper.close_stdin()
+            output = bytearray()
+            while piece := await helper.read_stdout():
+                output.extend(piece)
+                if len(output) > 8 * 1024 * 1024:
+                    raise RuntimeError("Bash process table exceeded its bound")
+            await helper.wait()
+            return bytes(output)
+        finally:
+            helper.signal(9)
+            await helper.wait()
+
     async def _drain_to_token(self, token: bytes, timeout: float) -> bool:
         """Discard stdout up to the command's end-sentinel; ``True`` if seen."""
         loop = asyncio.get_running_loop()
@@ -356,9 +415,7 @@ class BashShell:
             if remaining <= 0:
                 return False
             try:
-                chunk = await asyncio.wait_for(
-                    self._proc.stdout.read(65536), timeout=remaining
-                )
+                chunk = await self._read_stdout(remaining)
             except asyncio.TimeoutError:
                 return False
             if chunk == b"":

@@ -517,6 +517,73 @@ absl::Status Session::ExpectRetiredActionStatus(std::string_view action_id) {
   return absl::OkStatus();
 }
 
+absl::Status Session::AbandonCallAfterStreamDone(
+    std::string_view action_id,
+    const std::shared_ptr<net::WireStream>& stream) {
+  std::shared_ptr<actions::Action> action;
+  {
+    thread::MutexLock lock(&state_->mu);
+    const auto transport = state_->stream_states.find(stream.get());
+    if (!stream || transport == state_->stream_states.end() ||
+        !transport->second->done_started) {
+      return absl::FailedPreconditionError(
+          "Call abandonment requires its actual stream-done callback");
+    }
+    const auto found = state_->actions.find(action_id);
+    if (found == state_->actions.end()) {
+      return absl::NotFoundError("The outgoing Call is not tracked");
+    }
+    action = found->second;
+  }
+  if (!action->HasBeenCalled() || action->GetStream() != stream) {
+    return absl::FailedPreconditionError(
+        "Only an outgoing Call on the completed stream may be abandoned");
+  }
+  {
+    thread::MutexLock lock(&state_->mu);
+    if (!state_->retired_action_statuses.contains(action_id) &&
+        state_->retired_action_statuses.size() >= 1024) {
+      return absl::ResourceExhaustedError(
+          "Too many expected retired Action statuses");
+    }
+    state_->retired_action_statuses.emplace(action_id);
+  }
+  const auto cancelled = action->Cancel();
+  action->SetCompletionStatus(absl::UnavailableError(
+      "Call delivery abandoned after transport loss; remote outcome unknown"));
+  // A lost transport cannot supply the remaining mirror close markers. Join
+  // local cancellation before discarding only this Call's owned port ids;
+  // caller-borrowed nodes remain under their supplying owner's lifetime.
+  action->WaitForCleanup().OnReady([action, nodes = GetNodeMap()](const auto&) {
+    const auto message = action->GetActionMessage();
+    std::vector<std::string> owned;
+    for (const auto* ports : {&message.inputs, &message.outputs}) {
+      for (const auto& port : *ports) {
+        const auto expected =
+            actions::Action::MakeNodeId(action->GetId(), port.name);
+        if (expected.ok() && *expected == port.id) {
+          owned.push_back(port.id);
+        }
+      }
+    }
+    for (const auto name :
+         {actions::kActionStatusOutput, actions::kActionDispatchStatusOutput,
+          actions::kActionLogOutput, actions::kActionStreamsOutput}) {
+      const auto expected = actions::Action::MakeNodeId(action->GetId(), name);
+      if (expected.ok()) {
+        owned.push_back(*expected);
+      }
+    }
+    for (const auto& id : owned) {
+      auto discarded = nodes->Discard(id);
+      if (discarded.ok() && *discarded) {
+        (*discarded)->Cancel();
+      }
+    }
+  });
+  return cancelled;
+}
+
 bool Session::ConsumeRetiredActionStatus(std::string_view action_id) {
   std::shared_ptr<nodes::NodeMap> nodes;
   {
@@ -748,11 +815,16 @@ a11::Future<std::uint32_t> Session::DispatchNodeFragment(
     }
     std::shared_ptr<nodes::NodeMap> node_map = GetNodeMap();
     absl::StatusOr<std::shared_ptr<nodes::AsyncNode>> node =
-        node_map->Get(fragment.id);
+        sets_dispatch_status ? node_map->GetIfExists(fragment.id)
+                             : node_map->Get(fragment.id);
     if (!node.ok()) {
       return a11::FailedFuture<std::uint32_t>(node.status());
     }
     const std::uint32_t fallback_seq = fragment.seq.value_or(0);
+    if (*node == nullptr) {
+      action->SetDispatchStatus(*protocol_status);
+      return a11::CompletedFuture<std::uint32_t>(fallback_seq);
+    }
     if ((*node)->GetWriterAbortStatus().has_value()) {
       return a11::CompletedFuture<std::uint32_t>(fallback_seq);
     }
@@ -916,8 +988,16 @@ a11::Future<std::uint32_t> Session::DispatchNodeFragment(
       action = std::move(*found);
     }
     std::shared_ptr<nodes::NodeMap> node_map = self->GetNodeMap();
+    const bool cleanup_receipt =
+        special.has_value() &&
+        special->second == actions::kActionDispatchStatusOutput;
     ABSL_ASSIGN_OR_RETURN(std::shared_ptr<nodes::AsyncNode> node,
-                          node_map->Get(fragment.id));
+                          cleanup_receipt ? node_map->GetIfExists(fragment.id)
+                                          : node_map->Get(fragment.id));
+    if (node == nullptr) {
+      action->SetDispatchStatus(*protocol_status);
+      return fragment.seq.value_or(0);
+    }
 
     if (chunk && actions::IsStatusChunk(*chunk) && !special.has_value()) {
       ABSL_ASSIGN_OR_RETURN(absl::Status decoded,
@@ -965,151 +1045,178 @@ a11::Task Session::DispatchActionMessage(
     return a11::FailedTask(validation);
   }
   std::shared_ptr<Session> self = shared_from_this();
-  return RunOnCurrentFiberOrSubmit(
-      [self = std::move(self), message = std::move(message),
-       origin_stream = std::move(origin_stream)]() mutable -> absl::Status {
-        if (message.name == actions::kCancelActionName) {
-          std::optional<std::string> action_id;
-          for (const auto& [name, value] : message.headers) {
-            if (absl::AsciiStrToLower(name) == actions::kCancelActionHeader) {
-              action_id = value;
-              break;
-            }
-          }
-          if (!action_id.has_value()) {
-            return absl::InvalidArgumentError(
-                "Cancel Action requires the __action header");
-          }
-          ABSL_RETURN_IF_ERROR(data::ValidateName(*action_id));
-          absl::StatusOr<std::shared_ptr<actions::Action>> action =
-              self->GetAction(*action_id);
-          if (action.ok()) {
-            return (*action)->Cancel();
-          }
-          if (action.status().code() == absl::StatusCode::kNotFound) {
-            return absl::OkStatus();
-          }
-          return action.status();
+  return RunOnCurrentFiberOrSubmit([self = std::move(self),
+                                    message = std::move(message),
+                                    origin_stream =
+                                        std::move(origin_stream)]() mutable
+                                       -> absl::Status {
+    if (message.name == actions::kCancelActionName) {
+      std::optional<std::string> action_id;
+      for (const auto& [name, value] : message.headers) {
+        if (absl::AsciiStrToLower(name) == actions::kCancelActionHeader) {
+          action_id = value;
+          break;
         }
-
-        absl::Status dispatch_status;
-        bool unknown_action = false;
-        bool action_has_no_handler = false;
-        std::shared_ptr<actions::ActionRegistry> registry;
-        {
-          thread::MutexLock lock(&self->state_->mu);
-          if (self->state_->phase != Phase::kOpen ||
-              self->state_->remote_closed) {
-            dispatch_status = absl::FailedPreconditionError(
-                "Session is no longer accepting Actions");
-          } else if (self->state_->actions.find(message.id) !=
-                     self->state_->actions.end()) {
-            dispatch_status = absl::AlreadyExistsError(
-                "Action already exists in the Session");
-          } else {
-            registry = self->state_->action_registry;
-            if (registry == nullptr) {
-              dispatch_status = absl::FailedPreconditionError(
-                  "Session has no ActionRegistry");
+      }
+      if (!action_id.has_value()) {
+        return absl::InvalidArgumentError(
+            "Cancel Action requires the __action header");
+      }
+      ABSL_RETURN_IF_ERROR(data::ValidateName(*action_id));
+      absl::StatusOr<std::shared_ptr<actions::Action>> action =
+          self->GetAction(*action_id);
+      if (action.ok()) {
+        const bool acknowledge = origin_stream != nullptr &&
+                                 origin_stream != (*action)->GetStream() &&
+                                 (*action)->HasBeenRun();
+        ABSL_RETURN_IF_ERROR((*action)->Cancel());
+        if (acknowledge) {
+          // Recovery can cancel a retained Run through another Session
+          // stream while its original transport is still blackholed.
+          // Return completion to this cancellation's origin after cleanup;
+          // rebinding the live ports would replay unrelated payloads.
+          auto retired = (*action)->WaitForCleanup();
+          retired.OnReady([active = *action, origin_stream, id = *action_id](
+                              const absl::StatusOr<a11::Unit>& done) {
+            auto status = actions::StatusToChunk(done.ok() ? active->GetStatus()
+                                                           : done.status());
+            auto node_id =
+                actions::Action::MakeNodeId(id, actions::kActionStatusOutput);
+            if (!status.ok() || !node_id.ok()) {
+              return;
             }
+            origin_stream
+                ->Send({.node_fragments = {{.id = *std::move(node_id),
+                                            .data = *std::move(status),
+                                            .seq = 0,
+                                            .continued = false}}})
+                .IgnoreError();
+          });
+        }
+        return absl::OkStatus();
+      }
+      if (action.status().code() == absl::StatusCode::kNotFound) {
+        return absl::OkStatus();
+      }
+      return action.status();
+    }
+
+    absl::Status dispatch_status;
+    bool unknown_action = false;
+    bool action_has_no_handler = false;
+    std::shared_ptr<actions::ActionRegistry> registry;
+    {
+      thread::MutexLock lock(&self->state_->mu);
+      if (self->state_->phase != Phase::kOpen || self->state_->remote_closed) {
+        dispatch_status = absl::FailedPreconditionError(
+            "Session is no longer accepting Actions");
+      } else if (self->state_->actions.find(message.id) !=
+                 self->state_->actions.end()) {
+        dispatch_status =
+            absl::AlreadyExistsError("Action already exists in the Session");
+      } else {
+        registry = self->state_->action_registry;
+        if (registry == nullptr) {
+          dispatch_status =
+              absl::FailedPreconditionError("Session has no ActionRegistry");
+        }
+      }
+    }
+    if (dispatch_status.ok()) {
+      absl::StatusOr<std::shared_ptr<actions::Action>> action =
+          registry->MakeAction(message.name, message.id, self->GetNodeMap(),
+                               origin_stream, self);
+      if (!action.ok()) {
+        dispatch_status = action.status();
+        unknown_action = absl::IsNotFound(dispatch_status);
+      } else {
+        dispatch_status = (*action)->MapPortsFromMessage(message);
+        for (const auto& [name, value] : message.headers) {
+          if (!dispatch_status.ok()) {
+            break;
           }
+          dispatch_status = (*action)->SetHeader(name, value);
         }
         if (dispatch_status.ok()) {
-          absl::StatusOr<std::shared_ptr<actions::Action>> action =
-              registry->MakeAction(message.name, message.id, self->GetNodeMap(),
-                                   origin_stream, self);
-          if (!action.ok()) {
-            dispatch_status = action.status();
-            unknown_action = absl::IsNotFound(dispatch_status);
-          } else {
-            dispatch_status = (*action)->MapPortsFromMessage(message);
-            for (const auto& [name, value] : message.headers) {
-              if (!dispatch_status.ok()) {
-                break;
-              }
-              dispatch_status = (*action)->SetHeader(name, value);
-            }
-            if (dispatch_status.ok()) {
-              dispatch_status = registry->ResolveAuthorization(*action);
-            }
-            if (dispatch_status.ok()) {
-              (void)(*action)->ClearInputsAfterRun();
-              (void)(*action)->ClearOutputsAfterRun();
-              // The receiver applies its own input autofills (which may differ
-              // from the caller's) before running and before this WireMessage's
-              // node fragments are dispatched.
-              dispatch_status = (*action)->ApplyInputAutofills();
-              if (dispatch_status.ok()) {
-                action_has_no_handler = !(*action)->GetHandler();
-                absl::StatusOr<std::shared_ptr<actions::Action>> started =
-                    (*action)->Run();
-                dispatch_status = started.status();
-              }
-            }
+          dispatch_status = registry->ResolveAuthorization(*action);
+        }
+        if (dispatch_status.ok()) {
+          (void)(*action)->ClearInputsAfterRun();
+          (void)(*action)->ClearOutputsAfterRun();
+          // The receiver applies its own input autofills (which may differ
+          // from the caller's) before running and before this WireMessage's
+          // node fragments are dispatched.
+          dispatch_status = (*action)->ApplyInputAutofills();
+          if (dispatch_status.ok()) {
+            action_has_no_handler = !(*action)->GetHandler();
+            absl::StatusOr<std::shared_ptr<actions::Action>> started =
+                (*action)->Run();
+            dispatch_status = started.status();
           }
         }
+      }
+    }
 
-        if (origin_stream != nullptr) {
-          if (!dispatch_status.ok()) {
-            const auto reason =
-                unknown_action          ? actions::kUnknownActionDispatchReason
-                : action_has_no_handler ? actions::kDisabledActionDispatchReason
-                                        : actions::kOtherDispatchReason;
-            auto details = StatusDetails(dispatch_status);
-            if (!details.is_array()) {
-              details = nlohmann::json::array();
-            }
-            details.push_back({{"type", actions::kDispatchRejectedPayload},
-                               {"reason", reason}});
-            dispatch_status = MakeStatus(dispatch_status.code(),
-                                         dispatch_status.message(), details);
-            dispatch_status.SetPayload(actions::kDispatchRejectedPayload,
-                                       absl::Cord(reason));
-          }
-          ABSL_ASSIGN_OR_RETURN(data::Chunk chunk,
-                                actions::StatusToChunk(dispatch_status));
-          ABSL_ASSIGN_OR_RETURN(
-              std::string dispatch_id,
-              actions::Action::MakeNodeId(
-                  message.id, actions::kActionDispatchStatusOutput));
-          data::WireMessage report;
-          report.node_fragments.push_back(data::NodeFragment{
-              .id = dispatch_id,
-              .data = chunk,
-              .seq = 0,
-              .continued = false,
-          });
-          if (!dispatch_status.ok()) {
-            for (const auto& port : message.outputs) {
-              report.node_fragments.push_back(data::NodeFragment{
-                  .id = port.id, .data = chunk, .seq = 0, .continued = false});
-            }
-            ABSL_ASSIGN_OR_RETURN(
-                std::string status_id,
-                actions::Action::MakeNodeId(message.id,
-                                            actions::kActionStatusOutput));
-            report.node_fragments.push_back(data::NodeFragment{
-                .id = status_id,
-                .data = chunk,
-                .seq = 0,
-                .continued = false,
-            });
-            ABSL_ASSIGN_OR_RETURN(
-                auto closed, data::MakeStatusChunk(absl::OkStatus(), true));
-            report.node_fragments.push_back(data::NodeFragment{
-                .id = std::move(status_id),
-                .data = std::move(closed),
-                .seq = 0,
-                .continued = false,
-            });
-          }
-          ABSL_RETURN_IF_ERROR(origin_stream->Send(std::move(report)));
-          // A successfully reported dispatch failure is local to the Action,
-          // not a reason to abort its shared stream.
-          return absl::OkStatus();
+    if (origin_stream != nullptr) {
+      if (!dispatch_status.ok()) {
+        const auto reason =
+            unknown_action          ? actions::kUnknownActionDispatchReason
+            : action_has_no_handler ? actions::kDisabledActionDispatchReason
+                                    : actions::kOtherDispatchReason;
+        auto details = StatusDetails(dispatch_status);
+        if (!details.is_array()) {
+          details = nlohmann::json::array();
         }
-        return dispatch_status;
+        details.push_back(
+            {{"type", actions::kDispatchRejectedPayload}, {"reason", reason}});
+        dispatch_status = MakeStatus(dispatch_status.code(),
+                                     dispatch_status.message(), details);
+        dispatch_status.SetPayload(actions::kDispatchRejectedPayload,
+                                   absl::Cord(reason));
+      }
+      ABSL_ASSIGN_OR_RETURN(data::Chunk chunk,
+                            actions::StatusToChunk(dispatch_status));
+      ABSL_ASSIGN_OR_RETURN(
+          std::string dispatch_id,
+          actions::Action::MakeNodeId(message.id,
+                                      actions::kActionDispatchStatusOutput));
+      data::WireMessage report;
+      report.node_fragments.push_back(data::NodeFragment{
+          .id = dispatch_id,
+          .data = chunk,
+          .seq = 0,
+          .continued = false,
       });
+      if (!dispatch_status.ok()) {
+        for (const auto& port : message.outputs) {
+          report.node_fragments.push_back(data::NodeFragment{
+              .id = port.id, .data = chunk, .seq = 0, .continued = false});
+        }
+        ABSL_ASSIGN_OR_RETURN(std::string status_id,
+                              actions::Action::MakeNodeId(
+                                  message.id, actions::kActionStatusOutput));
+        report.node_fragments.push_back(data::NodeFragment{
+            .id = status_id,
+            .data = chunk,
+            .seq = 0,
+            .continued = false,
+        });
+        ABSL_ASSIGN_OR_RETURN(auto closed,
+                              data::MakeStatusChunk(absl::OkStatus(), true));
+        report.node_fragments.push_back(data::NodeFragment{
+            .id = std::move(status_id),
+            .data = std::move(closed),
+            .seq = 0,
+            .continued = false,
+        });
+      }
+      ABSL_RETURN_IF_ERROR(origin_stream->Send(std::move(report)));
+      // A successfully reported dispatch failure is local to the Action,
+      // not a reason to abort its shared stream.
+      return absl::OkStatus();
+    }
+    return dispatch_status;
+  });
 }
 
 a11::Task Session::DispatchAction(
@@ -2002,6 +2109,9 @@ SessionWithRecv::ReceiveWithStreamId(absl::Time deadline) {
           bool has_result = false;
           {
             thread::MutexLock lock(&self->receive_state_->mu);
+            if (thread::Cancelled()) {
+              return absl::CancelledError("Session receive was cancelled");
+            }
             if (self->receive_state_->error.has_value()) {
               return *self->receive_state_->error;
             }
@@ -2044,27 +2154,17 @@ SessionWithRecv::ReceiveWithStreamId(absl::Time deadline) {
 
 a11::Future<std::optional<data::WireMessage>> SessionWithRecv::Receive(
     absl::Time deadline) {
-  std::shared_ptr<SessionWithRecv> self =
-      std::static_pointer_cast<SessionWithRecv>(shared_from_this());
-  return a11::Submit<std::optional<data::WireMessage>>(
-      [self = std::move(self),
-       deadline]() -> absl::StatusOr<std::optional<data::WireMessage>> {
-        a11::Future<std::optional<ReceivedSessionMessage>> pending =
-            self->ReceiveWithStreamId(deadline);
-        absl::StatusOr<std::optional<ReceivedSessionMessage>> received =
-            pending.Await();
-        if (thread::Cancelled()) {
-          (void)pending.Cancel();
-          return absl::CancelledError("Session receive was cancelled");
-        }
+  return a11::Then(
+      ReceiveWithStreamId(deadline),
+      [](const absl::StatusOr<std::optional<ReceivedSessionMessage>>& received)
+          -> absl::StatusOr<std::optional<data::WireMessage>> {
         if (!received.ok()) {
           return received.status();
         }
         if (!received->has_value()) {
           return std::nullopt;
         }
-        return std::optional<data::WireMessage>(
-            std::move(received->value().message));
+        return std::optional<data::WireMessage>(received->value().message);
       });
 }
 

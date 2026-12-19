@@ -1,0 +1,89 @@
+name: Windows
+
+on:
+  pull_request:
+    paths:
+      - 'a11/**'
+      - 'cpp/**'
+      - 'CMakeLists.txt'
+      - 'CMakePresets.json'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - 'scripts/**'
+      - '.github/workflows/windows.yml'
+      - '.github/workflows/release.yml'
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_ref:
+        type: string
+        required: true
+      package:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            arch: x64
+            python_arch: x64
+          - runner: windows-11-arm
+            arch: arm64
+            python_arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_ref || github.ref }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+          architecture: ${{ matrix.python_arch }}
+      - name: Cache verified download archives
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/a11-windows/archives
+          key: windows-archives-${{ matrix.arch }}-${{ hashFiles('scripts/bootstrap_windows_*.ps1', 'scripts/patches/**', 'scripts/windows/vcpkg.json') }}
+      - name: Build, test and package
+        env:
+          A11_CI_PACKAGE: ${{ inputs.package || false }}
+        run: |
+          $python = (Get-Command python -CommandType Application).Source
+          & ./scripts/windows/ci.ps1 -Architecture '${{ matrix.arch }}' `
+            -WorkDirectory "$env:RUNNER_TEMP/a11-windows" -Python $python `
+            -Package:($env:A11_CI_PACKAGE -eq 'true')
+      - name: Preserve test and provisioning evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-evidence-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/a11-windows/evidence
+            ${{ runner.temp }}/a11-windows/llvm-21.1.8/.a11-llvm.json
+            ${{ runner.temp }}/a11-windows/deps-${{ matrix.arch }}/.a11-windows-*.json
+            ${{ runner.temp }}/a11-windows/python-${{ matrix.arch }}/.a11-python-copy-install.json
+            ${{ runner.temp }}/a11-windows/sdk/artifact.json
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: inputs.package
+        with:
+          name: wheels-windows-${{ matrix.arch }}
+          path: ${{ runner.temp }}/a11-windows/wheelhouse/*.whl
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: inputs.package
+        with:
+          name: cpp-sdk-windows-${{ matrix.arch }}
+          path: ${{ runner.temp }}/a11-windows/sdk/a11-cpp-*.zip
+          if-no-files-found: error

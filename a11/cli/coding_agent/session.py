@@ -24,6 +24,7 @@ import uuid
 from dataclasses import dataclass, field
 
 import a11
+from a11._private_files import atomic_write
 from a11.sdk.llm import Interaction
 from a11.status import Status, StatusCode
 
@@ -117,20 +118,8 @@ class SessionStore:
         """Atomically write ``record`` and return its path."""
         record.updated_at = time.time()
         path = self.root / f"{record.id}.json"
-        temporary = self.root / f".{record.id}.{uuid.uuid4().hex}.tmp"
         data = json.dumps(record.document(), ensure_ascii=False, indent=2)
-        descriptor = os.open(
-            temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
-        )
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-                stream.write(data)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, path)
-        finally:
-            if temporary.exists():
-                temporary.unlink()
+        atomic_write(path, data.encode("utf-8"))
         return path
 
     def load(self, session_id: str | None = None) -> SessionRecord:

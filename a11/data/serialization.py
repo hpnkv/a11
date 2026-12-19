@@ -1140,8 +1140,11 @@ class SerializationRegistry:
         )
         if taken:
             return value
-        if self._local_object_info(chunk) is not None:
-            chunk.materialize()
+        # A native producer can attach a non-Python ChunkObject, too. The
+        # Python payload probe intentionally cannot claim that foreign type;
+        # materialize at this cross-language codec boundary before reading
+        # bytes. Byte-backed chunks already make this a cheap no-op.
+        chunk.materialize()
 
         actual = None
         actual_mimetype = chunk.get_mimetype()

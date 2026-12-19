@@ -24,6 +24,8 @@ coverage.xml
 *.so
 *.dylib
 *.dll
+*.pyd
+*.pdb
 *.o
 *.obj
 *.a
@@ -41,6 +43,8 @@ cmake-build-*/
 install/
 CMakeUserPresets.json
 a11/libexec/a11-web-render-webkit
+/a11/_windows_console_signal.exe
+/a11/_windows_console_signal.pdb
 
 **/.gradle/
 **/.gradle-user-home/

@@ -19,7 +19,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
-#include <fstream>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -33,18 +32,22 @@
 #include <absl/strings/str_cat.h>
 #include <absl/strings/str_format.h>
 #include <openssl/evp.h>
-#include <unistd.h>
 
 #include "a11/concurrency/blocking_pool.h"
 #include "a11/concurrency/executor.h"
 #include "a11/concurrency/future.h"
 #include "a11/io/atomic_file.h"
+#include "a11/io/internal/native_path.h"
 #include "a11/net/http/fetch.h"
 
 namespace a11::net {
 namespace {
 
 using EvpContext = std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)>;
+
+std::string PathUtf8(const std::filesystem::path& path) {
+  return io::internal::NativePathBytes(path);
+}
 
 EvpContext NewSha1Context() {
   EvpContext context(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
@@ -118,7 +121,7 @@ absl::StatusOr<std::filesystem::path> RunDownload(std::string_view url,
   }
 
   ABSL_RETURN_IF_ERROR(EnsureParentDirectory(destination));
-  auto temporary = io::AtomicFile::Create(destination.string(), 0666);
+  auto temporary = io::AtomicFile::Create(PathUtf8(destination), 0666);
   if (!temporary.ok()) {
     return absl::UnavailableError(
         absl::StrCat("could not open temporary download for writing: ",
@@ -174,11 +177,7 @@ absl::StatusOr<std::filesystem::path> RunDownload(std::string_view url,
 }  // namespace
 
 absl::StatusOr<std::string> FileSha1(const std::filesystem::path& path) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in) {
-    return absl::NotFoundError(
-        absl::StrCat("could not open ", path.string(), " to hash it"));
-  }
+  ABSL_ASSIGN_OR_RETURN(auto input, io::File::Open(PathUtf8(path)));
   EvpContext digest = NewSha1Context();
   if (digest == nullptr) {
     return absl::InternalError("could not initialise a SHA-1 context");
@@ -186,19 +185,14 @@ absl::StatusOr<std::string> FileSha1(const std::filesystem::path& path) {
   // On the heap: this runs on a fiber whose whole stack is 64 KiB, so a buffer
   // of that size as a local would overflow it into the neighbouring stack.
   std::vector<char> buffer(64 * 1024);
-  while (in.read(buffer.data(), static_cast<std::streamsize>(buffer.size())) ||
-         in.gcount() > 0) {
-    if (EVP_DigestUpdate(digest.get(), buffer.data(),
-                         static_cast<size_t>(in.gcount())) != 1) {
-      return absl::InternalError("SHA-1 update failed");
-    }
-    if (in.eof()) {
+  while (true) {
+    ABSL_ASSIGN_OR_RETURN(const size_t count, input.Read(buffer));
+    if (count == 0) {
       break;
     }
-  }
-  if (in.bad()) {
-    return absl::UnavailableError(
-        absl::StrCat("reading ", path.string(), " to hash it failed"));
+    if (EVP_DigestUpdate(digest.get(), buffer.data(), count) != 1) {
+      return absl::InternalError("SHA-1 update failed");
+    }
   }
   return FinishSha1(digest.get());
 }

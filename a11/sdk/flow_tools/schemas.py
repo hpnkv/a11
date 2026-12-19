@@ -33,11 +33,26 @@ FLOW_ACTIONS_SCHEMA = a11.ActionSchema(
     description=(
         "Optionally discover missing contracts for actions a flow may call."
         " Pass names to request only the actions needed for the next step;"
-        " omit names to list all permitted composable actions. Returns input"
+        " use summary=true to discover compact names before requesting contracts."
+        " An optional query filters names/descriptions. Returns input"
         " and output ports plus runnable flags. Reuse known contracts in"
         " flow_run without this lookup."
     ),
     inputs={
+        "summary": a11.ActionPortSchema(
+            "summary",
+            "application/json",
+            typeinfo=bool,
+            unary=True,
+            description="Return names, short descriptions and runnable flags without ports. Use this for initial discovery in large registries; default false.",
+        ),
+        "query": a11.ActionPortSchema(
+            "query",
+            "text/plain",
+            typeinfo=str,
+            unary=True,
+            description="Optional case-insensitive substring in action name or description, at most 256 characters.",
+        ),
         "names": a11.ActionPortSchema(
             "names",
             "application/json",
@@ -60,7 +75,8 @@ FLOW_ACTIONS_SCHEMA = a11.ActionSchema(
             "application/json",
             description=(
                 "One entry per composable action: its name, description, and"
-                " its input and output ports."
+                " its input/output ports and their payload JSON Schemas, "
+                "including fields, constraints and local definitions."
             ),
             typeinfo=list,
             unary=True,

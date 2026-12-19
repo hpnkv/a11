@@ -16,6 +16,8 @@
 
 #include "a11/io/native_transfer.h"
 #if defined(_WIN32)
+#include <winsock2.h>
+
 #include "a11/io/internal/cancellation_wake.h"
 #endif
 
@@ -32,7 +34,6 @@
 #include <io.h>
 #include <mswsock.h>
 #include <windows.h>
-#include <winsock2.h>
 
 #include "a11/io/internal/windows_path.h"
 #else
@@ -104,7 +105,7 @@ absl::Status CopyNewFile(std::string_view source, std::string_view destination,
     }
     const size_t slash = target.rfind('/');
     const std::string parent = slash == std::string::npos ? "."
-                               : slash == 0 ? "/"
+                               : slash == 0               ? "/"
                                             : target.substr(0, slash);
     const std::string name =
         slash == std::string::npos ? target : target.substr(slash + 1);

@@ -36,6 +36,7 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 from collections.abc import Iterator, Sequence
 
 from absl import logging
@@ -46,6 +47,7 @@ from a11.gateway.config import GatewayConfig
 STOP_TIMEOUT_SECONDS = 10.0
 #: How long `start --detach` waits for the child to report that it is listening.
 START_TIMEOUT_SECONDS = 20.0
+_windows_children: dict[int, subprocess.Popen] = {}
 
 
 def runtime_dir() -> pathlib.Path:
@@ -81,6 +83,12 @@ class GatewayStatus:
     started_at: float | None = None
     #: Set when the state file described a gateway that is no longer there.
     stale: bool = False
+    _creation_time: int | None = dataclasses.field(
+        default=None, repr=False, compare=False
+    )
+    _job_name: str | None = dataclasses.field(
+        default=None, repr=False, compare=False
+    )
 
     @property
     def uptime_seconds(self) -> float | None:
@@ -103,13 +111,17 @@ class GatewayStatus:
 
 
 def _read_state() -> dict | None:
+    from a11._private_files import read
+    from a11.status import StatusException
+
     try:
-        return json.loads(state_file().read_text())
-    except (OSError, ValueError):
+        state = json.loads(read(state_file(), max_bytes=1024 * 1024))
+        return state if isinstance(state, dict) else None
+    except (OSError, ValueError, StatusException):
         return None
 
 
-def _alive(pid: int) -> bool:
+def _alive(pid: int, creation_time: int | None = None) -> bool:
     """Whether a process with this pid is actually still running.
 
     `os.kill(pid, 0)` is not enough on its own. When the gateway was spawned by
@@ -119,6 +131,10 @@ def _alive(pid: int) -> bool:
     gateway that shut down promptly still looks alive for the whole stop timeout
     and then gets a pointless SIGKILL.
     """
+    if os.name == "nt":
+        from a11._windows_process import is_alive
+
+        return is_alive(pid, creation_time)
     try:
         # Non-blocking, and only meaningful for our own children; anything else
         # raises ChildProcessError and falls through to the signal probe.
@@ -149,7 +165,21 @@ def write_state(config: GatewayConfig, urls: Sequence[str]) -> None:
         "started_at": time.time(),
         "argv": sys.argv,
     }
-    state_file().write_text(json.dumps(payload, indent=2))
+    token = os.environ.pop("A11_GATEWAY_START_TOKEN", None)
+    if token is not None:
+        payload["start_token"] = token
+    if os.name == "nt":
+        from a11._windows_process import ProcessHandle, retain_gateway_job
+
+        with ProcessHandle(os.getpid()) as process:
+            payload["creation_time"] = process.creation_time
+        job = os.environ.pop("A11_GATEWAY_JOB_NAME", None)
+        if job is not None:
+            retain_gateway_job(job)
+            payload["job_name"] = job
+    from a11._private_files import atomic_write
+
+    atomic_write(state_file(), json.dumps(payload, indent=2).encode())
 
 
 def clear_state() -> None:
@@ -161,7 +191,11 @@ def clear_state() -> None:
     state = _read_state()
     if state is not None:
         pid = state.get("pid")
-        if isinstance(pid, int) and pid != os.getpid() and _alive(pid):
+        if (
+            isinstance(pid, int)
+            and pid != os.getpid()
+            and _alive(pid, state.get("creation_time"))
+        ):
             return
     with contextlib.suppress(OSError):
         state_file().unlink()
@@ -187,11 +221,15 @@ def status() -> GatewayStatus:
         The status. A state file describing a process that is gone is reported
         with ``stale`` set and removed.
     """
+    if os.name == "nt":
+        for pid, child in tuple(_windows_children.items()):
+            if child.poll() is not None:
+                _windows_children.pop(pid, None)
     state = _read_state()
     if state is None:
         return GatewayStatus(running=False)
     pid = state.get("pid")
-    if not isinstance(pid, int) or not _alive(pid):
+    if not isinstance(pid, int) or not _alive(pid, state.get("creation_time")):
         clear_state()
         return GatewayStatus(
             running=False, pid=pid if isinstance(pid, int) else None, stale=True
@@ -201,6 +239,8 @@ def status() -> GatewayStatus:
         pid=pid,
         url=str(state.get("url", "")),
         started_at=state.get("started_at"),
+        _creation_time=state.get("creation_time"),
+        _job_name=state.get("job_name"),
     )
 
 
@@ -272,7 +312,12 @@ def spawn(argv_extra: Sequence[str] = ()) -> GatewayStatus:
     command = [sys.executable, "-m", "a11.cli", "gateway", "run", *argv_extra]
     # Keep redirected stderr unbuffered so `a11 gateway logs` receives output
     # while the child is running.
-    child_env = dict(os.environ, PYTHONUNBUFFERED="1")
+    token = uuid.uuid4().hex
+    child_env = dict(
+        os.environ, PYTHONUNBUFFERED="1", A11_GATEWAY_START_TOKEN=token
+    )
+    if os.name == "nt":
+        return _spawn_windows(command, child_env, token)
     with log_file().open("ab") as log:
         child = subprocess.Popen(
             command,
@@ -303,6 +348,71 @@ def spawn(argv_extra: Sequence[str] = ()) -> GatewayStatus:
     )
 
 
+def _spawn_windows(
+    command: list[str], environment: dict[str, str], token: str
+) -> GatewayStatus:
+    from a11._windows_process import DirectoryChanges, LaunchOwner
+
+    startup = subprocess.STARTUPINFO()
+    startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startup.wShowWindow = subprocess.SW_HIDE
+    # Arm before launch, so publication during CreateProcess is observable.
+    with (
+        LaunchOwner() as owner,
+        DirectoryChanges(runtime_dir()) as changes,
+        log_file().open("ab") as log,
+    ):
+        child = subprocess.Popen(
+            command,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NEW_CONSOLE | 0x4,  # SUSPENDED
+            startupinfo=startup,
+            cwd=os.getcwd(),
+            env=environment | {"A11_GATEWAY_JOB_NAME": owner.name},
+        )
+        deadline = time.monotonic() + START_TIMEOUT_SECONDS
+        try:
+            owner.resume(child.pid, child._handle)
+            for_notification = True
+            while for_notification:
+                state = _read_state()
+                if (
+                    state is not None
+                    and state.get("start_token") == token
+                    and state.get("job_name") == owner.name
+                ):
+                    current = status()
+                    if current.running:
+                        _windows_children[current.pid] = child
+                        owner.committed = True
+                        return current
+                if child.poll() is not None:
+                    raise RuntimeError(
+                        "the gateway exited immediately (code"
+                        f" {child.returncode}); see {log_file()}"
+                    )
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                for_notification = changes.wait(child._handle, remaining)
+            if child.poll() is not None:
+                raise RuntimeError(
+                    f"the gateway exited immediately (code {child.returncode});"
+                    f" see {log_file()}"
+                )
+            raise RuntimeError(
+                "the gateway did not start within"
+                f" {START_TIMEOUT_SECONDS:.0f}s; see {log_file()}"
+            )
+        except BaseException:
+            if child.poll() is None:
+                child.terminate()
+                child.wait()
+            raise
+
+
 def stop(*, timeout: float = STOP_TIMEOUT_SECONDS) -> GatewayStatus:
     """Stop a detached gateway, escalating to SIGKILL if it will not go.
 
@@ -319,6 +429,8 @@ def stop(*, timeout: float = STOP_TIMEOUT_SECONDS) -> GatewayStatus:
     if not before.running or before.pid is None:
         raise RuntimeError("no gateway is running")
 
+    if os.name == "nt":
+        return _stop_windows(before, timeout)
     os.kill(before.pid, signal.SIGTERM)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -334,6 +446,57 @@ def stop(*, timeout: float = STOP_TIMEOUT_SECONDS) -> GatewayStatus:
     )
     with contextlib.suppress(ProcessLookupError):
         os.kill(before.pid, signal.SIGKILL)
+    clear_state()
+    return before
+
+
+def _stop_windows(before: GatewayStatus, timeout: float) -> GatewayStatus:
+    from a11 import _native
+    from a11._windows_process import ProcessHandle, terminate_gateway_job
+
+    helper = pathlib.Path(_native.__file__).with_name(
+        "_windows_console_signal.exe"
+    )
+    with ProcessHandle(before.pid, terminate=True) as process:
+        if (
+            before._creation_time is not None
+            and process.creation_time != before._creation_time
+        ):
+            raise RuntimeError("the recorded gateway process has changed")
+        if process.wait(0):
+            clear_state()
+            return before
+        try:
+            subprocess.run(
+                [
+                    str(helper),
+                    f"--pid={before.pid}",
+                    f"--creation_time={process.creation_time}",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                timeout=5,
+                check=True,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            if not process.wait(0):
+                logging.warning("gateway console signal failed: %s", error)
+        if not process.wait(timeout):
+            logging.warning(
+                "gateway pid %d did not exit within %.0fs; terminating",
+                before.pid,
+                timeout,
+            )
+            if before._job_name is not None:
+                terminate_gateway_job(before._job_name, process)
+            else:
+                process.terminate()
+            process.wait()
+    launcher = _windows_children.pop(before.pid, None)
+    if launcher is not None:
+        launcher.wait(timeout=5)
     clear_state()
     return before
 

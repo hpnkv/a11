@@ -19,7 +19,6 @@ from a11.gateway import conversation_actions, conversations
 from a11.gateway.config import GatewayConfig
 from a11.gateway.tool_bridge import RemoteToolBridge
 from a11.sdk import bash, flow_tools
-from a11.sdk.audio import actions as audio_actions
 from a11.sdk.llm_context.actions import register as register_llm_context
 from a11.sdk.llm_context.config import (
     LlmContextServices,
@@ -57,18 +56,21 @@ def _make_action_registry(
             sandbox_mode=SandboxMode(config.coding_sandbox),
             approve=None,
             command_tools=config.shell_tools,
-            flow_tools=config.flow_tools,
+            flow_tools=config.flow_tools and config.coding_flow_tools,
         )
     elif config.shell_tools:
         for schema, handler in bash.SHELL_ACTIONS:
             registry.register(schema.name, schema, handler)
 
     # Capture and recognition are registered independently.
-    audio_actions.register(
-        registry,
-        capture=config.audio_capture,
-        recognition=config.speech_recognition,
-    )
+    if config.audio_capture or config.speech_recognition:
+        from a11.sdk.audio import actions as audio_actions
+
+        audio_actions.register(
+            registry,
+            capture=config.audio_capture,
+            recognition=config.speech_recognition,
+        )
 
     # Register Flow last so compositions can call the actions above.
     if config.flow_tools:
@@ -106,13 +108,16 @@ class A11Gateway:
         )
 
     @property
+    def conversation_store(self) -> conversations.ConversationStore:
+        """Canonical Interaction storage, retained by this gateway assembly."""
+        return self._conversation_store
+
+    @property
     def accept(self):
         """The service's on-stream callback, for any transport listener."""
         return self.service.accept
 
-    async def _on_connection(
-        self, session: Session, stream: net.WireStream
-    ) -> None:
+    async def _on_connection(self, session: Session, stream: net.WireStream) -> None:
         """Specialise one connection before its session starts pumping."""
         logging.info(
             "connection accepted: stream %s, session %s",

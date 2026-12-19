@@ -23,6 +23,7 @@ the model phrases its final answer.
 
 import asyncio
 import functools
+import os
 import socket
 from collections.abc import AsyncIterator
 
@@ -37,7 +38,7 @@ from a11.sdk.llm import LlmHeaders
 OLLAMA_HOST = "192.168.1.209"
 OLLAMA_PORT = 11434
 OLLAMA_BASE_URL = f"http://{OLLAMA_HOST}:{OLLAMA_PORT}"
-MODEL = "glm-4.7-flash:latest"
+MODEL = os.environ.get("A11_TEST_OLLAMA_MODEL", "glm-4.7-flash:latest")
 TOKEN = "HELLO_FROM_A11"
 
 
@@ -137,6 +138,6 @@ async def test_llm_runs_a_command_through_the_shell_tool():
             task.cancel()
 
     assert produced, "the model never invoked shell_execute"
-    assert any(TOKEN in line for line in produced), (
-        f"shell output {produced!r} did not contain {TOKEN!r}"
-    )
+    assert any(
+        TOKEN in line for line in produced
+    ), f"shell output {produced!r} did not contain {TOKEN!r}"

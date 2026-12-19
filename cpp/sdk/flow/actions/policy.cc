@@ -37,6 +37,7 @@
 #include <absl/strings/strip.h>
 
 #include "absl/strings/match.h"
+#include "sdk/flow/actions/paths.h"
 
 namespace a11::sdk::flow {
 namespace {
@@ -49,8 +50,9 @@ absl::StatusOr<std::filesystem::path> Canonical(
   std::filesystem::path resolved =
       std::filesystem::weakly_canonical(path, error);
   if (error) {
-    return absl::InvalidArgumentError(absl::StrCat(
-        "cannot resolve '", path.string(), "': ", error.message()));
+    return absl::InvalidArgumentError(absl::StrCat("cannot resolve '",
+                                                   internal::DisplayPath(path),
+                                                   "': ", error.message()));
   }
   return resolved;
 }
@@ -136,9 +138,11 @@ absl::StatusOr<std::filesystem::path> ResolvePath(
     return absl::PermissionDeniedError(
         "this host registered the filesystem actions read-only");
   }
-  std::filesystem::path candidate(path);
+  ABSL_ASSIGN_OR_RETURN(auto candidate, internal::PathFromUtf8(path));
   if (candidate.is_relative() && !policy.current_directory.empty()) {
-    candidate = std::filesystem::path(policy.current_directory) / candidate;
+    ABSL_ASSIGN_OR_RETURN(const auto current,
+                          internal::PathFromUtf8(policy.current_directory));
+    candidate = current / candidate;
   }
   ABSL_ASSIGN_OR_RETURN(std::filesystem::path resolved, Canonical(candidate));
   if (policy.unrestricted) {
@@ -149,8 +153,9 @@ absl::StatusOr<std::filesystem::path> ResolvePath(
         "this host registered the filesystem actions with no readable roots");
   }
   for (const std::string& root : policy.roots) {
+    ABSL_ASSIGN_OR_RETURN(const auto native_root, internal::PathFromUtf8(root));
     absl::StatusOr<std::filesystem::path> canonical_root =
-        Canonical(std::filesystem::path(root));
+        Canonical(native_root);
     if (!canonical_root.ok()) {
       continue;  // A root that does not resolve cannot contain anything.
     }
@@ -161,7 +166,8 @@ absl::StatusOr<std::filesystem::path> ResolvePath(
   // Naming the roots and not what is outside them: which paths exist elsewhere
   // is not something a caller should learn from an error message.
   return absl::PermissionDeniedError(
-      absl::StrCat("'", path, "' is outside every allowed root (",
+      absl::StrCat("'", internal::DisplayPathBytes(path),
+                   "' is outside every allowed root (",
                    absl::StrJoin(policy.roots, ", "), ")"));
 }
 

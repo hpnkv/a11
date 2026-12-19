@@ -15,6 +15,10 @@
 add_executable(a11_io_search_test
     ${CMAKE_CURRENT_LIST_DIR}/io_search_test.cc
     ${CMAKE_CURRENT_LIST_DIR}/io_search_advanced_test.cc)
+if(WIN32)
+  target_sources(a11_io_search_test PRIVATE
+      ${CMAKE_CURRENT_LIST_DIR}/io_windows_test.cc)
+endif()
 target_link_libraries(a11_io_search_test PRIVATE a11::search
     GTest::gtest_main a11::warnings)
 if(A11_IO_USE_HIGHWAY)

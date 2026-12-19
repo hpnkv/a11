@@ -78,9 +78,7 @@ def _call(call_id: str, word: str) -> Interaction:
         action_calls=[a11.ActionMessage(id=call_id, name=_ECHO_SCHEMA.name)],
         action_inputs={
             call_id: [
-                a11.NodeFragment(
-                    id="word", data=a11.to_chunk(word), continued=False
-                )
+                a11.NodeFragment(id="word", data=a11.to_chunk(word), continued=False)
             ]
         },
     )
@@ -103,9 +101,7 @@ async def test_cancelling_tool_wait_cancels_the_running_action():
     child = a11.Action(schema).bind_handler(handler).run()
     parent = a11.Action(schema)
     waiting = asyncio.create_task(
-        runner.wait_and_report_status(
-            child, parent, schema.name, a11.infinite_future()
-        )
+        runner.wait_and_report_status(child, parent, schema.name, a11.infinite_future())
     )
     try:
         await asyncio.wait_for(started.wait(), 2)
@@ -205,9 +201,7 @@ async def test_structured_child_log_reaches_parent_before_child_finishes(
         interaction = Interaction(
             action_calls=[a11.ActionMessage(id="slow-1", name=schema.name)]
         )
-        await runner.execute_actions_from_interaction(
-            interaction, action, registry
-        )
+        await runner.execute_actions_from_interaction(interaction, action, registry)
 
     registry.register(
         INTERACT_WITH_LLM_SCHEMA.name, INTERACT_WITH_LLM_SCHEMA, host_handler
@@ -271,9 +265,7 @@ async def test_an_output_mapped_to_the_whole_result_is_not_wrapped():
             action_calls=[a11.ActionMessage(id="call-1", name=schema.name)]
         )
         executed.append(
-            await runner.execute_actions_from_interaction(
-                interaction, action, registry
-            )
+            await runner.execute_actions_from_interaction(interaction, action, registry)
         )
 
     registry.register(
@@ -293,16 +285,12 @@ async def test_an_oversized_tool_result_is_not_sent_to_the_model():
     schema = ActionSchema(
         name="large_tool",
         outputs={
-            "text": ActionPortSchema(
-                "text", "text/plain", unary=True, required=True
-            )
+            "text": ActionPortSchema("text", "text/plain", unary=True, required=True)
         },
     )
 
     async def handler(action: a11.Action) -> None:
-        await action["text"].finalize(
-            "x" * (runner.MAX_MODEL_TOOL_OUTPUT_BYTES + 1)
-        )
+        await action["text"].finalize("x" * (runner.MAX_MODEL_TOOL_OUTPUT_BYTES + 1))
 
     registry = ActionRegistry()
     registry.register(schema.name, schema, handler)
@@ -313,9 +301,7 @@ async def test_an_oversized_tool_result_is_not_sent_to_the_model():
             action_calls=[a11.ActionMessage(id="call-1", name=schema.name)]
         )
         executed.append(
-            await runner.execute_actions_from_interaction(
-                interaction, action, registry
-            )
+            await runner.execute_actions_from_interaction(interaction, action, registry)
         )
 
     registry.register(
@@ -373,6 +359,40 @@ async def test_collect_tools_adds_the_registered_actions_the_caller_allows(
     await host.wait()
 
     assert [tool["name"] for tool in collected[0]] == expected
+
+
+@pytest.mark.asyncio
+async def test_model_tool_filter_preserves_underlying_execution_permissions():
+    registry = _registry()
+    collected = []
+    results = []
+
+    async def host_handler(action: a11.Action) -> None:
+        collected.extend(await runner.collect_tools(action))
+        executed = await runner.execute_actions_from_interaction(
+            _call("hidden-call", "reachable"), action, registry
+        )
+        results.extend(executed.outputs["hidden-call"])
+
+    registry.register(
+        INTERACT_WITH_LLM_SCHEMA.name, INTERACT_WITH_LLM_SCHEMA, host_handler
+    )
+    host = registry.make_action(INTERACT_WITH_LLM_SCHEMA.name)
+    host.set_header(LlmHeaders.ALLOWED_LLM_ACTIONS, "echo_tool,caller_tool")
+    host.set_header(LlmHeaders.MODEL_TOOL_ACTIONS, "caller_tool")
+    host.run()
+    await host["tools"].finalize(
+        {
+            "name": "caller_tool",
+            "description": "Visible tool",
+            "input_schema": {"type": "object", "properties": {}},
+        }
+    )
+    await host["interactions"].finalize()
+    await host["config"].finalize()
+    await host.wait()
+    assert [tool["name"] for tool in collected] == ["caller_tool"]
+    assert a11.from_chunk(results[0].get_chunk()) == "reachable"
 
 
 @pytest.mark.asyncio
@@ -443,9 +463,7 @@ async def test_a_log_port_nobody_closes_is_drained_for_a_bounded_time():
     node = a11.AsyncNode(a11.LocalChunkStore("a-log-nobody-closes"))
     started = time.monotonic()
     text = await asyncio.wait_for(
-        runner.user_facing_log(
-            node, runner._drain_timeout(a11.infinite_future())
-        ),
+        runner.user_facing_log(node, runner._drain_timeout(a11.infinite_future())),
         timeout=runner.DRAIN_AFTER_COMPLETION.float_seconds() + 20,
     )
     elapsed = time.monotonic() - started
@@ -577,7 +595,11 @@ def test_a_round_of_nothing_but_failures_ends_the_conversation_after_five():
     # A round with one call that worked is a model making progress.
     assert rounds.record(one_worked)
     assert rounds.rounds == 0
-    assert [rounds.record(all_failed) for _ in range(5)] == [True] * 4 + [False]
+    assert [rounds.record(all_failed) for _ in range(4)] == [True] * 4
+    with pytest.raises(StatusException) as raised:
+        rounds.record(all_failed)
+    assert raised.value.status.code == StatusCode.RESOURCE_EXHAUSTED
+    assert raised.value.status.details == [{"failed_tool_rounds": 5}]
 
 
 def test_a_round_with_no_calls_at_all_counts_as_no_failure():
@@ -610,9 +632,7 @@ _TYPED_SCHEMA = ActionSchema(
             unary=True,
             required=True,
         ),
-        "note": ActionPortSchema(
-            "note", "text/plain", typeinfo=str, unary=True
-        ),
+        "note": ActionPortSchema("note", "text/plain", typeinfo=str, unary=True),
     },
     outputs={"done": ActionPortSchema("done", "text/plain", required=True)},
 )
@@ -651,9 +671,7 @@ async def test_an_argument_sent_as_a_string_reaches_its_port_as_the_object():
 @pytest.mark.asyncio
 async def test_a_string_that_is_not_json_reaches_its_port_unchanged():
     """So the port's own error explains the value, rather than this guessing."""
-    call = ToolCall(
-        name="typed_tool", id="call-1", params={"request": "how far?"}
-    )
+    call = ToolCall(name="typed_tool", id="call-1", params={"request": "how far?"})
     adapter = ActionCallAdapter.create(call, _TYPED_SCHEMA)
     chunks = [
         fragment.get_chunk()
@@ -689,9 +707,7 @@ async def test_a_json_array_is_one_value_on_a_unary_port():
 async def test_empty_array_preserves_port_identity_and_serializes(unary):
     schema = ActionSchema(
         name="empty_array",
-        inputs={
-            "items": ActionPortSchema("items", "application/json", unary=unary)
-        },
+        inputs={"items": ActionPortSchema("items", "application/json", unary=unary)},
     )
     adapter = ActionCallAdapter.create(
         ToolCall(name=schema.name, id="call", params={"items": []}), schema
@@ -702,9 +718,7 @@ async def test_empty_array_preserves_port_identity_and_serializes(unary):
     assert fragments[0].get_chunk().is_null() is not unary
     if unary:
         assert a11.from_chunk(fragments[0].get_chunk()) == []
-    interaction = Interaction(
-        role=Role.ASSISTANT, action_inputs={"call": fragments}
-    )
+    interaction = Interaction(role=Role.ASSISTANT, action_inputs={"call": fragments})
     for mimetype in ("application/json", "application/x-msgpack"):
         restored = a11.from_chunk(
             a11.to_chunk(interaction, mimetype), obj_type=Interaction

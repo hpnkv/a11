@@ -244,8 +244,9 @@ class SqliteDatabase : public std::enable_shared_from_this<SqliteDatabase> {
   /**
    * @brief Write @p data to a new blob file and return its UUID filename.
    *
-   * Writes a temporary file, fsyncs it, renames it, and fsyncs its directory.
-   * Call before committing the row that references the blob.
+   * Writes and syncs a temporary file, then publishes it with directory fsync
+   * on POSIX or a write-through move on Windows. Call before committing the
+   * row that references the blob; storage durability follows the host API.
    *
    * @param data
    *   The payload bytes to externalize.

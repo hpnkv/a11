@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include <absl/base/attributes.h>
 #include <absl/base/nullability.h>
 #include <absl/time/time.h>
 
@@ -113,6 +114,7 @@ struct FiberDiagnostics {
 
   /// Frame pointer captured at the blocking call; the root of the later unwind.
   std::atomic<void* absl_nullable> wait_fp{nullptr};
+  std::atomic<void* absl_nullable> wait_pc{nullptr};
 
   std::atomic<std::int64_t> wait_started_nanos{0};
   std::atomic<std::int64_t> wait_deadline_nanos{0};
@@ -171,8 +173,10 @@ void SetWaitOwnerContext(FiberDiagnostics* absl_nonnull record,
  */
 class WaitScope {
  public:
-  WaitScope(WaitKind kind, const void* absl_nullable object,
-            void* absl_nullable frame_pointer, std::int64_t deadline_nanos = 0);
+  ABSL_ATTRIBUTE_NOINLINE WaitScope(WaitKind kind,
+                                    const void* absl_nullable object,
+                                    void* absl_nullable frame_pointer,
+                                    std::int64_t deadline_nanos = 0);
   ~WaitScope();
 
   WaitScope(const WaitScope&) = delete;

@@ -103,7 +103,7 @@ absl::Status RunTicker(const std::shared_ptr<actions::Action>& action) {
 
   ABSL_ASSIGN_OR_RETURN(OutputPorts outputs, OpenOutputs(action, options));
   ABSL_ASSIGN_OR_RETURN(const std::shared_ptr<StopSignal> stop,
-                        StopSignal::Create(action, kControlPort));
+                        StopSignal::CreateSource(action, kControlPort));
 
   const Sink ticks = outputs["ticks"];
   const Sink skipped_out = outputs["skipped"];

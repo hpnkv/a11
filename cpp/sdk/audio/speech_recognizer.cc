@@ -38,10 +38,12 @@
 #include <absl/strings/ascii.h>
 #include <absl/strings/str_cat.h>
 #include <cmath>
+#include <ggml-backend.h>
 #include <whisper.h>
 
 #include "a11/concurrency/executor.h"
 #include "a11/concurrency/future.h"
+#include "a11/io/internal/native_path.h"
 #include "sdk/audio/audio_buffer.h"
 #include "sdk/audio/audio_input.h"
 #include "sdk/audio/internal/audio_processing.h"
@@ -184,15 +186,22 @@ absl::StatusOr<std::shared_ptr<internal::SpeechRecognizerState>> LoadState(
   if (model.empty()) {
     return absl::InvalidArgumentError("model must not be empty");
   }
+  ABSL_ASSIGN_OR_RETURN(const auto model_path,
+                        io::internal::NativePathFromBytes(model));
   std::error_code file_error;
-  if (!std::filesystem::is_regular_file(model, file_error)) {
+  if (!std::filesystem::is_regular_file(model_path, file_error)) {
     return absl::NotFoundError(
-        absl::StrCat("Whisper model file was not found: ", model));
+        absl::StrCat("Whisper model file was not found: ",
+                     io::internal::DisplayNativePathBytes(model)));
   }
-  if (!options.vad_model.empty() &&
-      !std::filesystem::is_regular_file(options.vad_model, file_error)) {
-    return absl::NotFoundError(absl::StrCat(
-        "Silero VAD model file was not found: ", options.vad_model));
+  if (!options.vad_model.empty()) {
+    ABSL_ASSIGN_OR_RETURN(const auto vad_path,
+                          io::internal::NativePathFromBytes(options.vad_model));
+    if (!std::filesystem::is_regular_file(vad_path, file_error)) {
+      return absl::NotFoundError(absl::StrCat(
+          "Silero VAD model file was not found: ",
+          io::internal::DisplayNativePathBytes(options.vad_model)));
+    }
   }
   if (options.language != "auto" && !options.language.empty() &&
       whisper_lang_id(options.language.c_str()) < 0) {
@@ -201,6 +210,10 @@ absl::StatusOr<std::shared_ptr<internal::SpeechRecognizerState>> LoadState(
   }
 
   whisper_log_set(&WhisperLogCallback, nullptr);
+  if (ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU) == nullptr) {
+    return absl::FailedPreconditionError(
+        "Speech recognition package is missing its CPU backend");
+  }
   whisper_context_params context_params = whisper_context_default_params();
   context_params.use_gpu = options.use_gpu;
   context_params.flash_attn = options.flash_attention;

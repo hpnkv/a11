@@ -39,6 +39,7 @@ target_sources(
         thread/boost_primitives.h
         thread/fiber_diagnostics.h
         thread/internal/stack_walk.h
+        thread/internal/native_park.h
         thread/internal/work_queue.h
         thread/introspect.h
         thread/channel.h
@@ -76,6 +77,15 @@ target_compile_options(
         $<$<CXX_COMPILER_ID:GNU>:-Wall;-Wextra;-Wno-sign-compare>
 )
 target_compile_features(Thread PUBLIC cxx_std_20)
+if(WIN32)
+  target_link_libraries(Thread PRIVATE ntdll)
+  # Boost's CMake targets supply the libraries, including MSVC-built archives
+  # consumed by Clang. Header auto-link directives select a different toolset.
+  target_compile_definitions(Thread PRIVATE BOOST_ALL_NO_LIB)
+  if(A11_WINDOWS_CONTEXT_BACKEND STREQUAL "winfib")
+    target_compile_definitions(Thread PRIVATE BOOST_USE_WINFIB)
+  endif()
+endif()
 
 # Boost.Fiber and Boost.Context throw -- fiber_error, and the forced_unwind that
 # tears a fiber down -- and these two translation units are the only ones that
@@ -98,10 +108,10 @@ a11_allow_exceptions(thread/boost_primitives.cc thread/thread_pool.cc)
 # mean every *caller* of a store write needed to know it was one, which is exactly
 # the knowledge a pump that drives on the caller's thread does not have.
 #
-# The cost is address space, not resident memory: a fiber stack is mmap'd and only
-# touched pages become resident, so a fiber that uses 2 KiB of its 512 KiB costs
-# 2 KiB of RSS. `memory_slope` and the RSS rows in `python -m bench` are what
-# check that claim, and they are the reason to re-measure if this changes again.
+# Only touched pages become resident. Windows reserves the usable capacity and
+# commits an initial 64 KiB plus a guard, with further pages committed on demand;
+# its commit charge therefore also depends on actual stack growth. `memory_slope`
+# and the resource rows in `python -m bench` measure the allocation costs.
 set(THREAD_DEFAULT_FIBER_STACK_SIZE "524288" CACHE STRING
     "Default stack size in bytes for root fibers whose TreeOptions use zero")
 target_compile_definitions(
@@ -133,6 +143,48 @@ if(A11_BUILD_TESTING)
   add_executable(fiber_introspect_bench EXCLUDE_FROM_ALL
                  tests/fiber_introspect_bench.cc)
   target_link_libraries(fiber_introspect_bench PRIVATE Thread)
+
+  # Same-thread Boost.Context transfers, without the A11 scheduler or channels.
+  add_executable(fiber_context_bench EXCLUDE_FROM_ALL
+                 tests/context_bench_exceptions.cc)
+  target_link_libraries(fiber_context_bench PRIVATE Boost::context)
+  target_compile_features(fiber_context_bench PRIVATE cxx_std_20)
+  # callcc allocation and continuation teardown use Boost's exception boundary.
+  a11_allow_exceptions(tests/context_bench_exceptions.cc)
+  if(WIN32)
+    # OS wake-up baseline, without Thread, Boost.Context or a language binding.
+    add_executable(windows_native_wait_bench EXCLUDE_FROM_ALL
+                   tests/windows_native_wait_bench.cc)
+    target_link_libraries(windows_native_wait_bench PRIVATE absl::nullability
+                                                         absl::flags
+                                                         absl::flags_parse
+                                                         winmm)
+    target_compile_features(windows_native_wait_bench PRIVATE cxx_std_20)
+    if(A11_WINDOWS_ARCHITECTURE STREQUAL "arm64" AND
+       CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+      add_executable(windows_arm_wait_probe EXCLUDE_FROM_ALL
+                     tests/windows_arm_wait_probe.cc)
+      target_link_libraries(windows_arm_wait_probe PRIVATE absl::nullability)
+      target_compile_features(windows_arm_wait_probe PRIVATE cxx_std_20)
+    endif()
+    target_compile_definitions(fiber_context_bench PRIVATE BOOST_ALL_NO_LIB)
+    if(A11_WINDOWS_CONTEXT_BACKEND STREQUAL "winfib")
+      target_compile_definitions(fiber_context_bench PRIVATE BOOST_USE_WINFIB)
+      target_compile_definitions(thread_test PRIVATE THREAD_WINDOWS_WINFIB)
+    else()
+      add_executable(windows_context_lifecycle_test
+                     tests/windows_context_lifecycle_exceptions.cc)
+      target_link_libraries(windows_context_lifecycle_test PRIVATE Boost::context
+                            absl::nullability GTest::gtest_main)
+      target_compile_features(windows_context_lifecycle_test PRIVATE cxx_std_20)
+      target_compile_definitions(windows_context_lifecycle_test PRIVATE BOOST_ALL_NO_LIB)
+      # Boost.Context allocation and forced unwinding are exception boundaries.
+      a11_disallow_exceptions(windows_context_lifecycle_test)
+      a11_allow_exceptions(tests/windows_context_lifecycle_exceptions.cc)
+      add_test(NAME windows_context_lifecycle_test COMMAND windows_context_lifecycle_test)
+      set_tests_properties(windows_context_lifecycle_test PROPERTIES TIMEOUT 30)
+    endif()
+  endif()
 
   # Not a test: a process that hangs on purpose, for exercising the report, the
   # watchdog, the dump signal and scripts/a11_fibers.py by hand.

@@ -240,7 +240,8 @@ void BindStores(py::module_& module) {
                  const py::typing::Optional<py::int_>& offset,
                  const py::typing::Optional<py::int_>& max_chunks_to_read,
                  bool sticky_mimetype, bool follow_node_refs,
-                 std::uint32_t max_ref_depth, std::uint32_t max_ref_breadth) {
+                 std::uint32_t max_ref_depth, std::uint32_t max_ref_breadth,
+                 bool preserve_popped_metadata) {
                 constexpr std::uint64_t kMaximum = std::uint64_t{1} << 32U;
                 stores::ChunkStoreReaderOptions options{
                     .num_chunks_to_buffer = UnsignedOption(
@@ -254,6 +255,7 @@ void BindStores(py::module_& module) {
                     .max_ref_breadth = max_ref_breadth,
                     .ordered = ordered,
                     .pop_chunks = pop_chunks,
+                    .preserve_popped_metadata = preserve_popped_metadata,
                     .sticky_mimetype = sticky_mimetype,
                     .follow_node_refs = follow_node_refs};
                 ValidateReaderOptions(options);
@@ -265,12 +267,18 @@ void BindStores(py::module_& module) {
           py::arg("max_chunks_to_read") = py::none(),
           py::arg("sticky_mimetype") = false,
           py::arg("follow_node_refs") = true, py::arg("max_ref_depth") = 8,
-          py::arg("max_ref_breadth") = 2)
+          py::arg("max_ref_breadth") = 2,
+          py::arg("preserve_popped_metadata") = true)
       .def_readwrite("ordered", &stores::ChunkStoreReaderOptions::ordered,
                      "Whether chunks are delivered strictly in sequence order.")
       .def_readwrite("pop_chunks", &stores::ChunkStoreReaderOptions::pop_chunks,
                      "Whether chunks are removed from the store as they are "
                      "read.")
+      .def_readwrite("preserve_popped_metadata",
+                     &stores::ChunkStoreReaderOptions::preserve_popped_metadata,
+                     "Preserve consumed sequence metadata. False requires "
+                     "ordered destructive reads from offset zero and bounds "
+                     "both payload and metadata retention.")
       .def_readwrite("num_chunks_to_buffer",
                      &stores::ChunkStoreReaderOptions::num_chunks_to_buffer,
                      "Maximum number of chunks to prefetch into the buffer.")

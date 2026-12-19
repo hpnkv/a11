@@ -41,6 +41,43 @@ def _interaction(text: str, previous: str = "") -> Interaction:
     )
 
 
+@pytest.mark.asyncio
+async def test_metadata_annotations_survive_reopen_and_stale_replay(tmp_path):
+    store = ConversationStore(tmp_path)
+    original = _interaction("Original content")
+    await store.record([original])
+    annotated = original.model_copy(
+        update={
+            "content": [a11.to_chunk("Replayed content cannot replace history")],
+            "backend_specific_metadata": {"test.evidence": b"exact edit receipt"},
+        }
+    )
+    await store.record([annotated])
+    await store.record([original])
+    restored = await ConversationStore(tmp_path).read(original.id)
+    assert len(restored) == 1
+    assert restored[0].content[0].data == original.content[0].data
+    assert (
+        restored[0].backend_specific_metadata["test.evidence"] == b"exact edit receipt"
+    )
+
+
+@pytest.mark.asyncio
+async def test_independent_metadata_updates_preserve_prior_keys(tmp_path):
+    store = ConversationStore(tmp_path)
+    original = _interaction("Metadata belongs to this actual interaction")
+    await store.record([original])
+    for key, value in (("test.first", b"one"), ("test.second", b"two")):
+        await store.record(
+            [original.model_copy(update={"backend_specific_metadata": {key: value}})]
+        )
+    restored = await ConversationStore(tmp_path).read(original.id)
+    assert restored[0].backend_specific_metadata == {
+        "test.first": b"one",
+        "test.second": b"two",
+    }
+
+
 async def _port(name: str, interactions: list[Interaction]) -> AsyncNode:
     """A terminated node carrying ``interactions``, as a finished port would."""
     node = AsyncNode.create(name)

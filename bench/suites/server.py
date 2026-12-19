@@ -65,7 +65,6 @@ import contextlib
 import json
 import math
 import os
-import resource
 import statistics
 import subprocess
 import sys
@@ -527,9 +526,8 @@ def _steady_driver(
     return factory
 
 
-def _process_cpu_seconds() -> float:
-    usage = resource.getrusage(resource.RUSAGE_SELF)
-    return usage.ru_utime + usage.ru_stime
+def _process_cpu_nanoseconds() -> int:
+    return time.process_time_ns()
 
 
 class _LoopLag:
@@ -610,14 +608,16 @@ async def _measure_action_configuration(
         lag = _LoopLag()
         if measured:
             lag.start()
-        before_client_cpu = _process_cpu_seconds()
+        before_client_cpu = _process_cpu_nanoseconds()
         tally = Tally("attribution")
         elapsed, cost, _ = await _run_window(
             peer,
             [(tally, _steady_driver(workers, operation_name, **kwargs))],
             seconds,
         )
-        client_cpu = max(_process_cpu_seconds() - before_client_cpu, 0.0)
+        client_cpu = (
+            max(_process_cpu_nanoseconds() - before_client_cpu, 0) / 1e9
+        )
         if measured:
             await lag.stop()
         attribution = {}
@@ -718,7 +718,7 @@ async def _wire_control(
             lag = _LoopLag()
             if window:
                 lag.start()
-            before_client = _process_cpu_seconds()
+            before_client = _process_cpu_nanoseconds()
             tally = Tally("wire")
 
             async def drive_wire(
@@ -734,7 +734,9 @@ async def _wire_control(
             elapsed, cost, _ = await _run_window(
                 peer, [(tally, drive_wire)], seconds
             )
-            client_cpu = max(_process_cpu_seconds() - before_client, 0.0)
+            client_cpu = (
+                max(_process_cpu_nanoseconds() - before_client, 0) / 1e9
+            )
             if window:
                 await lag.stop()
             if not window:
@@ -995,7 +997,7 @@ async def _peer_shards(
             lag = _LoopLag()
             if window:
                 lag.start()
-            before_cpu = _process_cpu_seconds()
+            before_cpu = _process_cpu_nanoseconds()
             tally = Tally("peer-shards")
             started = time.perf_counter()
             deadline = started + seconds
@@ -1007,7 +1009,7 @@ async def _peer_shards(
                 )
             )
             elapsed = time.perf_counter() - started
-            client_cpu = max(_process_cpu_seconds() - before_cpu, 0.0)
+            client_cpu = max(_process_cpu_nanoseconds() - before_cpu, 0) / 1e9
             if window:
                 await lag.stop()
             after = await asyncio.gather(*(peer.stats() for peer in peers))

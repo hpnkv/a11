@@ -48,6 +48,7 @@ struct FileInfo {
   Offset size = 0;
   std::uint64_t device = 0;
   std::uint64_t inode = 0;
+  /// Unix epoch seconds and a nonnegative nanosecond remainder on every host.
   std::int64_t modified_seconds = 0;
   std::int64_t modified_nanoseconds = 0;
   std::int64_t changed_seconds = 0;
@@ -76,8 +77,9 @@ class File final : public Source, public Sink, public RandomAccess {
 
   /// Opens regular files only; rejects a final symlink and embedded NUL bytes.
   /// Ancestor path resolution follows OS semantics; this is not a sandbox.
-  /// Creation applies permissions through the POSIX umask. Windows uses the
-  /// inherited security descriptor and does not implement POSIX mode bits.
+  /// Creation applies permissions through the POSIX umask. Windows creates a
+  /// protected ACL for the owner, primary group and Everyone from these rights;
+  /// 0600 grants access only to the creator. Native metadata retains OS modes.
   static absl::StatusOr<File> Open(std::string_view path,
                                    OpenMode mode = OpenMode::kRead,
                                    unsigned permissions = 0600);

@@ -20,13 +20,13 @@ import copy
 import hashlib
 import inspect
 import json
-import os
 import threading
 import time
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
+from a11._private_files import append
 from a11.sdk import usage as usage_api
 from a11.sdk.llm import UsageMetadata
 from a11.status import Status, StatusCode
@@ -57,16 +57,8 @@ class RunRecorder:
         encoded = (json.dumps(report, ensure_ascii=False) + "\n").encode()
         with self._lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(
-                self.path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600
-            )
-            try:
-                if os.fstat(fd).st_size + len(encoded) > self.max_bytes:
-                    self.dropped += 1
-                    return
-                os.write(fd, encoded)
-            finally:
-                os.close(fd)
+            if not append(self.path, encoded, self.max_bytes):
+                self.dropped += 1
 
 
 def load_runs(path: str | Path) -> list[dict]:
@@ -192,11 +184,13 @@ def summarize_run(records: list[dict]) -> dict:
         "usage_coverage": (
             "unknown_cumulative"
             if ambiguous_cumulative
-            else "partial" if partial else "reported_contributions"
+            else "partial"
+            if partial
+            else "reported_contributions"
         ),
-        "count_sources": sorted(
-            {r.get("count_source", "unknown") for r in operations}
-        ),
+        "count_sources": sorted({
+            r.get("count_source", "unknown") for r in operations
+        }),
         "quality": "unmeasured",
         "timing": {
             "wall_seconds": next(
@@ -354,14 +348,12 @@ async def evaluate_pair(
         if inspect.isawaitable(outcome):
             outcome = await outcome
         quality = grade(outcome) if grade is not None else "unmeasured"
-        records.append(
-            {
-                "operation": "outcome",
-                "arm": arm,
-                "elapsed_seconds": time.monotonic() - started,
-                "quality": quality,
-            }
-        )
+        records.append({
+            "operation": "outcome",
+            "arm": arm,
+            "elapsed_seconds": time.monotonic() - started,
+            "quality": quality,
+        })
         arms[arm] = {"records": records, "outcome": outcome, "quality": quality}
     comparison = compare_runs(
         arms["baseline"]["records"],

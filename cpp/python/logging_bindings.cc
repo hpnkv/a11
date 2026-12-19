@@ -29,6 +29,7 @@
 #include <pybind11/pybind11.h>
 
 #include "a11/actions/log.h"
+#include "a11/process/process.h"
 #include "python/bindings.h"
 #include "python/interop.h"
 
@@ -163,6 +164,13 @@ void SetLogSink(const py::object& callback) {
 }  // namespace
 
 void BindLogging(py::module_& module) {
+  py::module_::import("atexit").attr("register")(py::cpp_function([] {
+    {
+      py::gil_scoped_release release;
+      process::Process::ShutdownRuntime();
+    }
+    DeferredPythonRefs::Drain();
+  }));
   module.def(
       "release_deferred_python_refs", [] { DeferredPythonRefs::Drain(); },
       "Release Python references that native destructors queued instead of "

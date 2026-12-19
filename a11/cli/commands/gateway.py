@@ -287,7 +287,7 @@ async def _serve(args: argparse.Namespace) -> int:
         logging.info(
             "[gateway] conversations in %s", settings.conversation_store_root
         )
-        with daemon.recorded(settings, served), stop_on_signals() as stop:
+        with stop_on_signals() as stop, daemon.recorded(settings, served):
             await stop.wait()
         logging.info("[gateway] stopping")
         # An interactive stop must not wait for long-lived WebSocket clients to

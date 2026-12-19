@@ -32,6 +32,7 @@ from a11.sdk.llm import (
     TOOL_STATUSES_METADATA_KEY,
     WHOLE_JSON_FRAGMENT_ID,
     Interaction,
+    LlmHeaders,
     action_name_matches_allowed,
     get_allowed_llm_action_patterns,
 )
@@ -157,9 +158,7 @@ def get_tool_definitions(
     """
     if registry is None or not allowed_actions:
         return []
-    document = describe.registry_to_json(
-        registry, {"exact": list(allowed_actions)}
-    )
+    document = describe.registry_to_json(registry, {"exact": list(allowed_actions)})
     return [
         definition_from_schema(entry)
         for entry in describe.schemas_in_document(document)
@@ -184,6 +183,13 @@ async def collect_tools(
     (:func:`execute_actions_from_interaction` checks them again at call time),
     so this widens what the model is shown as far as the caller allowed.
 
+    An optional ``x-a11-model-tool-actions`` header narrows the model's visible
+    definitions using the same comma-separated regex syntax. It leaves the
+    executable allow-list intact, so a host can show Flow tools while their
+    compositions discover and invoke other permitted actions. It cannot grant
+    an action excluded by the executable allow-list. An absent header preserves
+    the default; an empty header shows no tools.
+
     Between the two, the peer is *asked*. If a tool bridge is bound to this
     session and has not asked yet, it calls `__list_actions__` on the caller and
     registers a proxy per answer, allowing the model to use the caller's tools
@@ -192,18 +198,31 @@ async def collect_tools(
     """
     deadline = deadline if deadline is not None else a11.get_deadline(action)
     allowed_patterns = get_allowed_llm_action_patterns(action)
+    # Hosts can show only composition tools while granting the underlying
+    # registry to Flow. Call-time permission checks keep using allowed_patterns.
+    model_patterns = (
+        get_allowed_llm_action_patterns(
+            action, header_name=LlmHeaders.MODEL_TOOL_ACTIONS
+        )
+        if action.get_header(LlmHeaders.MODEL_TOOL_ACTIONS) is not None
+        else None
+    )
 
     tools: list[dict[str, Any]] = []
     async for tool in action["tools"].iter_with_deadline(deadline):
         if not action_name_matches_allowed(tool["name"], allowed_patterns):
-            logging.warning(
-                "Tool `%s` was requested, but isn't allowed.", tool["name"]
-            )
+            logging.warning("Tool `%s` was requested, but isn't allowed.", tool["name"])
             continue
         tools.append(tool)
 
     registry = action.get_registry()
     if registry is None:
+        if model_patterns is not None:
+            tools = [
+                tool
+                for tool in tools
+                if action_name_matches_allowed(tool["name"], model_patterns)
+            ]
         tools.sort(key=lambda tool: tool["name"])
         return tools
 
@@ -219,6 +238,12 @@ async def collect_tools(
         and action_name_matches_allowed(name, allowed_patterns)
     )
     tools.extend(get_tool_definitions(registry, local))
+    if model_patterns is not None:
+        tools = [
+            tool
+            for tool in tools
+            if action_name_matches_allowed(tool["name"], model_patterns)
+        ]
     tools.sort(key=lambda tool: tool["name"])
     return tools
 
@@ -282,9 +307,7 @@ class ExecutedActions:
             metadata[TOOL_STATUSES_METADATA_KEY] = json.dumps(
                 {
                     call_id: (
-                        self.errors.get(call_id, Status()).model_dump(
-                            mode="json"
-                        )
+                        self.errors.get(call_id, Status()).model_dump(mode="json")
                     )
                     for call_id in self.outputs
                 }
@@ -331,11 +354,7 @@ async def user_facing_log_entries(
     """
     try:
         async for chunk in node.iter_chunks(timeout=timeout):
-            if (
-                chunk is None
-                or chunk.is_null()
-                or _native.is_status_chunk(chunk)
-            ):
+            if chunk is None or chunk.is_null() or _native.is_status_chunk(chunk):
                 continue
             try:
                 record = _native.log_record_from_chunk(chunk)
@@ -351,9 +370,7 @@ async def user_facing_log_entries(
 
 async def user_facing_log(node: a11.AsyncNode, timeout: a11.Duration) -> str:
     """What a call logged for the person watching, as one block of text."""
-    return "".join(
-        [text async for text in user_facing_log_entries(node, timeout)]
-    )
+    return "".join([text async for text in user_facing_log_entries(node, timeout)])
 
 
 async def relay_user_facing_logs(
@@ -367,11 +384,7 @@ async def relay_user_facing_logs(
     entries: list[str] = []
     try:
         async for chunk in node.iter_chunks(timeout=timeout):
-            if (
-                chunk is None
-                or chunk.is_null()
-                or _native.is_status_chunk(chunk)
-            ):
+            if chunk is None or chunk.is_null() or _native.is_status_chunk(chunk):
                 continue
             try:
                 record = _native.log_record_from_chunk(chunk)
@@ -483,9 +496,7 @@ async def collect_action_outputs(
         )
         try:
             node = action[output_name]
-            async for fragment in node.iter_fragments(
-                timeout=_drain_timeout(deadline)
-            ):
+            async for fragment in node.iter_fragments(timeout=_drain_timeout(deadline)):
                 if map_to is None:
                     continue
                 retained_bytes += fragment.get_chunk().approx_bytes

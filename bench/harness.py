@@ -140,6 +140,49 @@ def _linux_rss_reader() -> Callable[[], int] | None:
     return read if read() else None
 
 
+def _windows_rss_reader() -> Callable[[], int] | None:
+    if sys.platform != "win32":
+        return None
+    from ctypes import wintypes
+
+    class MemoryCounters(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD),
+            ("page_faults", wintypes.DWORD),
+            ("peak_working_set", ctypes.c_size_t),
+            ("working_set", ctypes.c_size_t),
+            ("peak_paged_pool", ctypes.c_size_t),
+            ("paged_pool", ctypes.c_size_t),
+            ("peak_nonpaged_pool", ctypes.c_size_t),
+            ("nonpaged_pool", ctypes.c_size_t),
+            ("pagefile", ctypes.c_size_t),
+            ("peak_pagefile", ctypes.c_size_t),
+        ]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    psapi = ctypes.WinDLL("psapi", use_last_error=True)
+    kernel.GetCurrentProcess.argtypes = []
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    query = psapi.GetProcessMemoryInfo
+    query.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(MemoryCounters),
+        wintypes.DWORD,
+    ]
+    query.restype = wintypes.BOOL
+    process = kernel.GetCurrentProcess()
+
+    def read() -> int:
+        counters = MemoryCounters()
+        counters.cb = ctypes.sizeof(counters)
+        if not query(process, ctypes.byref(counters), counters.cb):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return int(counters.working_set)
+
+    read()
+    return read
+
+
 def _fallback_rss_reader() -> Callable[[], int]:
     import resource
 
@@ -152,13 +195,19 @@ def _fallback_rss_reader() -> Callable[[], int]:
 
 
 def _select_rss_reader() -> Callable[[], int]:
-    for candidate in (_darwin_rss_reader, _linux_rss_reader):
+    for candidate in (
+        _windows_rss_reader,
+        _darwin_rss_reader,
+        _linux_rss_reader,
+    ):
         try:
             reader = candidate()
         except Exception:  # noqa: BLE001 - probing a platform API
             reader = None
         if reader is not None:
             return reader
+    if sys.platform == "win32":
+        raise RuntimeError("Windows working-set measurement is unavailable")
     return _fallback_rss_reader()
 
 
@@ -686,6 +735,20 @@ def environment() -> dict[str, Any]:
         "python": sys.version.split()[0],
         "platform": platform.platform(),
         "machine": platform.machine(),
+        "python_architecture": __import__("sysconfig").get_platform(),
+        "rss_source": (
+            "GetProcessMemoryInfo.WorkingSetSize"
+            if sys.platform == "win32"
+            else (
+                "proc_pidinfo"
+                if sys.platform == "darwin"
+                else (
+                    "proc_statm"
+                    if sys.platform.startswith("linux")
+                    else "getrusage_peak"
+                )
+            )
+        ),
         "cpu_count": os.cpu_count(),
         "a11": getattr(a11, "__version__", "unknown"),
         "revision": _source_revision(),

@@ -40,7 +40,9 @@ inline std::string DispatchRejectionReason(const absl::Status& status) {
   }
   for (const auto& detail : StatusDetails(status)) {
     if (detail.is_object() && detail.contains("type") &&
-        detail["type"] == kDispatchRejectedPayload &&
+        detail["type"].is_string() &&
+        detail["type"].get_ref<const std::string&>() ==
+            kDispatchRejectedPayload &&
         detail.contains("reason") && detail["reason"].is_string()) {
       return detail["reason"].get<std::string>();
     }

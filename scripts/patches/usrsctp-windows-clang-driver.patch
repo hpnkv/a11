@@ -1,0 +1,18 @@
+usrsctp: select warning flags by compiler frontend, rather than target ABI.
+
+Clang's GNU driver targeting MSVC accepts GNU warning flags; /W4 and /wd4100
+are interpreted as filenames. Keep MSVC ABI detection for platform code.
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -167,7 +167,8 @@ if (CMAKE_C_COMPILER_ID MATCHES "MSVC" OR CMAKE_C_SIMULATE_ID MATCHES "MSVC")
+ endif()
+ 
+ # SETTINGS FOR VISUAL STUDIO COMPILER
+-if (C_COMPILER_IS_MSVC_LIKE)
++if (C_COMPILER_IS_MSVC_LIKE AND
++    NOT CMAKE_C_COMPILER_FRONTEND_VARIANT STREQUAL "GNU")
+ 	if (CMAKE_C_FLAGS MATCHES "/W[0-4]")
+ 		string(REGEX REPLACE "/W[0-4]" "/W4" CMAKE_C_FLAGS "${CMAKE_C_FLAGS}")
+ 	else ()

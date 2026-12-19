@@ -26,6 +26,7 @@ import json
 import a11
 import pytest
 from prompt_toolkit.document import Document
+from a11.tests.file_permissions import assert_private_file
 from a11.cli.backends import PROVIDERS
 from a11.cli.chat_settings import ChatSettings, ChatSettingsStore
 from a11.cli.chat_ui import ChatUI, _ChatCompleter, _WELCOME, _welcome_banner
@@ -98,8 +99,7 @@ def test_shell_tools_are_on_by_default():
         ).description
     )
     assert "do not use curl, wget" in (
-        connection.session.action_registry
-        .get_schema("shell_execute")
+        connection.session.action_registry.get_schema("shell_execute")
         .inputs["command"]
         .description
     )
@@ -135,7 +135,10 @@ def test_coding_tui_does_not_install_filesystem_tools_on_the_client(tmp_path):
     assert not connection.session.action_registry.is_registered("run_command")
 
 
-def test_footer_shows_colored_model_effort_workdir_and_task(tmp_path):
+def test_footer_shows_colored_model_effort_workdir_and_task(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path / "other-home")
     ui = ChatUI(
         _provider(),
         "model-name",
@@ -193,7 +196,11 @@ async def test_turn_shows_final_tokens_without_running_counts(
     from a11.cli import chat_ui
 
     ui = ChatUI(
-        _provider(), "model", _connection(), voice=False, shell_tools=False,
+        _provider(),
+        "model",
+        _connection(),
+        voice=False,
+        shell_tools=False,
         settings_store=ChatSettingsStore(tmp_path),
     )
     printed = []
@@ -206,9 +213,13 @@ async def test_turn_shows_final_tokens_without_running_counts(
         assert ui._tokens.output_label == "~0 tok"
         reducer.on_text("A" * 400)
         assert "tok output" not in str(ui._activity_message())
-        result = Interaction(usage_metadata=UsageMetadata(
-            input_tokens=172000, output_tokens=120, total_tokens=172120,
-        ))
+        result = Interaction(
+            usage_metadata=UsageMetadata(
+                input_tokens=172000,
+                output_tokens=120,
+                total_tokens=172120,
+            )
+        )
         reducer.on_interaction(result)
         assert ui._screen._context_usage() == "172.1K tok"
         assert "tok output" not in str(ui._activity_message())
@@ -348,7 +359,7 @@ def test_chat_settings_preserve_model_and_provider_options(tmp_path):
         provider_configs={"gpt": {"temperature": 0.2}},
     )
     assert json.loads(store.path.read_text())["model"] == "gpt-test"
-    assert store.path.stat().st_mode & 0o777 == 0o600
+    assert_private_file(store.path)
 
 
 @pytest.mark.parametrize(
@@ -461,19 +472,21 @@ def test_command_defines_coding_workspace_and_policy_flags():
     parser = argparse.ArgumentParser()
     CHAT_COMMAND.configure(parser)
 
-    args = parser.parse_args([
-        "--task",
-        "fix it",
-        "--cwd",
-        "project",
-        "--add-dir",
-        "shared",
-        "--approval",
-        "auto",
-        "--sandbox",
-        "workspace-write",
-        "--non-interactive",
-    ])
+    args = parser.parse_args(
+        [
+            "--task",
+            "fix it",
+            "--cwd",
+            "project",
+            "--add-dir",
+            "shared",
+            "--approval",
+            "auto",
+            "--sandbox",
+            "workspace-write",
+            "--non-interactive",
+        ]
+    )
 
     assert args.task == "fix it"
     assert args.cwd == "project"
@@ -507,14 +520,16 @@ def test_repeated_header_flag_collects_key_value_pairs():
     parser = argparse.ArgumentParser()
     CHAT_COMMAND.configure(parser)
 
-    args = parser.parse_args([
-        "--header",
-        "x-a11-llm-base-url",
-        "http://192.168.1.209:11434",
-        "--header",
-        "x-custom",
-        "value",
-    ])
+    args = parser.parse_args(
+        [
+            "--header",
+            "x-a11-llm-base-url",
+            "http://192.168.1.209:11434",
+            "--header",
+            "x-custom",
+            "value",
+        ]
+    )
     assert args.headers == [
         ["x-a11-llm-base-url", "http://192.168.1.209:11434"],
         ["x-custom", "value"],
@@ -525,14 +540,16 @@ def test_provider_and_model_flags_override_positionals():
     parser = argparse.ArgumentParser()
     CHAT_COMMAND.configure(parser)
 
-    args = parser.parse_args([
-        "claude",
-        "old-model",
-        "--provider",
-        "ollama",
-        "--model",
-        "new-model",
-    ])
+    args = parser.parse_args(
+        [
+            "claude",
+            "old-model",
+            "--provider",
+            "ollama",
+            "--model",
+            "new-model",
+        ]
+    )
     assert (args.provider or args.backend) == "ollama"
     assert (args.model_flag or args.model) == "new-model"
 

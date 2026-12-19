@@ -20,7 +20,6 @@ import argparse
 import asyncio
 import json
 import os
-import resource
 import sys
 import time
 from pathlib import Path
@@ -29,9 +28,8 @@ from bench.peer import PeerClient
 from bench.suites.server import Client, Fleet, Tally, _LoopLag, _drive
 
 
-def _cpu_seconds() -> float:
-    usage = resource.getrusage(resource.RUSAGE_SELF)
-    return usage.ru_utime + usage.ru_stime
+def _cpu_nanoseconds() -> int:
+    return time.process_time_ns()
 
 
 async def _run(args: argparse.Namespace) -> int:
@@ -56,7 +54,7 @@ async def _run(args: argparse.Namespace) -> int:
             tally = Tally("client-shard")
             lag = _LoopLag()
             lag.start()
-            before_cpu = _cpu_seconds()
+            before_cpu = _cpu_nanoseconds()
             started = time.perf_counter()
             deadline = started + seconds
             stop = asyncio.Event()
@@ -66,7 +64,7 @@ async def _run(args: argparse.Namespace) -> int:
 
             await asyncio.gather(*(one(client) for client in clients))
             elapsed = time.perf_counter() - started
-            cpu = max(_cpu_seconds() - before_cpu, 0.0)
+            cpu = max(_cpu_nanoseconds() - before_cpu, 0) / 1e9
             await lag.stop()
             record = {
                 "pid": os.getpid(),

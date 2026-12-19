@@ -35,14 +35,20 @@
 #include <vector>
 
 #include <absl/base/no_destructor.h>
+#include <absl/cleanup/cleanup.h>
 #include <absl/status/status.h>
 #include <absl/status/status_macros.h>
 #include <absl/status/statusor.h>
 #include <absl/strings/str_cat.h>
 #include <absl/time/clock.h>
-#include <fcntl.h>
 #include <sqlite3.h>
+
+#if defined(_WIN32)
+#include <windows.h>
+#else
+#include <fcntl.h>
 #include <unistd.h>
+#endif
 
 #include "a11/concurrency/future.h"
 #include "a11/io/file.h"
@@ -66,6 +72,11 @@ constexpr absl::Duration kBusyRetryBudget = absl::Seconds(10);
 /** Initial backoff between busy retries; doubles up to the cap below. */
 constexpr absl::Duration kBusyRetryInitialBackoff = absl::Milliseconds(1);
 constexpr absl::Duration kBusyRetryMaximumBackoff = absl::Milliseconds(50);
+
+std::string PathUtf8(const std::filesystem::path& path) {
+  const auto bytes = path.u8string();
+  return {bytes.begin(), bytes.end()};
+}
 
 /** Translate a SQLite result code into the closest absl::Status. */
 absl::Status SqliteStatus(sqlite3* handle, int code, std::string_view what) {
@@ -119,11 +130,12 @@ absl::Status EnsureSqliteInitialized() {
 }
 
 /** fsync a directory so a rename into it survives a crash. */
+#if !defined(_WIN32)
 absl::Status SyncDirectory(const std::filesystem::path& directory) {
   const int fd = ::open(directory.c_str(), O_RDONLY);
   if (fd < 0) {
     return absl::InternalError(absl::StrCat("Cannot open blob directory ",
-                                            directory.string(), ": ",
+                                            PathUtf8(directory), ": ",
                                             std::strerror(errno)));
   }
   const int synced = ::fsync(fd);
@@ -131,11 +143,12 @@ absl::Status SyncDirectory(const std::filesystem::path& directory) {
   ::close(fd);
   if (synced != 0) {
     return absl::InternalError(absl::StrCat("Cannot fsync blob directory ",
-                                            directory.string(), ": ",
+                                            PathUtf8(directory), ": ",
                                             std::strerror(saved_errno)));
   }
   return absl::OkStatus();
 }
+#endif
 
 /** The process-wide table of open roots, so one root means one database. */
 struct Registry {
@@ -389,25 +402,25 @@ absl::StatusOr<std::shared_ptr<SqliteDatabase>> SqliteDatabase::Open(
   std::filesystem::create_directories(root, error);
   if (error) {
     return absl::InternalError(absl::StrCat("Cannot create chunk store root ",
-                                            root.string(), ": ",
+                                            PathUtf8(root), ": ",
                                             error.message()));
   }
   const std::filesystem::path canonical =
       std::filesystem::weakly_canonical(root, error);
   if (error) {
     return absl::InternalError(absl::StrCat("Cannot resolve chunk store root ",
-                                            root.string(), ": ",
+                                            PathUtf8(root), ": ",
                                             error.message()));
   }
   std::filesystem::create_directories(canonical / "blobs", error);
   if (error) {
     return absl::InternalError(
-        absl::StrCat("Cannot create blob directory under ", canonical.string(),
+        absl::StrCat("Cannot create blob directory under ", PathUtf8(canonical),
                      ": ", error.message()));
   }
 
   Registry& registry = GetRegistry();
-  const std::string key = canonical.string();
+  const std::string key = PathUtf8(canonical);
   thread::MutexLock lock(&registry.mu);
   const auto found = registry.databases.find(key);
   if (found != registry.databases.end()) {
@@ -433,10 +446,12 @@ SqliteDatabase::OpenConnection(bool read_only) const {
   flags |= read_only ? SQLITE_OPEN_READONLY
                      : (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
   sqlite3* handle = nullptr;
-  const int code = sqlite3_open_v2(file.c_str(), &handle, flags, nullptr);
+  const std::string encoded_file = PathUtf8(file);
+  const int code =
+      sqlite3_open_v2(encoded_file.c_str(), &handle, flags, nullptr);
   if (code != SQLITE_OK) {
-    absl::Status status =
-        SqliteStatus(handle, code, absl::StrCat("Cannot open ", file.string()));
+    absl::Status status = SqliteStatus(
+        handle, code, absl::StrCat("Cannot open ", PathUtf8(file)));
     sqlite3_close_v2(handle);
     return status;
   }
@@ -726,64 +741,46 @@ absl::StatusOr<std::string> SqliteDatabase::WriteBlob(
   const std::filesystem::path temporary =
       directory / absl::StrCat(".tmp-", name);
 
-  const int fd = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
-  if (fd < 0) {
-    return absl::InternalError(absl::StrCat(
-        "Cannot create blob ", temporary.string(), ": ", std::strerror(errno)));
-  }
-  size_t written = 0;
-  while (written < data.size()) {
-    const ssize_t wrote =
-        ::write(fd, data.data() + written, data.size() - written);
-    if (wrote < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      const int saved_errno = errno;
-      ::close(fd);
-      std::error_code ignored;
-      std::filesystem::remove(temporary, ignored);
-      return absl::InternalError(absl::StrCat("Cannot write blob ",
-                                              temporary.string(), ": ",
-                                              std::strerror(saved_errno)));
-    }
-    written += static_cast<size_t>(wrote);
-  }
-  if (::fsync(fd) != 0) {
-    const int saved_errno = errno;
-    ::close(fd);
+  ABSL_ASSIGN_OR_RETURN(auto output,
+                        io::File::Open(PathUtf8(temporary),
+                                       io::OpenMode::kCreateExclusive, 0600));
+  const absl::Cleanup remove_temporary = [&] {
     std::error_code ignored;
     std::filesystem::remove(temporary, ignored);
-    return absl::InternalError(absl::StrCat("Cannot fsync blob ",
-                                            temporary.string(), ": ",
-                                            std::strerror(saved_errno)));
-  }
-  ::close(fd);
+  };
+  ABSL_RETURN_IF_ERROR(io::WriteAll(output, data));
+  ABSL_RETURN_IF_ERROR(output.Sync());
+  ABSL_RETURN_IF_ERROR(output.Close());
 
+#if defined(_WIN32)
+  // Same-volume, exclusive publication; request Windows' write-through move.
+  // POSIX directory fsync is unavailable to a standard Windows user.
+  if (!MoveFileExW(temporary.c_str(), final_path.c_str(),
+                   MOVEFILE_WRITE_THROUGH)) {
+    return absl::UnavailableError(
+        absl::StrCat("Cannot publish blob: Windows error ", GetLastError()));
+  }
+#else
   std::error_code error;
   std::filesystem::rename(temporary, final_path, error);
   if (error) {
-    std::error_code ignored;
-    std::filesystem::remove(temporary, ignored);
     return absl::InternalError(absl::StrCat(
-        "Cannot publish blob ", final_path.string(), ": ", error.message()));
+        "Cannot publish blob ", PathUtf8(final_path), ": ", error.message()));
   }
-  // fsync on the file made its contents durable but not its directory entry.
-  // Without this a crash can leave a committed row referencing a blob that is
-  // no longer reachable.
   ABSL_RETURN_IF_ERROR(SyncDirectory(directory));
+#endif
   return name;
 }
 
 absl::StatusOr<std::string> SqliteDatabase::ReadBlob(
     std::string_view name) const {
   const std::filesystem::path path = blobs_directory() / std::string(name);
-  auto input = io::File::Adopt(::open(path.c_str(), O_RDONLY | O_CLOEXEC),
-                               io::OpenMode::kRead);
-  if (input.descriptor() < 0) {
+  auto opened = io::File::Open(PathUtf8(path));
+  if (!opened.ok()) {
     return absl::DataLossError(absl::StrCat(
-        "Chunk store blob ", name, " is missing from ", path.string()));
+        "Chunk store blob ", name, " cannot be opened: ", opened.status()));
   }
+  auto input = std::move(*opened);
   auto info = input.Stat();
   const size_t hint = info.ok() ? static_cast<size_t>(std::min<io::Offset>(
                                       info->size, 16 * 1024 * 1024))
@@ -793,7 +790,7 @@ absl::StatusOr<std::string> SqliteDatabase::ReadBlob(
                   {.expected_bytes = hint});
   if (!contents.ok()) {
     return absl::DataLossError(
-        absl::StrCat("Cannot read chunk store blob ", path.string()));
+        absl::StrCat("Cannot read chunk store blob ", PathUtf8(path)));
   }
   return contents;
 }
@@ -821,7 +818,7 @@ absl::StatusOr<size_t> SqliteDatabase::SweepOrphanBlobs() {
   std::filesystem::directory_iterator iterator(directory, error);
   if (error) {
     return absl::InternalError(absl::StrCat("Cannot scan blob directory ",
-                                            directory.string(), ": ",
+                                            PathUtf8(directory), ": ",
                                             error.message()));
   }
   for (const auto& entry : iterator) {
@@ -837,7 +834,7 @@ absl::StatusOr<size_t> SqliteDatabase::SweepOrphanBlobs() {
     if (modified >= cutoff) {
       continue;  // Too fresh: a commit referencing it may still be in flight.
     }
-    candidates.push_back(entry.path().filename().string());
+    candidates.push_back(PathUtf8(entry.path().filename()));
   }
 
   // Decide inside a write transaction so the reference check cannot race a

@@ -29,7 +29,11 @@
 #include <system_error>
 
 #include <absl/strings/str_cat.h>
+#if defined(_WIN32)
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
 
 namespace a11::testing {
 
@@ -51,10 +55,14 @@ class TempDir {
   explicit TempDir(std::string_view label = "a11-test") {
     static std::atomic<unsigned long long> counter{0};
     const auto unique = counter.fetch_add(1, std::memory_order_relaxed);
-    path_ =
-        std::filesystem::temp_directory_path() /
-        absl::StrCat(label, "-", static_cast<unsigned long long>(::getpid()),
-                     "-", unique);
+#if defined(_WIN32)
+    const auto process_id = static_cast<unsigned long long>(::_getpid());
+#else
+    const auto process_id = static_cast<unsigned long long>(::getpid());
+#endif
+    path_ = std::filesystem::temp_directory_path() /
+            std::filesystem::u8path(
+                absl::StrCat(label, "-", process_id, "-", unique));
     std::filesystem::create_directories(path_);
   }
 
@@ -70,7 +78,10 @@ class TempDir {
   [[nodiscard]] const std::filesystem::path& path() const { return path_; }
 
   /** The directory path as a string, for APIs that take one. */
-  [[nodiscard]] std::string string() const { return path_.string(); }
+  [[nodiscard]] std::string string() const {
+    const auto bytes = path_.u8string();
+    return {bytes.begin(), bytes.end()};
+  }
 
  private:
   std::filesystem::path path_;

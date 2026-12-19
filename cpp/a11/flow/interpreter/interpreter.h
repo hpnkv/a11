@@ -70,6 +70,8 @@ struct RunOptions {
   std::shared_ptr<actions::ActionRegistry> registry;
 
   /// Bound for the run and the standard-library actions it starts.
+  /// Expiry ends the program normally. Earlier action deadlines and unrelated
+  /// failures retain their error status.
   std::optional<absl::Duration> timeout;
 
   /**

@@ -200,8 +200,15 @@ jobs:
           path: a11-cpp-*.tar.gz
           if-no-files-found: error
 
+  windows:
+    needs: validate
+    uses: ./.github/workflows/windows.yml
+    with:
+      release_ref: ${{ inputs.release_tag || github.ref_name }}
+      package: true
+
   publish:
-    needs: [validate, wheels, sdist, cpp-archive]
+    needs: [validate, wheels, sdist, cpp-archive, windows]
     if: ${{ always() && !failure() && !cancelled() }}
     runs-on: ubuntu-latest
     environment: release
@@ -273,7 +280,29 @@ jobs:
           pattern: cpp-sdk-linux-*
           path: release-assets
           merge-multiple: true
-      - name: Publish Python distributions to PyPI
+      - name: Require complete Windows release artifacts
+        env:
+          A11_RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          version = os.environ['A11_RELEASE_VERSION']
+          wheels = {path.name for path in Path('dist').glob('*.whl')}
+          expected = {
+              f'a11_kit-{version}-cp{abi}-cp{abi}-win_{arch}.whl'
+              for abi in ('311', '312', '313', '314')
+              for arch in ('amd64', 'arm64')
+          }
+          actual = {name for name in wheels if '-win_' in name}
+          if actual != expected:
+              raise SystemExit(f'Windows wheel matrix mismatch: missing={expected - actual}, unexpected={actual - expected}')
+          for arch in ('arm64', 'x64'):
+              path = Path('release-assets') / f'a11-cpp-{version}-windows-{arch}.zip'
+              if not path.is_file():
+                  raise SystemExit(f'Missing Windows SDK: {path}')
+          PY
+      - name: Upload Python distributions to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist

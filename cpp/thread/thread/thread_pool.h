@@ -31,8 +31,8 @@ namespace internal {
 Fiber* absl_nullable GetScheduledFiberPtr();
 
 // The CPUs this process is allowed to run on, in ascending order. Empty when
-// the platform has no way to ask -- which is every platform except Linux, and
-// notably includes Apple arm64; see the affinity block in thread_pool.cc.
+// the platform provides no CPU pinning. Windows IDs are group * 64 + index.
+// Apple arm64 has no hard pinning; see the affinity block in thread_pool.cc.
 std::vector<int> ProcessAllowedCpus();
 
 // Parses an A11_POOL_PIN spec against `allowed`.

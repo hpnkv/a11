@@ -41,6 +41,10 @@
 
 #include "sdk/flow/actions/policy.h"
 
+namespace a11::process {
+class LaunchRestriction;
+}
+
 namespace a11::sdk::flow {
 
 /** @brief What kind of confinement a system can apply. */
@@ -48,6 +52,7 @@ enum class SandboxKind {
   kNone,      ///< Nothing available; the policy is this library's checks alone.
   kLandlock,  ///< Linux LSM, applied in the child before exec.
   kSeatbelt,  ///< macOS, applied by exec'ing through sandbox-exec.
+  kProcessContainer,  ///< Windows native process security environment.
 };
 
 /**
@@ -134,6 +139,11 @@ class Sandbox {
   /** @brief A one-line description, for the action's `sandbox` output port. */
   [[nodiscard]] std::string Describe() const;
 
+  /// Prepared native launch enforcement, retained by the process owner.
+  std::shared_ptr<const process::LaunchRestriction> restriction() const {
+    return restriction_;
+  }
+
  private:
   Sandbox() = default;
 
@@ -143,6 +153,7 @@ class Sandbox {
   /// Seatbelt: the profile text, built before the fork and passed as argv.
   std::string profile_;
   std::string description_;
+  std::shared_ptr<const process::LaunchRestriction> restriction_;
 };
 
 }  // namespace a11::sdk::flow

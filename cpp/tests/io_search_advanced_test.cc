@@ -340,9 +340,11 @@ TEST(IoAtomicFile, ReplaceAndAbandon) {
     file >> value;
     EXPECT_EQ(value, "replacement");
   }
-  EXPECT_EQ(std::distance(std::filesystem::directory_iterator(directory),
-                          std::filesystem::directory_iterator()),
-            1);
+  std::vector<std::string> names;
+  for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+    names.push_back(entry.path().filename().string());
+  }
+  EXPECT_EQ(names, (std::vector<std::string>{"index"}));
   std::filesystem::remove_all(directory);
 }
 

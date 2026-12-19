@@ -41,18 +41,31 @@ def stop_on_signals() -> Iterator[asyncio.Event]:
     loop = asyncio.get_running_loop()
     stop = asyncio.Event()
     installed: list[signal.Signals] = []
-    for number in (signal.SIGINT, signal.SIGTERM):
+    fallback: dict[signal.Signals, object] = {}
+    numbers = [signal.SIGINT, signal.SIGTERM]
+    if hasattr(signal, "SIGBREAK"):
+        numbers.append(signal.SIGBREAK)
+
+    def stop_from_signal(number, frame):
+        del number, frame
+        loop.call_soon_threadsafe(stop.set)
+
+    for number in numbers:
         try:
             loop.add_signal_handler(number, stop.set)
             installed.append(number)
         except NotImplementedError:
-            # Not a POSIX loop; the KeyboardInterrupt path in `cli.app` remains.
-            pass
+            # Windows' Proactor loop has no add_signal_handler. The CRT/Python
+            # handler still runs on the main thread and can wake that loop.
+            fallback[number] = signal.getsignal(number)
+            signal.signal(number, stop_from_signal)
     try:
         yield stop
     finally:
         for number in installed:
             loop.remove_signal_handler(number)
+        for number, previous in fallback.items():
+            signal.signal(number, previous)
 
 
 __all__ = ["stop_on_signals"]

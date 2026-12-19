@@ -113,11 +113,12 @@ void BindDebug(py::module_& module) {
   module.def("request_fiber_dump", &thread::RequestFiberDump,
              "Asks the watchdog thread to log a report. Requires a watchdog.");
 
-  module.def(
-      "install_fiber_dump_signal_handler",
-      &thread::InstallFiberDumpSignalHandler, py::arg("signal_number") = 0,
-      "Installs a handler that logs a fiber report on a signal, default "
-      "SIGUSR2 or A11_FIBER_DUMP_SIGNAL. Returns whether it was installed.");
+  module.def("install_fiber_dump_signal_handler",
+             &thread::InstallFiberDumpSignalHandler,
+             py::arg("signal_number") = 0,
+             "Installs a handler that logs a fiber report on a signal, default "
+             "SIGUSR2 (POSIX), SIGBREAK (Windows), or A11_FIBER_DUMP_SIGNAL. "
+             "Returns whether it was installed.");
 
   module.def("current_fiber_id", &thread::CurrentFiberId,
              "The calling fiber's id, or 0 when the caller is not on a fiber.");

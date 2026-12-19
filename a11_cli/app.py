@@ -63,6 +63,24 @@ class Command:
     loader: Callable[[], Command] | None = None
 
 
+class _ArgumentParser(argparse.ArgumentParser):
+    def parse_known_args(self, args=None, namespace=None):
+        target = self.get_default("_literal_arguments")
+        arguments = list(sys.argv[1:] if args is None else args)
+        if target is None or "--" not in arguments:
+            return super().parse_known_args(arguments, namespace)
+        separator = arguments.index("--")
+        parsed, unknown = super().parse_known_args(
+            arguments[:separator], namespace
+        )
+        setattr(
+            parsed,
+            target,
+            [*getattr(parsed, target, ()), *arguments[separator + 1 :]],
+        )
+        return parsed, unknown
+
+
 def build_parser(
     commands: Sequence[Command], *, selected: str | None = None
 ) -> argparse.ArgumentParser:
@@ -71,7 +89,7 @@ def build_parser(
     Other commands retain their top-level help entries. With no selection,
     all argument definitions are loaded for callers that reuse the parser.
     """
-    parser = argparse.ArgumentParser(prog=_PROG, description=_DESCRIPTION)
+    parser = _ArgumentParser(prog=_PROG, description=_DESCRIPTION)
     parser.set_defaults(_command=None)
 
     subparsers = parser.add_subparsers(

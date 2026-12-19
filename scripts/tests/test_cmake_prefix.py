@@ -25,21 +25,22 @@ SCRIPT = Path(__file__).resolve().parents[1] / "relocate_cmake_prefix.cmake"
 class CMakePrefixTest(unittest.TestCase):
     def test_relocation_preserves_unchanged_files(self):
         with tempfile.TemporaryDirectory() as temporary:
-            prefix = Path(temporary) / "prefix"
+            prefix = Path(temporary) / "prefix with spaces"
+            prefix_text = prefix.as_posix()
             metadata = prefix / "lib/cmake/example/Targets.cmake"
             metadata.parent.mkdir(parents=True)
             metadata.write_text(
-                f'set(includes "{prefix}/include")\n'
+                f'set(includes "{prefix_text}/include")\n'
                 'set(frameworks "/Applications/Xcode.app/Contents/Developer/'
                 "Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/System/"
                 'Library/Frameworks/CoreAudio.framework")\n'
             )
             pkgconfig = prefix / "lib/pkgconfig/example.pc"
             pkgconfig.parent.mkdir(parents=True)
-            pkgconfig.write_text(f"prefix={prefix}\n")
+            pkgconfig.write_text(f"prefix={prefix_text}\n")
             build = prefix / ".a11-build/build.cmake"
             build.parent.mkdir()
-            build.write_text(f"set(build_prefix {prefix})\n")
+            build.write_text(f'set(build_prefix "{prefix_text}")\n')
             command = [
                 "cmake",
                 f"-DA11_RELOCATE_PREFIX={prefix}",
@@ -55,7 +56,7 @@ class CMakePrefixTest(unittest.TestCase):
             self.assertEqual(
                 pkgconfig.read_text(), "prefix=${pcfiledir}/../..\n"
             )
-            self.assertIn(str(prefix), build.read_text())
+            self.assertIn(prefix_text, build.read_text())
             timestamps = [
                 path.stat().st_mtime_ns for path in (metadata, pkgconfig)
             ]

@@ -529,6 +529,7 @@ def _normalise_annotations(stub: str, submodule: str | None = None) -> str:
         "__hash__: None = None",
     )
 
+    stub = stub.replace("types.CapsuleType", "typing_extensions.CapsuleType")
     stub = re.sub(r"(?<![.\w])Mapping(?=\[)", "collections.abc.Mapping", stub)
     stub = re.sub(
         r"(?<![.\w])AsyncIterator(?=\[)",
@@ -662,6 +663,20 @@ def _normalise_stub(
     stub = _normalise_protocol_methods(stub, methods)
     stub = _dedent_docstrings(stub)
     stub = _normalise_annotations(stub, submodule)
+    # Python 3.14 materializes this implementation cache during introspection.
+    # It is neither a model field nor part of the exported type contract.
+    lines = stub.splitlines(keepends=True)
+    removed = set()
+    for node in ast.walk(ast.parse(stub)):
+        if (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "__annotations_cache__"
+        ):
+            removed.update(range(node.lineno - 1, node.end_lineno))
+    stub = "".join(
+        line for number, line in enumerate(lines) if number not in removed
+    )
     if submodule is None:
         stub = _narrow_obj_type_readers(stub)
         stub = _split_on_allow_none(stub)
@@ -694,7 +709,7 @@ def _normalise_stub(
         )
     if not stub.startswith("# Copyright"):
         stub = _LICENSE_HEADER + stub
-    path.write_text(stub)
+    path.write_text(stub, newline="\n")
 
 
 def _generate(output_dir: Path) -> Path:

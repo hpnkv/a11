@@ -18,8 +18,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import pathlib
+import re
 import shlex
+import stat
 import uuid
 from dataclasses import dataclass, field
 
@@ -235,9 +238,22 @@ APPLY_PATCH_SCHEMA = a11.ActionSchema(
         " entire multi-file patch is preflighted before any"
         " file changes; a context/preimage mismatch changes nothing. The only"
         " output is unary `result`, exactly"
-        " `{changed_files: [workspace-relative path]}`."
+        " `{changed_files: [path]}`. Paths are workspace-root-relative when"
+        " inside the primary root, otherwise canonical absolute paths. An"
+        " optional cwd selects another allowed project root; patch headers"
+        " are relative to that directory. This avoids traversing project"
+        " symlinks, which Git deliberately refuses."
     ),
     inputs={
+        "cwd": _port(
+            "cwd",
+            "text/plain",
+            "Optional patch base directory inside an allowed write root."
+            " Relative to the coding cwd unless absolute; omit for the"
+            " primary workspace root. Patch paths must be relative to this"
+            " directory. The complete patch is still permission checked and"
+            " preflighted before applying.",
+        ),
         "patch": _port(
             "patch",
             "text/plain",
@@ -255,7 +271,9 @@ APPLY_PATCH_SCHEMA = a11.ActionSchema(
         "result": _port(
             "result",
             "application/json",
-            "Object `{changed_files: [workspace-relative path]}`; no diff text"
+            "Object `{changed_files: [path]}`; paths inside the primary root"
+            " are relative to that root, other allowed roots use canonical"
+            " absolute paths. No diff text"
             " is returned because the submitted patch already contains it.",
             typeinfo=dict,
         )
@@ -379,15 +397,17 @@ REPORT_COMPLETION_SCHEMA = a11.ActionSchema(
     description=(
         "Finish the coding turn after implementation and proportionate"
         " verification. Pass required plain-text `summary` plus optional"
-        " plain-text `checks` and `remaining` as separate inputs. Do not pass"
-        " a single object and do not invent a `files` input: changed files"
-        " come from session state. The unary `result` is only"
-        " `{reported: true, changed_file_count: N}`. Inputs and command"
-        " history are not echoed. The completion is saved in session state."
-        " Keep inputs"
-        " concise; summarize verification outcomes without transcripts."
-        " Call once, only when no further tool"
-        " work is needed; use `remaining` for genuine unresolved work."
+        " plain-text `checks` and `remaining` as separate inputs. Do not pass a"
+        " single object and do not invent a `files` input: changed files come"
+        " from session state. The unary `result` is only `{reported: true,"
+        " changed_file_count: N, tracking_scope: 'apply_patch'}`. The count"
+        " covers this coding context's patch tracker only; shell commands and"
+        " external IDE Actions are not included. Do not treat zero as evidence"
+        " that those tools made no changes. Inputs and command history are not"
+        " echoed. The completion is saved in session state. Keep inputs"
+        " concise; summarize verification outcomes without transcripts. Call"
+        " once, only when no further tool work is needed; use `remaining` for"
+        " genuine unresolved work."
     ),
     inputs={
         "summary": _port(
@@ -414,7 +434,9 @@ REPORT_COMPLETION_SCHEMA = a11.ActionSchema(
         "result": _port(
             "result",
             "application/json",
-            "Acknowledgement `{reported: true, changed_file_count: N}` only;"
+            "Acknowledgement with reported=true, changed_file_count and"
+            " tracking_scope='apply_patch'. The count excludes shell and IDE"
+            " mutations;"
             " no input echo, scripts, or command history.",
             typeinfo=dict,
         )
@@ -845,6 +867,15 @@ async def _native_lines(
     line_limit: int | None = None,
 ) -> tuple[list[str], dict[str, object]]:
     """Run a fixed tool command in the native sandbox and collect its lines."""
+    if os.name == "nt" and program == "git":
+        # A restricted child cannot establish Administrators group ownership
+        # accepted by its elevated parent. Trust only the selected root paths.
+        trusted = [
+            option
+            for root in context.workspace.read_roots
+            for option in ("-c", f"safe.directory={root.as_posix()}")
+        ]
+        arguments = [*trusted, *arguments]
     output = a11.AsyncNode(
         a11.LocalChunkStore(f"coding-tool-{uuid.uuid4().hex}")
     )
@@ -968,10 +999,11 @@ async def list_files(action: a11.Action, context: CodingContext) -> None:
             relative = None
         if relative is not None:
             pathspec = str(relative) if relative.parts else "."
-            lines, result = await _native_lines(
+            lines, result = await _git_lines_without_links(
                 context,
-                "git",
                 [
+                    "-c",
+                    "core.quotePath=false",
                     "-C",
                     str(context.workspace.root),
                     "ls-files",
@@ -1036,6 +1068,7 @@ async def search_text(action: a11.Action, context: CodingContext) -> None:
             message="The search query cannot be empty.",
         ).to_exception()
     path = context.workspace.resolve(raw_path)
+    result_base = context.workspace.cwd
     command = ["rg", "-n", "--no-heading", "--color", "never"]
     if not regex:
         command.append("-F")
@@ -1054,10 +1087,11 @@ async def search_text(action: a11.Action, context: CodingContext) -> None:
             relative = None
         git_succeeded = False
         if relative is not None:
-            lines, result = await _native_lines(
+            lines, result = await _git_lines_without_links(
                 context,
-                "git",
                 [
+                    "-c",
+                    "core.quotePath=false",
                     "-C",
                     str(context.workspace.root),
                     "grep",
@@ -1075,12 +1109,13 @@ async def search_text(action: a11.Action, context: CodingContext) -> None:
                 ],
                 context.workspace.cwd,
                 line_limit=limit + 1,
+                search_results=True,
             )
             git_succeeded = (
                 result["exit_code"] in {0, 1} or result.get("stopped_early")
             ) and not any(line.startswith("stderr: ") for line in lines)
             if git_succeeded:
-                lines = [str(context.workspace.root / line) for line in lines]
+                result_base = context.workspace.root
         if not git_succeeded:
             lines, result = await _grep_search(
                 context, path, query, regex=regex, limit=limit
@@ -1092,10 +1127,91 @@ async def search_text(action: a11.Action, context: CodingContext) -> None:
         ).to_exception()
     await action["result"].finalize(
         {
-            "matches": lines[:limit],
+            "matches": [
+                _search_result(line, result_base) for line in lines[:limit]
+            ],
             "truncated": len(lines) > limit,
         }
     )
+
+
+def _search_result(line: str, base: pathlib.Path) -> str:
+    fields = re.split(r":([0-9]+):", line, maxsplit=1)
+    if len(fields) != 3:
+        return line
+    filename, number, text = fields
+    return f"{base / filename}:{number}:{text}"
+
+
+async def _git_lines_without_links(
+    context: CodingContext,
+    arguments: list[str],
+    cwd: pathlib.Path,
+    *,
+    line_limit: int,
+    search_results: bool = False,
+) -> tuple[list[str], dict[str, object]]:
+    excluded: set[str] = set()
+    links: dict[pathlib.Path, bool] = {}
+    root = context.workspace.root
+    while True:
+        lines, result = await _native_lines(
+            context,
+            "git",
+            [
+                *arguments,
+                *(f":(top,literal,exclude){path}" for path in sorted(excluded)),
+            ],
+            cwd,
+            line_limit=line_limit,
+        )
+        if (os.name != "nt" and search_results) or (
+            result["exit_code"] not in {0, 1}
+            and not result.get("stopped_early")
+        ):
+            return lines, result
+        found: set[str] = set()
+        for line in lines:
+            filename = line
+            if search_results:
+                fields = re.split(r":([0-9]+):", line, maxsplit=1)
+                if len(fields) != 3:
+                    continue
+                filename = fields[0]
+            path = root
+            for part in pathlib.Path(filename).parts:
+                path /= part
+                if path not in links:
+                    try:
+                        info = path.lstat()
+                    except OSError as error:
+                        raise Status(
+                            code=StatusCode.UNAVAILABLE,
+                            message=(
+                                f"Cannot inspect search result path: {error}"
+                            ),
+                        ).to_exception() from error
+                    links[path] = stat.S_ISLNK(info.st_mode) or (
+                        os.name == "nt"
+                        and info.st_reparse_tag
+                        in {
+                            stat.IO_REPARSE_TAG_SYMLINK,
+                            stat.IO_REPARSE_TAG_MOUNT_POINT,
+                        }
+                    )
+                if links[path]:
+                    found.add(path.relative_to(root).as_posix())
+                    break
+        if not found:
+            return lines, result
+        if not found - excluded:
+            raise Status(
+                code=StatusCode.INTERNAL,
+                message="Git search did not exclude a directory link.",
+            ).to_exception()
+        # Exclude links before applying the result cap; filtering an already
+        # capped result can hide every real match behind linked content.
+        excluded.update(found)
 
 
 async def _grep_search(
@@ -1232,18 +1348,28 @@ def _normalize_patch(patch: str) -> str:
 async def apply_patch(action: a11.Action, context: CodingContext) -> None:
     patch = _normalize_patch(await action["patch"].consume(str))
     paths = _patch_paths(patch)
-    resolved = [context.workspace.resolve(path, write=True) for path in paths]
+    cwd = await _optional(action, "cwd", str, str(context.workspace.root))
+    base = context.workspace.resolve(cwd, write=True, directory=True)
+    resolved = [
+        context.workspace.resolve(base / path, write=True) for path in paths
+    ]
     await context.policy.authorize("workspace patch", ", ".join(paths))
     for path in resolved:
         context.workspace.resolve(path, write=True)
 
     arguments = ["apply", "--recount", "--whitespace=nowarn", "-p1"]
+    # Patch paths belong to this checked base. Stop repository discovery before
+    # its parent; the empty entry keeps Git from resolving that outside path.
+    environment = {
+        "GIT_CEILING_DIRECTORIES": os.pathsep + base.parent.as_posix()
+    }
     lines, result = await _native_lines(
         context,
         "git",
         [*arguments, "--check"],
-        context.workspace.root,
+        base,
         stdin_data=patch.encode(),
+        environment=environment,
     )
     if result["exit_code"]:
         raise Status(
@@ -1254,18 +1380,27 @@ async def apply_patch(action: a11.Action, context: CodingContext) -> None:
         context,
         "git",
         arguments,
-        context.workspace.root,
+        base,
         stdin_data=patch.encode(),
+        environment=environment,
     )
     if result["exit_code"]:
         raise Status(
             code=StatusCode.ABORTED,
             message=f"Patch application failed: {'; '.join(lines)}",
         ).to_exception()
-    context.workspace.changed_files.update(paths)
-    context.action_log.append({"action": "apply_patch", "paths": paths})
-    await action.log(f"Applied a patch to {', '.join(paths)}.")
-    await action["result"].finalize({"changed_files": paths})
+    changed = [
+        (
+            str(path.relative_to(context.workspace.root))
+            if path.is_relative_to(context.workspace.root)
+            else str(path)
+        )
+        for path in resolved
+    ]
+    context.workspace.changed_files.update(changed)
+    context.action_log.append({"action": "apply_patch", "paths": changed})
+    await action.log(f"Applied a patch to {', '.join(changed)}.")
+    await action["result"].finalize({"changed_files": changed})
 
 
 async def file_diff(action: a11.Action, context: CodingContext) -> None:
@@ -1387,6 +1522,7 @@ async def report_completion(action: a11.Action, context: CodingContext) -> None:
         {
             "reported": True,
             "changed_file_count": len(context.workspace.changed_files),
+            "tracking_scope": "apply_patch",
         }
     )
 

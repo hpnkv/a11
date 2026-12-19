@@ -122,6 +122,29 @@ register_json_codec(
 )
 
 
+def _register_device_info_codec() -> None:
+    registry = get_global_serialization_registry()
+    set_global_type_tag(AudioDeviceInfo, serial_tags.AUDIO_DEVICE_INFO)
+
+    def _deserialize(chunk: Any) -> AudioDeviceInfo:
+        text = bytes(chunk.data).decode("utf-8")
+        return _native.audio_device_info_from_json(text)
+
+    try:
+        registry.register(
+            AudioDeviceInfo,
+            "application/json",
+            _native.audio_device_info_to_json,
+            _deserialize,
+            receives_chunk=True,
+        )
+    except StatusException:
+        pass  # already registered in this process
+
+
+_register_device_info_codec()
+
+
 def _register_audio_buffer_codec() -> None:
     """Register the MessagePack codec for AudioBuffer on the global registry.
 

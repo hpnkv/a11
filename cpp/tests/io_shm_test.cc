@@ -15,34 +15,77 @@
  */
 
 #include <filesystem>
+#include <string>
 #include <thread>
 
+#include <absl/status/status.h>
 #include <absl/time/clock.h>
+#include <absl/time/time.h>
 #include <gtest/gtest.h>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include "a11/io/internal/windows_path.h"
+#include "a11/io/internal/windows_security.h"
+#else
 #include <unistd.h>
+#endif
 
 #include "a11/io/shm/manager.h"
 #include "thread/boost_primitives.h"
 
 namespace a11::io {
 namespace {
+
+Offset NativePageSize() {
+#if defined(_WIN32)
+  SYSTEM_INFO info{};
+  GetSystemInfo(&info);
+  return static_cast<Offset>(info.dwPageSize);
+#else
+  return static_cast<Offset>(::sysconf(_SC_PAGESIZE));
+#endif
+}
+
+void CreatePrivateDirectory(const std::filesystem::path& path) {
+#if defined(_WIN32)
+  internal::CreationSecurity security;
+  ASSERT_TRUE(security.Initialize(0700).ok());
+  ASSERT_TRUE(CreateDirectoryW(path.c_str(), security.get()))
+      << "CreateDirectoryW failed: " << GetLastError();
+#else
+  ASSERT_TRUE(std::filesystem::create_directory(path));
+  std::filesystem::permissions(path, std::filesystem::perms::owner_all);
+#endif
+}
+
 class ManagerFixture : public testing::Test {
  protected:
   void SetUp() override {
     directory_ =
         std::filesystem::temp_directory_path() /
         ("a11-manager-" + std::to_string(absl::ToUnixNanos(absl::Now())));
-    std::filesystem::create_directory(directory_);
-    std::filesystem::permissions(directory_, std::filesystem::perms::owner_all);
+    CreatePrivateDirectory(directory_);
+#if defined(_WIN32)
+    auto endpoint =
+        internal::FromWindowsPath((directory_ / L"socket").native());
+    ASSERT_TRUE(endpoint.ok()) << endpoint.status();
+    endpoint_ = *endpoint;
+#else
     endpoint_ = (directory_ / "socket").string();
+#endif
     SharedMemoryManagerOptions options;
     options.endpoint = endpoint_;
-    options.max_bytes = static_cast<Offset>(::sysconf(_SC_PAGESIZE)) * 2;
+    options.max_bytes = NativePageSize() * 2;
     maximum_ = options.max_bytes;
     options.control.cancel = &cancel_;
     server_ = std::thread(
         [this, options] { status_ = RunSharedMemoryManager(options); });
-    for (int i = 0; i < 200 && !std::filesystem::exists(endpoint_); ++i) {
+    for (int i = 0; i < 200 && !std::filesystem::exists(directory_ / "socket");
+         ++i) {
       thread::SleepFor(absl::Milliseconds(5));
     }
   }
@@ -101,6 +144,62 @@ TEST_F(ManagerFixture, BoundsAndDuplicateConnectionLeases) {
   *second_lease = {};
   EXPECT_TRUE(absl::IsNotFound((*client)->Attach(name).status()));
   EXPECT_FALSE((*client)->Attach("/other").ok());
+}
+
+TEST_F(ManagerFixture, DisconnectedClientReleasesItsLeases) {
+  auto first = SharedMemoryClient::Connect(endpoint_);
+  ASSERT_TRUE(first.ok()) << first.status();
+  auto second = SharedMemoryClient::Connect(endpoint_);
+  ASSERT_TRUE(second.ok()) << second.status();
+  auto region = (*first)->Create(4096);
+  ASSERT_TRUE(region.ok()) << region.status();
+  const std::string name(region->name());
+  // Dropping both the region and its client releases the lease on the server.
+  *region = {};
+  first->reset();
+  EXPECT_TRUE(absl::IsNotFound((*second)->Attach(name).status()));
+}
+
+TEST(ManagerStandaloneTest, ExitsOnIdleTimeoutAndRejectsPublicDirectory) {
+  const auto directory =
+      std::filesystem::temp_directory_path() /
+      ("a11-manager-idle-" + std::to_string(absl::ToUnixNanos(absl::Now())));
+  CreatePrivateDirectory(directory);
+  std::string endpoint;
+#if defined(_WIN32)
+  auto utf8 = internal::FromWindowsPath((directory / L"socket").native());
+  ASSERT_TRUE(utf8.ok()) << utf8.status();
+  endpoint = *utf8;
+#else
+  endpoint = (directory / "socket").string();
+#endif
+  SharedMemoryManagerOptions options;
+  options.endpoint = endpoint;
+  options.idle_timeout = absl::Milliseconds(50);
+  EXPECT_TRUE(RunSharedMemoryManager(options).ok());
+  EXPECT_FALSE(std::filesystem::exists(directory / "socket"));
+
+  const auto shared_dir =
+      std::filesystem::temp_directory_path() /
+      ("a11-manager-public-" + std::to_string(absl::ToUnixNanos(absl::Now())));
+#if defined(_WIN32)
+  internal::CreationSecurity public_security;
+  ASSERT_TRUE(public_security.Initialize(0755).ok());
+  ASSERT_TRUE(CreateDirectoryW(shared_dir.c_str(), public_security.get()));
+  auto shared_utf8 =
+      internal::FromWindowsPath((shared_dir / L"socket").native());
+  ASSERT_TRUE(shared_utf8.ok()) << shared_utf8.status();
+  options.endpoint = *shared_utf8;
+#else
+  ASSERT_TRUE(std::filesystem::create_directory(shared_dir));
+  std::filesystem::permissions(shared_dir, std::filesystem::perms::all);
+  options.endpoint = (shared_dir / "socket").string();
+#endif
+  EXPECT_TRUE(absl::IsPermissionDenied(RunSharedMemoryManager(options)));
+
+  std::error_code error;
+  std::filesystem::remove_all(directory, error);
+  std::filesystem::remove_all(shared_dir, error);
 }
 }  // namespace
 }  // namespace a11::io

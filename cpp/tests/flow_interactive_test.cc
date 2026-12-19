@@ -330,7 +330,9 @@ TEST(FlowInteractive, StreamingActionExposesPersistentCellsAndDiagnostics) {
       }
       ABSL_ASSIGN_OR_RETURN(auto event, data::GlobalSerializationRegistry()
                                             .FromChunk<nlohmann::json>(*chunk));
-      if (event.at("kind") == kind && event.at("sequence") == sequence) {
+      if (event.at("kind").is_string() &&
+          event.at("kind").get_ref<const std::string&>() == kind &&
+          event.at("sequence") == sequence) {
         return event;
       }
     }

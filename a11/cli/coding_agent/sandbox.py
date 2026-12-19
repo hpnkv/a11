@@ -28,6 +28,7 @@ from enum import StrEnum
 import a11
 from a11 import flow
 from a11.sdk.bash.shell import BashShell
+from a11.sdk.bash.platform import posix_executable
 from a11.status import Status, StatusCode, StatusException
 
 # Workspace discovery can legitimately enumerate large monorepos before its
@@ -76,144 +77,175 @@ def _install_native_json_schemas(registry: a11.ActionRegistry) -> None:
             {"type": "string", "minLength": 1},
         ],
     }
-    stop_event = _object({
-        "command": {
-            "const": "stop",
-            "description": "Request graceful early completion.",
+    stop_event = _object(
+        {
+            "command": {
+                "const": "stop",
+                "description": "Request graceful early completion.",
+            }
         }
-    })
+    )
     stop_event["required"] = ["command"]
 
     schemas = {
         "read_file": {
-            "options": _object({
-                "chunk_bytes": integer(
-                    "Bytes emitted in each bytes chunk; default 65536."
-                ),
-                "offset": integer(
-                    "Zero-based byte offset at which reading begins."
-                ),
-                "length": integer(
-                    "Maximum bytes to read after offset; omit for EOF."
-                ),
-                "max_bytes": integer(
-                    "Safety ceiling; exceeding it can fail with"
-                    " RESOURCE_EXHAUSTED instead of truncating the read."
-                ),
-                "omit": omit,
-                "encoding": encoding,
-            })
+            "options": _object(
+                {
+                    "chunk_bytes": integer(
+                        "Bytes emitted in each bytes chunk; default 65536."
+                    ),
+                    "offset": integer(
+                        "Zero-based byte offset at which reading begins."
+                    ),
+                    "length": integer(
+                        "Maximum bytes to read after offset; omit for EOF."
+                    ),
+                    "max_bytes": integer(
+                        "Safety ceiling; exceeding it can fail with"
+                        " RESOURCE_EXHAUSTED instead of truncating the read."
+                    ),
+                    "omit": omit,
+                    "encoding": encoding,
+                }
+            )
         },
         "list_directory": {
-            "options": _object({
-                "recursive": boolean("Walk descendants; default false."),
-                "max_depth": integer("Deepest descendant level to visit."),
-                "hidden": boolean("Include dot files; default false."),
-                "match": {
-                    "description": "Name glob, or list of globs, to include.",
-                    "oneOf": [plain_string, _array(plain_string)],
-                },
-                "kinds": {
-                    "description": "Entry kind, or kinds, to include.",
-                    "oneOf": [plain_string, _array(plain_string)],
-                },
-                "max_entries": integer("Maximum entries to emit."),
-                "omit": omit,
-                "encoding": encoding,
-            })
+            "options": _object(
+                {
+                    "recursive": boolean("Walk descendants; default false."),
+                    "max_depth": integer("Deepest descendant level to visit."),
+                    "hidden": boolean("Include dot files; default false."),
+                    "match": {
+                        "description": (
+                            "Name glob, or list of globs, to include."
+                        ),
+                        "oneOf": [plain_string, _array(plain_string)],
+                    },
+                    "kinds": {
+                        "description": "Entry kind, or kinds, to include.",
+                        "oneOf": [plain_string, _array(plain_string)],
+                    },
+                    "max_entries": integer("Maximum entries to emit."),
+                    "omit": omit,
+                    "encoding": encoding,
+                }
+            )
         },
         "stat_path": {
-            "options": _object({
-                "omit": omit,
-                "encoding": encoding,
-            })
+            "options": _object(
+                {
+                    "omit": omit,
+                    "encoding": encoding,
+                }
+            )
         },
         "write_file": {
-            "options": _object({
-                "append": boolean("Append instead of replacing."),
-                "atomic": boolean("Replace atomically when not appending."),
-                "create_parents": boolean("Create missing parent directories."),
-                "sync": boolean("Flush file data to durable storage."),
-                "mode": integer("POSIX permission mode; default 0644."),
-                "max_bytes": integer("Hard ceiling on bytes written."),
-                "omit": omit,
-                "encoding": encoding,
-            })
+            "options": _object(
+                {
+                    "append": boolean("Append instead of replacing."),
+                    "atomic": boolean("Replace atomically when not appending."),
+                    "create_parents": boolean(
+                        "Create missing parent directories."
+                    ),
+                    "sync": boolean("Flush file data to durable storage."),
+                    "mode": integer("POSIX permission mode; default 0644."),
+                    "max_bytes": integer("Hard ceiling on bytes written."),
+                    "omit": omit,
+                    "encoding": encoding,
+                }
+            )
         },
         "make_directory": {
-            "options": _object({
-                "parents": boolean("Create missing parents; default true.")
-            })
+            "options": _object(
+                {"parents": boolean("Create missing parents; default true.")}
+            )
         },
         "remove_path": {
-            "options": _object({
-                "recursive": boolean("Remove a directory tree."),
-                "missing_ok": boolean("Succeed if the path is absent."),
-            })
+            "options": _object(
+                {
+                    "recursive": boolean("Remove a directory tree."),
+                    "missing_ok": boolean("Succeed if the path is absent."),
+                }
+            )
         },
         "move_path": {
-            "options": _object({
-                "overwrite": boolean("Replace an existing destination.")
-            })
+            "options": _object(
+                {"overwrite": boolean("Replace an existing destination.")}
+            )
         },
         "copy_path": {
-            "options": _object({
-                "recursive": boolean("Copy a directory tree."),
-                "overwrite": boolean("Replace an existing destination."),
-            })
+            "options": _object(
+                {
+                    "recursive": boolean("Copy a directory tree."),
+                    "overwrite": boolean("Replace an existing destination."),
+                }
+            )
         },
         "make_temp": {
-            "options": _object({
-                "directory": boolean("Create a directory rather than a file."),
-                "prefix": string("Unique-name prefix; default 'a11-'."),
-                "suffix": string("Suffix appended to the unique name."),
-                "in": string("Workspace directory in which to create it."),
-            })
+            "options": _object(
+                {
+                    "directory": boolean(
+                        "Create a directory rather than a file."
+                    ),
+                    "prefix": string("Unique-name prefix; default 'a11-'."),
+                    "suffix": string("Suffix appended to the unique name."),
+                    "in": string("Workspace directory in which to create it."),
+                }
+            )
         },
         "random_bytes": {
-            "options": _object({
-                "count": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 1024 * 1024,
-                    "description": "Number of random bytes; default 32.",
-                },
-                "format": {
-                    "type": "string",
-                    "enum": ["hex", "base64", "base64url", "raw"],
-                    "description": (
-                        "Text encoding; raw writes only the bytes output."
-                    ),
-                },
-            })
+            "options": _object(
+                {
+                    "count": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 1024 * 1024,
+                        "description": "Number of random bytes; default 32.",
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": ["hex", "base64", "base64url", "raw"],
+                        "description": (
+                            "Text encoding; raw writes only the bytes output."
+                        ),
+                    },
+                }
+            )
         },
         "new_uuid": {
-            "options": _object({
-                "count": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": 100000,
-                    "description": "Number of UUIDs to produce; default 1.",
+            "options": _object(
+                {
+                    "count": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100000,
+                        "description": "Number of UUIDs to produce; default 1.",
+                    }
                 }
-            })
+            )
         },
         "ticker": {
-            "options": _object({
-                "every": duration,
-                "count": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "description": (
-                        "Ticks to produce; zero or omitted is unbounded."
+            "options": _object(
+                {
+                    "every": duration,
+                    "count": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": (
+                            "Ticks to produce; zero or omitted is unbounded."
+                        ),
+                    },
+                    "for": duration,
+                    "immediate": boolean(
+                        "Emit once before the first interval."
                     ),
-                },
-                "for": duration,
-                "immediate": boolean("Emit once before the first interval."),
-                "catch_up": boolean(
-                    "Deliver delayed ticks instead of counting them skipped."
-                ),
-                "omit": omit,
-            }),
+                    "catch_up": boolean(
+                        "Deliver delayed ticks instead of counting them"
+                        " skipped."
+                    ),
+                    "omit": omit,
+                }
+            ),
             "control_events": stop_event,
         },
         "sleep_for": {"control_events": stop_event},
@@ -222,27 +254,35 @@ def _install_native_json_schemas(registry: a11.ActionRegistry) -> None:
                 "description": "Ordered arguments; values are not shell-split.",
                 "oneOf": [plain_string, _array(plain_string)],
             },
-            "options": _object({
-                "cwd": string("Workspace working directory."),
-                "environment": {
-                    "type": "object",
-                    "description": "Explicit child environment variables.",
-                    "additionalProperties": {"type": "string"},
-                },
-                "clear_environment": boolean("Discard inherited variables."),
-                "grace": {
-                    "description": "Delay from SIGTERM to SIGKILL; default 5s.",
-                    "oneOf": [
-                        {"type": "number", "minimum": 0},
-                        plain_string,
-                    ],
-                },
-                "max_output_bytes": integer("Combined output byte ceiling."),
-                "max_output_lines": integer(
-                    "Stop after this many combined stdout/stderr lines."
-                ),
-                "omit": omit,
-            }),
+            "options": _object(
+                {
+                    "cwd": string("Workspace working directory."),
+                    "environment": {
+                        "type": "object",
+                        "description": "Explicit child environment variables.",
+                        "additionalProperties": {"type": "string"},
+                    },
+                    "clear_environment": boolean(
+                        "Discard inherited variables."
+                    ),
+                    "grace": {
+                        "description": (
+                            "Delay from SIGTERM to SIGKILL; default 5s."
+                        ),
+                        "oneOf": [
+                            {"type": "number", "minimum": 0},
+                            plain_string,
+                        ],
+                    },
+                    "max_output_bytes": integer(
+                        "Combined output byte ceiling."
+                    ),
+                    "max_output_lines": integer(
+                        "Stop after this many combined stdout/stderr lines."
+                    ),
+                    "omit": omit,
+                }
+            ),
             "control_events": {
                 "description": (
                     "Events sent while the process runs; close the stream "
@@ -439,8 +479,23 @@ def safe_environment() -> dict[str, str]:
         "TZ",
         "XDG_RUNTIME_DIR",
     }
+    if os.name == "nt":
+        # Windows needs these paths to load system DLLs and side-by-side
+        # assemblies even when application credentials are withheld.
+        allowed.update(
+            {
+                "SYSTEMROOT",
+                "WINDIR",
+                "SYSTEMDRIVE",
+                "COMSPEC",
+                "PATHEXT",
+                "LOCALAPPDATA",
+            }
+        )
     environment = {
-        key: value for key, value in os.environ.items() if key in allowed
+        key: value
+        for key, value in os.environ.items()
+        if (key.upper() if os.name == "nt" else key) in allowed
     }
     temporary = tempfile.gettempdir()
     environment["TMPDIR"] = temporary
@@ -493,12 +548,21 @@ async def _finalize_process_inputs(
     keep_control: bool = False,
     environment: dict[str, str] | None = None,
 ) -> None:
+    child_environment = safe_environment()
+    if program in {"bash", "find", "grep"}:
+        program = posix_executable(program)
+        if os.name == "nt":
+            child_environment["PATH"] = (
+                str(pathlib.Path(program).parent)
+                + os.pathsep
+                + child_environment.get("PATH", "")
+            )
     await action["program"].finalize(program)
     await action["arguments"].finalize(list(arguments))
     options: dict[str, object] = {
         "cwd": str(cwd),
         "clear_environment": True,
-        "environment": safe_environment() | dict(environment or {}),
+        "environment": child_environment | dict(environment or {}),
         "max_output_bytes": max_output_bytes,
         "omit": ["stdout", "stderr"],
     }
@@ -517,8 +581,7 @@ async def _finalize_process_inputs(
 def make_process_action(registry: a11.ActionRegistry) -> a11.Action:
     """Create one local call to the registered native process handler."""
     return (
-        a11
-        .Action(registry.get_schema("spawn_process"))
+        a11.Action(registry.get_schema("spawn_process"))
         .bind_registry(registry)
         .bind_handler(registry.get_handler("spawn_process"))
     )

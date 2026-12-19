@@ -14,13 +14,17 @@
 
 #include "a11/net/webrtc_wire_stream.h"
 
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
+#include <absl/cleanup/cleanup.h>
 #include <absl/status/status.h>
+#include <absl/time/clock.h>
 #include <absl/time/time.h>
 #include <gtest/gtest.h>
 
@@ -207,6 +211,103 @@ TEST(WebRtcWireStreamTest, EstablishesThroughWebSocketSignallingBridge) {
   }
   EXPECT_TRUE((*server)->Stop().ok());
   EXPECT_TRUE((*signalling_server)->Stop().ok());
+}
+
+TEST(WebRtcWireStreamTest, InProcessServerDoesNotDropImmediateOffers) {
+  constexpr int kIterations = 50;
+  auto signalling = SignallingService::Create();
+  const absl::Cleanup stop_signalling = [&] {
+    signalling->Stop().IgnoreError();
+  };
+
+  WebRtcConfiguration invalid_config;
+  invalid_config.desired_channels = 0;
+  auto bad = WebRtcWireServer::Create(
+      "never-published", signalling,
+      [](const std::shared_ptr<WebRtcWireStream>&) { return a11::ReadyTask(); },
+      invalid_config);
+  EXPECT_FALSE(bad.ok());
+  EXPECT_FALSE(signalling->Contains("never-published"));
+
+  auto error_mu = std::make_shared<thread::Mutex>();
+  auto error_promise =
+      std::make_shared<std::shared_ptr<a11::Promise<SignallingMessage>>>();
+  auto probe = signalling->Connect(
+      "probe", [error_mu, error_promise](SignallingMessage message) {
+        std::shared_ptr<a11::Promise<SignallingMessage>> target;
+        {
+          thread::MutexLock lock(error_mu.get());
+          target = *error_promise;
+        }
+        if (target != nullptr) {
+          target->SetValue(std::move(message)).IgnoreError();
+        }
+        return a11::ReadyTask();
+      });
+  ASSERT_TRUE(probe.ok()) << probe.status();
+
+  for (int iteration = 0; iteration < kIterations; ++iteration) {
+    const std::string identity = "inproc-" + std::to_string(iteration);
+    auto got_error = std::make_shared<a11::Promise<SignallingMessage>>();
+    {
+      thread::MutexLock lock(error_mu.get());
+      *error_promise = got_error;
+    }
+    auto start = std::make_shared<a11::Promise<a11::Unit>>();
+    auto stop_probe = std::make_shared<std::atomic<bool>>(false);
+    auto sent = std::make_shared<a11::Promise<absl::Status>>();
+    std::thread sender(
+        [probe_ep = *probe, identity, start, stop_probe, sent]() {
+          if (!start->future().Await(absl::Now() + absl::Seconds(5)).ok()) {
+            sent->SetValue(absl::DeadlineExceededError("never started"))
+                .IgnoreError();
+            return;
+          }
+          absl::Status status = absl::NotFoundError("not yet visible");
+          while (!stop_probe->load(std::memory_order_acquire)) {
+            status = probe_ep->Send(
+                SignallingMessage{.type = SignallingMessageType::kDescription,
+                                  .recipient = identity,
+                                  .description = "not-a-valid-sdp",
+                                  .description_type = "offer"});
+            if (!absl::IsNotFound(status)) {
+              break;
+            }
+            std::this_thread::yield();
+          }
+          sent->SetValue(status).IgnoreError();
+        });
+    const absl::Cleanup join_sender = [&] {
+      stop_probe->store(true, std::memory_order_release);
+      if (sender.joinable()) {
+        sender.join();
+      }
+    };
+
+    start->SetValue(a11::Unit{}).IgnoreError();
+    auto server = WebRtcWireServer::Create(
+        identity, signalling, [](const std::shared_ptr<WebRtcWireStream>&) {
+          return a11::ReadyTask();
+        });
+    ASSERT_TRUE(server.ok())
+        << "iteration=" << iteration << " " << server.status();
+    const absl::Cleanup stop_server = [&] {
+      (*server)->Stop().IgnoreError();
+    };
+
+    auto send_status = sent->future().Await(absl::Now() + absl::Seconds(5));
+    ASSERT_TRUE(send_status.ok()) << send_status.status();
+    ASSERT_TRUE(send_status->ok()) << *send_status;
+
+    auto reply = got_error->future().Await(absl::Now() + absl::Seconds(2));
+    ASSERT_TRUE(reply.ok())
+        << "iteration=" << iteration
+        << " immediate offer was dropped by temporary no-op callback: "
+        << reply.status();
+    EXPECT_EQ(reply->type, SignallingMessageType::kError);
+    EXPECT_EQ(reply->sender, identity);
+    EXPECT_FALSE(reply->error.ok());
+  }
 }
 
 }  // namespace

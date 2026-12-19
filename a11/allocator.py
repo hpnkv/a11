@@ -123,6 +123,8 @@ def is_active() -> bool:
     environment variable. This returns false when a requested preload was
     ignored, including under macOS System Integrity Protection.
     """
+    if sys.platform == "win32":
+        return False
     try:
         process = ctypes.CDLL(None)
     except OSError:  # pragma: no cover - no dlopen(NULL), e.g. Windows

@@ -82,9 +82,16 @@
 
 #include "a11/flow/diagnostic.h"
 #include "a11/flow/interpreter/interpreter.h"
+#include "a11/io/internal/native_path.h"
 #include "sdk/flow/actions/flow_actions.h"
 #include "sdk/flow/actions/options.h"
 #include "sdk/flow/actions/policy.h"
+
+#if defined(_WIN32)
+#include <absl/base/nullability.h>
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 namespace a11::flow::interpreter {
 namespace {
@@ -254,7 +261,13 @@ absl::StatusOr<Options> ParseCommandLine(int argc, char** argv) {
 }
 
 absl::StatusOr<std::string> ReadWholeFile(const std::string& path) {
-  std::FILE* file = std::fopen(path.c_str(), "rb");
+  ABSL_ASSIGN_OR_RETURN(const auto native,
+                        io::internal::NativePathFromBytes(path));
+#if defined(_WIN32)
+  std::FILE* file = _wfopen(native.c_str(), L"rb");
+#else
+  std::FILE* file = std::fopen(native.c_str(), "rb");
+#endif
   if (file == nullptr) {
     return absl::NotFoundError(absl::StrCat("cannot open ", path));
   }
@@ -375,6 +388,23 @@ int Main(int argc, char** argv) {
 }  // namespace
 }  // namespace a11::flow::interpreter
 
+#if defined(_WIN32)
+int wmain(int argc, wchar_t* absl_nonnull* absl_nonnull argv) {
+  _setmode(_fileno(stdin), _O_BINARY);
+  _setmode(_fileno(stdout), _O_BINARY);
+  std::vector<std::string> storage;
+  for (int index = 0; index < argc; ++index) {
+    storage.push_back(a11::io::internal::WindowsPathBytes(argv[index]));
+  }
+  std::vector<char* absl_nullable> arguments;
+  for (auto& argument : storage) {
+    arguments.push_back(argument.data());
+  }
+  arguments.push_back(nullptr);
+  return a11::flow::interpreter::Main(argc, arguments.data());
+}
+#else
 int main(int argc, char** argv) {
   return a11::flow::interpreter::Main(argc, argv);
 }
+#endif

@@ -1,0 +1,104 @@
+diff --git a/src/ffi/mxc_ffi/src/lib.rs b/src/ffi/mxc_ffi/src/lib.rs
+index 0fcce51..bb49606 100644
+--- a/src/ffi/mxc_ffi/src/lib.rs
++++ b/src/ffi/mxc_ffi/src/lib.rs
+@@ -754,6 +754,70 @@ fn probe_request_json_inner(
+     serialize_probe_output(&output).map_err(json_error)
+ }
+ 
++/// Create PSEC enforcement state for a caller-owned CreateProcessW launch.
++/// Both output pointers must be writable and empty. The opaque owner remains
++/// live through all processes using its borrowed native handle.
++#[cfg(target_os = "windows")]
++#[no_mangle]
++pub unsafe extern "C" fn mxc_a11_security_environment_create(
++    request_json_utf8: *const c_char,
++    out_owner: *mut *mut c_void,
++    out_native: *mut *mut c_void,
++    out_error: *mut MxcErrorDetail,
++) -> i32 {
++    if out_owner.is_null() || out_native.is_null() || request_json_utf8.is_null() {
++        return MXC_STATUS_NULL_ARGUMENT;
++    }
++    unsafe {
++        *out_owner = ptr::null_mut();
++        *out_native = ptr::null_mut();
++        if !out_error.is_null() {
++            ptr::write(out_error, MxcErrorDetail::none());
++        }
++    }
++    let outcome = catch_unwind(|| {
++        let json = unsafe { cstr_to_str(request_json_utf8) }.ok_or_else(|| (
++            MXC_STATUS_INVALID_UTF8,
++            MxcErrorDetail::from_message("PSEC configuration is not UTF-8"),
++        ))?;
++        let request = parse_exact_probe_request(json).map_err(json_error)?;
++        use mxc_sdk::process_container_common::base_container_runner::BaseContainerRunner;
++        BaseContainerRunner::create_external_security_environment(&request)
++            .map_err(|error| json_error(Error::from(error)))
++    }).unwrap_or_else(|panic| {
++        report_panic("mxc_a11_security_environment_create", &*panic);
++        Err((MXC_STATUS_PANIC, MxcErrorDetail::from_message("PSEC preparation panicked")))
++    });
++    match outcome {
++        Ok(environment) => {
++            unsafe {
++                *out_native = environment.raw().0;
++                *out_owner = Box::into_raw(Box::new(environment)).cast();
++            }
++            MXC_STATUS_SUCCESS
++        }
++        Err((status, mut error)) => {
++            if out_error.is_null() {
++                error.free_strings();
++            } else {
++                unsafe { ptr::write(out_error, error) };
++            }
++            status
++        }
++    }
++}
++
++/// Release the opaque PSEC owner after its complete process tree has exited.
++#[cfg(target_os = "windows")]
++#[no_mangle]
++pub unsafe extern "C" fn mxc_a11_security_environment_free(owner: *mut c_void) {
++    if !owner.is_null() {
++        let _ = catch_unwind(|| unsafe {
++            drop(Box::from_raw(owner.cast::<mxc_sdk::process_container_common::ProcessSecurityEnvironment>()));
++        });
++    }
++}
++
+ #[cfg(target_os = "windows")]
+ fn parse_exact_probe_request(
+     request_json: &str,
+diff --git a/src/mxc-sdk/src/backends/process_container/common/base_container_runner.rs b/src/mxc-sdk/src/backends/process_container/common/base_container_runner.rs
+index d5046a2..aa31972 100644
+--- a/src/mxc-sdk/src/backends/process_container/common/base_container_runner.rs
++++ b/src/mxc-sdk/src/backends/process_container/common/base_container_runner.rs
+@@ -577,6 +577,24 @@ impl BaseContainerRunner {
+         Ok((version, capture_network_decisions))
+     }
+ 
++    /// Create validated enforcement state for an external native process owner.
++    /// The caller attaches raw() at creation and retains this owner through exit.
++    pub fn create_external_security_environment(
++        request: &ExecutionRequest,
++    ) -> Result<ProcessSecurityEnvironment, MxcError> {
++        if request.policy.capture_denials.is_some()
++            || request.policy.runtime_network_proxy_specified
++        {
++            return Err(MxcError::policy_validation(
++                "external launch does not provide capture or proxy runtime services",
++            ));
++        }
++        let (version, capture) = Self::validate_for_preparation(request)?;
++        let specification = build_psec_v1_security_environment_spec(request, version, capture);
++        secenv::create_with_diagnostics(&specification, PROCESS_SECURITY_ENVIRONMENT_FLAG_NONE)
++            .map_err(|error| MxcError::backend_error(error.to_string()))
++    }
++
+     pub(crate) fn prepare_policy_request(
+         request: &ExecutionRequest,
+         failures: &crate::mxc_common::policy_failures::PolicyFailures,

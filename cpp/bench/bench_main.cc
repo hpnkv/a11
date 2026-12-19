@@ -47,14 +47,11 @@
 #include <absl/strings/str_split.h>
 #include <absl/time/clock.h>
 #include <absl/time/time.h>
-#include <arpa/inet.h>
 #include <boost/fiber/fiber.hpp>
 #include <boost/fiber/operations.hpp>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <nlohmann/json.hpp>
-#include <sys/socket.h>
-#include <unistd.h>
+
+#include "bench/native_socket.h"
 // The raw-webrtc reference row drives libdatachannel directly, with no A11
 // between it and the data channel; a11/net/webrtc_wire_stream.h only
 // forward-declares these.
@@ -669,24 +666,6 @@ void NodesSuite(Recorder& recorder, double scale) {
   }
 }
 
-// `<sys/resource.h>` explicitly: macOS pulls it in transitively through other
-// headers, GCC on Linux does not, so leaving it out builds here and fails
-// there.
-#include <sys/resource.h>
-
-// How much CPU this process has used, across every thread.
-double ProcessCpuSeconds() {
-  rusage usage{};
-  if (getrusage(RUSAGE_SELF, &usage) != 0) {
-    return 0.0;
-  }
-  const auto seconds = [](const timeval& value) {
-    return static_cast<double>(value.tv_sec) +
-           static_cast<double>(value.tv_usec) / 1e6;
-  };
-  return seconds(usage.ru_utime) + seconds(usage.ru_stime);
-}
-
 // ---------------------------------------------------------------------------
 // Actions
 // ---------------------------------------------------------------------------
@@ -986,6 +965,25 @@ void SchedulingSuite(Recorder& recorder, double scale) {
                     },
                     iterations, iterations / 10),
                 .params = {}});
+
+  // A11's allocator and lifecycle, including the platform stack policy. The
+  // Boost-only row above deliberately bypasses these costs.
+  {
+    std::map<std::string, double> metrics;
+    auto driver = thread::NewTree({}, [&] {
+      metrics = Latency(
+          [](std::int64_t) {
+            thread::Fiber worker([] {});
+            worker.Join();
+          },
+          iterations, iterations / 10);
+    });
+    driver->Join();
+    recorder.Add({.suite = "scheduling",
+                  .name = "a11_fiber_create_join",
+                  .metrics = std::move(metrics),
+                  .params = {}});
+  }
 
   // A mutex nobody is contending, for scale.
   {
@@ -1790,12 +1788,12 @@ void MeasureUvCrossing(Recorder& recorder, double scale) {
 
 // A bare TCP ping-pong over loopback, with no A11 in it at all.
 void MeasureLoopbackFloor(Recorder& recorder, double scale, std::int64_t size) {
-  const int listener = ::socket(AF_INET, SOCK_STREAM, 0);
-  if (listener < 0) {
+  const NativeSocket listener = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (listener == kInvalidSocket) {
     return;
   }
   int one = 1;
-  (void)::setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  (void)SocketOption(listener, SOL_SOCKET, SO_REUSEADDR, one);
   sockaddr_in address{};
   address.sin_family = AF_INET;
   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -1803,13 +1801,13 @@ void MeasureLoopbackFloor(Recorder& recorder, double scale, std::int64_t size) {
   auto* bind_address = reinterpret_cast<sockaddr*>(&address);
   if (::bind(listener, bind_address, sizeof(address)) != 0 ||
       ::listen(listener, 1) != 0) {
-    ::close(listener);
+    SocketClose(listener);
     return;
   }
-  socklen_t length = sizeof(address);
+  SocketLength length = sizeof(address);
   if (::getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) !=
       0) {
-    ::close(listener);
+    SocketClose(listener);
     return;
   }
 
@@ -1817,50 +1815,49 @@ void MeasureLoopbackFloor(Recorder& recorder, double scale, std::int64_t size) {
   // back.
   std::atomic<bool> stop{false};
   std::thread echo([listener, size, &stop] {
-    const int peer = ::accept(listener, nullptr, nullptr);
-    if (peer < 0) {
+    const NativeSocket peer = ::accept(listener, nullptr, nullptr);
+    if (peer == kInvalidSocket) {
       return;
     }
     int nodelay = 1;
-    (void)::setsockopt(peer, IPPROTO_TCP, TCP_NODELAY, &nodelay,
-                       sizeof(nodelay));
+    (void)SocketOption(peer, IPPROTO_TCP, TCP_NODELAY, nodelay);
     std::string buffer(static_cast<size_t>(size), '\0');
     while (!stop.load(std::memory_order_acquire)) {
       size_t filled = 0;
       while (filled < buffer.size()) {
-        const ssize_t got =
-            ::read(peer, buffer.data() + filled, buffer.size() - filled);
+        const std::int64_t got =
+            SocketRead(peer, buffer.data() + filled, buffer.size() - filled);
         if (got <= 0) {
-          ::close(peer);
+          SocketClose(peer);
           return;
         }
         filled += static_cast<size_t>(got);
       }
       size_t sent = 0;
       while (sent < buffer.size()) {
-        const ssize_t put =
-            ::write(peer, buffer.data() + sent, buffer.size() - sent);
+        const std::int64_t put =
+            SocketWrite(peer, buffer.data() + sent, buffer.size() - sent);
         if (put <= 0) {
-          ::close(peer);
+          SocketClose(peer);
           return;
         }
         sent += static_cast<size_t>(put);
       }
     }
-    ::close(peer);
+    SocketClose(peer);
   });
 
-  const int client = ::socket(AF_INET, SOCK_STREAM, 0);
-  if (client < 0 || ::connect(client, reinterpret_cast<sockaddr*>(&address),
-                              sizeof(address)) != 0) {
+  const NativeSocket client = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (client == kInvalidSocket ||
+      ::connect(client, reinterpret_cast<sockaddr*>(&address),
+                sizeof(address)) != 0) {
     stop.store(true, std::memory_order_release);
-    ::close(listener);
+    SocketClose(listener);
     echo.join();
     return;
   }
   int nodelay = 1;
-  (void)::setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &nodelay,
-                     sizeof(nodelay));
+  (void)SocketOption(client, IPPROTO_TCP, TCP_NODELAY, nodelay);
 
   const std::string payload(static_cast<size_t>(size), 'x');
   std::string inbound(static_cast<size_t>(size), '\0');
@@ -1873,8 +1870,8 @@ void MeasureLoopbackFloor(Recorder& recorder, double scale, std::int64_t size) {
         }
         size_t sent = 0;
         while (sent < payload.size()) {
-          const ssize_t put =
-              ::write(client, payload.data() + sent, payload.size() - sent);
+          const std::int64_t put =
+              SocketWrite(client, payload.data() + sent, payload.size() - sent);
           if (put <= 0) {
             broken = true;
             return;
@@ -1883,8 +1880,8 @@ void MeasureLoopbackFloor(Recorder& recorder, double scale, std::int64_t size) {
         }
         size_t filled = 0;
         while (filled < inbound.size()) {
-          const ssize_t got =
-              ::read(client, inbound.data() + filled, inbound.size() - filled);
+          const std::int64_t got = SocketRead(client, inbound.data() + filled,
+                                              inbound.size() - filled);
           if (got <= 0) {
             broken = true;
             return;
@@ -1902,21 +1899,21 @@ void MeasureLoopbackFloor(Recorder& recorder, double scale, std::int64_t size) {
                   .params = {{"transport", "raw-tcp"}, {"size", Human(size)}}});
   }
   stop.store(true, std::memory_order_release);
-  ::shutdown(client, SHUT_RDWR);
-  ::close(client);
-  ::close(listener);
+  ::shutdown(client, kShutdownBoth);
+  SocketClose(client);
+  SocketClose(listener);
   echo.join();
 }
 
 // The pipelined floor: a bare socket carrying the same windowed stream.
 void MeasureLoopbackThroughput(Recorder& recorder, double scale,
                                std::int64_t size, std::int64_t window) {
-  const int listener = ::socket(AF_INET, SOCK_STREAM, 0);
-  if (listener < 0) {
+  const NativeSocket listener = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (listener == kInvalidSocket) {
     return;
   }
   int one = 1;
-  (void)::setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  (void)SocketOption(listener, SOL_SOCKET, SO_REUSEADDR, one);
   sockaddr_in address{};
   address.sin_family = AF_INET;
   address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -1924,58 +1921,57 @@ void MeasureLoopbackThroughput(Recorder& recorder, double scale,
   if (::bind(listener, reinterpret_cast<sockaddr*>(&address),
              sizeof(address)) != 0 ||
       ::listen(listener, 1) != 0) {
-    ::close(listener);
+    SocketClose(listener);
     return;
   }
-  socklen_t length = sizeof(address);
+  SocketLength length = sizeof(address);
   if (::getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length) !=
       0) {
-    ::close(listener);
+    SocketClose(listener);
     return;
   }
 
   // The peer reads whole messages and acknowledges each with one byte.
   std::atomic<bool> stop{false};
   std::thread echo([listener, size, &stop] {
-    const int peer = ::accept(listener, nullptr, nullptr);
-    if (peer < 0) {
+    const NativeSocket peer = ::accept(listener, nullptr, nullptr);
+    if (peer == kInvalidSocket) {
       return;
     }
     int nodelay = 1;
-    (void)::setsockopt(peer, IPPROTO_TCP, TCP_NODELAY, &nodelay,
-                       sizeof(nodelay));
+    (void)SocketOption(peer, IPPROTO_TCP, TCP_NODELAY, nodelay);
     std::string buffer(static_cast<size_t>(size), '\0');
     while (!stop.load(std::memory_order_acquire)) {
       size_t filled = 0;
       while (filled < buffer.size()) {
-        const ssize_t got =
-            ::read(peer, buffer.data() + filled, buffer.size() - filled);
+        const std::int64_t got =
+            SocketRead(peer, buffer.data() + filled, buffer.size() - filled);
         if (got <= 0) {
-          ::close(peer);
+          SocketClose(peer);
           return;
         }
         filled += static_cast<size_t>(got);
       }
       const char ack = 'y';
-      if (::write(peer, &ack, 1) != 1) {
-        ::close(peer);
+      if (SocketWrite(peer, &ack, 1) != 1) {
+        SocketClose(peer);
         return;
       }
     }
-    ::close(peer);
+    SocketClose(peer);
   });
 
-  const int client = ::socket(AF_INET, SOCK_STREAM, 0);
-  if (client < 0 || ::connect(client, reinterpret_cast<sockaddr*>(&address),
-                              sizeof(address)) != 0) {
+  const NativeSocket client = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (client == kInvalidSocket ||
+      ::connect(client, reinterpret_cast<sockaddr*>(&address),
+                sizeof(address)) != 0) {
     stop.store(true, std::memory_order_release);
-    ::close(listener);
+    SocketClose(listener);
     echo.join();
     return;
   }
   int nodelay = 1;
-  (void)::setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &nodelay,
-                     sizeof(nodelay));
+  (void)SocketOption(client, IPPROTO_TCP, TCP_NODELAY, nodelay);
 
   const std::string payload(static_cast<size_t>(size), 'x');
   const std::int64_t messages = Scaled(4000, scale, 200);
@@ -1985,7 +1981,7 @@ void MeasureLoopbackThroughput(Recorder& recorder, double scale,
   const auto collect = [&](std::int64_t target) {
     std::array<char, 256> acks{};
     while (acknowledged < target) {
-      const ssize_t got = ::read(client, acks.data(), acks.size());
+      const std::int64_t got = SocketRead(client, acks.data(), acks.size());
       if (got <= 0) {
         broken = true;
         return;
@@ -2004,8 +2000,8 @@ void MeasureLoopbackThroughput(Recorder& recorder, double scale,
           }
           size_t offset = 0;
           while (offset < payload.size()) {
-            const ssize_t put = ::write(client, payload.data() + offset,
-                                        payload.size() - offset);
+            const std::int64_t put = SocketWrite(
+                client, payload.data() + offset, payload.size() - offset);
             if (put <= 0) {
               broken = true;
               return;
@@ -2027,9 +2023,9 @@ void MeasureLoopbackThroughput(Recorder& recorder, double scale,
                              {"network", "loopback"}}});
   }
   stop.store(true, std::memory_order_release);
-  ::shutdown(client, SHUT_RDWR);
-  ::close(client);
-  ::close(listener);
+  ::shutdown(client, kShutdownBoth);
+  SocketClose(client);
+  SocketClose(listener);
   echo.join();
 }
 
@@ -2440,17 +2436,17 @@ void ServerSuite(Recorder& recorder, double scale) {
 
     // One fiber per client, each calling echo in a loop: concurrency is what
     // makes the cores-busy column mean anything.
-    const double cpu_before = ProcessCpuSeconds();
-    const absl::Time started = absl::Now();
+    const absl::Duration cpu_before = CurrentProcessCpuTime();
+    const std::int64_t started = MonotonicNanos();
     g_echo_handler_replies.store(0, std::memory_order_relaxed);
     std::atomic<std::int64_t> completed{0};
     // When the last successful round-trip landed.
-    std::atomic<std::int64_t> last_completion_unix_nanos{0};
+    std::atomic<std::int64_t> last_completion_nanos{0};
     std::vector<a11::Task> drivers;
     drivers.reserve(sessions.size());
     for (size_t index = 0; index < sessions.size(); ++index) {
       drivers.push_back(a11::SubmitTask(
-          [&sessions, &streams, &completed, &last_completion_unix_nanos, index,
+          [&sessions, &streams, &completed, &last_completion_nanos, index,
            per_client]() -> absl::Status {
             for (std::int64_t round = 0; round < per_client; ++round) {
               absl::StatusOr<std::shared_ptr<actions::Action>> call =
@@ -2524,11 +2520,11 @@ void ServerSuite(Recorder& recorder, double scale) {
                         absl::StrCat("stage=wait ", finished.message())};
               }
               completed.fetch_add(1, std::memory_order_relaxed);
-              const std::int64_t now_nanos = absl::ToUnixNanos(absl::Now());
+              const std::int64_t now_nanos = MonotonicNanos();
               std::int64_t seen =
-                  last_completion_unix_nanos.load(std::memory_order_relaxed);
+                  last_completion_nanos.load(std::memory_order_relaxed);
               while (now_nanos > seen &&
-                     !last_completion_unix_nanos.compare_exchange_weak(
+                     !last_completion_nanos.compare_exchange_weak(
                          seen, now_nanos, std::memory_order_relaxed)) {}
             }
             return absl::OkStatus();
@@ -2547,6 +2543,9 @@ void ServerSuite(Recorder& recorder, double scale) {
         }
       }
     }
+    const std::int64_t drivers_finished = MonotonicNanos();
+    const double cpu =
+        absl::ToDoubleSeconds(CurrentProcessCpuTime() - cpu_before);
     for (const std::string& text : driver_errors) {
       std::fprintf(
           stderr,
@@ -2562,18 +2561,29 @@ void ServerSuite(Recorder& recorder, double scale) {
         stderr, "  server[%d clients]: completed=%lld\n", clients,
         static_cast<long long>(completed.load(std::memory_order_relaxed)));
     const std::int64_t last_nanos =
-        last_completion_unix_nanos.load(std::memory_order_relaxed);
-    const absl::Duration elapsed =
-        last_nanos > 0 ? absl::FromUnixNanos(last_nanos) - started
-                       : absl::Now() - started;
-    const double cpu = ProcessCpuSeconds() - cpu_before;
+        last_completion_nanos.load(std::memory_order_relaxed);
+    const absl::Duration elapsed = absl::Nanoseconds(
+        (last_nanos > 0 ? last_nanos : drivers_finished) - started);
+    const double cpu_window_seconds =
+        static_cast<double>(drivers_finished - started) / 1e9;
     const std::int64_t done = completed.load(std::memory_order_relaxed);
 
+    for (const auto& session : sessions) {
+      // A disconnected transport can reject the terminal notification. Done()
+      // below still joins the logical Session's local cancellation and cleanup.
+      session->Abort(absl::CancelledError("benchmark over")).IgnoreError();
+    }
     for (const auto& stream : streams) {
       stream->Abort(absl::CancelledError("benchmark over")).IgnoreError();
     }
     (void)serving->Abort(absl::CancelledError("benchmark over"));
     (void)(*server)->Stop();
+    for (const auto& session : sessions) {
+      CHECK_OK(session->Done().Await(Deadline()).status());
+    }
+    sessions.clear();
+    streams.clear();
+    drivers.clear();
 
     const double seconds = absl::ToDoubleSeconds(elapsed);
     if (done == 0 || seconds <= 0.0) {
@@ -2586,7 +2596,9 @@ void ServerSuite(Recorder& recorder, double scale) {
              {
                  {"ops_per_s", static_cast<double>(done) / seconds},
                  {"cpu_us_per_op", cpu * 1e6 / static_cast<double>(done)},
-                 {"cores_busy", cpu / seconds},
+                 {"cores_busy", cpu / cpu_window_seconds},
+                 {"cpu_window_ns",
+                  static_cast<double>(drivers_finished - started)},
              },
          .params = {{"clients", absl::StrCat(clients)}},
          .note = "one native service, one connection per client; cpu covers "
@@ -3594,13 +3606,13 @@ void FlowSuite(Recorder& recorder, double scale) {
     double direct_ns = 0;
     const std::int64_t pairs = Scaled(30, scale, 4);
     const auto run = [&](bool direct, std::int64_t index) {
-      const absl::Time start = absl::Now();
+      const std::int64_t start = MonotonicNanos();
       const FlowRun ran = RunOneFlow(
           *piped, "staged1", registry, {{"items", values}}, index, false,
           nullptr, {}, &*schema, direct ? &direct_handler : &*flow_handler);
       CHECK_OK(ran.status);
       CHECK_EQ(ran.values_out, kValues);
-      const double ns = absl::ToDoubleNanoseconds(absl::Now() - start);
+      const double ns = static_cast<double>(MonotonicNanos() - start);
       (direct ? direct_ns : flow_ns) += ns;
     };
     for (std::int64_t pair = 0; pair < pairs; ++pair) {
@@ -3843,7 +3855,14 @@ const std::vector<std::pair<std::string, SuiteFn>>& Suites() {
 
 int main(int argc, char** argv) {
   // Ignore SIGPIPE, or the whole run dies inside the `wire` suite on Linux.
+#if !defined(_WIN32)
   std::signal(SIGPIPE, SIG_IGN);
+#endif
+  a11::bench::NativeSocketRuntime sockets;
+  if (!sockets.ready()) {
+    std::fprintf(stderr, "Cannot initialize native socket measurements\n");
+    return 1;
+  }
 
   double scale = 1.0;
   std::string json_path;

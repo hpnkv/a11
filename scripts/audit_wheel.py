@@ -21,7 +21,9 @@ import ast
 import asyncio
 import importlib
 import importlib.metadata
+import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -32,6 +34,91 @@ _LINUX_SYSTEM_LIBRARIES = re.compile(
     r"^(lib(c|m|pthread|rt|dl|util|resolv|stdc\+\+|gcc_s|z)\.so(?:\..*)?"
     r"|ld-linux[^/]*\.so(?:\..*)?)$"
 )
+
+_WINDOWS_SYSTEM_LIBRARIES = {
+    "advapi32.dll",
+    "bcrypt.dll",
+    "bcryptprimitives.dll",
+    "combase.dll",
+    "crypt32.dll",
+    "dbghelp.dll",
+    "dnsapi.dll",
+    "gdi32.dll",
+    "iphlpapi.dll",
+    "kernel32.dll",
+    "kernelbase.dll",
+    "msvcrt.dll",
+    "ncrypt.dll",
+    "normaliz.dll",
+    "ntdll.dll",
+    "ole32.dll",
+    "oleaut32.dll",
+    "propsys.dll",
+    "psapi.dll",
+    "rpcrt4.dll",
+    "secur32.dll",
+    "setupapi.dll",
+    "shell32.dll",
+    "shlwapi.dll",
+    "tdh.dll",
+    "ucrtbase.dll",
+    "user32.dll",
+    "userenv.dll",
+    "version.dll",
+    "winhttp.dll",
+    "winmm.dll",
+    "ws2_32.dll",
+    "wtsapi32.dll",
+}
+
+
+def _llvm_readobj(*arguments: str) -> str:
+    root = os.environ.get("A11_LLVM_ROOT")
+    tool = (
+        str(Path(root) / "bin" / "llvm-readobj.exe")
+        if root
+        else shutil.which("llvm-readobj")
+    )
+    if tool is None:
+        raise RuntimeError("Windows wheel audits require LLVM llvm-readobj")
+    return _output(tool, *arguments)
+
+
+def _audit_windows(binary: Path, architecture: str, python_abi: str) -> None:
+    report = _llvm_readobj("--file-headers", "--coff-imports", str(binary))
+    machine = re.search(r"^  Machine: (\S+)", report, re.MULTILINE)
+    expected = {
+        "win_amd64": "IMAGE_FILE_MACHINE_AMD64",
+        "win_arm64": "IMAGE_FILE_MACHINE_ARM64",
+    }[architecture]
+    # Microsoft's ARM64 redistributables can use ARM64X hybrid images.
+    permitted = {expected}
+    if architecture == "win_arm64" and binary.suffix.lower() == ".dll":
+        permitted.add("IMAGE_FILE_MACHINE_ARM64X")
+    if machine is None or machine.group(1) not in permitted:
+        raise RuntimeError(
+            f"wrong PE architecture for {architecture}: {binary}"
+        )
+    siblings = {
+        path.name.lower() for path in binary.parent.iterdir() if path.is_file()
+    }
+    imports = re.findall(r"^  Name: (.+)$", report, re.MULTILINE)
+    for dependency in imports:
+        name = dependency.lower()
+        if name in _WINDOWS_SYSTEM_LIBRARIES or re.fullmatch(
+            r"(?:api|ext)-ms-win-[a-z0-9-]+\.dll", name
+        ):
+            continue
+        if binary.suffix.lower() == ".pyd" and name in {
+            "python3.dll",
+            f"python{python_abi}.dll",
+        }:
+            continue
+        if name in siblings and name.endswith(".dll"):
+            continue
+        raise RuntimeError(
+            f"unbundled PE dependency of {binary.name}: {dependency}"
+        )
 
 
 def _output(*command: str) -> str:
@@ -94,6 +181,12 @@ def _audit_vendored_symbols(binary: Path) -> None:
     must stay hidden. The build enforces this with hidden visibility; this
     check is what notices if that ever stops working.
     """
+    if sys.platform == "win32":
+        exported = _llvm_readobj("--coff-exports", str(binary))
+        leaked = re.findall(r"^  Name: (sqlite3_\w+)$", exported, re.MULTILINE)
+        if leaked:
+            raise RuntimeError(f"vendored SQLite PE exports: {leaked[:5]}")
+        return
     if sys.platform == "darwin":
         exported = _output("nm", "-gU", str(binary))
     else:
@@ -117,6 +210,8 @@ def _audit_vendored_symbols(binary: Path) -> None:
 
 
 def _audit_typing_files(root: Path) -> None:
+    if any(root.rglob("*.pdb")):
+        raise RuntimeError("wheel contains build-machine debugging symbols")
     if (root / "testdata").exists():
         raise RuntimeError("wheel contains repository testdata")
     marker = root / "a11" / "py.typed"
@@ -246,7 +341,7 @@ def main() -> None:
         binaries = [
             path
             for path in Path(directory).rglob("*")
-            if path.suffix in {".so", ".dylib", ".pyd"}
+            if path.suffix.lower() in {".so", ".dylib", ".pyd", ".dll", ".exe"}
             or (path.parent.name == "libexec" and path.is_file())
         ]
         native_binaries = [
@@ -259,11 +354,28 @@ def main() -> None:
                 "wheel must contain exactly one ABI-specific a11/_native; "
                 f"found {len(native_binaries)}"
             )
+        windows_tag = re.search(
+            r"-cp(\d+)-cp\d+-(win_amd64|win_arm64)\.whl$", wheel.name
+        )
+        if sys.platform == "win32":
+            if windows_tag is None:
+                raise RuntimeError(
+                    f"unrecognized Windows wheel tag: {wheel.name}"
+                )
+            if not (
+                Path(directory) / "a11" / "_windows_console_signal.exe"
+            ).is_file():
+                raise RuntimeError(
+                    "wheel is missing the Windows console helper"
+                )
         for binary in binaries:
             if sys.platform == "darwin":
                 _audit_macos(binary)
             elif sys.platform.startswith("linux"):
                 _audit_linux(binary)
+            elif sys.platform == "win32":
+                assert windows_tag is not None
+                _audit_windows(binary, windows_tag[2], windows_tag[1])
         _audit_vendored_symbols(native_binaries[0])
 
     importlib.import_module("a11._native")

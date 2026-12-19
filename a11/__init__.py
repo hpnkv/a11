@@ -116,24 +116,25 @@ from .net.in_process_wire_stream import (
     InProcessWireStream,
     create_in_process_wire_stream_pair,
 )
-from .net.signalling import (
-    SignallingEndpoint,
-    SignallingMessage,
-    SignallingMessageType,
-    SignallingService,
-    SignallingTransport,
-    WebSocketSignallingClient,
-    WebSocketSignallingClientOptions,
-    WebSocketSignallingServer,
-    WebSocketSignallingServerOptions,
-)
-from .net.webrtc_wire_stream import (
-    TurnRelayType,
-    TurnServer,
-    WebRtcConfiguration,
-    WebRtcWireServer,
-    WebRtcWireStream,
-)
+if hasattr(_native_for_shutdown, "WebRtcWireStream"):
+    from .net.signalling import (
+        SignallingEndpoint,
+        SignallingMessage,
+        SignallingMessageType,
+        SignallingService,
+        SignallingTransport,
+        WebSocketSignallingClient,
+        WebSocketSignallingClientOptions,
+        WebSocketSignallingServer,
+        WebSocketSignallingServerOptions,
+    )
+    from .net.webrtc_wire_stream import (
+        TurnRelayType,
+        TurnServer,
+        WebRtcConfiguration,
+        WebRtcWireServer,
+        WebRtcWireStream,
+    )
 from .net.websocket_wire_stream import (
     ChannelFramingOptions,
     WebSocketClientOptions,
@@ -152,16 +153,17 @@ from .observability import (
     new_traceparent,
     shutdown_otel,
 )
-from .redis.client import (
-    RedisClient,
-    RedisClientOptions,
-    RedisReply,
-    RedisReplyType,
-    RedisSubscription,
-    default_client as default_redis_client,
-    reset_default_client as reset_default_redis_client,
-    set_default_client as set_default_redis_client,
-)
+if hasattr(_native_for_shutdown, "RedisClient"):
+    from .redis.client import (
+        RedisClient,
+        RedisClientOptions,
+        RedisReply,
+        RedisReplyType,
+        RedisSubscription,
+        default_client as default_redis_client,
+        reset_default_client as reset_default_redis_client,
+        set_default_client as set_default_redis_client,
+    )
 from .service.service import Service, ServiceOptions
 from .service.serving import serving
 from .service.session import (
@@ -175,19 +177,21 @@ from .stores.chunk_store import ChunkStore, ChunkStoreFactory
 from .stores.chunk_store_reader import ChunkStoreReader, ChunkStoreReaderOptions
 from .stores.chunk_store_writer import ChunkStoreWriter, ChunkStoreWriterOptions
 from .stores.local_chunk_store import LocalChunkStore
-from .stores.redis_chunk_store import (
-    RedisChunkStore,
-    RedisChunkStoreKeys,
-    RedisChunkStoreMetadata,
-    RedisChunkStoreOptions,
-)
-from .stores.sqlite_chunk_store import (
-    SQLiteChunkStore,
-    SQLiteChunkStoreFactory,
-    SQLiteChunkStoreMetadata,
-    SQLiteChunkStoreOptions,
-    SQLiteSynchronous,
-)
+if hasattr(_native_for_shutdown, "RedisChunkStore"):
+    from .stores.redis_chunk_store import (
+        RedisChunkStore,
+        RedisChunkStoreKeys,
+        RedisChunkStoreMetadata,
+        RedisChunkStoreOptions,
+    )
+if hasattr(_native_for_shutdown, "SQLiteChunkStore"):
+    from .stores.sqlite_chunk_store import (
+        SQLiteChunkStore,
+        SQLiteChunkStoreFactory,
+        SQLiteChunkStoreMetadata,
+        SQLiteChunkStoreOptions,
+        SQLiteSynchronous,
+    )
 from .timing import (
     Duration,
     Time,

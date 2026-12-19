@@ -28,7 +28,6 @@ import io
 import json
 import pathlib
 import os
-import selectors
 import subprocess
 import sys
 import tempfile
@@ -38,6 +37,7 @@ import pytest
 from a11.cli.app import build_parser
 from a11.cli.commands import COMMANDS
 from a11.flow import diagnostics as diag
+from a11.tests.process_io import output_ready, stdin_source
 
 ROOT = pathlib.Path(__file__).parents[3]
 EXAMPLES = ROOT / "examples" / "003-flow-dsl"
@@ -761,7 +761,7 @@ def test_writing_needs_allow_write(tmp_path, capfd):
         f"""
 flow {{
   nodes s
-  out = run write_file(path: "{made}", content: "hi") via s
+  out = run write_file(path: {json.dumps(str(made))}, content: "hi") via s
 }}
 """,
     )
@@ -875,13 +875,16 @@ from nested import test
         try:
             process.stdin.write(b"hello\n")
             process.stdin.flush()
-            with selectors.DefaultSelector() as ready:
-                ready.register(process.stdout, selectors.EVENT_READ)
-                readable = bool(ready.select(3))
+            readable = output_ready(process.stdout, 3)
         finally:
             process.stdin.close()
             process.stdin = None
-            output, _ = process.communicate(timeout=5)
+            try:
+                output, _ = process.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate(timeout=5)
+                raise
         errors.seek(0)
         report = errors.read()
     assert readable, "stdout waited for stdin EOF\n" + report
@@ -926,9 +929,7 @@ def test_take_until_and_after_cleanup_exit_without_stdin_eof(tmp_path):
         try:
             process.stdin.write(b"hello\n")
             process.stdin.flush()
-            with selectors.DefaultSelector() as ready:
-                ready.register(process.stdout, selectors.EVENT_READ)
-                readable = bool(ready.select(3))
+            readable = output_ready(process.stdout, 3)
             process.stdin.write(b"/EXIT\nignored\n")
             process.stdin.flush()
             try:
@@ -950,10 +951,9 @@ def test_take_until_and_after_cleanup_exit_without_stdin_eof(tmp_path):
 
 
 @pytest.mark.parametrize("terminal", [False, True], ids=["pipe", "tty"])
-def test_anonymous_stdin_pipeline_shuts_down_promptly(tmp_path, terminal):
-    import fcntl
-    import pty
-
+def test_anonymous_stdin_pipeline_shuts_down_promptly(
+    tmp_path, terminal, native_console
+):
     (tmp_path / "nested.flow").write_text("""flow echo exported {
  in input: string stream
  stdout = run write_stdout()
@@ -968,12 +968,8 @@ from nested import echo
    | log info it -> (run echo()).input
  {"command": "stop"} -> stdin.control_events after forwarded
 }""")
-    if terminal:
-        write_fd, read_fd = pty.openpty()
-    else:
-        read_fd, write_fd = os.pipe()
-    original_flags = fcntl.fcntl(read_fd, fcntl.F_GETFL)
-    try:
+    with stdin_source(terminal) as (read_fd, write, mode):
+        original_flags = mode()
         with tempfile.TemporaryFile(mode="w+") as errors:
             process = subprocess.Popen(
                 [
@@ -996,12 +992,12 @@ from nested import echo
                 },
             )
             try:
-                os.write(write_fd, b"hello\n")
-                with selectors.DefaultSelector() as ready:
-                    ready.register(process.stdout, selectors.EVENT_READ)
-                    assert ready.select(3), "stdout waited for stdin EOF"
+                write(b"hello\n")
+                assert output_ready(
+                    process.stdout, 3
+                ), "stdout waited for stdin EOF"
                 assert process.stdout.readline() == b"hello\n"
-                os.write(write_fd, b"/exit\n")
+                write(b"/exit\n")
                 try:
                     process.wait(timeout=0.5)
                 except subprocess.TimeoutExpired:
@@ -1011,22 +1007,17 @@ from nested import echo
                     )
                 errors.seek(0)
                 assert process.returncode == 0, errors.read()
-                assert fcntl.fcntl(read_fd, fcntl.F_GETFL) == original_flags
+                assert mode() == original_flags
             finally:
                 if process.poll() is None:
                     process.kill()
                 process.communicate(timeout=3)
-    finally:
-        os.close(write_fd)
-        os.close(read_fd)
 
 
 @pytest.mark.parametrize(
     "termination", ["control", "cancel", "deadline", "header"]
 )
 def test_idle_stdin_wakes_and_restores_descriptor_mode(tmp_path, termination):
-    import fcntl
-
     if termination == "deadline":
         body = (
             "stdin = try run read_stdin() timeout 50ms\n"
@@ -1051,9 +1042,8 @@ def test_idle_stdin_wakes_and_restores_descriptor_mode(tmp_path, termination):
         )
     path = tmp_path / "root.flow"
     path.write_text("flow {\n" + body + "\n}")
-    read_fd, write_fd = os.pipe()
-    flags = fcntl.fcntl(read_fd, fcntl.F_GETFL)
-    try:
+    with stdin_source() as (read_fd, _write, mode):
+        flags = mode()
         arguments = [
             sys.executable,
             "-m",
@@ -1078,10 +1068,7 @@ def test_idle_stdin_wakes_and_restores_descriptor_mode(tmp_path, termination):
             },
         )
         assert result.returncode == 0, result.stderr.decode()
-        assert fcntl.fcntl(read_fd, fcntl.F_GETFL) == flags
-    finally:
-        os.close(write_fd)
-        os.close(read_fd)
+        assert mode() == flags
 
 
 def test_stdin_reads_regular_files_and_flushes_the_last_line(tmp_path):

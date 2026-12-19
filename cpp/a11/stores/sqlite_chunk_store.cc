@@ -43,6 +43,7 @@
 #include "a11/data/types.h"
 #include "a11/stores/internal/chunk_store_common.h"
 #include "a11/stores/internal/sqlite_database.h"
+#include "a11/utf8.h"
 #include "thread/selectables.h"
 
 namespace a11::stores {
@@ -458,9 +459,16 @@ absl::StatusOr<bool> FragmentExists(SqliteConnection& connection,
 }
 
 std::string HomeDirectory() {
-  if (const char* home = std::getenv("HOME"); home != nullptr) {
-    return home;
+  if (const auto home = internal::EnvironmentValue("HOME");
+      home.has_value() && !home->empty()) {
+    return *home;
   }
+#if defined(_WIN32)
+  if (const auto home = internal::EnvironmentValue("USERPROFILE");
+      home.has_value() && !home->empty()) {
+    return *home;
+  }
+#endif
   return ".";
 }
 
@@ -549,10 +557,14 @@ std::string SQLiteChunkStoreFactory::DefaultRoot() {
   if (const std::optional<std::string> cache =
           internal::EnvironmentValue("XDG_CACHE_HOME");
       cache.has_value() && !cache->empty()) {
-    return (std::filesystem::path(*cache) / "a11" / "chunks").string();
+    const auto path =
+        (std::filesystem::u8path(*cache) / "a11" / "chunks").u8string();
+    return {path.begin(), path.end()};
   }
-  return (std::filesystem::path(HomeDirectory()) / ".cache" / "a11" / "chunks")
-      .string();
+  const auto path =
+      (std::filesystem::u8path(HomeDirectory()) / ".cache" / "a11" / "chunks")
+          .u8string();
+  return {path.begin(), path.end()};
 }
 
 absl::StatusOr<std::shared_ptr<SQLiteChunkStoreFactory>>
@@ -562,6 +574,12 @@ SQLiteChunkStoreFactory::Create(const std::string& root,
     return absl::InvalidArgumentError(
         "SQLite chunk-store root must not be empty");
   }
+#if defined(_WIN32)
+  if (!utf8::IsValid(root) || root.find('\0') != std::string::npos) {
+    return absl::InvalidArgumentError(
+        "SQLite chunk-store root must be valid UTF-8");
+  }
+#endif
   ABSL_RETURN_IF_ERROR(options.Validate());
   internal::SqliteDatabaseOptions database_options{
       .synchronous = options.synchronous,
@@ -570,7 +588,7 @@ SQLiteChunkStoreFactory::Create(const std::string& root,
   };
   ABSL_ASSIGN_OR_RETURN(
       std::shared_ptr<SqliteDatabase> database,
-      SqliteDatabase::Open(std::filesystem::path(root), database_options));
+      SqliteDatabase::Open(std::filesystem::u8path(root), database_options));
   return std::make_shared<SQLiteChunkStoreFactory>(
       ConstructorToken{}, std::move(database), std::move(options));
 }

@@ -112,7 +112,8 @@ struct ProcessPolicy {
   /** Longest a child may run before it is signalled, or zero for no limit. */
   std::int64_t max_seconds = 0;
   /**
-   * Kernel confinement for children: Landlock on Linux, Seatbelt on macOS.
+   * Kernel confinement for children: Landlock on Linux, Seatbelt on macOS,
+   * ProcessContainer on Windows.
    * Defaults to `kPreferred`.
    */
   SandboxRequest sandbox = SandboxRequest::kPreferred;

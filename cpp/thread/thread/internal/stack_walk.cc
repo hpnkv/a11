@@ -23,6 +23,10 @@
 #include <absl/debugging/symbolize.h>
 #include <absl/strings/str_format.h>
 
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
 #endif
@@ -57,7 +61,7 @@ constexpr std::uintptr_t kAddressMask =
 
 // The alignment the ABI guarantees for a frame record.
 constexpr std::uintptr_t kFrameAlignment =
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(_WIN32)
     16;
 #else
     8;
@@ -88,14 +92,41 @@ bool FrameIsPlausible(std::uintptr_t frame, std::uintptr_t previous_frame,
   return frame - previous_frame < kFallbackSpanLimit;
 }
 
+#if defined(_WIN32)
+bool RestrictToCommittedStack(std::uintptr_t frame,
+                              std::uintptr_t* absl_nonnull low,
+                              std::uintptr_t* absl_nonnull high) {
+  MEMORY_BASIC_INFORMATION region{};
+  if (VirtualQuery(reinterpret_cast<const void*>(frame), &region,
+                   sizeof(region)) != sizeof(region)) {
+    return false;
+  }
+  constexpr DWORD kReadable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                              PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
+                              PAGE_EXECUTE_WRITECOPY;
+  if (region.State != MEM_COMMIT || (region.Protect & PAGE_GUARD) != 0 ||
+      (region.Protect & kReadable) == 0) {
+    return false;
+  }
+  // Stack capacity includes reserved and guard pages. A report must not touch
+  // either, even when a damaged frame pointer falls inside the capacity bounds.
+  // Valid Windows stack frames ascend through one readable committed region.
+  const auto base = reinterpret_cast<std::uintptr_t>(region.BaseAddress);
+  const std::uintptr_t end = base + region.RegionSize;
+  *low = std::max(*low, base);
+  *high = *high == 0 ? end : std::min(*high, end);
+  return *low < *high;
+}
+#endif
+
 std::string& SymbolizerProgramPath() {
   static std::string path;
   return path;
 }
 
 void ResolveOwnExecutablePath() {
-  std::string& path = SymbolizerProgramPath();
 #if defined(__APPLE__)
+  std::string& path = SymbolizerProgramPath();
   std::uint32_t size = 0;
   _NSGetExecutablePath(nullptr, &size);
   if (size == 0) {
@@ -108,6 +139,7 @@ void ResolveOwnExecutablePath() {
   }
   path.resize(std::strlen(path.c_str()));
 #elif defined(__linux__)
+  std::string& path = SymbolizerProgramPath();
   char buffer[4096];
   const ssize_t written = ::readlink("/proc/self/exe", buffer, sizeof(buffer));
   if (written <= 0 || static_cast<size_t>(written) >= sizeof(buffer)) {
@@ -141,10 +173,15 @@ size_t WalkFramePointers(void* absl_nullable frame_pointer,
     return 0;
   }
 
-  const std::uintptr_t low = Untag(stack_lo);
-  const std::uintptr_t high = Untag(stack_hi);
+  std::uintptr_t low = Untag(stack_lo);
+  std::uintptr_t high = Untag(stack_hi);
   std::uintptr_t previous = 0;
   std::uintptr_t frame = Untag(frame_pointer);
+#if defined(_WIN32)
+  if (!RestrictToCommittedStack(frame, &low, &high)) {
+    return 0;
+  }
+#endif
 
   size_t written = 0;
   while (written < capacity && FrameIsPlausible(frame, previous, low, high)) {
@@ -166,6 +203,82 @@ size_t WalkFramePointers(void* absl_nullable frame_pointer,
     frame = next & kAddressMask;
   }
   return written;
+#endif
+}
+
+size_t WalkParkedStack(void* absl_nullable frame_pointer,
+                       void* absl_nullable instruction_pointer,
+                       const void* absl_nullable stack_lo,
+                       const void* absl_nullable stack_hi,
+                       void* absl_nullable* absl_nonnull out_pcs,
+                       size_t max_frames) {
+#if defined(_WIN32) && defined(_M_X64)
+  auto low = reinterpret_cast<std::uintptr_t>(stack_lo);
+  auto high = reinterpret_cast<std::uintptr_t>(stack_hi);
+  const auto frame = reinterpret_cast<std::uintptr_t>(frame_pointer);
+  if (!RestrictToCommittedStack(frame, &low, &high)) {
+    return 0;
+  }
+  if (low == 0 || high <= low || frame < low || frame >= high ||
+      instruction_pointer == nullptr) {
+    return 0;
+  }
+  CONTEXT context{};
+  context.ContextFlags = CONTEXT_FULL;
+  context.Rip = reinterpret_cast<DWORD64>(instruction_pointer);
+  DWORD64 image_base = 0;
+  const auto initial =
+      RtlLookupFunctionEntry(context.Rip, &image_base, nullptr);
+  if (initial == nullptr) {
+    return 0;
+  }
+  const auto* info =
+      reinterpret_cast<const unsigned char*>(image_base + initial->UnwindData);
+  // Clang's Windows frame_address(0) names the fixed allocation base.
+  // UNWIND_INFO describes RBP's offset above that address.
+  if ((info[3] & 15U) != 5U) {
+    return 0;
+  }
+  const DWORD64 offset = static_cast<DWORD64>(info[3] >> 4U) * 16;
+  if (offset >= high - frame) {
+    return 0;
+  }
+  context.Rsp = frame;
+  context.Rbp = frame + offset;
+  const size_t capacity = std::min(max_frames, kMaxWalkedFrames);
+  size_t written = 0;
+  while (written < capacity && context.Rip != 0 && context.Rsp >= low &&
+         context.Rsp <= high - sizeof(DWORD64)) {
+    const DWORD64 previous = context.Rsp;
+    const auto function =
+        RtlLookupFunctionEntry(context.Rip, &image_base, nullptr);
+    if (function == nullptr) {
+      std::memcpy(&context.Rip, reinterpret_cast<const void*>(context.Rsp),
+                  sizeof(context.Rip));
+      context.Rsp += sizeof(DWORD64);
+    } else {
+      const auto* unwind = reinterpret_cast<const unsigned char*>(
+          image_base + function->UnwindData);
+      if ((unwind[3] & 15U) == 5U &&
+          (context.Rbp < low || context.Rbp >= high)) {
+        break;
+      }
+      void* handler = nullptr;
+      DWORD64 establisher = 0;
+      (void)RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, context.Rip,
+                             function, &context, &handler, &establisher,
+                             nullptr);
+    }
+    if (context.Rsp <= previous || context.Rip == 0) {
+      break;
+    }
+    out_pcs[written++] = reinterpret_cast<void*>(context.Rip);
+  }
+  return written;
+#else
+  (void)instruction_pointer;
+  return WalkFramePointers(frame_pointer, stack_lo, stack_hi, out_pcs,
+                           max_frames);
 #endif
 }
 

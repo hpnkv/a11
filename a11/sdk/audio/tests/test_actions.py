@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import array
 import asyncio
+import json
 
 import pytest
 
@@ -29,6 +30,7 @@ import a11
 from a11.data import serial_tags, types
 from a11.data.serialization import get_global_serialization_registry
 from a11.status import StatusCode, StatusException
+from a11.timing import Duration
 from a11.sdk.audio import actions
 from a11.sdk.audio.client import (
     AudioBuffer,
@@ -123,9 +125,7 @@ async def test_exported_pair_runs_end_to_end() -> None:
 
     ``list_audio_inputs`` only enumerates devices, so this is headless-safe: a
     machine with no inputs yields an empty stream rather than an error. Read at
-    the chunk level -- ``AudioDeviceInfo`` has no Python deserializer yet (see
-    ``test_device_info_has_no_python_codec``), and what this asserts is that the
-    native handler ran and emitted correctly tagged output.
+    the chunk level to verify that the native handler emits the shared wire tag.
     """
     registry = a11.ActionRegistry()
     registry.register(
@@ -141,20 +141,12 @@ async def test_exported_pair_runs_end_to_end() -> None:
             chunks.append(chunk)
     await action.wait()
     for chunk in chunks:
-        assert chunk.metadata.mimetype == (
-            f"application/json;type={serial_tags.AUDIO_DEVICE_INFO}"
+        assert (
+            chunk.metadata.mimetype
+            == f"application/json;type={serial_tags.AUDIO_DEVICE_INFO}"
         )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "AudioDeviceInfo has a wire tag but no Python codec, so"
-        " list_audio_inputs output cannot be deserialized. Registering one"
-        " means mapping its Duration latency fields to the seconds-as-double"
-        " form A11ToJson(DeviceInfo) writes. Drop this marker once it exists."
-    ),
-)
 def test_device_info_is_deserializable() -> None:
     chunk = types.Chunk()
     chunk.metadata = types.ChunkMetadata(
@@ -162,7 +154,37 @@ def test_device_info_is_deserializable() -> None:
     )
     chunk.data = b'{"index": 0, "name": "Test Microphone"}'
     decoded = get_global_serialization_registry().from_chunk(chunk, "", None)
+    assert type(decoded) is AudioDeviceInfo
     assert decoded.name == "Test Microphone"
+
+
+def test_device_info_round_trip_preserves_native_latency_and_metadata() -> None:
+    registry = get_global_serialization_registry()
+    payload = {
+        "index": 3,
+        "name": "Microphone 雪-λ",
+        "host_api": "WASAPI",
+        "max_input_channels": 2,
+        "max_output_channels": 0,
+        "default_sample_rate": 48000.0,
+        "default_low_input_latency": 0.012345625,
+        "default_high_input_latency": 0.125,
+        "is_default_input": True,
+        "is_default_output": False,
+    }
+    chunk = types.Chunk()
+    chunk.metadata = types.ChunkMetadata(
+        mimetype=f"application/json;type={serial_tags.AUDIO_DEVICE_INFO}"
+    )
+    chunk.data = json.dumps(payload).encode()
+    device = registry.from_chunk(chunk, "", None)
+    assert device.default_low_input_latency == Duration.seconds(0.012345625)
+    assert device.default_high_input_latency == Duration.seconds(0.125)
+    encoded = registry.to_chunk(device)
+    decoded = registry.from_chunk(encoded, "", None)
+    assert type(decoded) is AudioDeviceInfo
+    for field in payload:
+        assert getattr(decoded, field) == getattr(device, field)
 
 
 def test_list_audio_inputs_typeinfo() -> None:
@@ -354,10 +376,12 @@ def test_capture_event_surface() -> None:
     assert AudioCaptureEvent.started().kind == "started"
     assert AudioCaptureEvent.stopped().kind == "stopped"
     assert (
-        AudioCaptureEvent.model_validate({
-            "kind": "buffers_dropped",
-            "dropped": 7,
-        }).dropped
+        AudioCaptureEvent.model_validate(
+            {
+                "kind": "buffers_dropped",
+                "dropped": 7,
+            }
+        ).dropped
         == 7
     )
 
@@ -372,10 +396,12 @@ def test_transcription_event_surface() -> None:
 
 
 def test_audio_input_options_new_fields() -> None:
-    options = AudioInputOptions.model_validate({
-        "device_name": "Mic",
-        "buffer_frames": 512,
-    })
+    options = AudioInputOptions.model_validate(
+        {
+            "device_name": "Mic",
+            "buffer_frames": 512,
+        }
+    )
     assert options.device_name == "Mic"
     assert options.buffer_frames == 512
     # Defaults omitted from a compact dump.

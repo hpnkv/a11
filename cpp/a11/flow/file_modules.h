@@ -29,8 +29,21 @@
 
 #include "a11/flow/module.h"
 #include "a11/percent.h"
+#include "a11/utf8.h"
 
 namespace a11::flow {
+namespace internal {
+inline std::string SourcePathUtf8(const std::filesystem::path& path) {
+  const auto bytes = path.generic_u8string();
+  return {bytes.begin(), bytes.end()};
+}
+#if defined(_WIN32)
+absl::StatusOr<std::string> ReadWindowsModuleSource(
+    const std::filesystem::path& approved,
+    const std::filesystem::path& relative, size_t max_bytes);
+#endif
+}  // namespace internal
+
 /// Lexical source identity; normalizing it performs no target-path inspection.
 inline std::string FileModuleIdentity(std::string_view reference) {
   std::string name(reference);
@@ -45,9 +58,15 @@ inline std::string FileModuleIdentity(std::string_view reference) {
     }
     name = *decoded;
   }
+#if defined(_WIN32)
+  if (!utf8::IsValid(name) || name.find('\0') != std::string::npos) {
+    return name;
+  }
+#endif
   std::error_code error;
-  const auto path = std::filesystem::absolute(name, error);
-  return error ? name : path.lexically_normal().generic_string();
+  const auto path =
+      std::filesystem::absolute(std::filesystem::u8path(name), error);
+  return error ? name : internal::SourcePathUtf8(path.lexically_normal());
 }
 
 /// Filesystem imports confined to explicitly approved roots without symlinks.
@@ -55,13 +74,32 @@ inline ModuleResolver FileModuleResolver(
     size_t max_bytes = 8 * 1024 * 1024, ModuleSources overrides = {},
     std::vector<std::string> approved_roots = {}) {
   std::vector<std::filesystem::path> roots;
+  absl::Status roots_status;
   for (const auto& root : approved_roots) {
-    roots.emplace_back(FileModuleIdentity(root));
+    auto identity = FileModuleIdentity(root);
+#if defined(_WIN32)
+    if (!utf8::IsValid(identity) || identity.find('\0') != std::string::npos) {
+      roots_status = absl::InvalidArgumentError(
+          "Approved source root is not valid UTF-8.");
+      break;
+    }
+#endif
+    roots.emplace_back(std::filesystem::u8path(identity));
   }
   return [max_bytes, overrides = std::move(overrides),
-          roots = std::move(roots)](
+          roots_status = std::move(roots_status), roots = std::move(roots)](
              std::string_view reference,
              std::string_view importer) -> absl::StatusOr<ModuleSource> {
+    if (!roots_status.ok()) {
+      return roots_status;
+    }
+#if defined(_WIN32)
+    if (!utf8::IsValid(reference) || !utf8::IsValid(importer) ||
+        importer.find('\0') != std::string_view::npos) {
+      return absl::InvalidArgumentError(
+          "Source import paths must be valid UTF-8.");
+    }
+#endif
     if (roots.empty() && overrides.empty()) {
       return absl::PermissionDeniedError(
           "Source imports are disallowed in the current runtime: no source "
@@ -72,16 +110,17 @@ inline ModuleResolver FileModuleResolver(
       return absl::PermissionDeniedError(
           "Source imports require a local path.");
     }
-    std::filesystem::path path(reference);
+    std::filesystem::path path = std::filesystem::u8path(reference);
     if (path.is_relative()) {
       if (importer.empty() || importer == "-" || importer.front() == '<') {
         return absl::PermissionDeniedError(
             "A relative source import requires a document path.");
       }
-      path = std::filesystem::path(importer).parent_path() / path;
+      path = std::filesystem::u8path(importer).parent_path() / path;
     }
-    path = std::filesystem::path(FileModuleIdentity(path.generic_string()));
-    if (const auto found = overrides.find(path.generic_string());
+    path = std::filesystem::u8path(
+        FileModuleIdentity(internal::SourcePathUtf8(path)));
+    if (const auto found = overrides.find(internal::SourcePathUtf8(path));
         found != overrides.end()) {
       if (found->second.size() > max_bytes) {
         return absl::ResourceExhaustedError(
@@ -204,7 +243,14 @@ inline ModuleResolver FileModuleResolver(
       }
       source.append(buffer, size);
     }
-    return ModuleSource{path.generic_string(), std::move(source)};
+    return ModuleSource{internal::SourcePathUtf8(path), std::move(source)};
+#elif defined(_WIN32)
+    auto source =
+        internal::ReadWindowsModuleSource(approved, relative, max_bytes);
+    if (!source.ok()) {
+      return source.status();
+    }
+    return ModuleSource{internal::SourcePathUtf8(path), std::move(*source)};
 #else
     return absl::UnimplementedError(
         "This runtime has no confined filesystem source resolver.");

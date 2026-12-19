@@ -58,6 +58,15 @@ size_t WalkFramePointers(void* absl_nullable frame_pointer,
                          void* absl_nullable* absl_nonnull out_pcs,
                          size_t max_frames);
 
+/// Walks a parked wait using native unwind metadata where its ABI needs it.
+/// instruction_pointer belongs to the same frame as frame_pointer.
+size_t WalkParkedStack(void* absl_nullable frame_pointer,
+                       void* absl_nullable instruction_pointer,
+                       const void* absl_nullable stack_lo,
+                       const void* absl_nullable stack_hi,
+                       void* absl_nullable* absl_nonnull out_pcs,
+                       size_t max_frames);
+
 /// Whether this build knows its architecture's frame-record layout. A report
 /// states this instead of presenting an empty stack as a fact.
 bool FramePointerWalkSupported();

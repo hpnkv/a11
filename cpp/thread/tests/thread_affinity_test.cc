@@ -15,9 +15,14 @@
 // The worker pool's CPU affinity (A11_POOL_PIN).
 
 #include <atomic>
+#include <bit>
 #include <cstdlib>
+#include <limits>
 #include <set>
 #include <vector>
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 
 #include <absl/time/clock.h>
 #include <absl/time/time.h>
@@ -96,8 +101,15 @@ TEST(PoolAffinitySpecTest, RefusesSpecsItCannotHonour) {
   EXPECT_TRUE(Parse("1-2-3").empty());
 }
 
+TEST(PoolAffinitySpecTest, HugeRangesAreBoundedByTheAllowedCpuSet) {
+  const int maximum = std::numeric_limits<int>::max();
+  const std::vector<int> allowed{maximum, 2, 0, 2};
+  EXPECT_EQ(internal::ParsePoolAffinitySpec("0-2147483647", allowed),
+            (std::vector<int>{0, 2, maximum}));
+}
+
 TEST(PoolAffinityTest, ProcessMaskIsReadableExactlyWherePinningExists) {
-#if defined(__linux__)
+#if defined(__linux__) || defined(_WIN32)
   EXPECT_FALSE(internal::ProcessAllowedCpus().empty());
 #else
   // Not a limitation of this code.
@@ -113,7 +125,7 @@ TEST(PoolAffinityTest, ThreadsOutsideThePoolAreNeverReportedAsPinned) {
 // runs on a pool worker runs on a thread whose affinity mask holds exactly the
 // one CPU the pool says it placed it on.
 TEST(PoolAffinityTest, PoolWorkersRunOnTheOneCpuTheyWerePinnedTo) {
-#if !defined(__linux__)
+#if !defined(__linux__) && !defined(_WIN32)
   GTEST_SKIP()
       << "No per-core CPU affinity on this platform; see "
          "PoolAffinityTest.ProcessMaskIsReadableExactlyWherePinningExists.";
@@ -137,6 +149,15 @@ TEST(PoolAffinityTest, PoolWorkersRunOnTheOneCpuTheyWerePinnedTo) {
   for (int item = 0; item < kItems; ++item) {
     Post([&] {
       const int reported = internal::ThisWorkerAffinityCpu();
+#if defined(_WIN32)
+      GROUP_AFFINITY affinity{};
+      const bool readable =
+          GetThreadGroupAffinity(GetCurrentThread(), &affinity) != FALSE;
+      const int width = readable ? std::popcount(affinity.Mask) : 0;
+      const bool holds_reported =
+          readable && reported >= 0 && reported / 64 == affinity.Group &&
+          (affinity.Mask & (static_cast<KAFFINITY>(1) << (reported % 64))) != 0;
+#else
       cpu_set_t set;
       CPU_ZERO(&set);
       const bool readable =
@@ -147,6 +168,7 @@ TEST(PoolAffinityTest, PoolWorkersRunOnTheOneCpuTheyWerePinnedTo) {
         width = CPU_COUNT(&set);
         holds_reported = reported >= 0 && CPU_ISSET(reported, &set);
       }
+#endif
 
       thread::MutexLock lock(&mu);
       if (reported < 0) {
@@ -185,7 +207,13 @@ int main(int argc, char** argv) {
   // Before anything at all: the pool reads this when it starts, and it starts
   // on
   // first use, which gtest's own setup can reach.
+#if defined(_WIN32)
+  if (std::getenv("A11_POOL_PIN") == nullptr) {
+    (void)::_putenv_s("A11_POOL_PIN", "1");
+  }
+#else
   ::setenv("A11_POOL_PIN", "1", /*overwrite=*/0);
+#endif
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
 }

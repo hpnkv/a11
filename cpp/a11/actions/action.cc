@@ -1117,12 +1117,22 @@ void Action::ReleaseAcquiredLimiter() {
 }
 
 a11::Future<std::shared_ptr<Action>> Action::Call(data::ByteMap wire_headers) {
-  const auto fail_call = [this](absl::Status status) {
+  std::shared_ptr<nodes::AsyncNode> dispatch_receipt;
+  const auto fail_call = [this, &dispatch_receipt](absl::Status status) {
     std::unique_ptr<DispatchState> dispatch;
     {
       thread::MutexLock lock(&mu_);
       mode_ = Mode::kNone;
       dispatch = std::move(dispatch_);
+      if (dispatch_receipt != nullptr) {
+        output_nodes_.erase(dispatch_receipt);
+      }
+    }
+    if (dispatch_receipt != nullptr) {
+      const auto id = dispatch_receipt->GetId();
+      if (const auto nodes = GetNodeMap(); nodes != nullptr && id.ok()) {
+        nodes->Discard(*id, dispatch_receipt).IgnoreError();
+      }
     }
     return a11::FailedFuture<std::shared_ptr<Action>>(std::move(status));
   };
@@ -1151,6 +1161,31 @@ a11::Future<std::shared_ptr<Action>> Action::Call(data::ByteMap wire_headers) {
       thread::MutexLock lock(&mu_);
       headers_.try_emplace(std::string(kStreamStorageHeader),
                            absl::StrJoin(accessible, ","));
+    }
+  }
+  // Publish the receipt before dispatch so opted-in cleanup cannot race its
+  // lazy creation after peer completion.
+  {
+    const auto nodes = GetNodeMap();
+    if (nodes == nullptr) {
+      return fail_call(absl::FailedPreconditionError("Action has no NodeMap"));
+    }
+    std::string receipt_id;
+    {
+      thread::MutexLock lock(&mu_);
+      receipt_id = OutputIdLocked(kActionDispatchStatusOutput);
+    }
+    const auto existing = nodes->GetIfExists(receipt_id);
+    if (!existing.ok()) {
+      return fail_call(existing.status());
+    }
+    const auto receipt =
+        GetOutput(std::string(kActionDispatchStatusOutput), false);
+    if (!receipt.ok()) {
+      return fail_call(receipt.status());
+    }
+    if (*existing == nullptr) {
+      dispatch_receipt = *receipt;
     }
   }
   std::shared_ptr<service::Session> session = GetSession();

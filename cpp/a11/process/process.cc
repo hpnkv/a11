@@ -95,6 +95,7 @@ struct Process::State {
     std::optional<absl::Status> initialized;
     std::atomic<bool> shutting_down{false};
     std::atomic<bool> shutdown_complete{false};
+    std::atomic<bool> runtime_initialized{false};
     bool closing = false;
     uv_async_t shutdown{};
     uv_signal_t watcher{};
@@ -109,8 +110,12 @@ struct Process::State {
     // The caller's fiber TLS has gone by process teardown. Use the native async
     // boundary and atomic wait here, rather than entering an A11 mutex/Future.
     auto& children = Children();
-    children.shutting_down.store(true, std::memory_order_release);
-    CHECK_EQ(uv_async_send(&children.shutdown), 0);
+    if (children.shutdown_complete.load(std::memory_order_acquire)) {
+      return;
+    }
+    if (!children.shutting_down.exchange(true, std::memory_order_acq_rel)) {
+      CHECK_EQ(uv_async_send(&children.shutdown), 0);
+    }
     while (!children.shutdown_complete.load(std::memory_order_acquire)) {
       children.shutdown_complete.wait(false, std::memory_order_acquire);
     }
@@ -185,6 +190,8 @@ struct Process::State {
                         : absl::ResourceExhaustedError(
                               "Cannot register native process cleanup");
       }
+      children.runtime_initialized.store(children.initialized->ok(),
+                                         std::memory_order_release);
       return *children.initialized;
     });
   }
@@ -252,6 +259,15 @@ struct Process::State {
 
 Process::Process(std::shared_ptr<State> state) : state_(std::move(state)) {}
 
+void Process::ShutdownRuntime() {
+  auto& children = State::Children();
+  if (children.runtime_initialized.load(std::memory_order_acquire)) {
+    State::FinishBeforeUvShutdown();
+  } else {
+    children.shutting_down.store(true, std::memory_order_release);
+  }
+}
+
 Process::~Process() {
   Signal(SIGKILL).IgnoreError();
   // The loop retains state until the child is collected. All pipe destructors
@@ -273,6 +289,10 @@ Process::~Process() {
 
 absl::StatusOr<std::unique_ptr<Process>> Process::Start(const Options& options,
                                                         ChildSetup setup) {
+  if (setup.restriction) {
+    return absl::InvalidArgumentError(
+        "Launch restriction belongs to another native host");
+  }
   ABSL_RETURN_IF_ERROR(Validate(options));
   if (thread::Cancelled() ||
       State::Children().shutting_down.load(std::memory_order_acquire)) {

@@ -1569,7 +1569,7 @@ absl::StatusOr<nlohmann::json> Command(
     }
     if (operation == "action_wait" ||
         operation == "action_wait_dispatch") {
-      absl::Duration timeout = absl::Seconds(30);
+      absl::Duration timeout = absl::InfiniteDuration();
       if (auto found = request.find("timeoutMs"); found != request.end()) {
         if (!found->is_number_unsigned() ||
             found->get<std::uint64_t>() > 86'400'000) {

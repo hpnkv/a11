@@ -63,6 +63,10 @@ class TurnConfig:
     #: Called with each raw provider event. The port is drained regardless; this
     #: is only for a caller that wants to see them (``a11 chat -v``).
     on_event: Callable[[Any], None] | None = None
+    #: Each complete canonical Interaction as it arrives, including the prefix
+    #: of a failed/cancelled turn. Clients can retain that prefix for resuming
+    #: without reconstructing it from presentation blocks or streamed text.
+    on_interaction: Callable[[Interaction], None] | None = None
 
 
 async def run_turn(
@@ -130,6 +134,8 @@ async def run_turn(
     async def read_interactions() -> None:
         async for interaction in call["new_interactions"]:
             new_interactions.append(interaction)
+            if config.on_interaction is not None:
+                config.on_interaction(interaction)
             reducer.on_interaction(interaction)
 
     async def read_tool_logs() -> None:
@@ -198,8 +204,15 @@ async def run_turn(
         await tools.finalize()
 
         readers.append(start_reader(read_text(), "a11-turn-text"))
-        await asyncio.gather(*readers)
+        # A terminal error closes every port, but they can arrive in a
+        # different order. Drain the canonical-interaction/usage prefix before
+        # propagating it; cancelling siblings on the first error loses the last
+        # tool result and prevents an exact retry after a failed turn.
+        outcomes = await asyncio.gather(*readers, return_exceptions=True)
         await call.wait(config.timeout)
+        for outcome in outcomes:
+            if isinstance(outcome, BaseException):
+                raise outcome
         completed = True
     finally:
         if not completed:

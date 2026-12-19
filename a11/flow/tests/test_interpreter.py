@@ -42,6 +42,7 @@ that can break independently:
 from __future__ import annotations
 
 import asyncio
+import json
 import pathlib
 
 import pytest
@@ -109,7 +110,7 @@ async def test_anonymous_entry_is_accessible_as_a_streaming_flow():
 
 @pytest.mark.asyncio
 async def test_anonymous_entry_keeps_cli_run_available():
-    source = "flow { run write_stdout(content: \"from CLI\\n\") }"
+    source = 'flow { run write_stdout(content: "from CLI\\n") }'
     program = flow.loads(source, "cli.flow")
     assert program.entry is not None
     outcome = await run(source, arguments=["cli.flow"])
@@ -336,9 +337,9 @@ async def test_writing_is_refused_unless_it_was_allowed(tmp_path):
     source = """
 flow {
   nodes scratch
-  out = run write_file(path: "%s", content: "nope") via scratch
+  out = run write_file(path: %s, content: "nope") via scratch
 }
-""" % (tmp_path / "should-not-appear.txt")
+""" % json.dumps(str(tmp_path / "should-not-appear.txt"))
 
     with pytest.raises(Exception):
         await run(source, roots=[str(tmp_path)])

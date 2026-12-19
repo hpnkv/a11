@@ -99,7 +99,12 @@ def verify_calls(program: Program, patterns: list[str]) -> None:
 
 
 def describe_composable_actions(
-    registry: Any, patterns: list[str], *, names: list[str] | None = None
+    registry: Any,
+    patterns: list[str],
+    *,
+    names: list[str] | None = None,
+    summary: bool = False,
+    query: str = "",
 ) -> list[dict[str, Any]]:
     """The actions a flow may name, each with its ports and its verb.
 
@@ -117,21 +122,27 @@ def describe_composable_actions(
         name = entry.get("name", "")
         # Exclude Flow tools to prevent recursive composition through
         # `flow_run`.
-        if name in FLOW_TOOL_NAMES or (
-            selected is not None and name not in selected
-        ):
+        if name in FLOW_TOOL_NAMES or (selected is not None and name not in selected):
+            continue
+        description = entry.get("description", "")
+        if query and query.casefold() not in (name + " " + description).casefold():
+            continue
+        if summary:
+            described.append(
+                {
+                    "action": name,
+                    "description": description[:160],
+                    "runnable": entry.get("runnable", False),
+                }
+            )
             continue
         described.append(
             {
                 "action": name,
                 "description": entry.get("description", ""),
                 "runnable": entry.get("runnable", False),
-                "inputs": [
-                    _describe_port(port) for port in entry.get("inputs", ())
-                ],
-                "outputs": [
-                    _describe_port(port) for port in entry.get("outputs", ())
-                ],
+                "inputs": [_describe_port(port) for port in entry.get("inputs", ())],
+                "outputs": [_describe_port(port) for port in entry.get("outputs", ())],
             }
         )
     return described
@@ -149,12 +160,21 @@ def _describe_port(port: dict[str, Any]) -> dict[str, Any]:
         described["required"] = True
     if port.get("description"):
         described["description"] = port["description"]
+    if "json_schema" in port:
+        described["json_schema"] = port["json_schema"]
     return described
 
 
 async def flow_actions(action: a11.Action) -> None:
     """Report the actions this caller may compose, and their ports."""
     names = await action["names"].consume(list, allow_none=True)
+    summary = await action["summary"].consume(bool, allow_none=True) or False
+    query = await action["query"].consume(str, allow_none=True) or ""
+    if len(query) > 256:
+        raise Status(
+            code=StatusCode.INVALID_ARGUMENT,
+            message="Discovery query exceeds 256 characters.",
+        ).to_exception()
     if names is not None and (
         len(names) > 12
         or any(not isinstance(name, str) for name in names)
@@ -168,6 +188,8 @@ async def flow_actions(action: a11.Action) -> None:
         action.get_registry(),
         get_allowed_llm_action_patterns(action),
         names=names,
+        summary=summary,
+        query=query,
     )
     if names is not None:
         missing = set(names) - {entry["action"] for entry in described}
@@ -267,17 +289,13 @@ async def flow_run(action: a11.Action) -> None:
         return max(deadline - a11.now(), a11.zero_duration())
 
     source = await _required_source(action, deadline)
-    inputs = await action["inputs"].consume(
-        dict, timeout=remaining(), allow_none=True
-    )
+    inputs = await action["inputs"].consume(dict, timeout=remaining(), allow_none=True)
     open_inputs = _open_input_ports(
         await action["input_streams"].consume(
             list, timeout=remaining(), allow_none=True
         )
     )
-    wanted = await action["flow"].consume(
-        str, timeout=remaining(), allow_none=True
-    )
+    wanted = await action["flow"].consume(str, timeout=remaining(), allow_none=True)
 
     program = _compile(source)
     verify_calls(program, get_allowed_llm_action_patterns(action))

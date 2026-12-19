@@ -187,8 +187,14 @@ if(A11_BUNDLE_DEPENDENCIES AND _a11_managed_components)
       endforeach()
     endif()
   endforeach()
+  set(_a11_bundle_directories)
+  foreach(directory IN ITEMS include lib share bin)
+    if(IS_DIRECTORY "${A11_DEPS_PREFIX}/${directory}")
+      list(APPEND _a11_bundle_directories "${A11_DEPS_PREFIX}/${directory}")
+    endif()
+  endforeach()
   install(
-    DIRECTORY "${A11_DEPS_PREFIX}/"
+    DIRECTORY ${_a11_bundle_directories}
     DESTINATION "${CMAKE_INSTALL_LIBDIR}/a11/deps"
     PATTERN ".a11-*" EXCLUDE
     PATTERN "*mimalloc*" EXCLUDE

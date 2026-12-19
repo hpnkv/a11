@@ -1,0 +1,21 @@
+diff --git a/src/whisper.cpp b/src/whisper.cpp
+--- a/src/whisper.cpp
++++ b/src/whisper.cpp
+@@ -3625,7 +3625,7 @@ struct whisper_context * whisper_init_from_file_with_params_no_state(const char *
+     WHISPER_LOG_INFO("%s: loading model from '%s'\n", __func__, path_model);
+ #ifdef _MSC_VER
+     // Convert UTF-8 path to wide string (UTF-16) for Windows, resolving character encoding issues.
+-    std::wstring_convert<std::codecvt_utf8<wchar_t>> converter;
++    std::wstring_convert<std::codecvt_utf8_utf16<wchar_t>> converter;
+     std::wstring path_model_wide = converter.from_bytes(path_model);
+     auto fin = std::ifstream(path_model_wide, std::ios::binary);
+ #else
+@@ -4733,7 +4733,7 @@ struct whisper_vad_context * whisper_vad_init_from_file_with_params(
+         struct whisper_vad_context_params params) {
+     WHISPER_LOG_INFO("%s: loading VAD model from '%s'\n", __func__, path_model);
+ #ifdef _MSC_VER
+-    std::wstring_convert<std::codecvt_utf8<wchar_t>> converter;
++    std::wstring_convert<std::codecvt_utf8_utf16<wchar_t>> converter;
+     std::wstring path_model_wide = converter.from_bytes(path_model);
+     auto fin = std::ifstream(path_model_wide, std::ios::binary);
+ #else

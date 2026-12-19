@@ -44,6 +44,8 @@ class LlmHeaders(enum.StrEnum):
     PROVIDER = "x-a11-llm-provider"
     BASE_URL = "x-a11-llm-base-url"
     ALLOWED_LLM_ACTIONS = "x-a11-allowed-llm-actions"
+    # Optional presentation filter; it does not change execution permissions.
+    MODEL_TOOL_ACTIONS = "x-a11-model-tool-actions"
     USAGE_TRACKING = "x-a11-usage-tracking"
 
 
@@ -71,7 +73,9 @@ class OrderedOutputStreams:
             await self._text.put(text)
 
 
-def get_allowed_llm_action_patterns(action: a11.Action) -> list[str]:
+def get_allowed_llm_action_patterns(
+    action: a11.Action, *, header_name: str = LlmHeaders.ALLOWED_LLM_ACTIONS
+) -> list[str]:
     """Regex patterns for the actions the LLM may invoke as tools.
 
     This is a tool-call-time restriction: it constrains which registered
@@ -79,15 +83,12 @@ def get_allowed_llm_action_patterns(action: a11.Action) -> list[str]:
     actions the handler code may run.
     """
     try:
-        header = action.get_header(
-            LlmHeaders.ALLOWED_LLM_ACTIONS.value, decode=True
-        )
+        header = action.get_header(header_name, decode=True)
     except Exception as exc:
         raise Status(
             code=StatusCode.INVALID_ARGUMENT,
             message=(
-                f"The header {LlmHeaders.ALLOWED_LLM_ACTIONS.value} is not a"
-                f" valid utf-8 string: {str(exc)}"
+                f"The header {header_name} is not a" f" valid utf-8 string: {str(exc)}"
             ),
         ).to_exception() from exc
 
@@ -162,9 +163,7 @@ class UsageMetadata(BaseModel):
         exclude_if=lambda x: not x,
         description="A context observation with no consumption contribution.",
     )
-    context_source: (
-        Literal["request_estimate", "reported", "unknown"] | None
-    ) = Field(
+    context_source: Literal["request_estimate", "reported", "unknown"] | None = Field(
         default=None,
         exclude_if=lambda x: x is None,
         description="Reported context occupancy or a latest-request estimate.",
@@ -308,8 +307,7 @@ class A11Peer(BaseModel):
             raise Status(
                 code=StatusCode.INVALID_ARGUMENT,
                 message=(
-                    "Peer URL must include a single protocol and a single"
-                    " scheme."
+                    "Peer URL must include a single protocol and a single" " scheme."
                 ),
             ).to_exception()
 
@@ -325,9 +323,7 @@ class A11Peer(BaseModel):
         if protocol not in ("a11", "mcp"):
             raise Status(
                 code=StatusCode.INVALID_ARGUMENT,
-                message=(
-                    f"Peer URL must include a valid protocol. Found: {protocol}"
-                ),
+                message=(f"Peer URL must include a valid protocol. Found: {protocol}"),
             ).to_exception()
 
         scheme = ""
@@ -384,9 +380,7 @@ class A11Peer(BaseModel):
             if self.endpoint:
                 raise Status(
                     code=StatusCode.INVALID_ARGUMENT,
-                    message=(
-                        "A11 peer endpoint must be empty for `session` scheme."
-                    ),
+                    message=("A11 peer endpoint must be empty for `session` scheme."),
                 ).to_exception()
 
             if not self.identity:
@@ -470,9 +464,7 @@ class Interaction(BaseModel):
     status: Status | None = Field(
         default=Status.ok(),
         description="The status of the interaction.",
-        exclude_if=lambda x: (
-            x is None or (x.is_ok() and x.message in ("", "OK"))
-        ),
+        exclude_if=lambda x: (x is None or (x.is_ok() and x.message in ("", "OK"))),
     )
 
     system_instructions: list[a11.Chunk] = Field(
@@ -534,10 +526,7 @@ class Interaction(BaseModel):
             if chunk.get_mimetype() == current_mimetype:
                 if chunk.metadata:
                     chunk.metadata.mimetype = ""
-                if (
-                    not chunk.metadata.timestamp
-                    and not chunk.metadata.attributes
-                ):
+                if not chunk.metadata.timestamp and not chunk.metadata.attributes:
                     chunk.metadata = None
             else:
                 current_mimetype = chunk.get_mimetype()
@@ -617,9 +606,7 @@ class NormalizedMessage(BaseModel):
     parts: list[NormalizedPart] = Field(default_factory=list)
 
 
-_INTERACTION_NORMALIZERS: dict[
-    str, Callable[[Interaction], NormalizedMessage]
-] = {}
+_INTERACTION_NORMALIZERS: dict[str, Callable[[Interaction], NormalizedMessage]] = {}
 _INTERACTION_REPLAY_METADATA: dict[str, frozenset[str]] = {}
 
 
@@ -724,9 +711,7 @@ def _shape_parts(value: Any) -> list[NormalizedPart]:
             for image in value.get("images") or []:
                 if isinstance(image, str):
                     parts.append(
-                        NormalizedPart(
-                            type=NormalizedContentType.IMAGE, data=image
-                        )
+                        NormalizedPart(type=NormalizedContentType.IMAGE, data=image)
                     )
             return parts
     else:
@@ -735,18 +720,14 @@ def _shape_parts(value: Any) -> list[NormalizedPart]:
     parts: list[NormalizedPart] = []
     for block in blocks:
         if isinstance(block, str):
-            parts.append(
-                NormalizedPart(type=NormalizedContentType.TEXT, text=block)
-            )
+            parts.append(NormalizedPart(type=NormalizedContentType.TEXT, text=block))
             continue
         if not isinstance(block, dict):
             continue
         block_type = block.get("type")
         if block_type == "text" and isinstance(block.get("text"), str):
             parts.append(
-                NormalizedPart(
-                    type=NormalizedContentType.TEXT, text=block["text"]
-                )
+                NormalizedPart(type=NormalizedContentType.TEXT, text=block["text"])
             )
         elif block_type == "image" and isinstance(block.get("data"), str):
             parts.append(
@@ -823,9 +804,7 @@ def normalize_by_shape(interaction: Interaction) -> NormalizedMessage:
             continue
         try:
             selector = "" if chunk.get_mimetype() else mimetype
-            decoded = get_global_serialization_registry().from_chunk(
-                chunk, selector
-            )
+            decoded = get_global_serialization_registry().from_chunk(chunk, selector)
         except Exception:  # noqa: BLE001 - an undecodable chunk is not fatal
             logging.debug("undecodable content chunk", exc_info=True)
             continue
@@ -840,9 +819,7 @@ def normalize_by_shape(interaction: Interaction) -> NormalizedMessage:
         )
     for call_id in interaction.action_outputs:
         parts.append(
-            NormalizedPart(
-                type=NormalizedContentType.TOOL_RESULT, call_id=call_id
-            )
+            NormalizedPart(type=NormalizedContentType.TOOL_RESULT, call_id=call_id)
         )
     return NormalizedMessage(role=interaction.role, parts=parts)
 
@@ -976,9 +953,7 @@ def decode_action_output_fragments(fragments: list[a11.NodeFragment]) -> Any:
     for field_name, field_fragments in grouped.items():
         # Null chunks close a stream and do not contribute a result value.
         chunks = [fragment.get_chunk() for fragment in field_fragments]
-        decoded = [
-            a11.from_chunk(chunk) for chunk in chunks if not chunk.is_null()
-        ]
+        decoded = [a11.from_chunk(chunk) for chunk in chunks if not chunk.is_null()]
         if not decoded:
             continue
         values[field_name] = decoded[0] if len(decoded) == 1 else decoded
@@ -1104,11 +1079,7 @@ class ActionCallAdapter:
             # Arrays on unary ports are one value; streaming ports expand them.
             value_list = (
                 value
-                if (
-                    isinstance(value, list)
-                    and port is not None
-                    and not port.unary
-                )
+                if (isinstance(value, list) and port is not None and not port.unary)
                 else [value]
             )
 
@@ -1131,9 +1102,7 @@ class ActionCallAdapter:
                 fragments.append(fragment)
 
             if not final_encountered:
-                fragments.append(
-                    a11.NodeFragment(id=key, data=a11.to_chunk(b""))
-                )
+                fragments.append(a11.NodeFragment(id=key, data=a11.to_chunk(b"")))
 
             inputs.extend(fragments)
 
@@ -1175,9 +1144,7 @@ class ActionCallAdapter:
         validate_integrity: bool = True,
     ) -> ToolCall:
         if validate_integrity:
-            tool_call = ActionCallAdapter._validate_tool_call_integrity(
-                tool_call
-            )
+            tool_call = ActionCallAdapter._validate_tool_call_integrity(tool_call)
 
         if tool_call.name != schema.name:
             raise Status(
@@ -1202,9 +1169,7 @@ class ActionCallAdapter:
             ):
                 raise Status(
                     code=StatusCode.INVALID_ARGUMENT,
-                    message=(
-                        f"Tool call is missing input {expected_input_name}."
-                    ),
+                    message=(f"Tool call is missing input {expected_input_name}."),
                 ).to_exception()
 
         for expected_input_name, expected_input in schema.inputs.items():
@@ -1294,13 +1259,19 @@ class FailedToolRounds:
                 details=[{"tool_rounds": self._total}],
             ).to_exception()
         calls = list(executed.outputs)
-        failed = [
-            call for call in calls if executed.error_message(call) is not None
-        ]
-        self._rounds = (
-            self._rounds + 1 if calls and len(failed) == len(calls) else 0
-        )
-        return self._rounds < self._limit
+        failed = [call for call in calls if executed.error_message(call) is not None]
+        self._rounds = self._rounds + 1 if calls and len(failed) == len(calls) else 0
+        if self._rounds >= self._limit:
+            raise Status(
+                code=StatusCode.RESOURCE_EXHAUSTED,
+                message=(
+                    f"The agent stopped after {self._rounds} consecutive failed"
+                    " tool rounds without producing a final response. Review"
+                    " the last tool error before continuing."
+                ),
+                details=[{"failed_tool_rounds": self._rounds}],
+            ).to_exception()
+        return True
 
 
 async def build_tool_results(
@@ -1350,7 +1321,5 @@ async def build_tool_results(
             source=getattr(executed, "action_names", {}).get(call_id),
         )
         formatted = format_result(call_id, content, failure, images)
-        results.extend(
-            formatted if isinstance(formatted, list) else [formatted]
-        )
+        results.extend(formatted if isinstance(formatted, list) else [formatted])
     return results

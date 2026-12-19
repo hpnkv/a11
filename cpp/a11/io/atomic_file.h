@@ -49,8 +49,9 @@ class AtomicFile final : public Sink {
   ~AtomicFile() override;
   absl::StatusOr<size_t> Write(Bytes bytes) override;
   /// Publishes bytes written so far. durable requests file sync plus parent
-  /// directory sync on POSIX, or write-through replacement on Windows. This
-  /// reports storage-stack acknowledgement, subject to filesystem guarantees.
+  /// directory sync on POSIX. Windows flushes the file before and after its
+  /// handle-relative replacement; it does not promise a directory barrier.
+  /// This reports storage-stack acknowledgement, subject to filesystem limits.
   /// A second commit or a write after publication returns FailedPrecondition.
   absl::Status Commit(bool durable = true);
 

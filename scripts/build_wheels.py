@@ -21,6 +21,10 @@ be audited on the spot. Building the other operating system (Linux from macOS)
 is opt-in via ``--platform linux`` or ``--platform all`` because it needs Docker
 and, for a non-native architecture, slow QEMU emulation.
 
+Windows builds use the selected Visual C++ developer environment and LLVM
+through ``scripts/windows/build-wheels.ps1``. ARM64 Windows also executes x64
+wheel audits through emulation. Set ``--arch`` when reusing a dependency prefix.
+
 Dependency discovery is single-sourced: this script exports ``A11_DEPS_PREFIX``
 and ``A11_WHEEL_ARCH`` (plus ``MACOSX_DEPLOYMENT_TARGET`` on macOS), and
 ``pyproject.toml``'s ``[tool.cibuildwheel] environment`` derives
@@ -49,7 +53,9 @@ def _host_os() -> str:
         return "macos"
     if sys.platform.startswith("linux"):
         return "linux"
-    raise SystemExit("Automatic wheel builds currently support macOS and Linux")
+    if sys.platform == "win32":
+        return "windows"
+    raise SystemExit("Wheel builds support macOS, Linux and Windows")
 
 
 def _host_arch() -> str:
@@ -59,7 +65,7 @@ def _host_arch() -> str:
 def _canon_arch(arch: str) -> str:
     """Canonical name so macOS 'arm64' and Linux 'aarch64' compare equal."""
     arch = arch.lower()
-    if arch in ("amd64", "x86_64"):
+    if arch in ("amd64", "x86_64", "x64"):
         return "x86_64"
     if arch in ("arm64", "aarch64"):
         return "aarch64"
@@ -71,7 +77,7 @@ def _platforms(requested: list[str] | None) -> list[str]:
     if not requested:
         return [_host_os()]
     if "all" in requested:
-        return ["macos", "linux"]
+        return ["windows"] if _host_os() == "windows" else ["macos", "linux"]
     # Preserve request order while removing duplicates.
     return list(dict.fromkeys(requested))
 
@@ -80,6 +86,8 @@ def _architectures(target: str, host_arch: str) -> tuple[str, ...]:
     """Architectures for a target, host architecture first (fail fast)."""
     if target == "macos":
         arches = ["arm64", "x86_64"]
+    elif target == "windows":
+        arches = ["ARM64", "AMD64"]
     else:
         arches = ["x86_64", "aarch64"]
     arches.sort(key=lambda arch: _canon_arch(arch) != _canon_arch(host_arch))
@@ -175,21 +183,47 @@ def main() -> None:
     parser.add_argument(
         "--platform",
         action="append",
-        choices=("macos", "linux", "all"),
+        choices=("macos", "linux", "windows", "all"),
         help=(
             "platform(s) to build; defaults to the host OS only. Use 'all' for "
-            "the full macOS+Linux release matrix (Linux needs Docker)."
+            "macOS+Linux on POSIX, or both Windows architectures on Windows."
         ),
     )
     parser.add_argument("--output-dir", default="dist")
+    parser.add_argument(
+        "--arch", action="append", help="Build only these target architectures"
+    )
     args = parser.parse_args()
 
     host_os = _host_os()
     host_arch = _host_arch()
     targets = _platforms(args.platform)
+    architectures = {
+        target: tuple(
+            arch
+            for arch in _architectures(target, host_arch)
+            if not args.arch
+            or _canon_arch(arch)
+            in {_canon_arch(requested) for requested in args.arch}
+        )
+        for target in targets
+    }
+    if any(not arches for arches in architectures.values()):
+        raise SystemExit("No requested architecture matches a target platform")
+    if (
+        "windows" in targets
+        and len(architectures["windows"]) > 1
+        and os.environ.get("A11_DEPS_PREFIX")
+    ):
+        raise SystemExit(
+            "A11_DEPS_PREFIX holds one Windows architecture; select --arch "
+            "or unset it to use separate automatic prefixes."
+        )
 
     if "macos" in targets and host_os != "macos":
         raise SystemExit("macOS wheels can only be built on macOS.")
+    if "windows" in targets and host_os != "windows":
+        raise SystemExit("Windows wheels must be built on Windows.")
 
     root = Path(__file__).resolve().parents[1]
     output = (root / args.output_dir).resolve()
@@ -202,7 +236,7 @@ def main() -> None:
             _check_container_engine()
             non_native = [
                 a
-                for a in _architectures(target, host_arch)
+                for a in architectures[target]
                 if _canon_arch(a) != _canon_arch(host_arch)
             ]
             if non_native:
@@ -225,7 +259,33 @@ def main() -> None:
                 )
 
     for target in targets:
-        for arch in _architectures(target, host_arch):
+        for arch in architectures[target]:
+            if target == "windows":
+                if (
+                    _canon_arch(arch) == "aarch64"
+                    and _canon_arch(host_arch) != "aarch64"
+                ):
+                    raise SystemExit(
+                        "ARM64 wheel audits need an ARM64 Windows host"
+                    )
+                subprocess.run(
+                    [
+                        "powershell.exe",
+                        "-NoProfile",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-File",
+                        str(root / "scripts/windows/build-wheels.ps1"),
+                        "-Python",
+                        sys.executable,
+                        "-Architecture",
+                        "arm64" if arch == "ARM64" else "x64",
+                        "-OutputDirectory",
+                        str(output),
+                    ],
+                    check=True,
+                )
+                continue
             # macOS wheels reuse the host's per-arch dependency cache.
             # Linux wheels use a path inside the manylinux container.
             if target == "linux":

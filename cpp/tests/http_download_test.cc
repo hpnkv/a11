@@ -21,6 +21,10 @@
 #include <utility>
 #include <vector>
 
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
 #include <absl/cleanup/cleanup.h>
 #include <absl/status/status.h>
 #include <absl/strings/str_cat.h>
@@ -199,6 +203,19 @@ TEST_F(HttpDownloadTest, ConcurrentDownloadsUseIndependentTemporaries) {
             (std::vector<std::string>{"shared.bin"}));
 }
 
+TEST_F(HttpDownloadTest, UnicodeDestinationSupportsPublicationAndHashing) {
+  DownloadTestServer server;
+  ASSERT_TRUE(server.ok());
+  DownloadOptions options;
+  options.destination = root_ / std::filesystem::u8path("δοκιμή 文件.bin");
+  options.expected_sha1 = std::string(kBodySha1);
+  auto complete = Download(server.Url("/model.bin"), options).Await(Soon());
+  ASSERT_TRUE(complete.ok()) << complete.status();
+  auto digest = FileSha1(options.destination);
+  ASSERT_TRUE(digest.ok()) << digest.status();
+  EXPECT_EQ(*digest, kBodySha1);
+}
+
 TEST_F(HttpDownloadTest, AVerifiedCacheHitDoesNotReachTheNetwork) {
   DownloadTestServer server;
   ASSERT_TRUE(server.ok());
@@ -281,18 +298,48 @@ TEST_F(HttpDownloadTest, ADigestMismatchFailsAndLeavesNothingBehind) {
 TEST_F(HttpDownloadTest, UnavailableCacheMetadataReturnsStatus) {
   const auto directory = root_ / "private";
   ASSERT_TRUE(std::filesystem::create_directories(directory));
+  const auto destination = directory / "model.bin";
   std::error_code error;
+#if defined(_WIN32)
+  HANDLE deleting =
+      CreateFileW(destination.c_str(), DELETE | FILE_READ_ATTRIBUTES,
+                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                  nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  ASSERT_NE(deleting, INVALID_HANDLE_VALUE) << GetLastError();
+  absl::Cleanup close_deleting = [&] {
+    if (deleting != INVALID_HANDLE_VALUE) {
+      EXPECT_TRUE(CloseHandle(deleting));
+    }
+  };
+  const HANDLE retained =
+      CreateFileW(destination.c_str(), FILE_READ_ATTRIBUTES,
+                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  ASSERT_NE(retained, INVALID_HANDLE_VALUE) << GetLastError();
+  absl::Cleanup close_retained = [&] {
+    EXPECT_TRUE(CloseHandle(retained));
+  };
+  FILE_DISPOSITION_INFO disposition{.DeleteFile = TRUE};
+  ASSERT_TRUE(SetFileInformationByHandle(deleting, FileDispositionInfo,
+                                         &disposition, sizeof(disposition)))
+      << GetLastError();
+  ASSERT_TRUE(CloseHandle(deleting));
+  deleting = INVALID_HANDLE_VALUE;
+  (void)std::filesystem::exists(destination, error);
+  ASSERT_TRUE(error)
+      << "The fixture must deny metadata while deletion is pending";
+#else
   std::filesystem::permissions(directory, std::filesystem::perms::none, error);
   ASSERT_FALSE(error);
   absl::Cleanup restore = [&] {
     std::filesystem::permissions(directory, std::filesystem::perms::owner_all,
                                  error);
   };
-  const auto destination = directory / "model.bin";
   (void)std::filesystem::exists(destination, error);
   if (!error) {
     GTEST_SKIP() << "Host can inspect directories without search permission";
   }
+#endif
   DownloadOptions options;
   options.destination = destination;
   const auto result =

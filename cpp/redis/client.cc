@@ -52,6 +52,7 @@
 #endif
 
 #include "a11/concurrency/future.h"
+#include "a11/internal/environment.h"
 #include "a11/percent.h"
 #include "redis/reply.h"
 #include "thread/boost_primitives.h"
@@ -206,13 +207,7 @@ absl::StatusOr<std::string> PercentDecode(std::string_view value) {
   return percent::DecodeStrict(value, "Redis URL");
 }
 
-std::optional<std::string> EnvironmentValue(const char* name) {
-  const char* value = std::getenv(name);
-  if (value == nullptr) {
-    return std::nullopt;
-  }
-  return std::string(value);
-}
+using ::a11::internal::EnvironmentValue;
 
 class RedisIoLoop {
  public:

@@ -1181,7 +1181,7 @@ def _configure(parser: argparse.ArgumentParser) -> None:
         ),
     )
     _add_format(run)
-    run.set_defaults(_flow_handler=_run_run)
+    run.set_defaults(_flow_handler=_run_run, _literal_arguments="arguments")
 
     syntax = subparsers.add_parser(
         "syntax",

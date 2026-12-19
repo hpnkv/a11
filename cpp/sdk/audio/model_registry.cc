@@ -14,7 +14,6 @@
 
 #include "sdk/audio/model_registry.h"
 
-#include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -32,6 +31,8 @@
 
 #include "a11/concurrency/executor.h"
 #include "a11/concurrency/future.h"
+#include "a11/internal/environment.h"
+#include "a11/io/internal/native_path.h"
 #include "a11/net/http/download.h"
 #include "a11/net/http/fetch.h"
 
@@ -115,13 +116,15 @@ absl::StatusOr<std::string> Resolve(const ModelTable& table, std::string spec,
   // named "base.en" cannot shadow the model of that name.
   const absl::StatusOr<AudioModelSpec> known = Lookup(table, spec);
   if (!known.ok()) {
+    ABSL_ASSIGN_OR_RETURN(auto path, io::internal::NativePathFromBytes(spec));
     std::error_code error;
-    if (std::filesystem::is_regular_file(spec, error)) {
+    if (std::filesystem::is_regular_file(path, error)) {
       return spec;
     }
     return absl::InvalidArgumentError(
         absl::StrCat("model must be a path to an existing file or one of: ",
-                     absl::StrJoin(NamesOf(table), ", "), "; got: ", spec));
+                     absl::StrJoin(NamesOf(table), ", "),
+                     "; got: ", io::internal::DisplayNativePathBytes(spec)));
   }
 
   net::DownloadOptions options;
@@ -136,7 +139,7 @@ absl::StatusOr<std::string> Resolve(const ModelTable& table, std::string spec,
 
   ABSL_ASSIGN_OR_RETURN(const std::filesystem::path path,
                         net::Download(known->url, std::move(options)).Await());
-  return path.string();
+  return io::internal::NativePathBytes(path);
 }
 
 }  // namespace
@@ -158,12 +161,19 @@ absl::StatusOr<AudioModelSpec> LookupVadModel(std::string_view shorthand) {
 }
 
 std::filesystem::path ModelCacheDir() {
-  const char* home = std::getenv("HOME");
-  const std::filesystem::path root =
-      (home != nullptr && *home != '\0')
-          ? std::filesystem::path(home)
-          : std::filesystem::temp_directory_path();
-  return root / ".cache" / "a11" / "audio";
+  auto profile = a11::internal::EnvironmentValue("HOME");
+#if defined(_WIN32)
+  if (!profile || profile->empty()) {
+    profile = a11::internal::EnvironmentValue("USERPROFILE");
+  }
+#endif
+  if (profile && !profile->empty()) {
+    const auto root = io::internal::NativePathFromBytes(*profile);
+    if (root.ok()) {
+      return *root / ".cache" / "a11" / "audio";
+    }
+  }
+  return std::filesystem::temp_directory_path() / ".cache" / "a11" / "audio";
 }
 
 namespace internal {

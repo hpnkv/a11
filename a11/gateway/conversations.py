@@ -165,12 +165,13 @@ class ConversationStore:
     async def record(
         self, interactions: Sequence[llm.Interaction]
     ) -> str | None:
-        """Append whatever of ``interactions`` this conversation does not have.
+        """Append interactions and merge annotations on already stored IDs.
 
         The client replays its whole history every turn, so this is handed the
         conversation from the top each time and appends by interaction id. That
-        also makes it idempotent under the client's retry-once-on-failure path:
-        a turn recorded twice adds nothing the second time.
+        Replayed IDs retain their original content and action data. Metadata
+        annotations merge by key, while usage retains its versioned updates.
+        An unchanged replay adds nothing to storage.
 
         Returns the conversation id, or None when there was nothing to record.
         """
@@ -192,10 +193,18 @@ class ConversationStore:
                 if previous is None:
                     fresh.append(incoming)
                 else:
-                    merged = merge_updates(previous, incoming)
-                    if merged.backend_specific_metadata.get(
-                        METADATA_KEY
-                    ) != previous.backend_specific_metadata.get(METADATA_KEY):
+                    metadata = {
+                        **previous.backend_specific_metadata,
+                        **incoming.backend_specific_metadata,
+                    }
+                    annotated = previous.model_copy(
+                        update={"backend_specific_metadata": metadata}
+                    )
+                    merged = merge_updates(previous, annotated)
+                    if (
+                        merged.backend_specific_metadata
+                        != previous.backend_specific_metadata
+                    ):
                         fresh.append(merged)
             if fresh:
                 node = AsyncNode.create(

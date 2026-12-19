@@ -14,6 +14,7 @@
 
 #include "sdk/flow/actions/system_actions.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -22,6 +23,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -35,9 +37,17 @@
 #include <absl/time/time.h>
 #include <fcntl.h>
 #include <nlohmann/json.hpp>
+#if defined(_WIN32)
+#include <io.h>
+#include <windows.h>
+
+#include "a11/internal/windows_error.h"
+#include "a11/process/internal/pipe.h"
+#else
 #include <poll.h>
 #include <unistd.h>
 #include <uvw/poll.h>
+#endif
 
 #include "a11/actions/action.h"
 #include "a11/actions/registry.h"
@@ -74,11 +84,12 @@ absl::Status ErrnoStatus(int code, std::string_view what) {
 // read_stdin
 // ---------------------------------------------------------------------------
 
+#if !defined(_WIN32)
 class StdinReadiness {
  public:
   ~StdinReadiness() { Close().IgnoreError(); }
 
-  absl::StatusOr<bool> Wait(const std::shared_ptr<StopSignal>& stop) {
+  absl::StatusOr<bool> Wait(const std::shared_ptr<StopSignal>& stop, size_t) {
     if (stop->stopped()) {
       return false;
     }
@@ -200,6 +211,142 @@ class StdinReadiness {
   std::shared_ptr<uvw::poll_handle> handle_;
   int original_flags_ = -1;
 };
+#else
+constexpr int STDIN_FILENO = 0;
+constexpr int STDOUT_FILENO = 1;
+constexpr int STDERR_FILENO = 2;
+
+absl::StatusOr<int> DuplicateStream(int descriptor) {
+  HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(descriptor));
+  HANDLE duplicate = nullptr;
+  if (!DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(),
+                       &duplicate, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+    return a11::internal::WindowsError("Retain standard stream");
+  }
+  const int result = _open_osfhandle(reinterpret_cast<intptr_t>(duplicate),
+                                     _O_BINARY | _O_NOINHERIT);
+  if (result < 0) {
+    CloseHandle(duplicate);
+    return absl::ResourceExhaustedError(
+        "Cannot allocate standard stream descriptor");
+  }
+  return result;
+}
+
+class StdinReadiness {
+ public:
+  ~StdinReadiness() { Close().IgnoreError(); }
+
+  absl::StatusOr<bool> Wait(const std::shared_ptr<StopSignal>& stop,
+                            size_t count) {
+    if (stop->stopped()) {
+      return false;
+    }
+    if (uv_guess_handle(STDIN_FILENO) == UV_FILE) {
+      return true;
+    }
+    if (!stream_) {
+      ABSL_ASSIGN_OR_RETURN(const int descriptor,
+                            DuplicateStream(STDIN_FILENO));
+      ABSL_ASSIGN_OR_RETURN(stream_,
+                            process::internal::Pipe::Adopt(descriptor, true));
+    }
+    auto pending = stream_->Read(std::min<size_t>(count, 65536));
+    const int selected = thread::Select(
+        {thread::OnCancel(), stop->OnStop(), pending.OnReadyCase()});
+    if (selected != 2) {
+      if (selected == 0) {
+        stop->Stop(StopReason::kCancelled);
+      }
+      ABSL_RETURN_IF_ERROR(Close());
+      return false;
+    }
+    ABSL_ASSIGN_OR_RETURN(bytes_, pending.Await());
+    return true;
+  }
+
+  absl::StatusOr<size_t> Read(std::span<char> destination) {
+    if (!stream_) {
+      DWORD count = 0;
+      HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(STDIN_FILENO));
+      if (!ReadFile(handle, destination.data(),
+                    static_cast<DWORD>(destination.size()), &count, nullptr)) {
+        if (GetLastError() == ERROR_HANDLE_EOF ||
+            GetLastError() == ERROR_BROKEN_PIPE) {
+          return 0;
+        }
+        return a11::internal::WindowsError("Read standard input");
+      }
+      return static_cast<size_t>(count);
+    }
+    std::copy(bytes_.begin(), bytes_.end(), destination.begin());
+    return bytes_.size();
+  }
+
+  absl::Status Close() {
+    if (!stream_) {
+      return absl::OkStatus();
+    }
+    auto closed = stream_->Close();
+    thread::Select({closed.OnReadyCase()});
+    stream_.reset();
+    return closed.Await().status();
+  }
+
+ private:
+  std::unique_ptr<process::internal::Pipe> stream_;
+  std::string bytes_;
+};
+
+class StandardWriter {
+ public:
+  ~StandardWriter() { Close().IgnoreError(); }
+
+  absl::StatusOr<size_t> Write(int descriptor, std::string_view bytes,
+                               const std::shared_ptr<StopSignal>& stop) {
+    if (uv_guess_handle(descriptor) == UV_FILE) {
+      DWORD count = 0;
+      HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(descriptor));
+      if (!WriteFile(handle, bytes.data(), static_cast<DWORD>(bytes.size()),
+                     &count, nullptr)) {
+        return a11::internal::WindowsError("Write standard output");
+      }
+      return static_cast<size_t>(count);
+    }
+    if (!stream_) {
+      ABSL_ASSIGN_OR_RETURN(const int owned, DuplicateStream(descriptor));
+      ABSL_ASSIGN_OR_RETURN(stream_,
+                            process::internal::Pipe::Adopt(owned, false));
+    }
+    const size_t count = std::min<size_t>(65536, bytes.size());
+    auto pending = stream_->Write(std::string(bytes.substr(0, count)));
+    const int selected = thread::Select(
+        {thread::OnCancel(), stop->OnStop(), pending.OnReadyCase()});
+    if (selected != 2) {
+      if (selected == 0) {
+        stop->Stop(StopReason::kCancelled);
+      }
+      ABSL_RETURN_IF_ERROR(Close());
+      return stop->Check();
+    }
+    ABSL_RETURN_IF_ERROR(pending.Await().status());
+    return count;
+  }
+
+  absl::Status Close() {
+    if (!stream_) {
+      return absl::OkStatus();
+    }
+    auto closed = stream_->Close();
+    thread::Select({closed.OnReadyCase()});
+    stream_.reset();
+    return closed.Await().status();
+  }
+
+ private:
+  std::unique_ptr<process::internal::Pipe> stream_;
+};
+#endif
 
 absl::Status RunReadStdin(const std::shared_ptr<Action>& action) {
   ABSL_ASSIGN_OR_RETURN(const std::optional<nlohmann::json> raw_options,
@@ -216,13 +363,13 @@ absl::Status RunReadStdin(const std::shared_ptr<Action>& action) {
 
   ABSL_ASSIGN_OR_RETURN(OutputPorts outputs, OpenOutputs(action, options));
   ABSL_ASSIGN_OR_RETURN(const std::shared_ptr<StopSignal> stop,
-                        StopSignal::Create(action, kControlPort));
+                        StopSignal::CreateSource(action, kControlPort));
 
   const Sink bytes = outputs["bytes"];
   const Sink lines = outputs["lines"];
   // Publish terminal status before waiting for input.
   if (const absl::Status written = outputs["is_tty"].PutOnly(
-          nlohmann::json(::isatty(STDIN_FILENO) == 1));
+          nlohmann::json(uv_guess_handle(STDIN_FILENO) == UV_TTY));
       !written.ok()) {
     stop->Join();
     outputs.Abort(written).IgnoreError();
@@ -238,7 +385,7 @@ absl::Status RunReadStdin(const std::shared_ptr<Action>& action) {
     // A continuously readable input still shares its worker with control and
     // cleanup fibers.
     thread::SleepFor(absl::ZeroDuration());
-    const auto ready = readiness.Wait(stop);
+    const auto ready = readiness.Wait(stop, buffer.size());
     if (!ready.ok()) {
       trouble = ready.status();
       break;
@@ -246,6 +393,15 @@ absl::Status RunReadStdin(const std::shared_ptr<Action>& action) {
     if (!*ready) {
       break;
     }
+#if defined(_WIN32)
+    const auto got =
+        readiness.Read(std::span<char>(buffer.data(), buffer.size()));
+    if (!got.ok()) {
+      trouble = got.status();
+      break;
+    }
+    const size_t count = *got;
+#else
     const ssize_t got = ::read(STDIN_FILENO, buffer.data(), buffer.size());
     if (got < 0) {
       if (errno == EINTR || errno == EAGAIN) {
@@ -254,10 +410,12 @@ absl::Status RunReadStdin(const std::shared_ptr<Action>& action) {
       trouble = ErrnoStatus(errno, "cannot read standard input");
       break;
     }
-    if (got == 0) {
-      break;  // end of input
+    const size_t count = static_cast<size_t>(got);
+#endif
+    if (count == 0) {
+      break;
     }
-    const std::string_view piece(buffer.data(), static_cast<std::size_t>(got));
+    const std::string_view piece(buffer.data(), count);
     if (bytes.present()) {
       trouble = bytes.PutBytes(std::string(piece));
       if (!trouble.ok()) {
@@ -302,20 +460,37 @@ absl::Status RunWriteStream(const std::shared_ptr<Action>& action, int fd,
   ABSL_ASSIGN_OR_RETURN(const std::shared_ptr<AsyncNode> content,
                         action->GetInput("content"));
 
+#if defined(_WIN32)
+  StandardWriter writer;
+#endif
   std::uint64_t written = 0;
   absl::Status trouble = absl::OkStatus();
   while (trouble.ok()) {
-    if (const absl::Status stopped = stop->Check(); !stopped.ok()) {
-      trouble = stopped;
+    auto pending = content->NextChunk();
+    const int selected = thread::Select(
+        {thread::OnCancel(), pending.OnReadyCase(), stop->OnStop()});
+    if (selected == 0 || (selected == 2 && !pending.IsReady())) {
+      trouble = selected == 0
+                    ? absl::CancelledError("Standard stream write cancelled")
+                    : stop->Check();
+      content->CancelReader();
+      thread::Select({pending.OnReadyCase()});
+      pending.Await().IgnoreError();
       break;
     }
-    absl::StatusOr<std::optional<data::Chunk>> chunk =
-        content->NextChunk().Await();
+    absl::StatusOr<std::optional<data::Chunk>> chunk = pending.Await();
     if (!chunk.ok()) {
       trouble = chunk.status();
       break;
     }
     if (!chunk->has_value() || (*chunk)->IsNull()) {
+      break;
+    }
+    // A source can close its stream at the shared deadline while the writer
+    // resumes from its last write. Observe that completion before checking
+    // the deadline; remaining payload still requires a live write budget.
+    if (const absl::Status stopped = stop->Check(); !stopped.ok()) {
+      trouble = stopped;
       break;
     }
     absl::StatusOr<std::string> bytes = BytesOfChunk(**chunk);
@@ -326,6 +501,15 @@ absl::Status RunWriteStream(const std::shared_ptr<Action>& action, int fd,
     const std::string& payload = *bytes;
     std::size_t at = 0;
     while (at < payload.size()) {
+#if defined(_WIN32)
+      const auto put =
+          writer.Write(fd, std::string_view(payload).substr(at), stop);
+      if (!put.ok()) {
+        trouble = put.status();
+        break;
+      }
+      const size_t count = *put;
+#else
       const ssize_t put = ::write(fd, payload.data() + at, payload.size() - at);
       if (put < 0) {
         if (errno == EINTR) {
@@ -334,7 +518,14 @@ absl::Status RunWriteStream(const std::shared_ptr<Action>& action, int fd,
         trouble = ErrnoStatus(errno, absl::StrCat("cannot write to ", name));
         break;
       }
-      at += static_cast<std::size_t>(put);
+      const size_t count = static_cast<size_t>(put);
+#endif
+      if (count == 0) {
+        trouble =
+            absl::UnavailableError("Standard output write made no progress");
+        break;
+      }
+      at += count;
     }
     written += at;
   }
@@ -408,35 +599,14 @@ absl::Status RunEnvGet(const std::shared_ptr<Action>& action,
 // random_bytes / new_uuid
 // ---------------------------------------------------------------------------
 
-/// Reads @p count bytes from the system's generator.
-///
-/// Uses /dev/urandom on both supported platforms.
+/// Reads @p count bytes from the operating system's cryptographic generator.
 absl::StatusOr<std::string> SystemRandom(std::size_t count) {
-  const int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-  if (fd < 0) {
-    return ErrnoStatus(errno, "cannot open the system random source");
-  }
   std::string bytes(count, '\0');
-  std::size_t at = 0;
-  while (at < count) {
-    const ssize_t got = ::read(fd, bytes.data() + at, count - at);
-    if (got < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      absl::Status failed =
-          ErrnoStatus(errno, "cannot read the system random source");
-      ::close(fd);
-      return failed;
-    }
-    if (got == 0) {
-      ::close(fd);
-      return absl::UnavailableError(
-          "the system random source ended, which should not happen");
-    }
-    at += static_cast<std::size_t>(got);
+  const int result =
+      uv_random(nullptr, nullptr, bytes.data(), bytes.size(), 0, nullptr);
+  if (result != 0) {
+    return uv::UvError(result, "Read system random source");
   }
-  ::close(fd);
   return bytes;
 }
 

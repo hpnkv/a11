@@ -13,11 +13,16 @@
 # limitations under the License.
 
 # This optional native capability is independent of Flow, actions and services.
-add_library(a11_process STATIC process.cc process.h internal/pipe.cc
-    internal/pipe.h internal/launch.cc internal/launch.h internal/working_directory.h)
+add_library(a11_process STATIC process.h internal/pipe.cc internal/pipe.h)
+if(WIN32)
+    target_sources(a11_process PRIVATE process_windows.cc)
+else()
+    target_sources(a11_process PRIVATE process.cc internal/launch.cc
+        internal/launch.h internal/working_directory.h)
+endif()
 if(APPLE)
     target_sources(a11_process PRIVATE internal/launch_macos.cc)
-else()
+elseif(NOT WIN32)
     target_sources(a11_process PRIVATE internal/launch_posix.cc)
 endif()
 add_library(a11::process ALIAS a11_process)
@@ -27,4 +32,7 @@ target_include_directories(a11_process PUBLIC
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_link_libraries(a11_process PUBLIC a11::concurrency
     absl::status absl::statusor PRIVATE a11::uv a11::io_read absl::strings a11::warnings)
+if(WIN32)
+    target_link_libraries(a11_process PRIVATE a11::core Psapi.lib)
+endif()
 a11_disallow_exceptions(a11_process)

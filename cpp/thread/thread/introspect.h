@@ -189,11 +189,12 @@ void RequestFiberDump();
 /**
  * @brief Installs a signal handler that requests a fiber dump.
  *
- * Reads `A11_FIBER_DUMP_SIGNAL` (a signal number, default `SIGUSR2`) when
+ * Reads `A11_FIBER_DUMP_SIGNAL` (a signal number, default `SIGUSR2` on POSIX,
+ * `SIGBREAK` on Windows) when
  * `signal_number` is zero, and starts the watchdog thread that services the
  * request.
  *
- * @return Whether a handler was installed.
+ * @return Whether a handler was installed. Invalid host signal numbers fail.
  */
 bool InstallFiberDumpSignalHandler(int signal_number = 0);
 

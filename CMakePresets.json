@@ -45,6 +45,184 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo"
       }
+    },
+    {
+      "name": "windows-arm64-foundations",
+      "displayName": "Windows ARM64 I/O and search validation",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/cmake-build-${presetName}",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_MSVC_RUNTIME_LIBRARY": "MultiThreadedDLL",
+        "CMAKE_MAP_IMPORTED_CONFIG_DEBUG": "Release;",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "A11_WINDOWS_ARCHITECTURE": "arm64",
+        "CMAKE_SYSTEM_NAME": "Windows",
+        "CMAKE_SYSTEM_PROCESSOR": "ARM64",
+        "A11_BUILD_RUNTIME": "OFF",
+        "A11_SEARCH_GIT": "OFF",
+        "A11_BUILD_SEARCH_EXAMPLE": "OFF",
+        "BUILD_TESTING": "ON",
+        "A11_BUILD_TESTING": "ON",
+        "A11_USE_SYSTEM_GTEST": "OFF",
+        "A11_DEPS_PREFIX": "$env{A11_DEPS_PREFIX}",
+        "Boost_COMPILER": "vc143",
+        "CMAKE_C_COMPILER_TARGET": "aarch64-pc-windows-msvc",
+        "CMAKE_CXX_COMPILER_TARGET": "aarch64-pc-windows-msvc"
+      }
+    },
+    {
+      "name": "windows-x64-foundations",
+      "displayName": "Windows x64 I/O and search validation",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/cmake-build-${presetName}",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_MSVC_RUNTIME_LIBRARY": "MultiThreadedDLL",
+        "CMAKE_MAP_IMPORTED_CONFIG_DEBUG": "Release;",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "A11_WINDOWS_ARCHITECTURE": "x64",
+        "A11_BUILD_RUNTIME": "OFF",
+        "A11_SEARCH_GIT": "OFF",
+        "A11_BUILD_SEARCH_EXAMPLE": "OFF",
+        "BUILD_TESTING": "ON",
+        "A11_BUILD_TESTING": "ON",
+        "A11_USE_SYSTEM_GTEST": "OFF",
+        "A11_DEPS_PREFIX": "$env{A11_DEPS_PREFIX}",
+        "Boost_COMPILER": "vc143",
+        "CMAKE_C_COMPILER_TARGET": "x86_64-pc-windows-msvc",
+        "CMAKE_CXX_COMPILER_TARGET": "x86_64-pc-windows-msvc",
+        "CMAKE_SYSTEM_NAME": "Windows",
+        "CMAKE_SYSTEM_PROCESSOR": "AMD64"
+      }
+    },
+    {
+      "name": "windows-arm64-fibers-release",
+      "inherits": "windows-arm64-foundations",
+      "displayName": "Windows ARM64 fcontext comparison",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "A11_WINDOWS_CONTEXT_BACKEND": "fcontext",
+        "A11_DEPS_PREFIX": "$env{A11_DEPS_PREFIX}",
+        "FETCHCONTENT_UPDATES_DISCONNECTED": "ON"
+      }
+    },
+    {
+      "name": "windows-arm64-winfib-release",
+      "inherits": "windows-arm64-foundations",
+      "displayName": "Windows ARM64 winfib comparison",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "A11_WINDOWS_CONTEXT_BACKEND": "winfib",
+        "A11_DEPS_PREFIX": "$env{A11_DEPS_PREFIX}-winfib",
+        "FETCHCONTENT_UPDATES_DISCONNECTED": "ON"
+      }
+    },
+    {
+      "name": "windows-arm64-debug",
+      "inherits": "windows-arm64-foundations",
+      "displayName": "Windows arm64 runtime development",
+      "cacheVariables": {
+        "A11_BUILD_RUNTIME": "ON",
+        "A11_BUILD_PYTHON": "OFF",
+        "A11_BUILD_FLOW_ACTIONS": "OFF",
+        "A11_BUILD_WEBRTC": "OFF",
+        "A11_BUILD_REDIS": "OFF",
+        "A11_BUILD_AUDIO": "OFF",
+        "A11_WITH_OTLP_HTTP": "OFF",
+        "FETCHCONTENT_UPDATES_DISCONNECTED": "ON"
+      }
+    },
+    {
+      "name": "windows-x64-debug",
+      "inherits": "windows-x64-foundations",
+      "displayName": "Windows x64 runtime development",
+      "cacheVariables": {
+        "A11_BUILD_RUNTIME": "ON",
+        "A11_BUILD_PYTHON": "OFF",
+        "A11_BUILD_FLOW_ACTIONS": "OFF",
+        "A11_BUILD_WEBRTC": "OFF",
+        "A11_BUILD_REDIS": "OFF",
+        "A11_BUILD_AUDIO": "OFF",
+        "A11_WITH_OTLP_HTTP": "OFF",
+        "FETCHCONTENT_UPDATES_DISCONNECTED": "ON"
+      }
+    },
+    {
+      "name": "windows-arm64-python-dev",
+      "inherits": "windows-arm64-debug",
+      "displayName": "Windows arm64 Python binding development",
+      "cacheVariables": {
+        "A11_BUILD_PYTHON": "ON",
+        "A11_USE_SYSTEM_PYBIND11": "OFF",
+        "Python3_ROOT_DIR": "$env{A11_PYTHON_ROOT}",
+        "Python3_EXECUTABLE": "$env{A11_PYTHON_ROOT}/python.exe",
+        "A11_BUILD_FLOW_ACTIONS": "ON",
+        "A11_BUILD_WEBRTC": "ON",
+        "A11_BUILD_AUDIO": "ON",
+        "A11_BUILD_REDIS": "ON",
+        "A11_WITH_OTLP_HTTP": "ON"
+      }
+    },
+    {
+      "name": "windows-x64-python-dev",
+      "inherits": "windows-x64-debug",
+      "displayName": "Windows x64 Python binding development",
+      "cacheVariables": {
+        "A11_BUILD_PYTHON": "ON",
+        "A11_USE_SYSTEM_PYBIND11": "OFF",
+        "Python3_ROOT_DIR": "$env{A11_PYTHON_ROOT}",
+        "Python3_EXECUTABLE": "$env{A11_PYTHON_ROOT}/python.exe",
+        "A11_BUILD_FLOW_ACTIONS": "ON",
+        "A11_BUILD_WEBRTC": "ON",
+        "A11_BUILD_AUDIO": "ON",
+        "A11_BUILD_REDIS": "ON",
+        "A11_WITH_OTLP_HTTP": "ON"
+      }
+    },
+    {
+      "name": "windows-arm64-release",
+      "inherits": "windows-arm64-debug",
+      "displayName": "Windows arm64 release and native benchmarks",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "A11_BUILD_BENCH": "ON",
+        "A11_BUILD_FLOW_ACTIONS": "ON",
+        "A11_BUILD_WEBRTC": "ON",
+        "A11_BUILD_REDIS": "ON",
+        "A11_BUILD_AUDIO": "ON",
+        "A11_BUILD_IO_SHM": "ON",
+        "A11_WITH_OTLP_HTTP": "ON"
+      }
+    },
+    {
+      "name": "windows-x64-release",
+      "inherits": "windows-x64-debug",
+      "displayName": "Windows x64 release and native benchmarks",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "A11_BUILD_BENCH": "ON",
+        "A11_BUILD_FLOW_ACTIONS": "ON",
+        "A11_BUILD_WEBRTC": "ON",
+        "A11_BUILD_REDIS": "ON",
+        "A11_BUILD_AUDIO": "ON",
+        "A11_BUILD_IO_SHM": "ON",
+        "A11_WITH_OTLP_HTTP": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -55,6 +233,56 @@
     {
       "name": "release",
       "configurePreset": "release"
+    },
+    {
+      "name": "windows-arm64-foundations",
+      "configurePreset": "windows-arm64-foundations",
+      "jobs": 4
+    },
+    {
+      "name": "windows-x64-foundations",
+      "configurePreset": "windows-x64-foundations",
+      "jobs": 4
+    },
+    {
+      "name": "windows-arm64-fibers-release",
+      "configurePreset": "windows-arm64-fibers-release",
+      "jobs": 4
+    },
+    {
+      "name": "windows-arm64-winfib-release",
+      "configurePreset": "windows-arm64-winfib-release",
+      "jobs": 4
+    },
+    {
+      "name": "windows-arm64-debug",
+      "configurePreset": "windows-arm64-debug",
+      "jobs": 4
+    },
+    {
+      "name": "windows-x64-debug",
+      "configurePreset": "windows-x64-debug",
+      "jobs": 4
+    },
+    {
+      "name": "windows-arm64-python-dev",
+      "configurePreset": "windows-arm64-python-dev",
+      "jobs": 2
+    },
+    {
+      "name": "windows-x64-python-dev",
+      "configurePreset": "windows-x64-python-dev",
+      "jobs": 2
+    },
+    {
+      "name": "windows-arm64-release",
+      "configurePreset": "windows-arm64-release",
+      "jobs": 2
+    },
+    {
+      "name": "windows-x64-release",
+      "configurePreset": "windows-x64-release",
+      "jobs": 2
     }
   ],
   "testPresets": [
@@ -63,6 +291,118 @@
       "configurePreset": "debug",
       "output": {
         "outputOnFailure": true
+      }
+    },
+    {
+      "name": "windows-arm64-foundations",
+      "configurePreset": "windows-arm64-foundations",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "windows-x64-foundations",
+      "configurePreset": "windows-x64-foundations",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "windows-arm64-fibers-release",
+      "configurePreset": "windows-arm64-fibers-release",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "windows-arm64-winfib-release",
+      "configurePreset": "windows-arm64-winfib-release",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "windows-arm64-debug",
+      "configurePreset": "windows-arm64-debug",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "windows-x64-debug",
+      "configurePreset": "windows-x64-debug",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "windows-arm64-python-dev",
+      "configurePreset": "windows-arm64-python-dev",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      },
+      "environment": {
+        "PATH": "$env{A11_GIT_ROOT}/usr/bin;$penv{PATH}"
+      }
+    },
+    {
+      "name": "windows-x64-python-dev",
+      "configurePreset": "windows-x64-python-dev",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      },
+      "environment": {
+        "PATH": "$env{A11_GIT_ROOT}/usr/bin;$penv{PATH}"
+      }
+    },
+    {
+      "name": "windows-arm64-release",
+      "configurePreset": "windows-arm64-release",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "jobs": 1
+      },
+      "environment": {
+        "PATH": "$env{A11_GIT_ROOT}/usr/bin;$penv{PATH}"
+      }
+    },
+    {
+      "name": "windows-x64-release",
+      "configurePreset": "windows-x64-release",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "jobs": 1
+      },
+      "environment": {
+        "PATH": "$env{A11_GIT_ROOT}/usr/bin;$penv{PATH}"
       }
     }
   ]

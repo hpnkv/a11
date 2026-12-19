@@ -26,6 +26,8 @@ void BindCore(pybind11::module_& module);
 void BindData(pybind11::module_& module);
 void BindDebug(pybind11::module_& module);
 void BindFlow(pybind11::module_& module);
+void BindFiles(pybind11::module_& module);
+void BindProcess(pybind11::module_& module);
 void BindLogging(pybind11::module_& module);
 #ifdef A11_BUILD_REDIS
 void BindRedis(pybind11::module_& module);

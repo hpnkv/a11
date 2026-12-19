@@ -33,6 +33,7 @@
 
 namespace a11::process {
 class WorkingDirectory;
+class LaunchRestriction;
 
 /// Immutable native launch data. Callers authorize executable/cwd/environment
 /// before acquisition. Arguments are passed separately, never parsed by a
@@ -42,7 +43,12 @@ struct Options {
   std::vector<std::string> arguments;
   std::string cwd;
   std::vector<std::pair<std::string, std::string>> environment;
+  /// Clear inherited variables. Confined Windows launches supply empty
+  /// SystemRoot and LOCALAPPDATA entries when those OS-required names are
+  /// absent. Windows may redirect LOCALAPPDATA into the process container.
   bool clear_environment = false;
+  /// Direct stderr into the same native byte stream as stdout at creation.
+  bool merge_stderr = false;
   // An already acquired directory, retained through spawn. No path lookup is
   // performed for this capability. Cannot be combined with lexical cwd.
   std::shared_ptr<const WorkingDirectory> working_directory = {};
@@ -56,6 +62,8 @@ struct Options {
 struct ChildSetup {
   const void* absl_nullable context = nullptr;
   int (*absl_nullable apply)(const void* absl_nullable) = nullptr;
+  /// Prepared native enforcement state, attached atomically at process creation.
+  std::shared_ptr<const LaunchRestriction> restriction = {};
 };
 
 struct Exit {
@@ -84,6 +92,9 @@ struct Exit {
 /// its owner.
 class Process {
  public:
+  /// Stops process acquisition and drains owned child exits. Call after Start
+  /// calls finish, before unloading a host runtime. Repeated calls are safe.
+  static void ShutdownRuntime();
   static absl::StatusOr<std::unique_ptr<Process>> Start(const Options& options,
                                                         ChildSetup setup = {});
   ~Process();

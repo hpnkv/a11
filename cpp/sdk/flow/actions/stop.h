@@ -19,9 +19,10 @@
  * @brief Cancellation, deadlines and control commands for an action.
  *
  * StopSignal watches caller cancellation, `x-a11-deadline` and the control
- * port's `{"command": "stop"}`. Sources use ExitStatus(): control stops and
- * deadlines end their streams normally. Finite operations use Check() to
- * report an early stop as an error. Cancellation always reports `cancelled`.
+ * port's `{"command": "stop"}`. Sources use CreateSource() and ExitStatus():
+ * control stops and deadlines end their streams normally. Finite operations
+ * use Check() to report an early stop as an error. Cancellation always reports
+ * `cancelled`.
  *
  * stopped() is an atomic load suitable for streaming loops. A deadline uses a
  * libuv timer; a control port uses a reader fiber. Join() stops the watchers
@@ -91,9 +92,20 @@ class StopSignal {
    *        anything else goes to @p on_command.
    * @param on_command Handles commands other than `stop`. Without a handler,
    *        such commands fail the action.
-   * @return The signal, or an error for a malformed deadline header.
+   * @return The signal, or an error for a malformed or expired deadline.
    */
   static absl::StatusOr<std::shared_ptr<StopSignal>> Create(
+      const std::shared_ptr<actions::Action>& action,
+      std::string_view control_port = {}, OnControlCommand on_command = {});
+
+  /**
+   * @brief Watches a stream source, including an already expired deadline.
+   *
+   * An expired source starts stopped and ExitStatus() returns OK. Malformed
+   * headers still fail. Future deadlines and cancellation use Create()'s
+   * notification and lifetime rules.
+   */
+  static absl::StatusOr<std::shared_ptr<StopSignal>> CreateSource(
       const std::shared_ptr<actions::Action>& action,
       std::string_view control_port = {}, OnControlCommand on_command = {});
 
@@ -113,6 +125,9 @@ class StopSignal {
    * Use for operations whose partial result cannot be returned as complete.
    */
   [[nodiscard]] absl::Status Check() const;
+
+  /** @brief Whether a failure identifies expiration of exactly @p deadline. */
+  static bool IsDeadlineStatus(const absl::Status& status, absl::Time deadline);
 
   /**
    * @brief How a source's run ends, given what stopped it.
@@ -158,6 +173,11 @@ class StopSignal {
   [[nodiscard]] thread::Case OnStop() const;
 
  private:
+  static absl::StatusOr<std::shared_ptr<StopSignal>> CreateImpl(
+      const std::shared_ptr<actions::Action>& action,
+      std::string_view control_port, OnControlCommand on_command,
+      bool is_source);
+
   /**
    * The part the watcher fibers share.
    *

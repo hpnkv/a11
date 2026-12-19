@@ -47,7 +47,14 @@
 #include "a11/flow/service.h"
 #include "a11/flow/tool/lsp.h"
 #include "a11/flow/vocabulary.h"
+#include "a11/io/internal/native_path.h"
 #include "a11/utf8.h"
+
+#if defined(_WIN32)
+#include <absl/base/nullability.h>
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 namespace a11::flow::tool {
 namespace {
@@ -155,7 +162,12 @@ bool ReadFile(std::string_view path, std::string& text, std::string& reason) {
     text = buffer.str();
     return true;
   }
-  std::ifstream file(std::string(path), std::ios::binary);
+  const auto native = io::internal::NativePathFromBytes(path);
+  if (!native.ok()) {
+    reason = native.status().ToString();
+    return false;
+  }
+  std::ifstream file(*native, std::ios::binary);
   if (!file) {
     reason = std::strerror(errno);
     return false;
@@ -167,7 +179,11 @@ bool ReadFile(std::string_view path, std::string& text, std::string& reason) {
 }
 
 bool WriteFile(const std::string& path, std::string_view text) {
-  std::ofstream file(path, std::ios::binary | std::ios::trunc);
+  const auto native = io::internal::NativePathFromBytes(path);
+  if (!native.ok()) {
+    return false;
+  }
+  std::ofstream file(*native, std::ios::binary | std::ios::trunc);
   if (!file) {
     return false;
   }
@@ -954,6 +970,23 @@ int Main(int argc, char** argv) {
 }  // namespace
 }  // namespace a11::flow::tool
 
+#if defined(_WIN32)
+int wmain(int argc, wchar_t* absl_nonnull* absl_nonnull argv) {
+  _setmode(_fileno(stdin), _O_BINARY);
+  _setmode(_fileno(stdout), _O_BINARY);
+  std::vector<std::string> storage;
+  for (int index = 0; index < argc; ++index) {
+    storage.push_back(a11::io::internal::WindowsPathBytes(argv[index]));
+  }
+  std::vector<char* absl_nullable> arguments;
+  for (auto& argument : storage) {
+    arguments.push_back(argument.data());
+  }
+  arguments.push_back(nullptr);
+  return a11::flow::tool::Main(argc, arguments.data());
+}
+#else
 int main(int argc, char** argv) {
   return a11::flow::tool::Main(argc, argv);
 }
+#endif

@@ -33,26 +33,14 @@
 #include "a11/data/types.h"
 #include "redis/client.h"
 #include "redis/reply.h"
+#include "tests/redis_test_environment.h"
 
 namespace a11::stores {
 namespace {
 
 absl::StatusOr<std::shared_ptr<redis::Client>> ConnectForTest() {
-  redis::ClientOptions options;
-  options.client_name = "a11-redis-chunk-store-test";
-  options.connect_timeout = absl::Milliseconds(250);
-  options.command_timeout = absl::Seconds(3);
-  absl::StatusOr<std::shared_ptr<redis::Client>> client =
-      redis::Client::Create(std::move(options));
-  if (!client.ok()) {
-    return client.status();
-  }
-  absl::Status ready =
-      (*client)->Ready().Await(absl::Now() + absl::Seconds(2)).status();
-  if (!ready.ok()) {
-    return ready;
-  }
-  return *client;
+  return a11::testing::ConnectRedisForTest("a11-redis-chunk-store-test",
+                                           absl::Seconds(3));
 }
 
 data::NodeFragment Fragment(std::optional<std::uint32_t> seq,

@@ -132,5 +132,12 @@ INTERACT_WITH_LLM_SCHEMA = a11.ActionSchema(
             "The allowed downstream LLM action (tool) name patterns,"
             " comma-separated.",
         ),
+        LlmHeaders.MODEL_TOOL_ACTIONS: a11.ActionHeaderSchema(
+            LlmHeaders.MODEL_TOOL_ACTIONS,
+            "Optional comma-separated regex filter for model-visible tools. "
+            "Does not grant or revoke execution permissions; Flow can still "
+            "discover and invoke the underlying allowed actions. Omit for "
+            "default exposure or supply an empty value to show no tools.",
+        ),
     },
 )

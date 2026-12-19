@@ -12,27 +12,64 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <array>
 #include <atomic>
+#include <cstdint>
+#include <cstdlib>
 #include <ctime>
 #include <memory>
 #include <thread>
 #include <utility>
 #include <vector>
 
+#include <absl/base/attributes.h>
+#include <absl/functional/function_ref.h>
 #include <absl/time/clock.h>
 #include <absl/time/time.h>
 #include <gtest/gtest.h>
+
+#if defined(_WIN32)
+#include <malloc.h>
+#include <windows.h>
+#endif
 
 #include "thread/cases.h"
 #include "thread/concurrency.h"
 #include "thread/executor.h"
 #include "thread/internal/work_queue.h"
+#include "thread/introspect.h"
+
+// The process status declarations require Windows types first.
+#if defined(_WIN32)
+#include <psapi.h>
+#endif
 
 namespace thread {
 namespace {
 
 // Small enough that every test here can fill it and exercise the overflow path.
 using TestQueue = internal::WorkQueue<int, 4>;
+
+double ProcessCpuMilliseconds() {
+#if defined(_WIN32)
+  FILETIME created{};
+  FILETIME exited{};
+  FILETIME kernel{};
+  FILETIME user{};
+  if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel,
+                       &user)) {
+    ADD_FAILURE() << "GetProcessTimes failed: " << GetLastError();
+    return 0;
+  }
+  const auto ticks = [](FILETIME value) {
+    return (static_cast<std::uint64_t>(value.dwHighDateTime) << 32) |
+           value.dwLowDateTime;
+  };
+  return static_cast<double>(ticks(kernel) + ticks(user)) / 10000.0;
+#else
+  return 1000.0 * static_cast<double>(std::clock()) / CLOCKS_PER_SEC;
+#endif
+}
 
 TEST(WorkQueueTest, PreservesOrderThroughAndPastTheRing) {
   TestQueue queue;
@@ -324,6 +361,194 @@ TEST(ThreadSelectTest, ChannelTimeoutsLeaveNoWaiters) {
   channel.writer()->Close();
 }
 
+TEST(ThreadFiberTest, ContextTransfersPreserveStackAndFinishCleanly) {
+  (void)Fiber::Current();
+  const size_t baseline = internal::LiveFiberCountForTesting();
+  for (int generation = 0; generation < 32; ++generation) {
+    Channel<int> requests(0);
+    Channel<int> replies(0);
+    auto responder = NewTree({}, [&] {
+      alignas(64) std::array<std::uint64_t, 64> canary{};
+      for (size_t index = 0; index < canary.size(); ++index) {
+        canary[index] = 0x123456789abcdef0ULL ^ index;
+      }
+      const double expected = 3.141592653589793 * generation;
+      double accumulator = expected;
+      for (int round = 0; round < 32; ++round) {
+        int value = -1;
+        bool ok = false;
+        ASSERT_EQ(Select({requests.reader()->OnRead(&value, &ok)}), 0);
+        ASSERT_TRUE(ok);
+        EXPECT_EQ(value, round);
+        accumulator += 0.5;
+        for (size_t index = 0; index < canary.size(); ++index) {
+          EXPECT_EQ(canary[index], 0x123456789abcdef0ULL ^ index);
+        }
+        EXPECT_EQ(Select({replies.writer()->OnWrite(value)}), 0);
+      }
+      EXPECT_DOUBLE_EQ(accumulator, expected + 16.0);
+    });
+    for (int round = 0; round < 32; ++round) {
+      ASSERT_EQ(Select({requests.writer()->OnWrite(round)}), 0);
+      int value = -1;
+      bool ok = false;
+      ASSERT_EQ(Select({replies.reader()->OnRead(&value, &ok)}), 0);
+      ASSERT_TRUE(ok);
+      EXPECT_EQ(value, round);
+    }
+    responder->Join();
+  }
+  EXPECT_EQ(internal::LiveFiberCountForTesting(), baseline);
+}
+
+#if defined(_WIN32)
+// Dynamic allocation prevents the compiler from shrinking an array whose two
+// endpoints alone are observed. Every recursive frame crosses a stack page.
+ABSL_ATTRIBUTE_NOINLINE unsigned DeepWindowsStack(
+    int depth, size_t frame_bytes, absl::FunctionRef<void()> leaf) {
+  volatile char* page = static_cast<volatile char*>(_alloca(frame_bytes));
+  page[0] = static_cast<char>(depth);
+  page[frame_bytes - 1] = static_cast<char>(depth + 1);
+  unsigned result = 0;
+  if (depth == 0) {
+    leaf();
+  } else {
+    result = DeepWindowsStack(depth - 1, frame_bytes, leaf);
+  }
+  return result + static_cast<unsigned char>(page[0]) +
+         static_cast<unsigned char>(page[frame_bytes - 1]);
+}
+
+size_t WindowsActiveStackBytes() {
+  const auto* tib = reinterpret_cast<const NT_TIB*>(NtCurrentTeb());
+  return static_cast<size_t>(static_cast<const char*>(tib->StackBase) -
+                             static_cast<const char*>(tib->StackLimit));
+}
+
+std::uint64_t WindowsPrivateCommitBytes() {
+  PROCESS_MEMORY_COUNTERS_EX memory{};
+  memory.cb = sizeof(memory);
+  EXPECT_TRUE(K32GetProcessMemoryInfo(
+      GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory),
+      sizeof(memory)));
+  return static_cast<std::uint64_t>(memory.PrivateUsage);
+}
+
+TEST(ThreadFiberTest, WindowsStackCommitsOnDemandAndSurvivesDeepSuspension) {
+  for (int generation = 0; generation < 16; ++generation) {
+    PermanentEvent reached;
+    PermanentEvent resume;
+    unsigned checksum = 0;
+    // The first size bypasses the cache and verifies a new reservation. The
+    // default-sized generations also exercise reuse after a stack has grown.
+    const size_t stack_size = generation == 0 ? 768 * 1024 : 512 * 1024;
+    auto fiber = NewTree({.stack_size = stack_size}, [&] {
+      const size_t initial = WindowsActiveStackBytes();
+      if (generation == 0) {
+#if defined(THREAD_WINDOWS_WINFIB)
+        EXPECT_LE(initial, stack_size);
+#else
+        EXPECT_LT(initial, 128 * 1024);
+#endif
+      }
+      checksum = DeepWindowsStack(40, 4096, [&] {
+        EXPECT_GE(WindowsActiveStackBytes(), 160 * 1024);
+        reached.Notify();
+        EXPECT_EQ(Select({resume.OnEvent()}), 0);
+        EXPECT_GE(WindowsActiveStackBytes(), 160 * 1024);
+      });
+    });
+    EXPECT_EQ(Select({reached.OnEvent()}), 0);
+    resume.Notify();
+    fiber->Join();
+    EXPECT_EQ(checksum, 1681);
+  }
+}
+
+TEST(ThreadFiberTest, WindowsGrownStackUnwindsAfterCancellation) {
+  PermanentEvent reached;
+  unsigned checksum = 0;
+  auto fiber = NewTree({.stack_size = 768 * 1024}, [&] {
+    checksum = DeepWindowsStack(40, 4096, [&] {
+      reached.Notify();
+      EXPECT_EQ(Select({OnCancel()}), 0);
+    });
+  });
+  EXPECT_EQ(Select({reached.OnEvent()}), 0);
+  fiber->Cancel();
+  fiber->Join();
+  EXPECT_EQ(checksum, 1681);
+}
+
+TEST(ThreadFiberDeathTest, WindowsStackOverflowStopsAtTheReservation) {
+  EXPECT_EXIT(
+      {
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+        auto fiber = NewTree({.stack_size = 128 * 1024},
+                             [] { (void)DeepWindowsStack(128, 4096, [] {}); });
+        fiber->Join();
+        std::_Exit(99);
+      },
+      ::testing::ExitedWithCode(static_cast<int>(EXCEPTION_STACK_OVERFLOW)),
+      "");
+}
+
+TEST(ThreadFiberTest, ContinuousCreateJoinBoundsCommittedStackMemory) {
+  auto warmup = NewTree({}, [] {});
+  warmup->Join();
+  absl::SleepFor(absl::Milliseconds(50));
+  const std::uint64_t baseline = WindowsPrivateCommitBytes();
+  constexpr std::uint64_t kMaximumGrowth = 128 * 1024 * 1024;
+  auto driver = NewTree({}, [&] {
+    for (int iteration = 0; iteration < 8192; ++iteration) {
+      auto child = std::make_unique<Fiber>([] {});
+      child->Join();
+      if (iteration % 64 == 0) {
+        const std::uint64_t observed = WindowsPrivateCommitBytes();
+        ASSERT_LT(observed, baseline + kMaximumGrowth)
+            << "committed memory after " << iteration << " completed children";
+      }
+    }
+  });
+  driver->Join();
+}
+
+#if !defined(THREAD_WINDOWS_WINFIB)
+TEST(ThreadFiberTest, WindowsFiberBurstsBoundActiveAndRetainedCommit) {
+  auto warmup = NewTree({}, [] {});
+  warmup->Join();
+  for (int generation = 0; generation < 2; ++generation) {
+    constexpr int kFibers = 1024;
+    const std::uint64_t before = WindowsPrivateCommitBytes();
+    Channel<int> started(kFibers);
+    PermanentEvent release;
+    std::vector<std::unique_ptr<Fiber>> children;
+    children.reserve(kFibers);
+    for (int index = 0; index < kFibers; ++index) {
+      children.push_back(NewTree({}, [&] {
+        started.writer()->Write(1);
+        EXPECT_EQ(Select({release.OnEvent()}), 0);
+      }));
+    }
+    for (int index = 0; index < kFibers; ++index) {
+      int value = 0;
+      EXPECT_TRUE(started.reader()->Read(&value));
+    }
+    const std::uint64_t active = WindowsPrivateCommitBytes();
+    release.Notify();
+    for (const auto& child : children) {
+      child->Join();
+    }
+    children.clear();
+    started.writer()->Close();
+    const std::uint64_t after = WindowsPrivateCommitBytes();
+    EXPECT_LT(active, before + 128 * 1024 * 1024);
+    EXPECT_LT(after, before + 64 * 1024 * 1024);
+  }
+}
+#endif
+#endif
+
 TEST(ThreadFiberTest, CancellationPropagatesAcrossMultipleChildren) {
   Channel<int> started(2);
   std::atomic<int> cancelled_children{0};
@@ -535,7 +760,8 @@ TEST(ThreadExecutorTest, TimersRegisteredInDecreasingOrderRunOnTime) {
     while (!fired) {
       ASSERT_FALSE(cv.WaitWithDeadline(&mu, give_up));
     }
-    EXPECT_LT(lateness, absl::Milliseconds(25)) << "delay " << delay;
+    EXPECT_LT(lateness, absl::Milliseconds(25)) << "delay " << delay << '\n'
+                                                << FormatFiberReport();
   }
 }
 
@@ -551,10 +777,9 @@ TEST(ThreadExecutorTest, CompletedBurstsLeaveWorkersQuiescent) {
       fiber->Join();
     }
     absl::SleepFor(absl::Milliseconds(50));
-    const auto started = std::clock();
+    const double started = ProcessCpuMilliseconds();
     absl::SleepFor(absl::Milliseconds(250));
-    const double cpu_ms =
-        1000.0 * static_cast<double>(std::clock() - started) / CLOCKS_PER_SEC;
+    const double cpu_ms = ProcessCpuMilliseconds() - started;
     EXPECT_LT(cpu_ms, 100.0) << "completed burst " << round;
     PermanentEvent responsive;
     Post([&] { responsive.Notify(); });

@@ -191,11 +191,24 @@ data::Chunk NullChunk() {
 // holds the awaitable, so a rejected write or a store that refuses to close
 // would otherwise be visible only to whoever thinks to read GetWriterStatus().
 template <typename T>
-void LogIfFailed(const a11::Future<T>& pending, std::string_view what) {
-  pending.OnReady([what](const absl::StatusOr<T>& result) {
-    if (!result.ok()) {
-      LOG(WARNING) << "AsyncNode " << what << " failed: " << result.status();
+void LogIfFailed(const a11::Future<T>& pending, std::string_view what,
+                 std::string id,
+                 std::shared_ptr<stores::ChunkStoreWriter> writer) {
+  pending.OnReady([what, id = std::move(id), writer = std::move(writer)](
+                      const absl::StatusOr<T>& result) {
+    if (result.ok() || absl::IsCancelled(result.status())) {
+      return;
     }
+    const auto aborted = writer->GetAbortStatus();
+    // A competing close after intentional cancellation is not a new failure.
+    if (absl::IsFailedPrecondition(result.status()) ||
+        absl::IsAborted(result.status())) {
+      if (writer->WasCancelled() || (aborted && absl::IsCancelled(*aborted))) {
+        return;
+      }
+    }
+    LOG(WARNING) << "AsyncNode " << id << " " << what
+                 << " failed: " << result.status();
   });
 }
 
@@ -575,9 +588,10 @@ a11::Task AsyncNode::Finalize(data::Chunk chunk, FinalizeOptions options) {
       options.close ? (*output)->DrainAndClose() : a11::ReadyTask();
 
   if (!options.wait) {
-    LogIfFailed(write.confirmation, "final write");
+    LogIfFailed(write.confirmation, "final write",
+                GetId().value_or("<unknown>"), *output);
     if (options.close) {
-      LogIfFailed(closed, "close");
+      LogIfFailed(closed, "close", GetId().value_or("<unknown>"), *output);
     }
     return a11::ReadyTask();
   }
@@ -610,9 +624,10 @@ a11::Task AsyncNode::Finalize(data::NodeRef reference,
   a11::Task closed =
       options.close ? (*output)->DrainAndClose() : a11::ReadyTask();
   if (!options.wait) {
-    LogIfFailed(write.confirmation, "final reference write");
+    LogIfFailed(write.confirmation, "final reference write",
+                GetId().value_or("<unknown>"), *output);
     if (options.close) {
-      LogIfFailed(closed, "close");
+      LogIfFailed(closed, "close", GetId().value_or("<unknown>"), *output);
     }
     return a11::ReadyTask();
   }

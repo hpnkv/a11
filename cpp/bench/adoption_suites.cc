@@ -29,7 +29,12 @@
 #include <absl/log/check.h>
 #include <absl/strings/str_cat.h>
 #include <absl/time/clock.h>
+#if defined(_WIN32)
+#include <process.h>
+#else
 #include <unistd.h>
+#endif
+#include <uv.h>
 
 #include "a11/flow/catalogue.h"
 #include "a11/flow/discover.h"
@@ -199,7 +204,7 @@ void BlobBench(Recorder& out, double scale, const std::filesystem::path& root) {
 void PipeBench(Recorder& out, double scale) {
   for (size_t size : {size_t{64}, size_t{4096}, size_t{65536}}) {
     int descriptors[2];
-    CHECK_EQ(::pipe(descriptors), 0);
+    CHECK_EQ(uv_pipe(descriptors, UV_NONBLOCK_PIPE, UV_NONBLOCK_PIPE), 0);
     auto reader = process::internal::Pipe::Adopt(descriptors[0], true);
     auto writer = process::internal::Pipe::Adopt(descriptors[1], false);
     CHECK_OK(reader.status());
@@ -335,7 +340,7 @@ void SseBench(Recorder& out, double scale) {
 
 void AdoptionSuite(Recorder& recorder, double scale) {
   const auto root = std::filesystem::temp_directory_path() /
-                    absl::StrCat("a11-adoption-", ::getpid(), "-",
+                    absl::StrCat("a11-adoption-", uv_os_getpid(), "-",
                                  absl::ToUnixNanos(absl::Now()));
   std::filesystem::create_directory(root);
   absl::Cleanup remove = [&] {

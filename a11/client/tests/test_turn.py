@@ -171,6 +171,7 @@ async def test_a_turn_runs_a_client_tool_and_renders_as_blocks(
     )
 
     reducer = PresentationReducer()
+    observed = []
     async with embedded_gateway(settings, registry=registry) as connection:
         new_interactions = await run_turn(
             connection,
@@ -191,6 +192,7 @@ async def test_a_turn_runs_a_client_tool_and_renders_as_blocks(
                 # Serving a tool is not enough: the header gates what the model
                 # may see, discovered tools included.
                 allowed_actions="client_echo",
+                on_interaction=observed.append,
             ),
             reducer,
         )
@@ -198,6 +200,10 @@ async def test_a_turn_runs_a_client_tool_and_renders_as_blocks(
     # The model was offered the client's tool, by name.
     assert "client_echo" in fake.tools_offered
     assert new_interactions
+    assert (
+        [item.id for item in observed]
+        == [item.id for item in new_interactions]
+    )
 
     kinds = [block.kind for block in reducer.blocks]
     # A tool run and the answer, in that order: the run happened first.

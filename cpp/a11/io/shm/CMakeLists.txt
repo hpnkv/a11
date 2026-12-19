@@ -12,4 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-set(A11_IO_SHM_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/manager.cc PARENT_SCOPE)
+if(WIN32)
+  set(A11_IO_SHM_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/manager_windows.cc PARENT_SCOPE)
+else()
+  set(A11_IO_SHM_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/manager.cc PARENT_SCOPE)
+endif()

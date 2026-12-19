@@ -110,7 +110,7 @@ _LAUNCH_TIMEOUT = 420.0
 class Limits:
     """What the host will allow, and therefore what a ramp may ask for."""
 
-    open_files: int
+    open_files: int | None
     port_range: tuple[int, int] | None
     somaxconn: int | None
     cores: int
@@ -125,7 +125,11 @@ class Limits:
 
     def max_sessions(self, server_ports: int) -> int:
         """The ceiling this host imposes on one client address."""
-        by_fd = max(0, self.open_files - 256)  # listeners, logs, the runtime
+        by_fd = (
+            (2**63 - 1)
+            if self.open_files is None
+            else max(0, self.open_files - 256)
+        )  # listeners, logs, the runtime
         ports = self.ephemeral_ports
         by_port = by_fd if ports is None else ports * server_ports
         return min(by_fd, by_port)
@@ -145,13 +149,12 @@ def preflight(target_sessions: int, server_ports: int) -> Limits:
     Returns limit notes instead of raising. The benchmark can continue at the
     supported scale, and each result retains the host limit that constrained it.
     """
-    import resource
+    if os.name == "nt":
+        soft = None
+    else:
+        import resource
 
-    soft, _hard = (
-        resource.getlimit(resource.RLIMIT_NOFILE)
-        if hasattr(resource, "getlimit")
-        else resource.getrlimit(resource.RLIMIT_NOFILE)
-    )
+        soft, _hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     port_range: tuple[int, int] | None = None
     somaxconn: int | None = None
     if platform.system() == "Linux":
@@ -167,7 +170,7 @@ def preflight(target_sessions: int, server_ports: int) -> Limits:
             port_range = (low, low) if low else None
 
     limits = Limits(
-        open_files=int(soft),
+        open_files=None if soft is None else int(soft),
         port_range=port_range,
         somaxconn=somaxconn,
         cores=os.cpu_count() or 1,
@@ -181,7 +184,12 @@ def preflight(target_sessions: int, server_ports: int) -> Limits:
             f"{limits.ephemeral_ports} ephemeral ports x {server_ports} "
             f"server ports); asked for {target_sessions}"
         )
-    if limits.open_files < target_sessions + 256:
+    if limits.open_files is None:
+        limits.notes.append(
+            "Windows has no POSIX descriptor ceiling; handle and port limits "
+            "are unmeasured, and the ramp reports observed admission"
+        )
+    elif limits.open_files < target_sessions + 256:
         limits.notes.append(
             f"raise ulimit -n above {target_sessions + 256} "
             f"(currently {limits.open_files})"
@@ -305,8 +313,7 @@ def _call(item: _Session, schema):
     the first version of this file failed.
     """
     return (
-        a11
-        .Action(schema)
+        a11.Action(schema)
         .bind_node_map(item.session.node_map)
         .bind_session(item.session)
         .bind_stream(item.stream)
@@ -456,10 +463,12 @@ def _worker_entry(payload: dict[str, Any], results) -> None:
     try:
         results.put(asyncio.run(_run_slice(slice_)))
     except Exception as error:  # noqa: BLE001
-        results.put({
-            "worker": slice_.worker,
-            "fatal": f"{type(error).__name__}: {error}",
-        })
+        results.put(
+            {
+                "worker": slice_.worker,
+                "fatal": f"{type(error).__name__}: {error}",
+            }
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -546,13 +555,15 @@ def _launch(slices: list[Slice]) -> list[dict[str, Any]]:
         process.join(timeout=10)
     missing = len(processes) - len(collected)
     if missing > 0:
-        collected.append({
-            "worker": -1,
-            "fatal": (
-                f"{missing} of {len(processes)} client workers produced no "
-                f"result (died or exceeded {_LAUNCH_TIMEOUT:.0f}s)"
-            ),
-        })
+        collected.append(
+            {
+                "worker": -1,
+                "fatal": (
+                    f"{missing} of {len(processes)} client workers produced no "
+                    f"result (died or exceeded {_LAUNCH_TIMEOUT:.0f}s)"
+                ),
+            }
+        )
     return collected
 
 
@@ -766,10 +777,11 @@ async def _sample_server(host: str, port: int, peak: dict[str, float]) -> None:
             if isinstance(stats, dict):
                 for key, name in (
                     ("open_files", "server_open_files_peak"),
+                    ("open_handles", "server_open_handles_peak"),
                     ("rss_bytes", "server_rss_bytes_peak"),
                     ("sessions", "server_sessions_peak"),
                 ):
-                    if key in stats:
+                    if stats.get(key) is not None:
                         peak[name] = max(peak.get(name, 0.0), float(stats[key]))
             await asyncio.sleep(0.5)
     finally:
@@ -782,16 +794,19 @@ def _server_delta(
 ) -> dict[str, float]:
     """What the server spent, from its own accounting."""
     out: dict[str, float] = {}
-    cpu_before = float(before.get("cpu_s", 0.0))
-    cpu_after = float(after.get("cpu_s", 0.0))
-    if cpu_after >= cpu_before:
-        out["server_cpu_s"] = cpu_after - cpu_before
-        out["server_cores_busy"] = (cpu_after - cpu_before) / _WINDOW_SECONDS
+    if "cpu_ns" in before and "cpu_ns" in after:
+        cpu = (after["cpu_ns"] - before["cpu_ns"]) / 1e9
+    else:
+        cpu = float(after.get("cpu_s", 0.0)) - float(before.get("cpu_s", 0.0))
+    if cpu >= 0:
+        out["server_cpu_s"] = cpu
+        out["server_cores_busy"] = cpu / _WINDOW_SECONDS
     for key, name in (
         ("rss_bytes", "server_rss_bytes"),
         ("open_files", "server_open_files"),
+        ("open_handles", "server_open_handles"),
         ("sessions", "server_sessions"),
     ):
-        if key in after:
+        if after.get(key) is not None:
             out[name] = float(after[key])
     return out

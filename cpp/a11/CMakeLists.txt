@@ -13,6 +13,8 @@
 # limitations under the License.
 
 set(A11_CORE_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/internal/environment.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/internal/environment.h
     ${CMAKE_CURRENT_SOURCE_DIR}/json_codec.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/status.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/time.cc

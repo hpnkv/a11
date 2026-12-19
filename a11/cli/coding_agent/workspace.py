@@ -149,8 +149,8 @@ class Workspace:
             if _inside(path, root):
                 relative = path.relative_to(root)
                 if root == self.root:
-                    return str(relative) or "."
-                return f"{root.name}/{relative}"
+                    return relative.as_posix() or "."
+                return f"{root.name}/{relative.as_posix()}"
         return str(path)
 
     def instructions_for(

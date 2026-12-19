@@ -26,26 +26,14 @@
 
 #include "redis/client.h"
 #include "redis/reply.h"
+#include "tests/redis_test_environment.h"
 
 namespace a11::redis {
 namespace {
 
 absl::StatusOr<std::shared_ptr<Client>> ConnectForTest() {
-  ClientOptions options;
-  options.client_name = "a11-redis-client-test";
-  options.connect_timeout = absl::Milliseconds(250);
-  options.command_timeout = absl::Seconds(2);
-  absl::StatusOr<std::shared_ptr<Client>> client =
-      Client::Create(std::move(options));
-  if (!client.ok()) {
-    return client.status();
-  }
-  absl::Status ready =
-      (*client)->Ready().Await(absl::Now() + absl::Seconds(2)).status();
-  if (!ready.ok()) {
-    return ready;
-  }
-  return *client;
+  return a11::testing::ConnectRedisForTest("a11-redis-client-test",
+                                           absl::Seconds(2));
 }
 
 TEST(RedisClientOptionsTest, ParsesUrlsAndEnvironmentIndependentValidation) {

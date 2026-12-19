@@ -240,6 +240,20 @@ class Session : public std::enable_shared_from_this<Session> {
   absl::Status CancelAction(std::string_view action_id);
 
   /**
+   * @brief Retire delivery for one explicitly transport-scoped outgoing call.
+   *
+   * May only be called from this Session's stream-done callback, with that
+   * actual stream and a tracked Call dispatched through it. Live streams and
+   * local handlers are rejected. Requests cancellation and joins local output
+   * finalization through WaitForCleanup(), but does not prove that remote
+   * execution stopped: its outcome remains unknown. The owner must deliberately
+   * choose this over reconnecting the call. Other Session work is untouched.
+   */
+  absl::Status AbandonCallAfterStreamDone(
+      std::string_view action_id,
+      const std::shared_ptr<net::WireStream>& stream);
+
+  /**
    * @brief Accept one late terminal status for an explicitly retired peer call.
    *
    * For verified logical-session transport resumption only: the caller must

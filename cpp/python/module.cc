@@ -33,6 +33,13 @@
 #include "python/interop.h"
 #include "thread/executor.h"
 
+// Exact-build embedding hosts may compose additional bindings into this same
+// module, sharing A11's runtime globals and pybind type registrations. The
+// default build has no host dependency and no additional initialization.
+#ifdef A11_PYTHON_HOST_BINDINGS_HEADER
+#include A11_PYTHON_HOST_BINDINGS_HEADER
+#endif
+
 namespace py = pybind11;
 
 namespace {
@@ -116,10 +123,12 @@ PYBIND11_MODULE(_native, module) {
   });
 
   a11::python::BindLogging(module);
+  a11::python::BindFiles(module);
   a11::python::BindDebug(module);
 
   // Value types must be registered before any API uses them in a signature.
   a11::python::BindCore(module);
+  a11::python::BindProcess(module);
   a11::python::BindLlmContext(module);
   a11::python::BindData(module);
 #ifdef A11_BUILD_REDIS
@@ -133,7 +142,9 @@ PYBIND11_MODULE(_native, module) {
   // accept WireStream base pointers in their signatures.
   a11::python::BindNet(module);
   a11::python::BindHttp(module);
+#ifdef A11_BUILD_WEBRTC
   a11::python::BindWebRtc(module);
+#endif
   a11::python::BindStores(module);
   a11::python::BindNodes(module);
   // Session is registered before Action because Action accepts a Session in
@@ -144,4 +155,7 @@ PYBIND11_MODULE(_native, module) {
   a11::python::BindObs(module);
   // Flow signatures refer to the registered action, node, and transport types.
   a11::python::BindFlow(module);
+#ifdef A11_PYTHON_HOST_BINDINGS
+  A11_PYTHON_HOST_BINDINGS(module);
+#endif
 }

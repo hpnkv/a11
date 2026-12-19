@@ -26,7 +26,9 @@
 #include <absl/status/status_macros.h>
 
 #include "a11/actions/registry.h"
+#include "a11/internal/environment.h"
 #include "sdk/flow/actions/fs_actions.h"
+#include "sdk/flow/actions/paths.h"
 #include "sdk/flow/actions/policy.h"
 #include "sdk/flow/actions/process_actions.h"
 #include "sdk/flow/actions/system_actions.h"
@@ -45,32 +47,70 @@ constexpr std::uint64_t kDefaultMaxEntries = 1000000;
 /** Existing platform scratch locations a confined child may write. */
 std::vector<std::string> DefaultProcessWriteRoots() {
   std::vector<std::string> roots;
+#if defined(__linux__)
+  fs::path home;
+  if (const auto value = a11::internal::EnvironmentValue("HOME");
+      value && !value->empty()) {
+    const auto native = internal::PathFromUtf8(*value);
+    std::error_code error;
+    if (native.ok()) {
+      home = fs::weakly_canonical(*native, error);
+    }
+    if (error) {
+      home.clear();
+    }
+  }
+  const auto add = [&roots, &home](const char* raw) {
+#else
   const auto add = [&roots](const char* raw) {
+#endif
     if (raw == nullptr || *raw == '\0') {
       return;
     }
     std::error_code error;
-    const fs::path absolute = fs::absolute(raw, error).lexically_normal();
+    const auto native = internal::PathFromUtf8(raw);
+    if (!native.ok()) {
+      return;
+    }
+    const fs::path absolute = fs::absolute(*native, error).lexically_normal();
     if (error || !fs::is_directory(absolute, error) || error) {
       return;
     }
-    roots.push_back(absolute.string());
     const fs::path canonical = fs::canonical(absolute, error);
+#if defined(__linux__)
+    if (!home.empty()) {
+      if (error) {
+        return;
+      }
+      const fs::path relative = home.lexically_relative(canonical);
+      // Landlock grants are additive. A scratch ancestor of HOME would also
+      // grant access to credentials beneath it, independently of the workspace.
+      if (!relative.empty() && *relative.begin() != "..") {
+        return;
+      }
+    }
+#endif
+    roots.push_back(internal::PathUtf8(absolute));
     if (!error) {
-      roots.push_back(canonical.string());
+      roots.push_back(internal::PathUtf8(canonical));
     }
   };
   std::error_code error;
   const fs::path temporary = fs::temp_directory_path(error);
   if (!error) {
-    const std::string temporary_string = temporary.string();
+    const std::string temporary_string = internal::PathUtf8(temporary);
     add(temporary_string.c_str());
   }
   for (const char* name : {"TMPDIR", "TMP", "TEMP", "XDG_RUNTIME_DIR"}) {
-    add(std::getenv(name));
+    const auto value = a11::internal::EnvironmentValue(name);
+    if (value) {
+      add(value->c_str());
+    }
   }
+#if !defined(_WIN32)
   add("/tmp");
   add("/var/tmp");
+#endif
   std::sort(roots.begin(), roots.end());
   roots.erase(std::unique(roots.begin(), roots.end()), roots.end());
   return roots;
@@ -86,6 +126,16 @@ CapabilitiesBuilder ReadOnlyCapabilities(std::vector<std::string> roots) {
   capabilities->filesystem.max_read_bytes = kDefaultMaxReadBytes;
   capabilities->filesystem.max_entries = kDefaultMaxEntries;
   capabilities->process.write_roots = DefaultProcessWriteRoots();
+#if defined(_WIN32)
+  if (const auto git = a11::internal::EnvironmentValue("A11_GIT_ROOT");
+      git && !git->empty()) {
+    const auto native = internal::PathFromUtf8(*git);
+    std::error_code error;
+    if (native.ok() && fs::is_directory(*native, error) && !error) {
+      capabilities->process.read_roots.push_back(*git);
+    }
+  }
+#endif
   return capabilities;
 }
 

@@ -30,6 +30,7 @@
 #include "a11/flow/inspect.h"
 #include "a11/flow/navigate.h"
 #include "a11/flow/service.h"
+#include "temp_dir.h"
 
 namespace a11::flow {
 namespace {
@@ -1282,6 +1283,34 @@ TEST(FlowModule, ApprovedImportsRejectSymlinksAndEnforceFileSize) {
           "library.flow", (approved / "root.flow").string())
           .status()));
 }
+
+TEST(FlowModule, ApprovedImportsReadUnicodePaths) {
+  a11::testing::TempDir root("a11-flow δοκιμή 文件");
+  const auto approved = std::filesystem::canonical(root.path());
+  const auto approved_utf8 = approved.generic_u8string();
+  const std::string path(approved_utf8.begin(), approved_utf8.end());
+  std::ofstream(approved / std::filesystem::u8path("β.flow"))
+      << "flow work exported {}";
+  auto resolver = FileModuleResolver(1024, {}, {path});
+  const auto source = resolver("β.flow", path + "/root.flow");
+  ASSERT_TRUE(source.ok()) << source.status();
+  EXPECT_EQ(source->source, "flow work exported {}");
+  EXPECT_EQ(source->identity, FileModuleIdentity(path + "/β.flow"));
+}
+
+#if defined(_WIN32)
+TEST(FlowModule, MalformedWindowsImportPathsReturnStatus) {
+  const std::string invalid(1, static_cast<char>(0xff));
+  auto resolver = FileModuleResolver(1024, {}, {"C:/"});
+  EXPECT_TRUE(
+      absl::IsInvalidArgument(resolver(invalid, "C:/root.flow").status()));
+  EXPECT_TRUE(
+      absl::IsInvalidArgument(resolver("library.flow", invalid).status()));
+  auto invalid_root = FileModuleResolver(1024, {}, {invalid});
+  EXPECT_TRUE(absl::IsInvalidArgument(
+      invalid_root("library.flow", "C:/root.flow").status()));
+}
+#endif
 
 TEST(FlowModule, CompilationBudgetsBoundParsingAndReexports) {
   CompilationLimits limits;

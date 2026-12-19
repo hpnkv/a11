@@ -14,11 +14,14 @@
 
 #include "a11/nodes/async_node.h"
 
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 
+#include <absl/log/log_sink.h>
+#include <absl/log/log_sink_registry.h>
 #include <absl/status/statusor.h>
 #include <absl/time/time.h>
 #include <gtest/gtest.h>
@@ -32,6 +35,58 @@
 
 namespace a11::nodes {
 namespace {
+
+class FinalizationWarnings final : public absl::LogSink {
+ public:
+  FinalizationWarnings() { absl::AddLogSink(this); }
+
+  ~FinalizationWarnings() override { absl::RemoveLogSink(this); }
+
+  void Send(const absl::LogEntry& entry) override {
+    if (entry.text_message().find("AsyncNode cancellation-test ") !=
+        std::string_view::npos) {
+      ++count;
+    }
+  }
+
+  std::atomic<int> count{0};
+};
+
+TEST(AsyncNodeFinalization, IntentionalAbortDoesNotWarnOnLateFinalization) {
+  const auto node =
+      *AsyncNode::Create(*stores::LocalChunkStore::Create("cancellation-test"));
+  ASSERT_TRUE(
+      node->AbortWithStatus(absl::CancelledError("Detached")).Await().ok());
+  FinalizationWarnings warnings;
+  EXPECT_TRUE(node->Finalize().Await().ok());
+  EXPECT_EQ(warnings.count.load(), 0);
+  EXPECT_TRUE(absl::IsFailedPrecondition(
+      node->Finalize({.wait = true}).Await().status()));
+  ASSERT_TRUE((*node->writer())->GetAbortStatus().has_value());
+  EXPECT_TRUE(absl::IsCancelled(*(*node->writer())->GetAbortStatus()));
+}
+
+TEST(AsyncNodeFinalization, WriterCancellationDoesNotWarnOnLateFinalization) {
+  const auto node =
+      *AsyncNode::Create(*stores::LocalChunkStore::Create("cancellation-test"));
+  node->CancelWriter();
+  ASSERT_TRUE((*node->writer())->Cancel().Await().ok());
+  FinalizationWarnings warnings;
+  EXPECT_TRUE(node->Finalize().Await().ok());
+  EXPECT_EQ(warnings.count.load(), 0);
+}
+
+TEST(AsyncNodeFinalization, UnexpectedAbortStillWarnsAndPreservesStatus) {
+  const auto node =
+      *AsyncNode::Create(*stores::LocalChunkStore::Create("cancellation-test"));
+  const auto failure = absl::DataLossError("Corrupt source");
+  ASSERT_TRUE(node->AbortWithStatus(failure).Await().ok());
+  FinalizationWarnings warnings;
+  EXPECT_TRUE(node->Finalize().Await().ok());
+  EXPECT_EQ(warnings.count.load(), 2);
+  EXPECT_EQ(node->Finalize({.wait = true}).Await().status().code(),
+            absl::StatusCode::kFailedPrecondition);
+}
 
 // --- the local fast path -----------------------------------------------------
 

@@ -58,13 +58,17 @@
 #include <absl/status/statusor.h>
 #include <absl/strings/str_cat.h>
 #include <absl/time/time.h>
-#include <arpa/inet.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
+#include <uv.h>
 
 #include "a11/concurrency/future.h"
+#include "a11/internal/environment.h"
 #include "a11/net/http2.h"
+#if defined(_WIN32)
+#include "a11/net/internal/tls_windows.h"
+#endif
 #include "a11/uv/loop.h"
 #include "thread/boost_primitives.h"
 
@@ -222,10 +226,11 @@ inline absl::Status LoadCertificateAndKey(SSL_CTX* absl_nonnull context,
  *     ALPN callback keeps a copy alive via SSL_CTX app data.
  */
 inline std::string DiscoverCaBundle() {
-  if (const char* configured = std::getenv("SSL_CERT_FILE");
-      configured != nullptr && *configured != '\0') {
-    return configured;
+  if (const auto custom = a11::internal::EnvironmentValue("SSL_CERT_FILE");
+      custom.has_value() && !custom->empty()) {
+    return *custom;
   }
+#if !defined(_WIN32)
   static constexpr std::array<const char*, 6> kCandidates = {
       "/etc/ssl/cert.pem",                     // macOS, BSD
       "/etc/ssl/certs/ca-certificates.crt",    // Debian, Ubuntu, Alpine
@@ -240,6 +245,7 @@ inline std::string DiscoverCaBundle() {
       return candidate;
     }
   }
+#endif
   return "";
 }
 
@@ -282,6 +288,16 @@ inline absl::StatusOr<SslContext> CreateTlsContext(
       trusted = SSL_CTX_load_verify_locations(
           context.get(), options.ca_certificate_pem_file.c_str(), nullptr);
     } else {
+#if defined(_WIN32)
+      const std::string bundle = DiscoverCaBundle();
+      if (bundle.empty()) {
+        ConfigureWindowsSystemTrust(context.get());
+        trusted = 1;
+      } else {
+        trusted = SSL_CTX_load_verify_locations(context.get(), bundle.c_str(),
+                                                nullptr);
+      }
+#else
       // Both, and in this order.
       trusted = SSL_CTX_set_default_verify_paths(context.get());
       const std::string bundle = DiscoverCaBundle();
@@ -292,6 +308,7 @@ inline absl::StatusOr<SslContext> CreateTlsContext(
           trusted = 1;
         }
       }
+#endif
     }
     if (trusted != 1) {
       return absl::InvalidArgumentError(
@@ -308,8 +325,8 @@ inline bool IsIpAddress(std::string_view host) {
   in_addr ipv4{};
   in6_addr ipv6{};
   const std::string value(host);
-  return inet_pton(AF_INET, value.c_str(), &ipv4) == 1 ||
-         inet_pton(AF_INET6, value.c_str(), &ipv6) == 1;
+  return uv_inet_pton(AF_INET, value.c_str(), &ipv4) == 0 ||
+         uv_inet_pton(AF_INET6, value.c_str(), &ipv6) == 0;
 }
 
 /**
@@ -688,6 +705,18 @@ class HttpTransport : public std::enable_shared_from_this<HttpTransport> {
       return absl::InternalError(
           OpenSslErrorMessage("Creating a TLS connection"));
     }
+#if defined(_WIN32)
+    std::weak_ptr<HttpTransport> weak = shared_from_this();
+    ABSL_RETURN_IF_ERROR(ConfigureWindowsTrustRetry(ssl_, [weak] {
+      auto self = weak.lock();
+      if (self != nullptr && !self->closed_) {
+        const auto status = self->ReceiveTlsData("", 0);
+        if (!status.ok()) {
+          self->CloseOnLoop(status);
+        }
+      }
+    }));
+#endif
     BIO* encrypted_input = BIO_new(BIO_s_mem());
     BIO* encrypted_output = BIO_new(BIO_s_mem());
     if (encrypted_input == nullptr || encrypted_output == nullptr) {
@@ -826,7 +855,8 @@ class HttpTransport : public std::enable_shared_from_this<HttpTransport> {
       tls_handshake_complete_ = true;
       return StartProtocol();
     }
-    if (error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE) {
+    if (error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE ||
+        error == SSL_ERROR_WANT_RETRY_VERIFY) {
       return absl::OkStatus();
     }
     const long verification = SSL_get_verify_result(ssl_);

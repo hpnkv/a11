@@ -473,6 +473,13 @@ std::uint64_t AudioSubscription::dropped() const {
 }
 
 a11::Future<AudioBuffer> AudioSubscription::Read() {
+#if defined(_WIN32)
+  // Windows permits context stacks below the needs of user completion
+  // callbacks. Reserve room for the native-to-Python completion boundary.
+  constexpr size_t kReadStackSize = 256 * 1024;
+#else
+  constexpr size_t kReadStackSize = 512;
+#endif
   std::shared_ptr<internal::SubscriptionState> state = state_;
   return a11::Submit<AudioBuffer>(
       [state = std::move(state)]() -> absl::StatusOr<AudioBuffer> {
@@ -489,7 +496,7 @@ a11::Future<AudioBuffer> AudioSubscription::Read() {
         }
         return buffer;
       },
-      {.stack_size = 512});
+      {.stack_size = kReadStackSize});
 }
 
 void AudioSubscription::Close() {

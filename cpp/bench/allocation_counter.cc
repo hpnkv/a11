@@ -19,6 +19,9 @@
 #include <atomic>
 #include <cstdlib>
 #include <new>
+#if defined(_WIN32)
+#include <malloc.h>
+#endif
 #if defined(__APPLE__) && defined(A11_BENCH_ALLOCATION_SAMPLES)
 #include <malloc/malloc.h>
 #endif
@@ -72,8 +75,14 @@ void operator delete[](void* pointer, size_t) noexcept {
 
 void* operator new(size_t size, std::align_val_t alignment) {
   void* result = nullptr;
+#if defined(_WIN32)
+  result =
+      _aligned_malloc(size == 0 ? 1 : size, static_cast<size_t>(alignment));
+  if (result == nullptr) {
+#else
   if (posix_memalign(&result, static_cast<size_t>(alignment),
                      size == 0 ? 1 : size) != 0) {
+#endif
     std::abort();
   }
   Record(size);
@@ -85,19 +94,35 @@ void* operator new[](size_t size, std::align_val_t alignment) {
 }
 
 void operator delete(void* pointer, std::align_val_t) noexcept {
+#if defined(_WIN32)
+  _aligned_free(pointer);
+#else
   std::free(pointer);
+#endif
 }
 
 void operator delete[](void* pointer, std::align_val_t) noexcept {
+#if defined(_WIN32)
+  _aligned_free(pointer);
+#else
   std::free(pointer);
+#endif
 }
 
 void operator delete(void* pointer, size_t, std::align_val_t) noexcept {
+#if defined(_WIN32)
+  _aligned_free(pointer);
+#else
   std::free(pointer);
+#endif
 }
 
 void operator delete[](void* pointer, size_t, std::align_val_t) noexcept {
+#if defined(_WIN32)
+  _aligned_free(pointer);
+#else
   std::free(pointer);
+#endif
 }
 #endif
 

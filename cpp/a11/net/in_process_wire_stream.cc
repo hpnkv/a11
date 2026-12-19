@@ -32,7 +32,6 @@
 #include <absl/strings/str_format.h>
 #include <absl/time/clock.h>
 #include <absl/time/time.h>
-#include <execinfo.h>
 
 #include "a11/concurrency/executor.h"
 #include "a11/concurrency/future.h"
@@ -119,6 +118,7 @@ struct InProcessWireStream::State {
   End local_end_sent ABSL_GUARDED_BY(mu) = End::kNone;
   bool half_close_requested ABSL_GUARDED_BY(mu) = false;
   bool remote_half_closed ABSL_GUARDED_BY(mu) = false;
+  bool remote_half_close_delivered ABSL_GUARDED_BY(mu) = false;
   bool remote_aborted ABSL_GUARDED_BY(mu) = false;
   bool implementation_aborted ABSL_GUARDED_BY(mu) = false;
   absl::Status status ABSL_GUARDED_BY(mu);
@@ -704,6 +704,10 @@ void InProcessWireStream::Receiver(const std::shared_ptr<State>& state) {
       ForceAbort(state, callback_status);
       return;
     }
+    {
+      thread::MutexLock lock(&state->mu);
+      state->remote_half_close_delivered = true;
+    }
     MaybeFinish(state);
     return;
   }
@@ -803,9 +807,9 @@ void InProcessWireStream::MaybeFinish(const std::shared_ptr<State>& state) {
   bool finish = false;
   {
     thread::MutexLock lock(&state->mu);
-    finish =
-        state->remote_aborted || state->local_end_sent == End::kAbort ||
-        (state->local_end_sent == End::kHalfClose && state->remote_half_closed);
+    finish = state->remote_aborted || state->local_end_sent == End::kAbort ||
+             (state->local_end_sent == End::kHalfClose &&
+              state->remote_half_close_delivered);
   }
   if (finish) {
     Finish(state);

@@ -257,6 +257,8 @@ WaitScope::WaitScope(WaitKind kind, const void* absl_nullable object,
 
   record_->wait_object.store(object, std::memory_order_relaxed);
   record_->wait_fp.store(frame_pointer, std::memory_order_relaxed);
+  record_->wait_pc.store(__builtin_return_address(0),
+                         std::memory_order_relaxed);
   record_->wait_started_nanos.store(absl::GetCurrentTimeNanos(),
                                     std::memory_order_relaxed);
   record_->wait_deadline_nanos.store(
@@ -341,8 +343,9 @@ FiberSnapshot Capture(const FiberDiagnostics& record, size_t max_frames,
   }
 
   void* frames[internal::kMaxWalkedFrames];
-  const size_t walked = internal::WalkFramePointers(
-      record.wait_fp.load(std::memory_order_relaxed), record.stack_lo,
+  const size_t walked = internal::WalkParkedStack(
+      record.wait_fp.load(std::memory_order_relaxed),
+      record.wait_pc.load(std::memory_order_relaxed), record.stack_lo,
       record.stack_hi, frames,
       std::min(max_frames, internal::kMaxWalkedFrames));
 
@@ -731,7 +734,11 @@ std::atomic<int>& DumpSignalNumber() {
 
 // Async-signal-safe: one atomic store, no lock, no allocation. The watchdog
 // thread does the reporting.
-void HandleDumpSignal(int /*signal_number*/) {
+void HandleDumpSignal([[maybe_unused]] int signal_number) {
+#if defined(_WIN32)
+  // The Microsoft CRT resets a handler before invoking it.
+  (void)::signal(signal_number, HandleDumpSignal);
+#endif
   Watchdog().dump_requested.store(true, std::memory_order_release);
 }
 
@@ -752,7 +759,11 @@ void RequestFiberDump() {
 bool InstallFiberDumpSignalHandler(int signal_number) {
   if (signal_number == 0) {
     const char* configured = std::getenv("A11_FIBER_DUMP_SIGNAL");
+#if defined(_WIN32)
+    signal_number = SIGBREAK;
+#else
     signal_number = SIGUSR2;
+#endif
     if (configured != nullptr) {
       const int parsed = std::atoi(configured);
       if (parsed <= 0) {
@@ -761,7 +772,28 @@ bool InstallFiberDumpSignalHandler(int signal_number) {
       signal_number = parsed;
     }
   }
+#if defined(_WIN32)
+  // Reject invalid CRT signal numbers before signal() can invoke its invalid
+  // parameter handler (which may terminate the process).
+  switch (signal_number) {
+    case SIGINT:
+    case SIGILL:
+    case SIGFPE:
+    case SIGSEGV:
+    case SIGTERM:
+    case SIGBREAK:
+    case SIGABRT:
+      break;
+    default:
+      return false;
+  }
+#endif
   StartWatchdogThread();
+#if defined(_WIN32)
+  if (::signal(signal_number, HandleDumpSignal) == SIG_ERR) {
+    return false;
+  }
+#else
   struct sigaction action = {};
   action.sa_handler = HandleDumpSignal;
   action.sa_flags = SA_RESTART;
@@ -769,6 +801,7 @@ bool InstallFiberDumpSignalHandler(int signal_number) {
   if (sigaction(signal_number, &action, nullptr) != 0) {
     return false;
   }
+#endif
   DumpSignalNumber().store(signal_number, std::memory_order_relaxed);
   return true;
 }

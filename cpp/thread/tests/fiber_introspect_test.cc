@@ -14,6 +14,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -21,6 +22,10 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 
 #include <absl/base/nullability.h>
 #include <absl/log/initialize.h>
@@ -36,6 +41,20 @@
 
 namespace thread {
 namespace {
+
+#if defined(_WIN32)
+TEST(FiberIntrospectTest, WindowsDumpSignalSurvivesRepeatedDelivery) {
+  const auto previous = ::signal(SIGBREAK, SIG_IGN);
+  const bool installed = InstallFiberDumpSignalHandler();
+  EXPECT_TRUE(installed);
+  if (installed) {
+    EXPECT_EQ(::raise(SIGBREAK), 0);
+    EXPECT_EQ(::raise(SIGBREAK), 0);
+  }
+  EXPECT_FALSE(InstallFiberDumpSignalHandler(99999));
+  (void)::signal(SIGBREAK, previous);
+}
+#endif
 
 const FiberSnapshot* absl_nullable FindById(
     const std::vector<FiberSnapshot>& snapshot, std::uint64_t id) {
@@ -129,6 +148,36 @@ TEST(StackWalkTest, RejectsFramesItCannotTrust) {
   EXPECT_EQ(internal::WalkFramePointers(record, lo, hi, frames, 0), 0u);
 }
 
+#if defined(_WIN32)
+TEST(StackWalkTest, WindowsReservedAndGuardPagesAreNotRead) {
+  SYSTEM_INFO system{};
+  GetSystemInfo(&system);
+  const size_t page_size = system.dwPageSize;
+  auto* allocation = static_cast<std::byte*>(
+      VirtualAlloc(nullptr, 16 * page_size, MEM_RESERVE, PAGE_NOACCESS));
+  ASSERT_NE(allocation, nullptr);
+  auto* guard = allocation + 14 * page_size;
+  ASSERT_NE(VirtualAlloc(guard, 2 * page_size, MEM_COMMIT, PAGE_READWRITE),
+            nullptr);
+  DWORD previous = 0;
+  ASSERT_TRUE(
+      VirtualProtect(guard, page_size, PAGE_READWRITE | PAGE_GUARD, &previous));
+  auto* top = allocation + 16 * page_size;
+  auto* record = reinterpret_cast<void**>(guard + page_size);
+  record[0] = nullptr;
+  record[1] = reinterpret_cast<void*>(0x42);
+  void* frames[8]{};
+  EXPECT_EQ(internal::WalkFramePointers(record, allocation, top, frames, 8), 1);
+  EXPECT_EQ(internal::WalkFramePointers(allocation, allocation, top, frames, 8),
+            0);
+  EXPECT_EQ(internal::WalkFramePointers(guard, allocation, top, frames, 8), 0);
+  MEMORY_BASIC_INFORMATION region{};
+  ASSERT_EQ(VirtualQuery(guard, &region, sizeof(region)), sizeof(region));
+  EXPECT_NE(region.Protect & PAGE_GUARD, 0);
+  EXPECT_TRUE(VirtualFree(allocation, 0, MEM_RELEASE));
+}
+#endif
+
 TEST(FiberIntrospectTest, ParkedSelectShowsTheCallersFrames) {
   if (!internal::FramePointerWalkSupported()) {
     GTEST_SKIP() << "no frame-record layout for this architecture";
@@ -161,7 +210,7 @@ TEST(FiberIntrospectTest, ParkedSelectShowsTheCallersFrames) {
   EXPECT_EQ(fiber->name, "parked-reader");
   EXPECT_FALSE(fiber->selectables.empty());
   EXPECT_FALSE(fiber->trace_raced);
-  ASSERT_FALSE(fiber->stack.empty());
+  EXPECT_FALSE(fiber->stack.empty());
   EXPECT_GE(fiber->waited, absl::ZeroDuration());
   // The walk reaches the bottom of a stack no OS thread is running: the frames
   // between here and the fiber's entry are what `bt` cannot see. Which

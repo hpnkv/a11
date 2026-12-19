@@ -45,6 +45,7 @@
 #include "a11/nodes/async_node.h"
 #include "a11/process/process.h"
 #include "sdk/flow/actions/options.h"
+#include "sdk/flow/actions/paths.h"
 #include "sdk/flow/actions/policy.h"
 #include "sdk/flow/actions/ports.h"
 #include "sdk/flow/actions/sandbox.h"
@@ -60,6 +61,12 @@ using ::a11::actions::ActionHandler;
 using ::a11::actions::ActionSchema;
 using ::a11::nodes::AsyncNode;
 
+#if defined(_WIN32)
+constexpr int kKillSignal = 9;
+#else
+constexpr int kKillSignal = SIGKILL;
+#endif
+
 constexpr std::size_t kPipeChunkBytes = 64 * 1024;
 
 /// Portable signal names accepted by a control command.
@@ -70,11 +77,12 @@ std::optional<int> SignalNamed(std::string_view name) {
     return SIGTERM;
   }
   if (upper == "KILL") {
-    return SIGKILL;
+    return kKillSignal;
   }
   if (upper == "INT") {
     return SIGINT;
   }
+#if !defined(_WIN32)
   if (upper == "HUP") {
     return SIGHUP;
   }
@@ -90,6 +98,7 @@ std::optional<int> SignalNamed(std::string_view name) {
   if (upper == "CONT") {
     return SIGCONT;
   }
+#endif
   return std::nullopt;
 }
 
@@ -97,30 +106,36 @@ std::string SignalName(int number) {
   switch (number) {
     case SIGTERM:
       return "SIGTERM";
-    case SIGKILL:
+    case kKillSignal:
       return "SIGKILL";
     case SIGINT:
       return "SIGINT";
+#if !defined(_WIN32)
     case SIGHUP:
       return "SIGHUP";
     case SIGQUIT:
       return "SIGQUIT";
+#endif
     case SIGSEGV:
       return "SIGSEGV";
+#if !defined(_WIN32)
     case SIGBUS:
       return "SIGBUS";
+#endif
     case SIGABRT:
       return "SIGABRT";
     case SIGFPE:
       return "SIGFPE";
     case SIGILL:
       return "SIGILL";
+#if !defined(_WIN32)
     case SIGPIPE:
       return "SIGPIPE";
     case SIGUSR1:
       return "SIGUSR1";
     case SIGUSR2:
       return "SIGUSR2";
+#endif
     default:
       return absl::StrCat("signal ", number);
   }
@@ -265,7 +280,7 @@ absl::Status RunSpawnProcess(const std::shared_ptr<Action>& action,
     ABSL_ASSIGN_OR_RETURN(const std::filesystem::path resolved,
                           ResolvePath(capabilities->filesystem, settings.cwd,
                                       /*for_write=*/false));
-    settings.cwd = resolved.string();
+    settings.cwd = internal::PathUtf8(resolved);
   }
   if (policy.max_seconds > 0) {
     const absl::Duration cap = absl::Seconds(policy.max_seconds);
@@ -337,6 +352,7 @@ absl::Status RunSpawnProcess(const std::shared_ptr<Action>& action,
       .environment = std::move(settings.environment),
       .clear_environment = settings.clear_environment};
   process::ChildSetup setup;
+  setup.restriction = (*sandbox)->restriction();
   if ((*sandbox)->kind() == SandboxKind::kLandlock) {
     setup.context = sandbox->get();
     setup.apply = [](const void* context) {
@@ -387,11 +403,15 @@ absl::Status RunSpawnProcess(const std::shared_ptr<Action>& action,
   });
   const auto feeder_ready = WhenReady(feeder);
   OutputStream streams[2] = {{.pending = child->ReadStdout(),
+                              .ready = {},
                               .bytes = outputs["stdout"],
-                              .lines = LineSplitter(outputs["stdout_lines"])},
+                              .lines = LineSplitter(outputs["stdout_lines"]),
+                              .open = true},
                              {.pending = child->ReadStderr(),
+                              .ready = {},
                               .bytes = outputs["stderr"],
-                              .lines = LineSplitter(outputs["stderr_lines"])}};
+                              .lines = LineSplitter(outputs["stderr_lines"]),
+                              .open = true}};
   for (auto& stream : streams) {
     stream.ready = WhenReady(stream.pending);
   }
@@ -415,7 +435,7 @@ absl::Status RunSpawnProcess(const std::shared_ptr<Action>& action,
   };
   const auto escalate = [&] {
     if (termed && !killed && absl::Now() >= term_at + settings.grace) {
-      child->Signal(SIGKILL).IgnoreError();
+      child->Signal(kKillSignal).IgnoreError();
       killed = true;
     }
   };
@@ -511,7 +531,7 @@ absl::Status RunSpawnProcess(const std::shared_ptr<Action>& action,
   }
 
   if (!trouble.ok()) {
-    child->Signal(SIGKILL).IgnoreError();
+    child->Signal(kKillSignal).IgnoreError();
   }
   stdin_node->CancelReader();
   child->CloseStdin();

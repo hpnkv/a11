@@ -448,7 +448,9 @@ class Action : public std::enable_shared_from_this<Action> {
    *
    * A canceled Call's Wait() completes promptly. Cleanup additionally waits
    * for peer completion or a terminal Session and local cancellation output
-   * finalization. Action failure is separate from this successful cleanup.
+   * finalization. Explicit Session::AbandonCallAfterStreamDone instead joins
+   * only local finalization; remote execution/outcome remains unknown. Action
+   * failure is separate from this successful cleanup.
    */
   a11::Task WaitForCleanup(absl::Duration timeout = absl::InfiniteDuration());
   /** @brief Requests cancellation of the action (local or remote). */

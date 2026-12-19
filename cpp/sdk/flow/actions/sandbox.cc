@@ -13,6 +13,9 @@
 // limitations under the License.
 
 #include "sdk/flow/actions/sandbox.h"
+#if defined(_WIN32)
+#include "sdk/flow/actions/sandbox_windows.h"
+#endif
 
 #include <cerrno>
 #include <cstdint>
@@ -29,8 +32,10 @@
 #include <absl/strings/str_cat.h>
 #include <absl/strings/str_join.h>
 #include <absl/strings/str_replace.h>
+#if defined(__unix__) || defined(__APPLE__)
 #include <fcntl.h>
 #include <unistd.h>
+#endif
 
 #if defined(__linux__)
 #include <sys/prctl.h>
@@ -220,8 +225,10 @@ const SandboxAvailability& Availability() {
     found.confines_reads = false;
     found.confines_writes = true;
     found.confines_network = true;
+#elif defined(_WIN32)
+    found = internal::ProbeWindowsSandbox();
 #else
-    found.why_not = "no sandbox mechanism is implemented for this platform";
+    found.why_not = "no native sandbox mechanism is available on this platform";
 #endif
     return found;
   }();
@@ -229,10 +236,12 @@ const SandboxAvailability& Availability() {
 }
 
 Sandbox::~Sandbox() {
+#if defined(__linux__)
   if (ruleset_fd_ >= 0) {
     ::close(ruleset_fd_);
     ruleset_fd_ = -1;
   }
+#endif
 }
 
 absl::StatusOr<std::shared_ptr<Sandbox>> Sandbox::Prepare(
@@ -272,7 +281,17 @@ absl::StatusOr<std::shared_ptr<Sandbox>> Sandbox::Prepare(
     return sandbox;
   }
 
-#if defined(__linux__)
+#if defined(_WIN32)
+  ABSL_ASSIGN_OR_RETURN(sandbox->restriction_,
+                        internal::PrepareWindowsSandbox(capabilities, program));
+  sandbox->kind_ = SandboxKind::kProcessContainer;
+  sandbox->description_ = absl::StrCat(
+      "Windows ProcessContainer over ", filesystem.roots.size(), " roots, ",
+      filesystem.writable ? "workspace read/write" : "workspace read-only",
+      ", ",
+      capabilities.network.enabled ? "network allowed" : "network refused");
+  return sandbox;
+#elif defined(__linux__)
   const int abi = available.abi_version;
   LandlockRulesetAttr attributes{};
   attributes.handled_access_fs = HandledFilesystemRights(abi);
@@ -345,6 +364,8 @@ absl::StatusOr<std::shared_ptr<Sandbox>> Sandbox::Prepare(
     ABSL_RETURN_IF_ERROR(allow(
         essential, kAccessFsReadFile | kAccessFsReadDir | kAccessFsExecute));
   }
+  ABSL_RETURN_IF_ERROR(
+      allow("/dev/null", kAccessFsReadFile | kAccessFsWriteFile));
   if (!program.empty() && program.front() == '/') {
     ABSL_RETURN_IF_ERROR(allow(program, kAccessFsReadFile | kAccessFsExecute));
   }

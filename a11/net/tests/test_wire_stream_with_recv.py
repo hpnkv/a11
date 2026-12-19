@@ -91,10 +91,7 @@ async def test_abort_takes_priority_over_buffered_data_for_every_receiver():
     )
     first.abort(abort_status)
 
-    for _ in range(100):
-        if not second.get_status().is_ok():
-            break
-        await asyncio.sleep(0)
+    await asyncio.wait_for(second.wrapped_stream.wait(), timeout=1)
     assert second.get_status() == abort_status
 
     results = await asyncio.gather(

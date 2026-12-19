@@ -43,6 +43,7 @@
 #include <absl/base/optimization.h>
 #include <absl/container/flat_hash_map.h>
 #include <absl/container/inlined_vector.h>
+#include <absl/debugging/stacktrace.h>
 #include <absl/functional/any_invocable.h>
 #include <absl/log/check.h>
 #include <absl/log/log.h>
@@ -65,14 +66,24 @@
 #include <boost/fiber/scheduler.hpp>
 #include <boost/fiber/type.hpp>
 #include <boost/intrusive_ptr.hpp>
-#include <execinfo.h>
 
 #include "thread/boost_primitives.h"
 #include "thread/executor.h"
 #include "thread/fiber.h"
 #include "thread/fiber_diagnostics.h"
+#include "thread/internal/native_park.h"
+#include "thread/internal/stack_walk.h"
 #include "thread/internal/work_queue.h"
 #include "thread/introspect.h"
+
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
+#if defined(_WIN32) && !defined(BOOST_USE_WINFIB) && \
+    !defined(BOOST_CONTEXT_A11_WINDOWS_STACK_LIFECYCLE)
+#error "A11 Windows fcontext requires the pinned Boost stack-lifecycle patch"
+#endif
 
 // Linux provides the worker CPU affinity used below.
 #if defined(__linux__)
@@ -146,13 +157,9 @@ absl::flat_hash_map<CensusKey, std::uint64_t>& CensusCounts() {
 }
 
 void RecordFiberCreation() {
-  void* raw[kCensusFrames + 2];
-  const int depth = backtrace(raw, kCensusFrames + 2);
   CensusKey key;
   // Skips this frame and Fiber::Start itself, so frame 0 is the caller.
-  for (int index = 2; index < depth && index - 2 < kCensusFrames; ++index) {
-    key.frames[index - 2] = raw[index];
-  }
+  (void)absl::GetStackTrace(key.frames.data(), kCensusFrames, 2);
   const std::lock_guard<std::mutex> lock(CensusMutex());
   ++CensusCounts()[key];
 }
@@ -181,12 +188,10 @@ void ReportFiberCensus() {
     while (depth < kCensusFrames && frames[depth] != nullptr) {
       ++depth;
     }
-    char** symbols = backtrace_symbols(frames.data(), depth);
     for (int frame = 0; frame < depth; ++frame) {
-      std::fprintf(stderr, "         %s\n",
-                   symbols != nullptr ? symbols[frame] : "?");
+      const auto symbol = internal::DescribeProgramCounter(frames[frame]);
+      std::fprintf(stderr, "         %s\n", symbol.c_str());
     }
-    std::free(symbols);
   }
 }
 
@@ -282,12 +287,26 @@ constexpr bool kDefaultIsIncluded = IsIncludedPowerOfTwo(kDefaultStackSize);
 
 // The default stack size caches 256 stacks; other sizes receive 4 MiB each.
 constexpr size_t kDefaultPoolStacks = 256;
+#if defined(_WIN32) && !defined(BOOST_USE_WINFIB)
+// Cache up to 256 default stacks, bounded by 128 MiB of usable capacity.
+// Each initially commits up to 64 KiB plus a guard; reuse retains grown pages.
+constexpr size_t kLargeDefaultPoolCapacity =
+    std::min(kDefaultPoolStacks, 128 * kMiB / kDefaultStackSize);
+#else
+constexpr size_t kLargeDefaultPoolCapacity = 16 * kMiB / kDefaultStackSize;
+#endif
+
 template <size_t StackSize>
 constexpr size_t kPoolBudgetBytes =
     StackSize == kDefaultStackSize ? StackSize * kDefaultPoolStacks : 4 * kMiB;
 
 template <size_t StackSize>
-constexpr size_t kPoolCapacity = kPoolBudgetBytes<StackSize> / StackSize;
+constexpr size_t kPoolCapacity =
+#if defined(_WIN32) && !defined(BOOST_USE_WINFIB)
+    kPoolBudgetBytes<StackSize> / std::max(StackSize, size_t{65536});
+#else
+    kPoolBudgetBytes<StackSize> / StackSize;
+#endif
 
 // Independent atomic slots avoid ABA during stack reuse.
 template <size_t StackSize, size_t Capacity>
@@ -344,7 +363,7 @@ void* TryClaimFromPool(size_t stack_size) {
       if constexpr (!kDefaultIsIncluded) {
         if (stack_size == kDefaultStackSize) {
           return TryClaim(
-              StackPool<kDefaultStackSize, 16 * kMiB / kDefaultStackSize>());
+              StackPool<kDefaultStackSize, kLargeDefaultPoolCapacity>());
         }
       }
       return nullptr;
@@ -377,13 +396,89 @@ bool TryReleaseToPool(size_t stack_size, void* sp) {
       if constexpr (!kDefaultIsIncluded) {
         if (stack_size == kDefaultStackSize) {
           return TryRelease(
-              StackPool<kDefaultStackSize, 16 * kMiB / kDefaultStackSize>(),
-              sp);
+              StackPool<kDefaultStackSize, kLargeDefaultPoolCapacity>(), sp);
         }
       }
       return false;
   }
 }
+
+#if defined(_WIN32) && !defined(BOOST_USE_WINFIB)
+// malloc charges the entire requested stack against Windows' commit limit,
+// even when almost none of it is touched. Reserve the same usable capacity and
+// let the Windows stack guard commit pages as the fiber actually needs them.
+class WindowsStack {
+ public:
+  explicit WindowsStack(size_t stack_size) {
+    static const size_t page_size = [] {
+      SYSTEM_INFO system{};
+      GetSystemInfo(&system);
+      return static_cast<size_t>(system.dwPageSize);
+    }();
+    page_size_ = page_size;
+    CHECK_LE(stack_size, std::numeric_limits<size_t>::max() - 2 * page_size_ -
+                             sizeof(Header));
+    reserved_size_ =
+        ((stack_size + sizeof(Header) + page_size_ - 1) / page_size_ + 1) *
+        page_size_;
+  }
+
+  size_t size() const { return reserved_size_ - sizeof(Header); }
+
+  boost::context::stack_context allocate() {
+    void* allocation =
+        VirtualAlloc(nullptr, reserved_size_, MEM_RESERVE, PAGE_NOACCESS);
+    CHECK_NE(allocation, nullptr) << "VirtualAlloc failed: " << GetLastError();
+    auto* top = static_cast<std::byte*>(allocation) + reserved_size_;
+    const size_t committed =
+        std::min(size_t{65536}, reserved_size_ - page_size_);
+    auto* guard = top - committed - page_size_;
+    DWORD old_protection = 0;
+    CHECK_NE(
+        VirtualAlloc(guard, committed + page_size_, MEM_COMMIT, PAGE_READWRITE),
+        nullptr)
+        << "VirtualAlloc failed: " << GetLastError();
+    CHECK(VirtualProtect(guard, page_size_, PAGE_READWRITE | PAGE_GUARD,
+                         &old_protection))
+        << "VirtualProtect failed: " << GetLastError();
+    // Keep allocator metadata above the stack Boost owns. It survives cache
+    // reuse and is written before publishing the stack back to the pool.
+    auto* header =
+        std::construct_at(reinterpret_cast<Header*>(top - sizeof(Header)),
+                          Header{.committed_limit = guard + page_size_});
+    boost::context::stack_context context;
+    context.size = size();
+    context.sp = header;
+    return context;
+  }
+
+  static void Enter(const boost::context::stack_context& context) noexcept {
+    const auto* header = static_cast<const Header*>(context.sp);
+    DCHECK_NE(header->committed_limit, nullptr);
+    reinterpret_cast<NT_TIB*>(NtCurrentTeb())->StackLimit =
+        header->committed_limit;
+  }
+
+  static void Leave(const boost::context::stack_context& context) noexcept {
+    auto* header = static_cast<Header*>(context.sp);
+    header->committed_limit =
+        reinterpret_cast<NT_TIB*>(NtCurrentTeb())->StackLimit;
+  }
+
+  void deallocate(boost::context::stack_context& context) {
+    CHECK(VirtualFree(static_cast<std::byte*>(context.sp) - context.size, 0,
+                      MEM_RELEASE));
+  }
+
+ private:
+  struct alignas(16) Header {
+    void* absl_nullable committed_limit = nullptr;
+  };
+
+  size_t page_size_;
+  size_t reserved_size_;
+};
+#endif
 
 class PooledFixedSizeStack {
  public:
@@ -395,7 +490,12 @@ class PooledFixedSizeStack {
   boost::context::stack_context allocate() {
     if (void* sp = TryClaimFromPool(stack_size_)) {
       boost::context::stack_context context;
-      context.size = stack_size_;
+      context.size =
+#if defined(_WIN32) && !defined(BOOST_USE_WINFIB)
+          backing_.size();
+#else
+          stack_size_;
+#endif
       context.sp = sp;
       return context;
     }
@@ -403,15 +503,31 @@ class PooledFixedSizeStack {
   }
 
   void deallocate(boost::context::stack_context& context) {
-    if (TryReleaseToPool(context.size, context.sp)) {
+    if (TryReleaseToPool(stack_size_, context.sp)) {
       return;
     }
     backing_.deallocate(context);
   }
 
+#if defined(_WIN32) && !defined(BOOST_USE_WINFIB)
+  void A11WindowsEnterStack(
+      const boost::context::stack_context& context) noexcept {
+    WindowsStack::Enter(context);
+  }
+
+  void A11WindowsLeaveStack(
+      const boost::context::stack_context& context) noexcept {
+    WindowsStack::Leave(context);
+  }
+#endif
+
  private:
   size_t stack_size_;
+#if defined(_WIN32) && !defined(BOOST_USE_WINFIB)
+  WindowsStack backing_;
+#else
   boost::context::fixedsize_stack backing_;
+#endif
 };
 
 size_t EffectiveStackSize(size_t requested_size) {
@@ -518,8 +634,8 @@ class InstrumentedRoundRobin final : public boost::fibers::algo::algorithm {
     // Release a host runtime lock for the park. See thread/executor.h.
     const ParkWithoutHostLock without_host_lock;
     std::unique_lock lock(mu_);
-    if (cv_.wait_until(lock, std::min(time_point, cap),
-                       [this] { return WakePending(); })) {
+    if (cv_.WaitUntil(&lock, std::min(time_point, cap),
+                      [this] { return WakePending(); })) {
       consumed_wake_seq_ = wake_seq_;
     }
   }
@@ -528,7 +644,7 @@ class InstrumentedRoundRobin final : public boost::fibers::algo::algorithm {
     std::unique_lock lock(mu_);
     ++wake_seq_;
     lock.unlock();
-    cv_.notify_all();
+    cv_.Notify();
   }
 
  private:
@@ -543,7 +659,7 @@ class InstrumentedRoundRobin final : public boost::fibers::algo::algorithm {
   // worker when no fiber can run, and notify() wakes that parked worker from
   // another OS thread.
   std::mutex mu_;
-  std::condition_variable cv_;
+  internal::NativePark cv_;
   std::uint64_t wake_seq_ = 0;
   std::uint64_t consumed_wake_seq_ = 0;
 };
@@ -606,6 +722,19 @@ bool SetThisThreadCpu(int cpu) {
     return false;
   }
   return true;
+#elif defined(_WIN32)
+  if (cpu < 0) {
+    return false;
+  }
+  GROUP_AFFINITY affinity{};
+  affinity.Group = static_cast<WORD>(cpu / 64);
+  affinity.Mask = static_cast<KAFFINITY>(1) << (cpu % 64);
+  if (!SetThreadGroupAffinity(GetCurrentThread(), &affinity, nullptr)) {
+    LOG(WARNING) << "Worker pool could not pin CPU " << cpu << ": Win32 error "
+                 << GetLastError();
+    return false;
+  }
+  return true;
 #else
   (void)cpu;
   return false;
@@ -629,6 +758,59 @@ std::vector<int> ProcessAllowedCpus() {
   for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
     if (CPU_ISSET(cpu, &set)) {
       cpus.push_back(cpu);
+    }
+  }
+  return cpus;
+#elif defined(_WIN32)
+  const HANDLE process = GetCurrentProcess();
+  USHORT group_count = 0;
+  GetProcessGroupAffinity(process, &group_count, nullptr);
+  if (group_count == 0) {
+    return {};
+  }
+  std::vector<USHORT> groups(group_count);
+  if (!GetProcessGroupAffinity(process, &group_count, groups.data())) {
+    return {};
+  }
+  groups.resize(group_count);
+  DWORD_PTR process_mask = 0;
+  DWORD_PTR system_mask = 0;
+  if (group_count == 1 &&
+      !GetProcessAffinityMask(process, &process_mask, &system_mask)) {
+    return {};
+  }
+  USHORT selected_count = 0;
+  if (!GetProcessDefaultCpuSetMasks(process, nullptr, 0, &selected_count) &&
+      GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+    return {};
+  }
+  std::vector<GROUP_AFFINITY> selected(selected_count);
+  if (selected_count != 0 &&
+      !GetProcessDefaultCpuSetMasks(process, selected.data(), selected_count,
+                                    &selected_count)) {
+    return {};
+  }
+  selected.resize(selected_count);
+  std::vector<int> cpus;
+  for (const auto group : groups) {
+    KAFFINITY mask = ~static_cast<KAFFINITY>(0);
+    if (group_count == 1) {
+      mask &= process_mask;
+    }
+    if (!selected.empty()) {
+      KAFFINITY eligible = 0;
+      for (const auto& selection : selected) {
+        if (selection.Group == group) {
+          eligible |= selection.Mask;
+        }
+      }
+      mask &= eligible;
+    }
+    const DWORD active = GetActiveProcessorCount(group);
+    for (DWORD index = 0; index < active && index < 64; ++index) {
+      if ((mask & (static_cast<KAFFINITY>(1) << index)) != 0) {
+        cpus.push_back(static_cast<int>(group) * 64 + static_cast<int>(index));
+      }
     }
   }
   return cpus;
@@ -670,12 +852,17 @@ std::vector<int> ParsePoolAffinitySpec(const char* absl_nullable spec,
     if (first < 0 || last < first) {
       return {};
     }
-    for (int cpu = first; cpu <= last; ++cpu) {
-      const bool permitted =
-          std::find(allowed.begin(), allowed.end(), cpu) != allowed.end();
+    std::vector<int> candidates;
+    for (const int cpu : allowed) {
+      if (cpu >= first && cpu <= last) {
+        candidates.push_back(cpu);
+      }
+    }
+    std::sort(candidates.begin(), candidates.end());
+    for (const int cpu : candidates) {
       const bool already =
           std::find(cpus.begin(), cpus.end(), cpu) != cpus.end();
-      if (permitted && !already) {
+      if (!already) {
         cpus.push_back(cpu);
       }
     }
@@ -735,7 +922,7 @@ struct alignas(kCacheLine) WorkerSlot {
   // The park. It is atomic so that a *spinning* worker can watch it without
   // taking park_mu.
   alignas(kCacheLine) std::mutex park_mu;
-  std::condition_variable park_cv;
+  internal::NativePark park_cv;
   std::atomic<std::uint64_t> wake_seq{0};
   // The deadline this worker's park is armed to, and int64 max whenever it is
   // not parked.
@@ -967,7 +1154,7 @@ class PoolState {
       std::lock_guard<std::mutex> lock(target.park_mu);
       target.wake_seq.fetch_add(1, std::memory_order_release);
     }
-    target.park_cv.notify_one();
+    target.park_cv.Notify();
   }
 
   void SignalAll() {
@@ -1233,6 +1420,14 @@ class PoolAlgorithm final : public boost::fibers::algo::algorithm {
   }
 
   boost::fibers::context* absl_nullable pick_next() noexcept override {
+#if defined(_WIN32)
+    // Boost's dispatcher reclaims terminated stacks. Direct worker handoffs
+    // must give pinned contexts turns even while work remains continuously.
+    if (++handoffs_since_pinned_ >= 32 && !lqueue_.empty()) {
+      handoffs_since_pinned_ = 0;
+      return PopPinned();
+    }
+#endif
     // The main context is what runs stackless callbacks, so preferring ready
     // fibers unconditionally would let a steady stream of fibers starve every
     // posted callback on this worker.
@@ -1278,8 +1473,8 @@ class PoolAlgorithm final : public boost::fibers::algo::algorithm {
     const auto cap =
         std::chrono::steady_clock::now() +
         std::chrono::nanoseconds(absl::ToInt64Nanoseconds(kMaxPark));
-    self.park_cv.wait_until(lock, std::min(time_point, cap),
-                            [&self] { return self.WakePending(); });
+    self.park_cv.WaitUntil(&lock, std::min(time_point, cap),
+                           [&self] { return self.WakePending(); });
     self.consumed_seq = self.wake_seq.load(std::memory_order_acquire);
   }
 
@@ -1299,6 +1494,9 @@ class PoolAlgorithm final : public boost::fibers::algo::algorithm {
   boost::fibers::scheduler::ready_queue_type lqueue_;
   PoolState* absl_nonnull const state_;
   const size_t index_;
+#if defined(_WIN32)
+  size_t handoffs_since_pinned_ = 0;
+#endif
   bool prefer_pinned_ = false;
 };
 

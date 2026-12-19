@@ -28,13 +28,12 @@ what lets a deployment inject a key without a login step.
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import json
 import os
 import pathlib
-import tempfile
 
+from a11._private_files import atomic_write
 from a11.status import Status, StatusCode
 
 #: The exchange a client talks to when it is not told otherwise.
@@ -113,22 +112,8 @@ class CredentialStore:
 
     def _write(self, document: dict) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        # Written through a temporary file in the same directory so an
-        # interrupted write cannot leave a half-file where a credential was,
-        # and created 0600 from the start rather than chmod'ed afterwards.
-        handle, temporary = tempfile.mkstemp(
-            dir=str(self.path.parent), prefix=".credentials-"
-        )
-        try:
-            with os.fdopen(handle, "w", encoding="utf-8") as file:
-                json.dump(document, file, indent=2, sort_keys=True)
-                file.write("\n")
-            os.chmod(temporary, 0o600)
-            os.replace(temporary, self.path)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                os.unlink(temporary)
-            raise
+        data = json.dumps(document, indent=2, sort_keys=True) + "\n"
+        atomic_write(self.path, data.encode("utf-8"))
 
     def all(self) -> dict[str, Credential]:
         """Every stored credential, by exchange URL."""

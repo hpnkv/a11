@@ -1,0 +1,23 @@
+diff --git a/libs/context/build/Jamfile.v2 b/libs/context/build/Jamfile.v2
+--- a/libs/context/build/Jamfile.v2
++++ b/libs/context/build/Jamfile.v2
+@@ -17,7 +17,6 @@
+ project
+     : common-requirements <library>$(boost_dependencies)
+     : requirements
+-      <target-os>windows,<architecture>arm,<address-model>64:<context-impl>winfib
+       <target-os>windows:<define>_WIN32_WINNT=0x0601
+       <target-os>linux,<toolset>gcc,<segmented-stacks>on:<cxxflags>-fsplit-stack
+       <target-os>linux,<toolset>gcc,<segmented-stacks>on:<cxxflags>-DBOOST_USE_SEGMENTED_STACKS
+diff --git a/libs/context/src/asm/ontop_arm64_aapcs_pe_armasm.asm b/libs/context/src/asm/ontop_arm64_aapcs_pe_armasm.asm
+--- a/libs/context/src/asm/ontop_arm64_aapcs_pe_armasm.asm
++++ b/libs/context/src/asm/ontop_arm64_aapcs_pe_armasm.asm
+@@ -145,7 +145,7 @@ ontop_fcontext proc BOOST_CONTEXT_EXPORT
+ 
+     ; skip pc
+     ; restore stack from GP + FPU
+-    add  sp, sp, #0xc0
++    add  sp, sp, #0xd0
+ 
+     ; jump to ontop-function
+     ret x2

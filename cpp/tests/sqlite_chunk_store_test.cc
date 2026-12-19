@@ -120,6 +120,47 @@ TEST(SQLiteChunkStoreTest, BlobReadsObserveActualEofAfterGrowthOrTruncation) {
   EXPECT_TRUE(absl::IsDataLoss((*database)->ReadBlob(*name).status()));
 }
 
+TEST(SQLiteChunkStoreTest, UnicodeRootPersistsInlineAndExternalBytes) {
+  TempDir root("a11 store δοκιμή 文件");
+  SQLiteChunkStoreOptions options;
+  options.inline_data_threshold = 16;
+  const std::string small("small\0bytes", 11);
+  std::string large(65536, '\0');
+  for (size_t index = 0; index < large.size(); ++index) {
+    large[index] = static_cast<char>(index % 256);
+  }
+  auto store = OpenStore(root, "unicode", options);
+  ASSERT_NE(store, nullptr);
+  ASSERT_TRUE(
+      store
+          ->PutMany({data::NodeFragment{.data = data::Chunk{.data = small},
+                                        .seq = 0,
+                                        .continued = true},
+                     data::NodeFragment{.data = data::Chunk{.data = large},
+                                        .seq = 1,
+                                        .continued = false}})
+          .Await(Soon())
+          .ok());
+  store.reset();
+  store = OpenStore(root, "unicode", options);
+  ASSERT_NE(store, nullptr);
+  auto first = store->Get(0, Soon()).Await();
+  auto second = store->Get(1, Soon()).Await();
+  ASSERT_TRUE(first.ok()) << first.status();
+  ASSERT_TRUE(second.ok()) << second.status();
+  EXPECT_EQ(ChunkData(*first), small);
+  EXPECT_EQ(ChunkData(*second), large);
+  EXPECT_EQ(*store->GetFinalSeq().Await(), 1);
+}
+
+#if defined(_WIN32)
+TEST(SQLiteChunkStoreTest, MalformedWindowsRootReturnsStatus) {
+  const std::string invalid(1, static_cast<char>(0xff));
+  auto created = SQLiteChunkStore::Create("bad-path", invalid, {});
+  EXPECT_TRUE(absl::IsInvalidArgument(created.status())) << created.status();
+}
+#endif
+
 TEST(SQLiteChunkStoreTest, WriterMaterializesObjectsForDurableStorage) {
   TempDir root("a11-sqlite-object");
   std::shared_ptr<SQLiteChunkStore> store = OpenStore(root, "durable-object");

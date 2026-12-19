@@ -57,6 +57,7 @@
 #include "a11/flow/token.h"
 #include "a11/flow/values.h"
 #include "a11/flow/vocabulary.h"
+#include "a11/internal/environment.h"
 #include "a11/net/wire_stream.h"
 #include "a11/service/session.h"
 #include "native_types.h"
@@ -65,6 +66,7 @@
 #include "python/local_chunk_object.h"
 #include "python/native_types.h"
 #include "sdk/flow/actions/flow_actions.h"
+#include "sdk/flow/actions/paths.h"
 #include "sdk/flow/actions/policy.h"
 
 namespace py = pybind11;
@@ -2179,11 +2181,18 @@ merges over the embedded snapshot itself.
             : require_sandbox ? sdk_flow::SandboxRequest::kRequired
                               : sdk_flow::SandboxRequest::kPreferred;
         const auto add_runtime_root = [&capabilities](std::string path) {
+          const auto native = sdk_flow::internal::PathFromUtf8(path);
           std::error_code error;
-          if (std::filesystem::exists(path, error) && !error) {
+          if (native.ok() && std::filesystem::exists(*native, error) &&
+              !error) {
             capabilities->process.read_roots.push_back(std::move(path));
           }
         };
+#if defined(_WIN32)
+        const auto system = py::module_::import("sys");
+        add_runtime_root(py::str(system.attr("prefix")));
+        add_runtime_root(py::str(system.attr("base_prefix")));
+#else
         if (const char* home = std::getenv("HOME");
             home != nullptr && *home != '\0') {
           for (const std::string_view suffix :
@@ -2201,6 +2210,7 @@ merges over the embedded snapshot itself.
               "/Applications/Xcode.app"}) {
           add_runtime_root(std::string(root));
         }
+#endif
         capabilities->network.enabled = true;
         capabilities->network.any_host = true;
         const absl::Status status =

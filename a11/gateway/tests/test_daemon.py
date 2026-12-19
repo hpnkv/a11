@@ -21,6 +21,7 @@ interpreter and waits for it to bind a port.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import os
@@ -30,6 +31,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.parse
 
 import pytest
 
@@ -91,6 +93,34 @@ def test_a_stale_record_is_reported_and_removed():
     assert not daemon.state_file().exists()
 
 
+def test_status_observes_a_live_process_without_signalling_it():
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-u",
+            "-c",
+            "import sys; print('ready'); sys.stdin.read()",
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    )
+    try:
+        assert child.stdout.readline().rstrip(b"\r\n") == b"ready"
+        daemon.runtime_dir().mkdir(parents=True, exist_ok=True)
+        daemon.state_file().write_text(json.dumps({"pid": child.pid}))
+        assert daemon.status().running
+        assert child.poll() is None
+    finally:
+        child.stdin.close()
+        try:
+            child.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+        child.stdout.close()
+    assert not daemon.status().running
+
+
 def test_an_unreadable_record_is_treated_as_absent():
     daemon.runtime_dir().mkdir(parents=True, exist_ok=True)
     daemon.state_file().write_text("this is not json")
@@ -135,19 +165,28 @@ def test_the_status_fields_are_single_line_and_stable():
 def test_a_real_detached_gateway_starts_answers_and_stops(tmp_path):
     """The whole cycle, with an actual child process."""
     store = tmp_path / "conversations"
-    started = daemon.spawn([
-        "--a11-port",
-        "8097",
-        "--conversation-store-root",
-        str(store),
-        "--no-shell-tools",
-        "--no-audio-capture",
-        "--no-speech-recognition",
-    ])
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+    started = daemon.spawn(
+        [
+            "--a11-port",
+            str(port),
+            "--conversation-store-root",
+            str(store),
+            "--no-shell-tools",
+            "--no-audio-capture",
+            "--no-speech-recognition",
+        ]
+    )
     try:
         assert started.running
         assert started.pid and started.pid != os.getpid()
-        assert started.url == "ws://127.0.0.1:8097/a11"
+        endpoint = urllib.parse.urlsplit(started.url)
+        assert endpoint.hostname == "127.0.0.1"
+        assert endpoint.port == port
+        assert endpoint.path == "/a11"
+        assert asyncio.run(daemon.probed_status()).running
         # It wrote its own record, so a separate `status` call finds it.
         assert daemon.status().pid == started.pid
         # And it is really serving: unbuffered output means the log has content
@@ -156,13 +195,14 @@ def test_a_real_detached_gateway_starts_answers_and_stops(tmp_path):
     finally:
         daemon.stop()
     assert not daemon.status().running
+    assert any("[gateway] stopping" in line for line in daemon.read_logs(0))
 
 
-@pytest.mark.skipif(
-    sys.platform == "win32", reason="SIGINT process semantics are POSIX-only"
-)
 def test_ctrl_c_immediately_closes_a_gateway_with_a_live_client(tmp_path):
     """An interactive stop must not drain a long-lived WebSocket session."""
+    if os.name == "nt":
+        asyncio.run(_windows_ctrl_c_with_live_client(tmp_path))
+        return
     from websockets.sync.client import connect
 
     with socket.socket() as reservation:
@@ -222,3 +262,57 @@ def test_ctrl_c_immediately_closes_a_gateway_with_a_live_client(tmp_path):
             process.kill()
         if process.stdout is not None:
             process.stdout.close()
+
+
+async def _windows_ctrl_c_with_live_client(tmp_path):
+    from a11 import _native
+    from a11._windows_process import ProcessHandle
+    from a11.client.connection import GatewayConnection
+
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+    started = daemon.spawn(
+        [
+            "--a11-port",
+            str(port),
+            "--conversation-store-root",
+            str(tmp_path / "conversations"),
+            "--no-coding-tools",
+            "--no-shell-tools",
+            "--no-audio-capture",
+            "--no-speech-recognition",
+        ]
+    )
+    connection = None
+    try:
+        connection = await GatewayConnection.connect(started.url)
+        await connection.probe()
+        helper = pathlib.Path(_native.__file__).with_name(
+            "_windows_console_signal.exe"
+        )
+        with ProcessHandle(started.pid) as process:
+            before = time.monotonic_ns()
+            subprocess.run(
+                [
+                    str(helper),
+                    f"--pid={started.pid}",
+                    f"--creation_time={process.creation_time}",
+                    "--interrupt",
+                ],
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=5,
+                check=True,
+            )
+            assert process.wait(1.5)
+            assert time.monotonic_ns() - before < 1_500_000_000
+        assert not daemon.status().running
+        assert any("[gateway] stopping" in line for line in daemon.read_logs(0))
+    finally:
+        if daemon.status().running:
+            daemon.stop()
+        if connection is not None:
+            await connection.aclose()

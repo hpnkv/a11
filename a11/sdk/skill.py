@@ -155,7 +155,7 @@ class Skill(BaseModel):
 
     @staticmethod
     def from_file(path: str):
-        with open(path, "r") as f:
+        with open(path, "r", encoding="utf-8") as f:
             return Skill.from_text(f.read())
 
     @staticmethod
@@ -181,7 +181,7 @@ class Skill(BaseModel):
                 message=f"SKILL.md file does not exist in '{path}'.",
             ).to_exception()
 
-        skill = Skill.from_text(skill_md_path.read_text())
+        skill = Skill.from_text(skill_md_path.read_text(encoding="utf-8"))
         skill.fill_assets_from(path)
         return skill
 
@@ -216,8 +216,8 @@ class Skill(BaseModel):
 
                 self.assets.append(
                     SkillAsset(
-                        filename=str(relative_path),
-                        url=f"file://{asset_path}",
+                        filename=relative_path.as_posix(),
+                        url=asset_path.absolute().as_uri(),
                     )
                 )
 

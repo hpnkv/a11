@@ -119,9 +119,11 @@ absl::StatusOr<Launch> LaunchChild(const Options& options, ChildSetup setup) {
     ABSL_RETURN_IF_ERROR(pipe->Open());
   }
   const ChildPlan plan(options.program, options.arguments, options);
-  ABSL_ASSIGN_OR_RETURN(const int pid,
-                        Spawn(plan, setup, input.read_end(), output.write_end(),
-                              errors.write_end(), report.write_end()));
+  ABSL_ASSIGN_OR_RETURN(
+      const int pid,
+      Spawn(plan, setup, input.read_end(), output.write_end(),
+            options.merge_stderr ? output.write_end() : errors.write_end(),
+            report.write_end()));
   (void)::setpgid(pid, pid);
   Launch result;
   result.pid = pid;

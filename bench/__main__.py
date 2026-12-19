@@ -41,6 +41,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections.abc import Callable
+import contextlib
 import json
 import os
 import subprocess
@@ -159,6 +161,46 @@ def _warn_about_the_clock(environment: dict) -> None:
     )
 
 
+async def _run_owned_command(
+    command: list[str], timeout: float | None, emit: Callable[[bytes], None]
+) -> int:
+    from a11 import _native
+    from a11.status import StatusException
+
+    child = await _native._Process.start(
+        command[0], command[1:], merge_stderr=True
+    )
+
+    async def forward() -> None:
+        while piece := await child.read_stdout():
+            emit(piece)
+
+    reader = asyncio.create_task(forward())
+    exited = asyncio.ensure_future(child.wait())
+    try:
+        async with asyncio.timeout(timeout):
+            await child.close_stdin()
+            result, _ = await asyncio.gather(
+                asyncio.shield(exited), asyncio.shield(reader)
+            )
+            return result.code
+    finally:
+        if not exited.done() or not reader.done():
+            with contextlib.suppress(StatusException):
+                child.signal(9)
+        await asyncio.gather(exited, reader, return_exceptions=True)
+
+
+def _emit_child_output(piece: bytes) -> None:
+    binary = getattr(sys.stdout, "buffer", None)
+    if binary is not None:
+        binary.write(piece)
+        binary.flush()
+    else:
+        sys.stdout.write(piece.decode("utf-8", errors="replace"))
+        sys.stdout.flush()
+
+
 def _run_isolated(options, selected) -> list[harness.Result]:
     """One subprocess per suite, results merged.
 
@@ -204,14 +246,28 @@ def _run_isolated(options, selected) -> list[harness.Result]:
             "A11_DISABLE_FAILURE_SIGNAL_HANDLER": "1",
         }
         try:
-            subprocess.run(
-                command,
-                timeout=options.suite_timeout,
-                check=False,
-                start_new_session=True,
-                env=child_environment,
-            )
-        except subprocess.TimeoutExpired:
+            if sys.platform == "win32":
+                bootstrap = (
+                    "import os,runpy,sys;"
+                    "os.environ['A11_DISABLE_FAILURE_SIGNAL_HANDLER']='1';"
+                    "sys.argv[0]='bench';"
+                    "runpy.run_module('bench',run_name='__main__')"
+                )
+                owned = [command[0], "-c", bootstrap, *command[3:]]
+                asyncio.run(
+                    _run_owned_command(
+                        owned, options.suite_timeout, _emit_child_output
+                    )
+                )
+            else:
+                subprocess.run(
+                    command,
+                    timeout=options.suite_timeout,
+                    check=False,
+                    start_new_session=True,
+                    env=child_environment,
+                )
+        except (subprocess.TimeoutExpired, TimeoutError):
             print(
                 f"  SUITE TIMEOUT {suite}: killed after"
                 f" {options.suite_timeout:.0f}s",

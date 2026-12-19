@@ -462,6 +462,96 @@ TEST(SessionTest, DispatchRejectionClosesMappedOutputsAndCompletionStorage) {
   server->Abort(absl::CancelledError("Test finished")).IgnoreError();
 }
 
+TEST(SessionTest, CompletionDuringReceiptCreationHonorsOutputCleanup) {
+  for (const bool clear : {false, true}) {
+    for (const bool late : {false, true}) {
+      SCOPED_TRACE(clear);
+      SCOPED_TRACE(late);
+      auto owner = std::make_shared<std::weak_ptr<Session>>();
+      const auto nodes = nodes::NodeMap::Create(
+          [owner](std::string id)
+              -> absl::StatusOr<std::shared_ptr<stores::ChunkStore>> {
+            if (id == "call#__dispatch_status__") {
+              const auto session = owner->lock();
+              if (session == nullptr) {
+                return absl::InternalError("Missing test Session");
+              }
+              if (session->GetAction("call").ok()) {
+                const auto completion = session->DispatchNodeFragment(
+                    {.id = "call#__status__",
+                     .data = *actions::StatusToChunk(absl::OkStatus()),
+                     .seq = 0,
+                     .continued = false});
+                const auto stored = completion.Await();
+                if (!stored.ok()) {
+                  return stored.status();
+                }
+              }
+            }
+            const auto store = stores::LocalChunkStore::Create(std::move(id));
+            if (!store.ok()) {
+              return store.status();
+            }
+            return *store;
+          });
+      ASSERT_TRUE(nodes.ok()) << nodes.status();
+      const auto session =
+          *Session::Create("session", {}, {}, {}, TestOptions(), *nodes);
+      *owner = session;
+      const auto pair = *net::InProcessWireStream::CreatePair();
+      actions::ActionSchema schema;
+      schema.name = "echo";
+      const auto action = *actions::Action::Create(schema, "call", {}, *nodes,
+                                                   pair.first, session);
+      ASSERT_TRUE(action->ClearOutputsAfterRun(clear && !late).ok());
+      ASSERT_TRUE(action->Call().Await().ok());
+      if (late) {
+        ASSERT_TRUE(action->ClearOutputsAfterRun(clear).ok());
+      }
+      if ((*nodes)->Contains("call#__dispatch_status__")) {
+        ASSERT_TRUE(session
+                        ->DispatchNodeFragment(
+                            {.id = "call#__status__",
+                             .data = *actions::StatusToChunk(absl::OkStatus()),
+                             .seq = 0,
+                             .continued = false})
+                        .Await()
+                        .ok());
+      }
+      const auto receipt = session->DispatchNodeFragment(
+          {.id = "call#__dispatch_status__",
+           .data = *actions::StatusToChunk(absl::OkStatus()),
+           .seq = 0,
+           .continued = false});
+      ASSERT_TRUE(receipt.Await().ok());
+      ASSERT_TRUE(action->WaitForCleanup(absl::Seconds(2)).Await().ok());
+      EXPECT_EQ((*nodes)->Contains("call#__dispatch_status__"), !clear);
+      session->Abort(absl::CancelledError("Test finished")).IgnoreError();
+      pair.first->Abort(absl::CancelledError("Test finished")).IgnoreError();
+      pair.second->Abort(absl::CancelledError("Test finished")).IgnoreError();
+    }
+  }
+}
+
+TEST(SessionTest, FailedCallPreservesExistingReceiptAndDropsItsNewReceipt) {
+  for (const bool prepared : {false, true}) {
+    SCOPED_TRACE(prepared);
+    const auto nodes = *nodes::NodeMap::Create();
+    actions::ActionSchema schema;
+    schema.name = "echo";
+    const auto action = *actions::Action::Create(schema, "call", {}, nodes);
+    std::shared_ptr<nodes::AsyncNode> original;
+    if (prepared) {
+      original = *action->GetOutput("__dispatch_status__");
+    }
+    const auto call = action->Call().Await();
+    EXPECT_EQ(call.status().code(), absl::StatusCode::kFailedPrecondition);
+    const auto receipt = nodes->GetIfExists("call#__dispatch_status__");
+    ASSERT_TRUE(receipt.ok()) << receipt.status();
+    EXPECT_EQ(*receipt, original);
+  }
+}
+
 TEST(SessionTest, FinishedStreamsReleaseTheirSessionCallbackState) {
   for (const bool abort : {false, true}) {
     SCOPED_TRACE(abort);
@@ -861,6 +951,41 @@ TEST(SessionTest, ReceiveAdapterReturnsStreamIdAndSessionHalfClose) {
   auto eof = receiver->Receive(absl::Now() + absl::Seconds(5)).Await();
   ASSERT_TRUE(eof.ok()) << eof.status();
   EXPECT_FALSE(eof->has_value());
+}
+
+TEST(SessionTest, CancelledReceiveDoesNotConsumeALaterMessage) {
+  auto receiver = *SessionWithRecv::Create("receiver", {}, TestOptions());
+  auto sender = *Session::Create("sender", {}, {}, {}, TestOptions());
+  auto pair = *net::InProcessWireStream::CreatePair();
+  ASSERT_TRUE(sender->AddStream(pair.first, StreamMode::kStart)->Await().ok());
+  ASSERT_TRUE(
+      receiver->AddStream(pair.second, StreamMode::kAccept)->Await().ok());
+  const data::WireMessage message{
+      .node_fragments = {
+          {.id = "after-cancel", .data = data::Chunk{.data = "message"}}}};
+  ASSERT_TRUE(sender->Send(message).ok());
+  const auto initial =
+      receiver->Receive(absl::Now() + absl::Seconds(2)).Await();
+  ASSERT_TRUE(initial.ok()) << initial.status();
+  ASSERT_TRUE(initial->has_value());
+  EXPECT_EQ(**initial, message);
+  for (int index = 0; index < 128; ++index) {
+    auto cancelled = receiver->Receive();
+    thread::SleepFor(absl::Milliseconds(1));
+    ASSERT_TRUE(cancelled.Cancel().ok());
+    ASSERT_TRUE(sender->Send(message).ok());
+    const auto next = receiver->Receive(absl::Now() + absl::Seconds(2)).Await();
+    if (!next.ok()) {
+      receiver->Abort(absl::CancelledError("test cleanup")).IgnoreError();
+      sender->Abort(absl::CancelledError("test cleanup")).IgnoreError();
+    }
+    ASSERT_TRUE(next.ok()) << "iteration=" << index << " " << next.status();
+    ASSERT_TRUE(next->has_value());
+    EXPECT_EQ(**next, message);
+    EXPECT_TRUE(absl::IsCancelled(cancelled.Await().status()));
+  }
+  receiver->Abort(absl::CancelledError("test cleanup")).IgnoreError();
+  sender->Abort(absl::CancelledError("test cleanup")).IgnoreError();
 }
 
 TEST(SessionTest, AbortStatusPrecedesDoneCallback) {

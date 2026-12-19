@@ -57,6 +57,9 @@ class GatewayConfig:
     coding_add_dirs: tuple[str, ...] = ()
     coding_approval: str = "auto"
     coding_sandbox: str = "workspace-write"
+    #: Keep the older coding-agent Flow wrapper independently selectable.
+    #: Modern flow_run/flow_actions/flow_check use flow_tools below.
+    coding_flow_tools: bool = True
     #: Serve ``flow_actions``, ``flow_check`` and ``flow_run``, which let a
     #: caller compose the gateway's other actions into one step.
     flow_tools: bool = True

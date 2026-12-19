@@ -32,6 +32,10 @@ project(
         DESCRIPTION "A11 streaming action runtime"
         LANGUAGES C CXX)
 
+if(WIN32)
+    add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
+endif()
+
 if(NOT DEFINED A11_IS_TOP_LEVEL)
     set(A11_IS_TOP_LEVEL ${PROJECT_IS_TOP_LEVEL})
 endif()
@@ -88,6 +92,9 @@ option(A11_BUILD_WEB_RENDER_WPE
 option(A11_BUILD_FLOW_ACTIONS
         "Build the Flow standard library of Actions (files, time, processes)"
         ON)
+if(A11_BUILD_PYTHON AND NOT A11_BUILD_FLOW_ACTIONS)
+    message(FATAL_ERROR "A11_BUILD_PYTHON requires A11_BUILD_FLOW_ACTIONS: the Python API includes the standard library and interpreter")
+endif()
 option(A11_BUILD_WEBRTC "Build WebRTC wire streams and signalling" ON)
 option(A11_BUILD_REDIS "Build the Redis client and Redis ChunkStore" ON)
 option(A11_BUILD_SQLITE "Build the SQLite ChunkStore" ON)
@@ -440,7 +447,7 @@ target_link_libraries(a11_io PUBLIC a11::io_bytes a11::io_read Thread a11::excep
     absl::statusor absl::status_macros absl::span
     PRIVATE a11::blocking absl::strings absl::flat_hash_map a11::warnings)
 if(WIN32)
-    target_link_libraries(a11_io PRIVATE ws2_32 mswsock)
+    target_link_libraries(a11_io PRIVATE ws2_32 mswsock Advapi32.lib)
 endif()
 if(A11_IO_USE_URING)
     target_compile_definitions(a11_io PRIVATE A11_IO_URING=1)
@@ -473,8 +480,8 @@ endif()
 a11_disallow_exceptions(a11_io)
 a11_allow_exceptions(a11/io/boundary.cc)
 if(A11_BUILD_IO_SHM)
-    if(NOT UNIX OR EMSCRIPTEN)
-        message(FATAL_ERROR "Named shared memory administration requires native POSIX")
+    if((NOT UNIX AND NOT WIN32) OR EMSCRIPTEN)
+        message(FATAL_ERROR "Named shared memory administration requires native POSIX or Windows")
     endif()
     add_subdirectory(a11/io/shm)
     add_library(a11_io_shm STATIC ${A11_IO_SHM_SOURCES})
@@ -484,6 +491,8 @@ if(A11_BUILD_IO_SHM)
         PRIVATE absl::flat_hash_map absl::strings a11::warnings)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_libraries(a11_io_shm PRIVATE rt)
+    elseif(WIN32)
+        target_link_libraries(a11_io_shm PRIVATE advapi32 bcrypt)
     endif()
     a11_disallow_exceptions(a11_io_shm)
     add_executable(a11_shm_manager a11/io/shm/manager_main.cc)
@@ -547,6 +556,9 @@ target_include_directories(
 # job needs. This layer uses RE2 for regex literals but has no socket or node
 # dependencies.
 add_library(a11_flow_lang STATIC ${A11_FLOW_LANG_SOURCES})
+if(WIN32)
+    target_link_libraries(a11_flow_lang PRIVATE ntdll)
+endif()
 add_library(a11::flow_lang ALIAS a11_flow_lang)
 target_link_libraries(a11_flow_lang PRIVATE a11::io_bytes a11::io_read a11::search_headers)
 set_target_properties(a11_flow_lang PROPERTIES EXPORT_NAME flow_lang)
@@ -704,7 +716,7 @@ target_include_directories(
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_link_libraries(
         a11_stores PUBLIC a11::concurrency a11::data $<BUILD_INTERFACE:absl::status> $<INSTALL_INTERFACE:absl::status> $<BUILD_INTERFACE:absl::statusor> $<INSTALL_INTERFACE:absl::statusor>
-        PRIVATE a11::io absl::btree
+        PRIVATE a11::io absl::btree absl::cleanup
         PRIVATE $<BUILD_INTERFACE:absl::strings> $<INSTALL_INTERFACE:absl::strings> a11::warnings)
 if (A11_BUILD_REDIS)
     target_link_libraries(a11_stores PUBLIC a11::redis)
@@ -724,6 +736,10 @@ endif ()
 add_library(a11_uv INTERFACE)
 add_library(a11::uv ALIAS a11_uv)
 set_target_properties(a11_uv PROPERTIES EXPORT_NAME uv)
+if(WIN32)
+    # libuv's Windows pipe cancellation uses WaitOnAddress/WakeByAddressSingle.
+    target_link_libraries(a11_uv INTERFACE Synchronization.lib)
+endif()
 target_include_directories(
         a11_uv INTERFACE
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
@@ -739,6 +755,11 @@ target_link_libraries(
 add_library(a11_net STATIC ${A11_NET_SOURCES})
 if (A11_BUILD_HTTP)
     target_sources(a11_net PRIVATE ${A11_NET_HTTP_SOURCES})
+    if(WIN32)
+        target_sources(a11_net PRIVATE a11/net/internal/tls_windows.cc
+            a11/net/internal/tls_windows.h)
+        target_link_libraries(a11_net PRIVATE Crypt32.lib)
+    endif()
 endif ()
 if (A11_BUILD_WEBRTC)
     target_sources(a11_net PRIVATE ${A11_NET_WEBRTC_SOURCES})
@@ -963,7 +984,7 @@ if (A11_BUILD_HTTP)
     endif ()
 endif ()
 
-if (NOT EMSCRIPTEN AND UNIX)
+if (NOT EMSCRIPTEN AND (UNIX OR WIN32))
     add_subdirectory(a11/process)
 endif ()
 
@@ -992,6 +1013,9 @@ if (A11_BUILD_FLOW_ACTIONS)
     # socket all want it, and an action that has it only in some builds is an
     # action with two implementations, one of which nothing ever runs.
     target_link_libraries(a11_flow_actions PRIVATE a11::uv a11::process a11::blocking a11::io)
+    if(WIN32)
+        include(cmake/WindowsSandbox.cmake)
+    endif()
 endif ()
 
 if(A11_BUILD_SEARCH AND A11_BUILD_FLOW_ACTIONS AND A11_BUILD_SEARCH_ACTIONS)
@@ -1126,7 +1150,11 @@ if (A11_BUILD_PYTHON)
     # stable interpreter from its Python root so an editable rebuild remains
     # valid after that environment is removed.
     if (SKBUILD AND Python3_ROOT_DIR)
-        set(A11_STABLE_PYTHON_EXECUTABLE "${Python3_ROOT_DIR}/bin/python")
+        if(WIN32)
+            set(A11_STABLE_PYTHON_EXECUTABLE "${Python3_ROOT_DIR}/python.exe")
+        else()
+            set(A11_STABLE_PYTHON_EXECUTABLE "${Python3_ROOT_DIR}/bin/python")
+        endif()
         if (EXISTS "${A11_STABLE_PYTHON_EXECUTABLE}")
             set(PYTHON_EXECUTABLE "${A11_STABLE_PYTHON_EXECUTABLE}" CACHE PATH ""
                     FORCE)
@@ -1255,7 +1283,14 @@ if (A11_BUILD_PYTHON)
     unset(A11_STATUS_CASTERS_TARGET)
 
     pybind11_add_module(a11_python MODULE ${A11_PYTHON_SOURCES})
+    if(TARGET a11_windows_console_signal)
+        add_dependencies(a11_python a11_windows_console_signal)
+    endif()
     set_target_properties(a11_python PROPERTIES OUTPUT_NAME "_native")
+    if(WIN32)
+        set_target_properties(a11_python PROPERTIES
+                PDB_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+    endif()
     target_compile_definitions(a11_python PRIVATE
             A11_VERSION="${PROJECT_VERSION}")
     if (A11_BUILD_REDIS)
@@ -1266,6 +1301,9 @@ if (A11_BUILD_PYTHON)
     endif ()
     if (A11_BUILD_AUDIO)
         target_compile_definitions(a11_python PRIVATE A11_BUILD_AUDIO=1)
+    endif ()
+    if (A11_BUILD_WEBRTC)
+        target_compile_definitions(a11_python PRIVATE A11_BUILD_WEBRTC=1)
     endif ()
     # Direct CMake builds place the module beside the Python sources for a fast
     # edit/build/test loop. scikit-build keeps every ABI in its isolated build
@@ -1284,7 +1322,7 @@ if (A11_BUILD_PYTHON)
     target_link_libraries(
             a11_python
             PRIVATE a11::llm_context a11::actions a11::concurrency a11::core a11::data
-            a11::flow_lang a11::flow_runtime a11::net
+            a11::flow_lang a11::flow_runtime a11::net a11::process
             a11::nodes a11::obs a11::service a11::stores
             pybind11_abseil::status_casters a11::warnings
             absl::failure_signal_handler absl::symbolize)
@@ -1317,6 +1355,9 @@ if (A11_BUILD_PYTHON)
         endif ()
     endif ()
     install(TARGETS a11_python LIBRARY DESTINATION a11 COMPONENT python)
+    if(WIN32)
+        include(cmake/WindowsPythonRuntime.cmake)
+    endif()
 
     # Ship the shared mimalloc beside the extension.
     #
@@ -1341,10 +1382,10 @@ if (A11_BUILD_PYTHON)
             # expression that has no value at configure time.
             add_custom_command(TARGET a11_python POST_BUILD
                     COMMAND ${CMAKE_COMMAND} -E make_directory
-                    "${CMAKE_CURRENT_SOURCE_DIR}/../a11/_allocator"
+                    "$<TARGET_FILE_DIR:a11_python>/_allocator"
                     COMMAND ${CMAKE_COMMAND} -E copy_if_different
                     "${A11_ALLOCATOR_SHARED_LIBRARY}"
-                    "${CMAKE_CURRENT_SOURCE_DIR}/../a11/_allocator"
+                    "$<TARGET_FILE_DIR:a11_python>/_allocator"
                     COMMENT "Staging the preloadable allocator in a11/_allocator")
         endif ()
     endif ()
@@ -1492,6 +1533,11 @@ if(TARGET a11_flow_interpreter)
     list(APPEND A11_INSTALL_FLOW_TOOLS a11_flow_interpreter)
 endif ()
 if (A11_INSTALL_FLOW_TOOLS)
+    if(WIN32)
+        include(cmake/WindowsRuntime.cmake)
+        install(FILES ${A11_WINDOWS_CRT_LIBRARIES}
+                DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT flow-tools)
+    endif()
     install(
             TARGETS ${A11_INSTALL_FLOW_TOOLS}
             EXPORT a11ToolsTargets

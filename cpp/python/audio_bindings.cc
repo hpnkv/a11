@@ -36,6 +36,8 @@
 #include "a11/actions/action.h"
 #include "a11/actions/registry.h"
 #include "a11/actions/schema.h"
+#include "a11/io/internal/native_path.h"
+#include "a11/json_codec.h"
 #include "python/bindings.h"
 #include "python/interop.h"
 #include "python/native_types.h"
@@ -894,6 +896,27 @@ void BindAudio(py::module_& module) {
       "Return metadata for the audio device at `index`.", py::arg("index"));
 
   module.def(
+      "audio_device_info_to_json",
+      [](const audio::DeviceInfo& device) {
+        return ValueWithoutGil([&]() -> absl::StatusOr<std::string> {
+          ABSL_ASSIGN_OR_RETURN(auto json, audio::A11ToJson(device));
+          return DumpJson(json, "AudioDeviceInfo JSON");
+        });
+      },
+      py::arg("device"),
+      "Encode device metadata with A11's native JSON codec.");
+  module.def(
+      "audio_device_info_from_json",
+      [](std::string_view text) {
+        return ValueWithoutGil([&]() -> absl::StatusOr<audio::DeviceInfo> {
+          ABSL_ASSIGN_OR_RETURN(auto json,
+                                ParseJson(text, "AudioDeviceInfo JSON"));
+          return audio::A11FromJson(data::TypeTag<audio::DeviceInfo>{}, json);
+        });
+      },
+      py::arg("text"), "Decode device metadata with A11's native JSON codec.");
+
+  module.def(
       "audio_buffer_to_msgpack",
       [](const audio::AudioBuffer& buffer) {
         absl::StatusOr<std::string> bytes = audio::A11ToMsgpackBytes(buffer);
@@ -944,7 +967,8 @@ void BindAudio(py::module_& module) {
       },
       "Look up a VAD model by shorthand.", py::arg("shorthand"));
   module.def(
-      "audio_model_cache_dir", [] { return audio::ModelCacheDir().string(); },
+      "audio_model_cache_dir",
+      [] { return io::internal::NativePathBytes(audio::ModelCacheDir()); },
       "The directory shorthand models are cached in.");
   module.def(
       "resolve_asr_model",

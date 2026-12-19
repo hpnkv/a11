@@ -24,7 +24,7 @@
 
 namespace a11::process::internal {
 
-/// A libuv-owned pipe endpoint. Adopt always consumes the descriptor, including
+/// A libuv-owned pipe or terminal endpoint. Adopt consumes the descriptor, including
 /// errors. Descriptor release follows the uv close callback, preventing reuse
 /// while an old watcher remains registered.
 class Pipe {
@@ -34,7 +34,7 @@ class Pipe {
   ~Pipe();
   Pipe(const Pipe&) = delete;
   Pipe& operator=(const Pipe&) = delete;
-  Future<std::string> Read();
+  Future<std::string> Read(size_t max_bytes = 64 * 1024);
   Task Write(std::string bytes);
   Task Close();
 

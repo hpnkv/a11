@@ -20,7 +20,7 @@ import argparse
 import asyncio
 import json
 import os
-import resource
+import time
 
 from bench.peer import PeerClient
 from bench.suites.server import (
@@ -31,9 +31,8 @@ from bench.suites.server import (
 )
 
 
-def _cpu_seconds() -> float:
-    usage = resource.getrusage(resource.RUSAGE_SELF)
-    return usage.ru_utime + usage.ru_stime
+def _cpu_nanoseconds() -> int:
+    return time.process_time_ns()
 
 
 async def _run(args: argparse.Namespace) -> int:
@@ -55,7 +54,7 @@ async def _run(args: argparse.Namespace) -> int:
             )
             await asyncio.sleep(args.delay)
             await peer.call("attribution_begin")
-            before_cpu = _cpu_seconds()
+            before_cpu = _cpu_nanoseconds()
             tally = Tally("profile")
             elapsed, cost, _ = await _run_window(
                 peer,
@@ -70,7 +69,9 @@ async def _run(args: argparse.Namespace) -> int:
                 "completed": completed,
                 "failures": tally.failures,
                 "ops_per_s": completed / elapsed,
-                "client_cores_busy": (_cpu_seconds() - before_cpu) / elapsed,
+                "client_cores_busy": (
+                    (_cpu_nanoseconds() - before_cpu) / 1e9 / elapsed
+                ),
                 **cost.metrics(max(completed, 1)),
                 "server_completed": cost.server_operations(),
                 "handler": handler,

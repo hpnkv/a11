@@ -86,7 +86,6 @@ import hashlib
 import json
 import os
 import platform
-import resource
 import socket
 import sys
 import time
@@ -465,19 +464,15 @@ def registry() -> a11.ActionRegistry:
 
 
 def _rss_bytes() -> int:
-    if sys.platform.startswith("linux"):
-        try:
-            with open("/proc/self/statm", "rb") as handle:
-                pages = int(handle.read().split()[1])
-            return pages * os.sysconf("SC_PAGE_SIZE")
-        except (OSError, IndexError, ValueError):
-            pass
-    usage = resource.getrusage(resource.RUSAGE_SELF)
-    return usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+    from bench.harness import current_rss_bytes
+
+    return current_rss_bytes()
 
 
-def _open_file_count() -> int:
-    """Return this process's descriptor count, or 0 when unavailable."""
+def _open_file_count() -> int | None:
+    """Return this process's descriptor count when the host exposes one."""
+    if sys.platform == "win32":
+        return None
     try:
         return len(os.listdir(f"/proc/{os.getpid()}/fd"))
     except OSError:
@@ -496,20 +491,30 @@ def _open_file_count() -> int:
         )
         return max(0, len(out.stdout.splitlines()) - 1)
     except Exception:  # noqa: BLE001 - accounting must never fail a run
-        return 0
+        return None
 
 
-def _cpu_seconds() -> float:
-    """User + system CPU for the whole process, threads included.
+def _open_handle_count() -> int | None:
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
 
-    `getrusage(RUSAGE_SELF)` and not `time.process_time()`: A11 runs a worker
-    pool, and a per-thread clock would attribute none of the runtime's work to
-    the server. This is the number that turns "actions per second" into
-    "CPU microseconds per action", which is the only form in which a 12-core
-    host and a 14-core host can be compared.
-    """
-    usage = resource.getrusage(resource.RUSAGE_SELF)
-    return usage.ru_utime + usage.ru_stime
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.GetCurrentProcess.argtypes = []
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    query = kernel.GetProcessHandleCount
+    query.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    query.restype = wintypes.BOOL
+    count = wintypes.DWORD()
+    if not query(kernel.GetCurrentProcess(), ctypes.byref(count)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return count.value
+
+
+def _cpu_nanoseconds() -> int:
+    """User plus system CPU for the whole process, across all threads."""
+    return time.process_time_ns()
 
 
 def _interface_counters() -> dict[str, Any]:
@@ -766,9 +771,13 @@ class Agent:
     # -- accounting -------------------------------------------------------
 
     def stats(self) -> dict[str, Any]:
+        monotonic_ns = time.perf_counter_ns()
+        cpu_ns = _cpu_nanoseconds()
         return {
-            "monotonic": time.perf_counter(),
-            "cpu_s": _cpu_seconds(),
+            "monotonic_ns": monotonic_ns,
+            "cpu_ns": cpu_ns,
+            "monotonic": monotonic_ns / 1e9,
+            "cpu_s": cpu_ns / 1e9,
             "rss_bytes": _rss_bytes(),
             "sessions": (
                 self.service.session_count if self.service is not None else 0
@@ -777,6 +786,7 @@ class Agent:
             # these, and running out looks like four different transport errors
             # rather than like a limit (see FINDINGS.md item 0).
             "open_files": _open_file_count(),
+            "open_handles": _open_handle_count(),
             "counters": _counters.snapshot(),
             "interfaces": _interface_counters(),
             "sink_bytes": self._sink_bytes,
@@ -1072,14 +1082,24 @@ class ServerCost:
     def metrics(
         self, operations: float, cores: int | None = None
     ) -> dict[str, float]:
-        wall = max(
-            self.after.get("monotonic", 0.0)
-            - self.before.get("monotonic", 0.0),
-            1e-9,
-        )
-        cpu = max(
-            self.after.get("cpu_s", 0.0) - self.before.get("cpu_s", 0.0), 0.0
-        )
+        if "monotonic_ns" in self.before and "monotonic_ns" in self.after:
+            wall = (
+                max(self.after["monotonic_ns"] - self.before["monotonic_ns"], 1)
+                / 1e9
+            )
+        else:
+            wall = max(
+                self.after.get("monotonic", 0.0)
+                - self.before.get("monotonic", 0.0),
+                1e-9,
+            )
+        if "cpu_ns" in self.before and "cpu_ns" in self.after:
+            cpu = max(self.after["cpu_ns"] - self.before["cpu_ns"], 0) / 1e9
+        else:
+            cpu = max(
+                self.after.get("cpu_s", 0.0) - self.before.get("cpu_s", 0.0),
+                0.0,
+            )
         found = {
             "server_cpu_s": cpu,
             "server_cores_busy": cpu / wall,

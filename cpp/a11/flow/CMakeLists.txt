@@ -43,8 +43,12 @@ set(A11_FLOW_LANG_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/service.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/temporal.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/syntax.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/vocabulary.cc
-    PARENT_SCOPE)
+    ${CMAKE_CURRENT_SOURCE_DIR}/vocabulary.cc)
+if(WIN32)
+  list(APPEND A11_FLOW_LANG_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/file_modules_windows.cc)
+endif()
+set(A11_FLOW_LANG_SOURCES ${A11_FLOW_LANG_SOURCES} PARENT_SCOPE)
 
 # The executing half: the value model and the runtime that drives A11's nodes
 # and actions with it. Separate from the language because it is the only part

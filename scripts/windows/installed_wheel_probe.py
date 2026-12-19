@@ -80,10 +80,16 @@ def main() -> int:
     parser.add_argument("--package", type=Path, required=True)
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--basetemp", type=Path, default=None)
     arguments = parser.parse_args()
     package = arguments.package.resolve()
     source = arguments.source.resolve()
     output = arguments.output.resolve()
+    basetemp = (
+        arguments.basetemp.resolve()
+        if arguments.basetemp is not None
+        else output / "pytest-temp"
+    )
     before = process_metrics()
 
     import a11
@@ -155,7 +161,7 @@ def main() -> int:
             f"--log-file={output / 'native-and-python.log'}",
             "--log-file-level=DEBUG",
             "-ra",
-            f"--basetemp={output / 'pytest-temp'}",
+            f"--basetemp={basetemp}",
             f"--junitxml={output / 'junit.xml'}",
             *(str(contracts / test) for test in tests),
         ]

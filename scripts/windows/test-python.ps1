@@ -6,6 +6,7 @@ param(
     [Parameter(Mandatory = $true)][string]$AudioAssetsDirectory,
     [string]$RedisUrlFile = '',
     [string]$OllamaModel = '',
+    [string]$BaseTemp = '',
     [switch]$LiveAudio,
     [switch]$MachineTrust
 )
@@ -43,10 +44,11 @@ $assets = (& "$PSScriptRoot\provision-audio-test-assets.ps1" -Python $Python `
 $env:A11_TEST_ASR_MODEL = $assets.model
 $env:A11_TEST_ASR_VAD_MODEL = $assets.vad_model
 $env:A11_TEST_ASR_WAV = $assets.wav
+$basetempDir = if ($BaseTemp) { [IO.Path]::GetFullPath($BaseTemp) } else { "$OutputDirectory\tmp" }
 $arguments = @(
     '-m', 'pytest', "$source\a11", '-vv',
     '--import-mode=importlib', '-o', 'faulthandler_timeout=30',
-    "--basetemp=$OutputDirectory\tmp", '-o', "cache_dir=$OutputDirectory\cache",
+    "--basetemp=$basetempDir", '-o', "cache_dir=$OutputDirectory\cache",
     "--junitxml=$OutputDirectory\junit.xml", "--log-file=$OutputDirectory\native-and-python.log",
     '--log-file-level=DEBUG'
 )

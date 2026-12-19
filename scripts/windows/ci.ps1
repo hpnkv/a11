@@ -18,6 +18,12 @@ $env:A11_ARCHIVE_CACHE = Join-Path $WorkDirectory 'archives'
 $env:A11_PYTHON_ROOT = Split-Path $Python
 $evidence = Join-Path $WorkDirectory 'evidence'
 New-Item -ItemType Directory -Force $evidence | Out-Null
+Write-Host ("Host OS: " + [Environment]::OSVersion.VersionString)
+Get-Volume | Where-Object { $_.DriveLetter } | ForEach-Object {
+    Write-Host ("Volume $($_.DriveLetter): FS=$($_.FileSystemType) Label=$($_.FileSystemLabel)")
+}
+$workItem = Get-Item -LiteralPath $WorkDirectory
+Write-Host ("WorkDirectory: $($workItem.FullName) LinkType=$($workItem.LinkType) Target=$($workItem.Target)")
 
 function Invoke-Checked([scriptblock]$Command, [string]$Description) {
     & $Command

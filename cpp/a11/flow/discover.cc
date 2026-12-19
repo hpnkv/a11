@@ -348,8 +348,12 @@ class Masked {
     size_t start = 0;
     while (start <= text.size()) {
       const size_t br = text.find('\n', start);
-      lines.push_back(text.substr(
-          start, (br == std::string_view::npos ? text.size() : br) - start));
+      std::string_view line = text.substr(
+          start, (br == std::string_view::npos ? text.size() : br) - start);
+      if (!line.empty() && line.back() == '\r') {
+        line.remove_suffix(1);
+      }
+      lines.push_back(line);
       if (br == std::string_view::npos) {
         break;
       }

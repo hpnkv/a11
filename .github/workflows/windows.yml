@@ -36,7 +36,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: windows-2022
+          - runner: windows-2025
             arch: x64
             python_arch: x64
           - runner: windows-11-arm
@@ -58,8 +58,11 @@ jobs:
       - name: Cache verified download archives
         uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/a11-windows/archives
+          path: |
+            ${{ runner.temp }}/a11-windows/archives
+            ${{ runner.temp }}/a11-windows/audio-test-assets
           key: windows-archives-${{ matrix.arch }}-${{ hashFiles('scripts/bootstrap_windows_*.ps1', 'scripts/patches/**', 'scripts/windows/vcpkg.json') }}
+          save-always: true
       - name: Build, test and package
         env:
           A11_CI_PACKAGE: ${{ inputs.package || false }}
@@ -75,6 +78,8 @@ jobs:
           name: windows-evidence-${{ matrix.arch }}
           path: |
             ${{ runner.temp }}/a11-windows/evidence
+            !${{ runner.temp }}/a11-windows/evidence/python/tmp
+            !${{ runner.temp }}/a11-windows/evidence/python/cache
             ${{ runner.temp }}/a11-windows/llvm-21.1.8/.a11-llvm.json
             ${{ runner.temp }}/a11-windows/deps-${{ matrix.arch }}/.a11-windows-*.json
             ${{ runner.temp }}/a11-windows/python-${{ matrix.arch }}/.a11-python-copy-install.json

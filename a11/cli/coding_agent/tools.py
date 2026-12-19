@@ -985,13 +985,18 @@ async def list_files(action: a11.Action, context: CodingContext) -> None:
         await _optional(action, "limit", int, 200), 1, MAX_FILES, "limit"
     )
     path = context.workspace.resolve(raw_path, directory=True)
-    lines, result = await _native_lines(
-        context,
-        "rg",
-        ["--files", str(path)],
-        context.workspace.cwd,
-        line_limit=limit + 1,
-    )
+    try:
+        lines, result = await _native_lines(
+            context,
+            "rg",
+            ["--files", str(path)],
+            context.workspace.cwd,
+            line_limit=limit + 1,
+        )
+    except StatusException as error:
+        if error.code != StatusCode.NOT_FOUND:
+            raise
+        lines, result = [], {"exit_code": 127}
     if _program_is_missing("rg", lines, result):
         try:
             relative = path.relative_to(context.workspace.root)
@@ -1073,13 +1078,18 @@ async def search_text(action: a11.Action, context: CodingContext) -> None:
     if not regex:
         command.append("-F")
     command.extend(["-e", query, "--", str(path)])
-    lines, result = await _native_lines(
-        context,
-        command[0],
-        command[1:],
-        context.workspace.cwd,
-        line_limit=limit + 1,
-    )
+    try:
+        lines, result = await _native_lines(
+            context,
+            command[0],
+            command[1:],
+            context.workspace.cwd,
+            line_limit=limit + 1,
+        )
+    except StatusException as error:
+        if error.code != StatusCode.NOT_FOUND:
+            raise
+        lines, result = [], {"exit_code": 127}
     if _program_is_missing("rg", lines, result):
         try:
             relative = path.relative_to(context.workspace.root)

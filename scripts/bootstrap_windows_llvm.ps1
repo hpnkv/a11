@@ -149,7 +149,19 @@ if (Test-Path -LiteralPath $pythonDll) {
     Set-Content -Encoding ASCII -LiteralPath "$Prefix\bin\python311._pth"
 $env:PATH = "$Prefix\bin;$env:PATH"
 & "$Prefix\bin\lldb.exe" --version
-if ($LASTEXITCODE) { throw 'The pinned LLDB runtime did not start.' }
+if ($LASTEXITCODE) {
+    $lldbCode = $LASTEXITCODE
+    Write-Host ("LLDB exit code: $lldbCode (0x{0:X8})" -f ([uint32]($lldbCode -band 0xFFFFFFFF)))
+    if (Test-Path -LiteralPath "$Prefix\bin\llvm-readobj.exe") {
+        foreach ($bin in @("$Prefix\bin\lldb.exe", "$Prefix\bin\liblldb.dll")) {
+            if (Test-Path -LiteralPath $bin) {
+                Write-Host "=== COFF imports: $bin ==="
+                & "$Prefix\bin\llvm-readobj.exe" --coff-imports $bin | Select-String -Pattern '^\s*Name:'
+            }
+        }
+    }
+    throw "The pinned LLDB runtime did not start (exit $lldbCode)."
+}
 $actual = & "$Prefix\bin\clang.exe" --version
 if ($LASTEXITCODE -or ($actual -join "`n") -notmatch 'clang version 21\.1\.8(?:\s|$)') {
     throw "Expected LLVM $version; received $actual"

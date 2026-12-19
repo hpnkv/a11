@@ -1,1 +1,3 @@
 *.pyi text eol=lf
+scripts/windows/llvm-LICENSE.TXT text eol=lf
+scripts/patches/*.patch text eol=lf

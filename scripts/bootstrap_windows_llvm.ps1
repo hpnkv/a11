@@ -82,11 +82,18 @@ if ($missing.Count) {
             }
         }
         $license = Join-Path $PSScriptRoot 'windows\llvm-LICENSE.TXT'
-        if ((Get-FileHash -LiteralPath $license -Algorithm SHA256).Hash.ToLowerInvariant() -ne
-            '8d85c1057d742e597985c7d4e6320b015a9139385cff4cbae06ffc0ebe89afee') {
+        $licenseText = [IO.File]::ReadAllText($license).Replace("`r`n", "`n")
+        $licenseBytes = [Text.Encoding]::UTF8.GetBytes($licenseText)
+        $sha256 = [Security.Cryptography.SHA256]::Create()
+        try {
+            $licenseDigest = ([BitConverter]::ToString($sha256.ComputeHash($licenseBytes))).Replace('-', '').ToLowerInvariant()
+        } finally {
+            $sha256.Dispose()
+        }
+        if ($licenseDigest -ne '8d85c1057d742e597985c7d4e6320b015a9139385cff4cbae06ffc0ebe89afee') {
             throw 'The pinned LLVM 21.1.8 license changed.'
         }
-        Copy-Item -LiteralPath $license -Destination (Join-Path $staging 'LICENSE.TXT')
+        [IO.File]::WriteAllBytes((Join-Path $staging 'LICENSE.TXT'), $licenseBytes)
         if (Test-Path -LiteralPath $Prefix) { Remove-Item -LiteralPath $Prefix }
         Move-Item -LiteralPath $staging -Destination $Prefix
     } finally {

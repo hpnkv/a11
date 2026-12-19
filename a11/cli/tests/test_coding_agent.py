@@ -50,7 +50,7 @@ def _is_windows_server() -> bool:
 def _skip_if_windows_server_lacks_psec(error: StatusException) -> None:
     if (
         _is_windows_server()
-        and error.code == StatusCode.FAILED_PRECONDITION
+        and error.status.code == StatusCode.FAILED_PRECONDITION
         and "ProcessContainer requires PSEC" in str(error)
     ):
         pytest.skip("Windows Server lacks Windows 11 ProcessContainer/PSEC")

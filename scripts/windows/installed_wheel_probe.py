@@ -115,6 +115,7 @@ def main() -> int:
     tests = (
         "a11/tests/test_process_lifetime.py",
         "a11/tests/test_private_files.py",
+        "a11/tests/test_terminal.py",
         "a11/flow/tests/test_native_path_bytes.py",
         "a11/sdk/bash/tests/test_shell_integration.py",
         "a11/cli/tests/test_coding_agent.py",

@@ -994,7 +994,7 @@ async def list_files(action: a11.Action, context: CodingContext) -> None:
             line_limit=limit + 1,
         )
     except StatusException as error:
-        if error.code != StatusCode.NOT_FOUND:
+        if error.status.code != StatusCode.NOT_FOUND:
             raise
         lines, result = [], {"exit_code": 127}
     if _program_is_missing("rg", lines, result):
@@ -1087,7 +1087,7 @@ async def search_text(action: a11.Action, context: CodingContext) -> None:
             line_limit=limit + 1,
         )
     except StatusException as error:
-        if error.code != StatusCode.NOT_FOUND:
+        if error.status.code != StatusCode.NOT_FOUND:
             raise
         lines, result = [], {"exit_code": 127}
     if _program_is_missing("rg", lines, result):

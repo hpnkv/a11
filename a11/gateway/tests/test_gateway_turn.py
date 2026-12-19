@@ -31,6 +31,7 @@ import asyncio
 import contextlib
 import json
 import pathlib
+import sys
 
 import pytest
 
@@ -137,6 +138,11 @@ def _gateway(
 async def test_a_turn_runs_a_gateway_tool_and_is_recorded(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ):
+    if (
+        sys.platform == "win32"
+        and sys.getwindowsversion().product_type != 1
+    ):
+        pytest.skip("Windows Server lacks Windows 11 ProcessContainer/PSEC")
     fake = _FakeOllama([_tool_call_round(), _answer_round()])
     monkeypatch.setattr(ollama_mod, "get_ollama_client", lambda *a, **k: fake)
 

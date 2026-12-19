@@ -34,7 +34,7 @@ from a11.cli.coding_agent.sandbox import (
     run_native_process,
 )
 from a11.cli.coding_agent.workspace import Workspace
-from a11.status import Status, StatusCode
+from a11.status import Status, StatusCode, StatusException
 
 MAX_FILE_BYTES = 128 * 1024
 MAX_TOOL_TEXT = 128 * 1024

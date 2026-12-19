@@ -58,7 +58,21 @@ try {
     try {
         & "$PSScriptRoot\test-python.ps1" -Python $testPython -GitRoot $git `
             -AudioAssetsDirectory $assets -OutputDirectory "$evidence\python" -MachineTrust
-    } catch { $failures += "Python: $($_.Exception.Message)" }
+    } catch {
+        $failures += "Python: $($_.Exception.Message)"
+        foreach ($p in @('D:\', 'D:\a', 'D:\a\_temp', $WorkDirectory, $env:TEMP)) {
+            if ($p -and (Test-Path -LiteralPath $p)) {
+                Write-Host "=== icacls $p ==="
+                & icacls $p
+            }
+        }
+        Write-Host "=== git C:\ TEMP probe ==="
+        $env:A11_GIT_ROOT = $git
+        $env:PATH = "$git\cmd;$git\usr\bin;$env:PATH"
+        & $testPython -m pytest -vv "--basetemp=$env:TEMP\a11-git-c-probe" `
+            "$source\a11\cli\tests\test_coding_agent.py" -k "test_file_diff_can_read_the_platform_git_toolchain"
+        Remove-Item -LiteralPath "$env:TEMP\a11-git-c-probe" -Recurse -Force -ErrorAction SilentlyContinue
+    }
     if ($failures.Count) { throw ($failures -join "`n") }
     if ($Package) {
         # Reclaim debug build intermediates before compiling 4 wheel ABIs and

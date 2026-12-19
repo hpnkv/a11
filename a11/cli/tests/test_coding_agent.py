@@ -41,6 +41,29 @@ from a11.sdk.llm import Interaction, Role
 from a11.status import StatusCode, StatusException
 
 
+def _is_windows_server() -> bool:
+    return (
+        sys.platform == "win32" and sys.getwindowsversion().product_type != 1
+    )
+
+
+def _skip_if_windows_server_lacks_psec(error: StatusException) -> None:
+    if (
+        _is_windows_server()
+        and error.code == StatusCode.FAILED_PRECONDITION
+        and "ProcessContainer requires PSEC" in str(error)
+    ):
+        pytest.skip("Windows Server lacks Windows 11 ProcessContainer/PSEC")
+
+
+async def _run_confined(*args, **kwargs):
+    try:
+        return await run_native_process(*args, **kwargs)
+    except StatusException as error:
+        _skip_if_windows_server_lacks_psec(error)
+        raise
+
+
 async def _invoke(
     registry: a11.ActionRegistry, name: str, inputs: dict[str, object]
 ) -> object:
@@ -55,9 +78,13 @@ async def _invoke(
             await action[port_name].finalize(inputs[port_name])
         else:
             await action[port_name].finalize()
-    result = await action["result"].consume(allow_none=True)
-    await action.wait()
-    return result
+    try:
+        result = await action["result"].consume(allow_none=True)
+        await action.wait()
+        return result
+    except StatusException as error:
+        _skip_if_windows_server_lacks_psec(error)
+        raise
 
 
 def _agent(root: pathlib.Path, mode: ApprovalMode = ApprovalMode.AUTO):
@@ -629,16 +656,18 @@ async def test_native_process_is_confined_and_reports_the_kernel_policy(
             lines.append(line)
 
     reader = asyncio.create_task(read_output())
-    result = await run_native_process(
-        registry,
-        program="bash",
-        arguments=["--noprofile", "--norc", "-c", "printf 'ok\\n'"],
-        cwd=tmp_path.resolve(),
-        timeout_seconds=5,
-        output=output,
-    )
-    await output.close()
-    await reader
+    try:
+        result = await _run_confined(
+            registry,
+            program="bash",
+            arguments=["--noprofile", "--norc", "-c", "printf 'ok\\n'"],
+            cwd=tmp_path.resolve(),
+            timeout_seconds=5,
+            output=output,
+        )
+    finally:
+        await output.close()
+        await reader
 
     assert result["exit_code"] == 0
     assert lines == ["ok"]
@@ -725,7 +754,7 @@ async def test_native_process_stops_after_the_requested_output_lines(tmp_path):
 
     reader = asyncio.create_task(collect())
     try:
-        result = await run_native_process(
+        result = await _run_confined(
             registry,
             program="bash",
             arguments=[
@@ -768,21 +797,23 @@ async def test_native_process_refuses_sensitive_home_data(
             lines.append(str(line))
 
     reader = asyncio.create_task(read_output())
-    result = await run_native_process(
-        registry,
-        program="bash",
-        arguments=[
-            "--noprofile",
-            "--norc",
-            "-c",
-            f"cat {shlex.quote(secret.as_posix())}",
-        ],
-        cwd=workspace,
-        timeout_seconds=5,
-        output=output,
-    )
-    await output.close()
-    await reader
+    try:
+        result = await _run_confined(
+            registry,
+            program="bash",
+            arguments=[
+                "--noprofile",
+                "--norc",
+                "-c",
+                f"cat {shlex.quote(secret.as_posix())}",
+            ],
+            cwd=workspace,
+            timeout_seconds=5,
+            output=output,
+        )
+    finally:
+        await output.close()
+        await reader
 
     assert result["exit_code"] != 0
     assert "do-not-read" not in "\n".join(lines)

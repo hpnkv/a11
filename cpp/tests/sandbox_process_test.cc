@@ -30,6 +30,12 @@
 #include "thread/introspect.h"
 #if defined(_WIN32)
 #include <winsock2.h>
+#endif
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+#if defined(_WIN32)
+#include <versionhelpers.h>
 
 #include "a11/internal/environment.h"
 #include "a11/io/internal/windows_path.h"
@@ -163,12 +169,20 @@ absl::StatusOr<ProbeResult> RunProbe(const Capabilities& capabilities,
 }
 
 #if defined(_WIN32)
+bool WindowsServerLacksSandbox() {
+  return IsWindowsServer() && Availability().kind == SandboxKind::kNone;
+}
+
 TEST(SandboxProcessTest, PreservesOrdinaryWindowsRuntimeInitialization) {
   testing::TempDir temporary("a11-native-runtime-contract");
   Capabilities capabilities;
   capabilities.filesystem.roots = {temporary.string()};
   capabilities.filesystem.current_directory = temporary.string();
   capabilities.process.sandbox = SandboxRequest::kRequired;
+  if (WindowsServerLacksSandbox()) {
+    EXPECT_FALSE(Sandbox::Prepare(capabilities, child_program).ok());
+    GTEST_SKIP() << Availability().why_not;
+  }
   const auto probe = RunProbe(capabilities, "win32k-runtime", temporary.path());
   ASSERT_TRUE(probe.ok()) << probe.status();
   EXPECT_EQ(probe->exit.code, 0);
@@ -180,6 +194,10 @@ TEST(SandboxProcessTest, ClearedEnvironmentDoesNotInheritCallerValues) {
   capabilities.filesystem.roots = {temporary.string()};
   capabilities.filesystem.current_directory = temporary.string();
   capabilities.process.sandbox = SandboxRequest::kRequired;
+  if (WindowsServerLacksSandbox()) {
+    EXPECT_FALSE(Sandbox::Prepare(capabilities, child_program).ok());
+    GTEST_SKIP() << Availability().why_not;
+  }
   for (const auto* name : {"SystemRoot", "LOCALAPPDATA", "PATH"}) {
     const auto probe = RunProbe(capabilities, "environment", name, true);
     ASSERT_TRUE(probe.ok()) << probe.status();
@@ -276,6 +294,12 @@ INSTANTIATE_TEST_SUITE_P(NativeProducers, SandboxCancellationTest,
 TEST(SandboxProcessTest,
      NativeProcessEnforcesWorkspaceRightsAndReadConfinement) {
 #if defined(_WIN32)
+  if (WindowsServerLacksSandbox()) {
+    Capabilities capabilities;
+    capabilities.process.sandbox = SandboxRequest::kRequired;
+    EXPECT_FALSE(Sandbox::Prepare(capabilities, child_program).ok());
+    GTEST_SKIP() << Availability().why_not;
+  }
   ASSERT_EQ(Availability().kind, SandboxKind::kProcessContainer)
       << Availability().why_not;
 #endif
@@ -325,6 +349,12 @@ TEST(SandboxProcessTest,
 
 TEST(SandboxProcessTest, NativeProcessEnforcesNetworkDenialAndPermission) {
 #if defined(_WIN32)
+  if (WindowsServerLacksSandbox()) {
+    Capabilities capabilities;
+    capabilities.process.sandbox = SandboxRequest::kRequired;
+    EXPECT_FALSE(Sandbox::Prepare(capabilities, child_program).ok());
+    GTEST_SKIP() << Availability().why_not;
+  }
   ASSERT_TRUE(Availability().confines_network) << Availability().why_not;
 #endif
   if (!Availability().confines_network) {

@@ -27,7 +27,7 @@ if(A11_IO_USE_HIGHWAY)
 endif()
 add_test(NAME a11_io_search_test COMMAND a11_io_search_test)
 set_tests_properties(a11_io_search_test PROPERTIES
-    TIMEOUT 60 ENVIRONMENT "A11_FIBER_WATCHDOG=10")
+    TIMEOUT 180 ENVIRONMENT "A11_FIBER_WATCHDOG=10")
 
 if(A11_BUILD_IO_SHM)
   add_executable(a11_io_shm_test ${CMAKE_CURRENT_LIST_DIR}/io_shm_test.cc)

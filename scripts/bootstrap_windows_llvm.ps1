@@ -44,40 +44,32 @@ if ($missing.Count) {
     New-Item -ItemType Directory -Force $staging | Out-Null
     try {
         $stem = $name.Substring(0, $name.Length - '.tar.xz'.Length)
-        $entries = @($required | ForEach-Object { "$stem/bin/$_" })
-        $entries += @("$stem/bin/*.dll", "$stem/lib/clang", "$stem/lib/site-packages/lldb")
-        # Inbox tar's narrow -C argument loses non-ACP characters. Open the
-        # archive with .NET's Unicode API and give tar a native working
-        # directory and a byte stream; its arguments remain ASCII.
-        $process = New-Object Diagnostics.Process
-        $process.StartInfo.FileName = "$env:SystemRoot\System32\tar.exe"
-        $process.StartInfo.Arguments = (@('-xf', '-', '--strip-components', '1') + $entries) -join ' '
-        $process.StartInfo.WorkingDirectory = $staging
-        $process.StartInfo.UseShellExecute = $false
-        $process.StartInfo.RedirectStandardInput = $true
-        $inputStream = $null
-        $started = $false
-        try {
-            $started = $process.Start()
-            if (!$started) { throw 'LLVM extractor did not start.' }
-            $handle = $process.Handle
-            if ($handle -eq [IntPtr]::Zero) { throw 'LLVM extractor has no process handle.' }
-            $inputStream = [IO.File]::OpenRead($archive)
-            $inputStream.CopyTo($process.StandardInput.BaseStream)
-            $process.StandardInput.Close()
-            $process.WaitForExit()
-            $code = $process.ExitCode
-            if ($null -eq $code -or $code -ne 0) { throw "LLVM extraction failed: $code" }
-        } finally {
-            if ($inputStream) { $inputStream.Dispose() }
-            if ($started -and !$process.HasExited) {
-                $process.Kill()
-                $process.WaitForExit()
+        $entries = @("$stem/bin", "$stem/lib/clang", "$stem/lib/site-packages/lldb")
+        # Use CMake's bundled libarchive (which links liblzma statically and
+        # handles Unicode Windows paths directly) rather than Windows inbox
+        # tar.exe, whose Server 2022 build lacks native .tar.xz support.
+        $cmakeCmd = Get-Command cmake -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        $cmakeExe = if ($cmakeCmd) { $cmakeCmd.Source } else { $null }
+        if (!$cmakeExe) {
+            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+            if (Test-Path -LiteralPath $vswhere) {
+                $vsPath = & $vswhere -products '*' -latest -property installationPath
+                $candidate = Join-Path $vsPath 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
+                if (Test-Path -LiteralPath $candidate) { $cmakeExe = $candidate }
             }
-            $process.Dispose()
         }
+        if (!$cmakeExe) { throw 'CMake is required to extract the pinned LLVM .tar.xz archive.' }
+        Push-Location -LiteralPath $staging
+        try {
+            & $cmakeExe -E tar xf $archive -- @entries
+            if ($LASTEXITCODE -ne 0) { throw "LLVM extraction failed: $LASTEXITCODE" }
+        } finally { Pop-Location }
+        $extractedRoot = Join-Path $staging $stem
+        Get-ChildItem -LiteralPath (Join-Path $extractedRoot 'bin') -Filter '*.exe' |
+            Where-Object { $_.Name -notin $required } |
+            Remove-Item -Force -ErrorAction SilentlyContinue
         foreach ($program in $required) {
-            if (!(Test-Path -LiteralPath (Join-Path $staging "bin\$program"))) {
+            if (!(Test-Path -LiteralPath (Join-Path $extractedRoot "bin\$program"))) {
                 throw "LLVM archive does not supply $program"
             }
         }
@@ -93,9 +85,9 @@ if ($missing.Count) {
         if ($licenseDigest -ne '8d85c1057d742e597985c7d4e6320b015a9139385cff4cbae06ffc0ebe89afee') {
             throw 'The pinned LLVM 21.1.8 license changed.'
         }
-        [IO.File]::WriteAllBytes((Join-Path $staging 'LICENSE.TXT'), $licenseBytes)
+        [IO.File]::WriteAllBytes((Join-Path $extractedRoot 'LICENSE.TXT'), $licenseBytes)
         if (Test-Path -LiteralPath $Prefix) { Remove-Item -LiteralPath $Prefix }
-        Move-Item -LiteralPath $staging -Destination $Prefix
+        Move-Item -LiteralPath $extractedRoot -Destination $Prefix
     } finally {
         if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force }
     }

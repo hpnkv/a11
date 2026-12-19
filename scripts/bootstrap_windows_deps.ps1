@@ -56,13 +56,16 @@ try {
         if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $hash) {
             throw "Boost checksum mismatch: $archive"
         }
-        if (!(Test-Path "$work\boost_1_90_0\bootstrap.bat")) {
-            & tar -xf $archive -C $work
-            if ($LASTEXITCODE -ne 0) { throw "Boost extraction failed: $LASTEXITCODE" }
-        }
-        # Restore patch inputs from the verified archive when updating policy.
-        & tar -xf $archive -C $work boost_1_90_0/libs/context/build/Jamfile.v2 boost_1_90_0/libs/context/src/asm/ontop_arm64_aapcs_pe_armasm.asm boost_1_90_0/boost/context/fiber_fcontext.hpp
-        if ($LASTEXITCODE -ne 0) { throw 'Boost patch input extraction failed.' }
+        Push-Location -LiteralPath $work
+        try {
+            if (!(Test-Path "$work\boost_1_90_0\bootstrap.bat")) {
+                & cmake -E tar xf $archive
+                if ($LASTEXITCODE -ne 0) { throw "Boost extraction failed: $LASTEXITCODE" }
+            }
+            # Restore patch inputs from the verified archive when updating policy.
+            & cmake -E tar xf $archive -- boost_1_90_0/libs/context/build/Jamfile.v2 boost_1_90_0/libs/context/src/asm/ontop_arm64_aapcs_pe_armasm.asm boost_1_90_0/boost/context/fiber_fcontext.hpp
+            if ($LASTEXITCODE -ne 0) { throw 'Boost patch input extraction failed.' }
+        } finally { Pop-Location }
         if ($Architecture -eq 'arm64' -and $ContextBackend -eq 'fcontext') {
             $patch = "$PSScriptRoot\patches\boost-context-windows-arm64-fcontext.patch"
             $savedPreference = $ErrorActionPreference

@@ -55,6 +55,12 @@ try {
     } catch { $failures += "Python: $($_.Exception.Message)" }
     if ($failures.Count) { throw ($failures -join "`n") }
     if ($Package) {
+        # Reclaim debug build intermediates before compiling 4 wheel ABIs and
+        # the Release C++ SDK so hosted runners stay well within disk limits.
+        $devBuild = Join-Path $source "cmake-build-$preset"
+        if (Test-Path -LiteralPath $devBuild) {
+            Remove-Item -LiteralPath $devBuild -Recurse -Force -ErrorAction SilentlyContinue
+        }
         Invoke-Checked { & $testPython -m pip install 'cibuildwheel==4.1.1' } 'Wheel builder installation'
         & "$PSScriptRoot\build-wheels.ps1" -Python $testPython -Architecture $Architecture `
             -OutputDirectory "$WorkDirectory\wheelhouse"

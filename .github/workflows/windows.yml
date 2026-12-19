@@ -13,6 +13,11 @@ on:
       - '.github/workflows/windows.yml'
       - '.github/workflows/release.yml'
   workflow_dispatch:
+    inputs:
+      package:
+        description: Build and audit CP311-314 wheels and C++ SDK archives
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       release_ref:

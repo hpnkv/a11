@@ -44,15 +44,24 @@ $arguments = @(
 )
 $env:A11_WINDOWS_WHEEL_CMAKE_ARGS = $arguments -join ' '
 $cibwArch = if ($Architecture -eq 'arm64') { 'ARM64' } else { 'AMD64' }
+$wheelPlat = if ($Architecture -eq 'arm64') { 'win_arm64' } else { 'win_amd64' }
+$abis = @('cp311', 'cp312', 'cp313', 'cp314')
 Push-Location $source
 try {
-    $savedPreference = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        & $Python -m cibuildwheel --platform windows --archs $cibwArch --output-dir $OutputDirectory
-        $exitCode = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $savedPreference
+    foreach ($abi in $abis) {
+        $selector = "$abi-$wheelPlat"
+        $savedPreference = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & $Python -m cibuildwheel --platform windows --archs $cibwArch --only $selector --output-dir $OutputDirectory
+            $exitCode = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $savedPreference
+        }
+        if ($exitCode -ne 0) { throw "Windows wheel build or audit failed for ${selector}: $exitCode" }
+        $abiBuild = Join-Path $source 'build'
+        if (Test-Path -LiteralPath $abiBuild) {
+            Remove-Item -LiteralPath $abiBuild -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
-    if ($exitCode -ne 0) { throw "Windows wheel build or audit failed: $exitCode" }
 } finally { Pop-Location }

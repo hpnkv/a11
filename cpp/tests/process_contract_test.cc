@@ -25,6 +25,7 @@
 
 #include "a11/concurrency/executor.h"
 #include "a11/process/process.h"
+#include "a11/process/terminal.h"
 #include "tests/temp_dir.h"
 #include "thread/concurrency.h"
 #include "thread/select.h"
@@ -278,6 +279,173 @@ TEST(ProcessContractTest, InvalidLaunchDataFailsBeforeStarting) {
           .status()));
   EXPECT_TRUE(absl::IsNotFound(
       Process::Start({.program = child_program + "-absent"}).status()));
+}
+
+Future<std::string> DrainTerminal(Terminal* absl_nonnull terminal) {
+  return Submit<std::string>([terminal]() -> absl::StatusOr<std::string> {
+    std::string bytes;
+    for (;;) {
+      ABSL_ASSIGN_OR_RETURN(auto piece,
+                            terminal->Read().Await(absl::Now() + kPatience));
+      if (piece.empty()) {
+        return bytes;
+      }
+      bytes.append(piece);
+      if (bytes.size() > 4 * 1024 * 1024) {
+        return absl::ResourceExhaustedError(
+            "Terminal test output exceeded its bound");
+      }
+    }
+  });
+}
+
+absl::StatusOr<std::string> ReadUntilContains(Terminal* absl_nonnull terminal,
+                                              std::string* absl_nonnull buffer,
+                                              std::string_view needle) {
+  const auto deadline = absl::Now() + kPatience;
+  while (buffer->find(needle) == std::string::npos) {
+    ABSL_ASSIGN_OR_RETURN(auto piece, terminal->Read().Await(deadline));
+    if (piece.empty()) {
+      return absl::NotFoundError("Terminal reached EOF before expected marker");
+    }
+    buffer->append(piece);
+  }
+  return *buffer;
+}
+
+TEST(TerminalContractTest,
+     StartsRealPseudoterminalWithRequestedSizeAndInteractiveEcho) {
+  auto started = Terminal::Start({.program = child_program,
+                                  .arguments = {"pty-probe"},
+                                  .size = {.columns = 100, .rows = 30}});
+  ASSERT_TRUE(started.ok()) << started.status();
+  auto terminal = std::move(*started);
+  EXPECT_GT(terminal->pid(), 0);
+  std::string buffer;
+#if defined(__linux__)
+  const std::string_view expected_initial = "SIZE:100x30 TTY:1 CTTY:1";
+#else
+  const std::string_view expected_initial = "SIZE:100x30 TTY:1";
+#endif
+  auto initial = ReadUntilContains(terminal.get(), &buffer, expected_initial);
+  ASSERT_TRUE(initial.ok()) << initial.status() << " output=" << buffer;
+
+  ASSERT_TRUE(terminal->Write("echo hello-pty\r\n")
+                  .Await(absl::Now() + kPatience)
+                  .ok());
+  auto echoed = ReadUntilContains(terminal.get(), &buffer, "ECHO:hello-pty");
+  ASSERT_TRUE(echoed.ok()) << echoed.status() << " output=" << buffer;
+
+  ASSERT_TRUE(terminal->Write("quit\r\n").Await(absl::Now() + kPatience).ok());
+  // Drain to EOF BEFORE calling Wait() to verify ConPTY / PTY closes cleanly.
+  auto tail = DrainTerminal(terminal.get()).Await(absl::Now() + kPatience);
+  ASSERT_TRUE(tail.ok()) << tail.status();
+  auto exit = terminal->Wait().Await(absl::Now() + kPatience);
+  ASSERT_TRUE(exit.ok()) << exit.status();
+  EXPECT_EQ(exit->code, 5);
+  EXPECT_EQ(exit->signal, 0);
+  EXPECT_EQ(terminal->Wait().Await()->code, 5);
+}
+
+TEST(TerminalContractTest, ResizeUpdatesChildObservedDimensions) {
+  auto started = Terminal::Start({.program = child_program,
+                                  .arguments = {"pty-probe"},
+                                  .size = {.columns = 80, .rows = 24}});
+  ASSERT_TRUE(started.ok()) << started.status();
+  auto terminal = std::move(*started);
+  std::string buffer;
+  ASSERT_TRUE(
+      ReadUntilContains(terminal.get(), &buffer, "SIZE:80x24 TTY:1").ok())
+      << buffer;
+
+  ASSERT_TRUE(terminal->Resize({.columns = 132, .rows = 45}).ok());
+  ASSERT_TRUE(terminal->Write("size\r\n").Await(absl::Now() + kPatience).ok());
+  auto resized = ReadUntilContains(terminal.get(), &buffer, "SIZE:132x45");
+  ASSERT_TRUE(resized.ok()) << resized.status() << " output=" << buffer;
+
+  ASSERT_TRUE(terminal->Write("quit\r\n").Await(absl::Now() + kPatience).ok());
+  ASSERT_TRUE(
+      DrainTerminal(terminal.get()).Await(absl::Now() + kPatience).ok());
+  auto exit = terminal->Wait().Await(absl::Now() + kPatience);
+  ASSERT_TRUE(exit.ok()) << exit.status();
+  EXPECT_EQ(exit->code, 5);
+}
+
+TEST(TerminalContractTest, InvalidLaunchDataAndZeroSizeFailBeforeStarting) {
+  EXPECT_TRUE(absl::IsInvalidArgument(Terminal::Start({}).status()));
+  EXPECT_TRUE(absl::IsInvalidArgument(
+      Terminal::Start(
+          {.program = child_program, .size = {.columns = 0, .rows = 24}})
+          .status()));
+  EXPECT_TRUE(absl::IsInvalidArgument(
+      Terminal::Start(
+          {.program = child_program, .size = {.columns = 80, .rows = 0}})
+          .status()));
+  EXPECT_TRUE(absl::IsNotFound(
+      Terminal::Start({.program = child_program + "-absent"}).status()));
+}
+
+TEST(TerminalContractTest,
+     OverlappingReadRejectedAndDestructionWithoutDrainingCleansChild) {
+  auto started = Terminal::Start(
+      {.program = child_program, .arguments = {"noisy-stdout"}});
+  ASSERT_TRUE(started.ok()) << started.status();
+  auto terminal = std::move(*started);
+  // Start one read and verify overlapping read is rejected while still live.
+  auto sleeping =
+      Terminal::Start({.program = child_program, .arguments = {"sleep"}});
+  ASSERT_TRUE(sleeping.ok()) << sleeping.status();
+  auto sleeper = std::move(*sleeping);
+  auto first_read = sleeper->Read();
+  EXPECT_TRUE(absl::IsFailedPrecondition(sleeper->Read().Await().status()));
+  EXPECT_TRUE(
+      absl::IsInvalidArgument(sleeper->Resize({.columns = 0, .rows = 10})));
+
+  // Destroy both terminals without draining output; neither may block or hang.
+  auto noisy_wait = terminal->Wait();
+  auto sleep_wait = sleeper->Wait();
+  terminal.reset();
+  sleeper.reset();
+  EXPECT_TRUE(noisy_wait.Await(absl::Now() + kPatience).ok());
+  auto sleep_exit = sleep_wait.Await(absl::Now() + kPatience);
+  ASSERT_TRUE(sleep_exit.ok()) << sleep_exit.status();
+  EXPECT_EQ(sleep_exit->signal, kKill);
+  EXPECT_FALSE(first_read.Await(absl::Now() + kPatience).ok());
+}
+
+TEST(TerminalContractTest, SignalKillsOwnedTree) {
+  auto started =
+      Terminal::Start({.program = child_program, .arguments = {"tree-wait"}});
+  ASSERT_TRUE(started.ok()) << started.status();
+  auto terminal = std::move(*started);
+  std::string buffer;
+  auto output = ReadUntilContains(terminal.get(), &buffer, "\n");
+  ASSERT_TRUE(output.ok()) << output.status();
+  ASSERT_TRUE(terminal->Signal(kKill).ok());
+  auto exit = terminal->Wait().Await(absl::Now() + kPatience);
+  ASSERT_TRUE(exit.ok()) << exit.status();
+  EXPECT_EQ(exit->signal, kKill);
+  EXPECT_EQ(exit->code, 128 + kKill);
+}
+
+TEST(TerminalContractTest, UnicodeEnvironmentAndWorkingDirectoryWork) {
+  a11::testing::TempDir directory("terminal-雪-λ space");
+  const auto absolute_program =
+      std::filesystem::absolute(std::filesystem::u8path(child_program))
+          .u8string();
+  auto started = Terminal::Start(
+      {.program = std::string(absolute_program.begin(), absolute_program.end()),
+       .arguments = {"environment", "A11_TERMINAL_CONTRACT_VALUE"},
+       .cwd = directory.string(),
+       .environment = {{"A11_TERMINAL_CONTRACT_VALUE", "雪-λ"}}});
+  ASSERT_TRUE(started.ok()) << started.status();
+  auto terminal = std::move(*started);
+  auto output = DrainTerminal(terminal.get()).Await(absl::Now() + kPatience);
+  ASSERT_TRUE(output.ok()) << output.status();
+  EXPECT_NE(output->find("雪-λ"), std::string::npos) << *output;
+  auto exit = terminal->Wait().Await(absl::Now() + kPatience);
+  ASSERT_TRUE(exit.ok()) << exit.status();
+  EXPECT_EQ(exit->code, 0);
 }
 }  // namespace
 }  // namespace a11::process

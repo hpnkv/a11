@@ -10027,6 +10027,54 @@ class _StringSchemaMapView:
         Return a view of the map's values.
         """
 
+class _Terminal:
+    @staticmethod
+    def start(
+        program: str,
+        arguments: collections.abc.Sequence[str],
+        cwd: str = "",
+        columns: typing.SupportsInt = 80,
+        rows: typing.SupportsInt = 24,
+        environment: collections.abc.Sequence[tuple[str, str]] | None = None,
+        clear_environment: bool = False,
+    ) -> asyncio.Future[_Terminal]:
+        """
+        Acquire an owned pseudoterminal (POSIX PTY / Windows ConPTY) without blocking the Python loop.
+        """
+
+    def read(self) -> asyncio.Future[bytes]:
+        """
+        Read the next terminal output bytes; empty bytes mean EOF.
+        """
+
+    def resize(
+        self, columns: typing.SupportsInt, rows: typing.SupportsInt
+    ) -> None:
+        """
+        Resize the owned pseudoterminal in character cells.
+        """
+
+    def signal(self, number: typing.SupportsInt) -> None:
+        """
+        Signal the still-owned terminal process tree.
+        """
+
+    def wait(self) -> asyncio.Future[_ProcessExit]:
+        """
+        Observe terminal process exit and owned descendant cleanup.
+        """
+
+    def write(self, data: bytes) -> asyncio.Future[None]:
+        """
+        Write bounded binary terminal input with backpressure.
+        """
+
+    @property
+    def pid(self) -> int:
+        """
+        Native identifier of the owned terminal child.
+        """
+
 def _append_private_file(
     path: str, data: bytes, max_bytes: typing.SupportsInt
 ) -> bool:

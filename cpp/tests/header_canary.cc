@@ -79,6 +79,7 @@
 #include "a11/obs/tracer.h"
 #include "a11/percent.h"
 #include "a11/process/process.h"
+#include "a11/process/terminal.h"
 #include "a11/service/service.h"
 #include "a11/service/session.h"
 #include "a11/status.h"

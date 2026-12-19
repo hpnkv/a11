@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <fcntl.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 
 #include "a11/process/internal/launch.h"
@@ -79,6 +80,58 @@ absl::StatusOr<int> Spawn(const ChildPlan& plan, ChildSetup setup, int stdin_fd,
     ::execvp(plan.program(), plan.argv());
     fail(errno);
   }
+  return pid;
+}
+
+absl::StatusOr<int> SpawnTerminal(const ChildPlan& plan, ChildSetup setup,
+                                  const char* absl_nonnull slave_path,
+                                  int report) {
+  const int slave_fd = ::open(slave_path, O_RDWR | O_NOCTTY | O_CLOEXEC);
+  if (slave_fd < 0) {
+    return ErrnoStatus(errno, "cannot open slave pseudoterminal");
+  }
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    const int saved = errno;
+    ::close(slave_fd);
+    return ErrnoStatus(saved, "cannot fork terminal process");
+  }
+  if (pid == 0) {
+    const int report_fd = report;
+    const auto fail = [report_fd](int reason) {
+      const ssize_t ignored = ::write(report_fd, &reason, sizeof(reason));
+      (void)ignored;
+      ::_exit(127);
+    };
+    if (::setsid() < 0) {
+      fail(errno);
+    }
+    if (::ioctl(slave_fd, TIOCSCTTY, 0) < 0) {
+      fail(errno);
+    }
+    if (::dup2(slave_fd, STDIN_FILENO) < 0 ||
+        ::dup2(slave_fd, STDOUT_FILENO) < 0 ||
+        ::dup2(slave_fd, STDERR_FILENO) < 0) {
+      fail(errno);
+    }
+    if (slave_fd > STDERR_FILENO) {
+      ::close(slave_fd);
+    }
+    if ((plan.cwd_descriptor() >= 0 && ::fchdir(plan.cwd_descriptor()) != 0) ||
+        (plan.cwd_descriptor() < 0 && plan.cwd() != nullptr &&
+         ::chdir(plan.cwd()) != 0)) {
+      fail(errno);
+    }
+    if (const int reason =
+            setup.apply == nullptr ? 0 : setup.apply(setup.context);
+        reason != 0) {
+      fail(reason);
+    }
+    environ = plan.envp();
+    ::execvp(plan.program(), plan.argv());
+    fail(errno);
+  }
+  ::close(slave_fd);
   return pid;
 }
 }  // namespace a11::process::internal

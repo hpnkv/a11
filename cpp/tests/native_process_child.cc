@@ -34,6 +34,7 @@
 #else
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -136,6 +137,57 @@ int Run(const std::vector<std::string>& arguments) {
     std::fwrite(bytes.data(), 1, bytes.size(), stdout);
     return 0;
   }
+  if (mode == "pty-probe") {
+    const auto print_size = []() {
+#if defined(_WIN32)
+      HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+      DWORD console_mode = 0;
+      const int is_tty = GetConsoleMode(out, &console_mode) != 0 ? 1 : 0;
+      CONSOLE_SCREEN_BUFFER_INFO info{};
+      int cols = 0;
+      int rows = 0;
+      if (GetConsoleScreenBufferInfo(out, &info) != 0) {
+        cols = static_cast<int>(info.srWindow.Right - info.srWindow.Left + 1);
+        rows = static_cast<int>(info.srWindow.Bottom - info.srWindow.Top + 1);
+      }
+      std::printf("SIZE:%dx%d TTY:%d CTTY:%d\n", cols, rows, is_tty, is_tty);
+#else
+      const int is_tty =
+          (::isatty(STDIN_FILENO) != 0 && ::isatty(STDOUT_FILENO) != 0) ? 1 : 0;
+      const int tty_fd = ::open("/dev/tty", O_RDWR);
+      const int has_ctty = tty_fd >= 0 ? 1 : 0;
+      if (tty_fd >= 0) {
+        ::close(tty_fd);
+      }
+      winsize ws{};
+      int cols = 0;
+      int rows = 0;
+      if (::ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0) {
+        cols = ws.ws_col;
+        rows = ws.ws_row;
+      }
+      std::printf("SIZE:%dx%d TTY:%d CTTY:%d\n", cols, rows, is_tty, has_ctty);
+#endif
+      std::fflush(stdout);
+    };
+    print_size();
+    char line[1024];
+    while (std::fgets(line, sizeof(line), stdin) != nullptr) {
+      std::string text(line);
+      while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) {
+        text.pop_back();
+      }
+      if (text == "size") {
+        print_size();
+      } else if (text.rfind("echo ", 0) == 0) {
+        std::printf("ECHO:%s\n", text.substr(5).c_str());
+        std::fflush(stdout);
+      } else if (text == "quit") {
+        return 5;
+      }
+    }
+    return 0;
+  }
   if (mode == "echo") {
     std::fwrite("error", 1, 5, stderr);
     std::fflush(stderr);
@@ -174,11 +226,19 @@ int Run(const std::vector<std::string>& arguments) {
       return 1;
     }
     value.resize(count);
-    const auto text = a11::io::internal::FromWindowsPath(value);
-    if (!text.ok()) {
-      return 1;
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD console_mode = 0;
+    if (GetConsoleMode(out, &console_mode) != 0) {
+      DWORD written = 0;
+      WriteConsoleW(out, value.data(), static_cast<DWORD>(value.size()),
+                    &written, nullptr);
+    } else {
+      const auto text = a11::io::internal::FromWindowsPath(value);
+      if (!text.ok()) {
+        return 1;
+      }
+      std::fwrite(text->data(), 1, text->size(), stdout);
     }
-    std::fwrite(text->data(), 1, text->size(), stdout);
 #else
     const char* value = std::getenv(arguments[2].c_str());
     if (value != nullptr) {

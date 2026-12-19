@@ -59,13 +59,21 @@ namespace a11::sdk::flow {
 /** @brief Registered name of the process runner. */
 inline constexpr std::string_view kSpawnProcessAction = "spawn_process";
 
+/** @brief Registered name of the pseudoterminal (PTY / ConPTY) runner. */
+inline constexpr std::string_view kSpawnTerminalAction = "spawn_terminal";
+
 /** @brief Schema for @c spawn_process. */
 actions::ActionSchema SpawnProcessSchema();
 /** @brief Handler for @c spawn_process, closed over what it may run. */
 actions::ActionHandler SpawnProcessHandler(CapabilitiesPtr capabilities);
 
+/** @brief Schema for @c spawn_terminal. */
+actions::ActionSchema SpawnTerminalSchema();
+/** @brief Handler for @c spawn_terminal, closed over what it may run. */
+actions::ActionHandler SpawnTerminalHandler(CapabilitiesPtr capabilities);
+
 /**
- * @brief Registers the process actions on @p registry.
+ * @brief Registers the process and terminal actions on @p registry.
  *
  * Returns an error when the policy does not enable processes.
  */

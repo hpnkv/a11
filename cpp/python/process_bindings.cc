@@ -23,6 +23,7 @@
 
 #include "a11/concurrency/executor.h"
 #include "a11/process/process.h"
+#include "a11/process/terminal.h"
 #include "python/bindings.h"
 #include "python/interop.h"
 
@@ -107,5 +108,91 @@ void BindProcess(pybind11::module_& module) {
             }
           },
           py::arg("number"), "Signal the still-owned process tree.");
+
+  using process::Terminal;
+  py::classh<Terminal>(module, "_Terminal")
+      .def_static(
+          "start",
+          [](std::string program, std::vector<std::string> arguments,
+             std::string cwd, std::uint16_t columns, std::uint16_t rows,
+             std::optional<std::vector<std::pair<std::string, std::string>>>
+                 environment,
+             bool clear_environment) {
+            process::TerminalOptions options{
+                .program = std::move(program),
+                .arguments = std::move(arguments),
+                .cwd = std::move(cwd),
+                .environment =
+                    environment.has_value()
+                        ? std::move(*environment)
+                        : std::vector<std::pair<std::string, std::string>>{},
+                .clear_environment = clear_environment,
+                .size = {.columns = columns, .rows = rows},
+                .working_directory = {}};
+            auto future = WithoutGil([&] {
+              return Submit<std::shared_ptr<Terminal>>(
+                  [options = std::move(options)]()
+                      -> absl::StatusOr<std::shared_ptr<Terminal>> {
+                    ABSL_ASSIGN_OR_RETURN(auto child, Terminal::Start(options));
+                    return std::shared_ptr<Terminal>(std::move(child));
+                  });
+            });
+            return FutureToPython(std::move(future));
+          },
+          py::arg("program"), py::arg("arguments"), py::arg("cwd") = "",
+          py::arg("columns") = 80, py::arg("rows") = 24,
+          py::arg("environment") = py::none(),
+          py::arg("clear_environment") = false,
+          "Acquire an owned pseudoterminal (POSIX PTY / Windows ConPTY) "
+          "without blocking the Python loop.")
+      .def_property_readonly("pid", &Terminal::pid,
+                             "Native identifier of the owned terminal child.")
+      .def(
+          "read",
+          [](const std::shared_ptr<Terminal>& self) {
+            return FutureToPythonAs<py::bytes>(
+                WithoutGil([&] { return self->Read(); }),
+                [](const std::string& bytes) { return py::bytes(bytes); });
+          },
+          "Read the next terminal output bytes; empty bytes mean EOF.")
+      .def(
+          "write",
+          [](const std::shared_ptr<Terminal>& self, const py::bytes& data) {
+            std::string bytes = data;
+            return FutureToPython(
+                WithoutGil([&] { return self->Write(std::move(bytes)); }));
+          },
+          py::arg("data"),
+          "Write bounded binary terminal input with backpressure.")
+      .def(
+          "resize",
+          [](const std::shared_ptr<Terminal>& self, std::uint16_t columns,
+             std::uint16_t rows) {
+            const auto status = WithoutGil([&] {
+              return self->Resize(
+                  process::TerminalSize{.columns = columns, .rows = rows});
+            });
+            if (!status.ok()) {
+              ThrowStatus(status);
+            }
+          },
+          py::arg("columns"), py::arg("rows"),
+          "Resize the owned pseudoterminal in character cells.")
+      .def(
+          "wait",
+          [](const std::shared_ptr<Terminal>& self) {
+            return FutureToPython(WithoutGil([&] { return self->Wait(); }));
+          },
+          "Observe terminal process exit and owned descendant cleanup.")
+      .def(
+          "signal",
+          [](const std::shared_ptr<Terminal>& self, int number) {
+            const auto status =
+                WithoutGil([&] { return self->Signal(number); });
+            if (!status.ok()) {
+              ThrowStatus(status);
+            }
+          },
+          py::arg("number"), "Signal the still-owned terminal process tree.");
 }
 }  // namespace a11::python

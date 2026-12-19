@@ -147,5 +147,11 @@ absl::StatusOr<Launch> LaunchChild(const Options& options, ChildSetup setup);
 /// the fork host writes errno before _exit on a pre-exec failure.
 absl::StatusOr<int> Spawn(const ChildPlan& plan, ChildSetup setup, int stdin_fd,
                           int stdout_fd, int stderr_fd, int report);
+
+/// Spawns a child attached to a newly created controlling pseudoterminal.
+/// slave_path is the device path returned by ptsname_r on the primary PTY fd.
+absl::StatusOr<int> SpawnTerminal(const ChildPlan& plan, ChildSetup setup,
+                                  const char* absl_nonnull slave_path,
+                                  int report);
 }  // namespace a11::process::internal
 #endif  // A11_PROCESS_INTERNAL_LAUNCH_H_

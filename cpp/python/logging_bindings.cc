@@ -30,6 +30,7 @@
 
 #include "a11/actions/log.h"
 #include "a11/process/process.h"
+#include "a11/process/terminal.h"
 #include "python/bindings.h"
 #include "python/interop.h"
 
@@ -168,6 +169,7 @@ void BindLogging(py::module_& module) {
     {
       py::gil_scoped_release release;
       process::Process::ShutdownRuntime();
+      process::Terminal::ShutdownRuntime();
     }
     DeferredPythonRefs::Drain();
   }));

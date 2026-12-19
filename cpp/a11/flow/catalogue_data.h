@@ -246,18 +246,28 @@ inline constexpr std::string_view kCatalogueSnapshot = R"catalogue(
       ]
     },
     {
-      "description": "Optionally discover missing contracts for actions a flow may call. Pass names to request only the actions needed for the next step; omit names to list all permitted composable actions. Returns input and output ports plus runnable flags. Reuse known contracts in flow_run without this lookup.",
+      "description": "Optionally discover missing contracts for actions a flow may call. Pass names to request only the actions needed for the next step; use summary=true to discover compact names before requesting contracts. An optional query filters names/descriptions. Returns input and output ports plus runnable flags. Reuse known contracts in flow_run without this lookup.",
       "inputs": [
         {
           "description": "Optional list of up to 12 unique action names.",
           "name": "names",
+          "type": "application/json"
+        },
+        {
+          "description": "Optional case-insensitive substring in action name or description, at most 256 characters.",
+          "name": "query",
+          "type": "text/plain"
+        },
+        {
+          "description": "Return names, short descriptions and runnable flags without ports. Use this for initial discovery in large registries; default false.",
+          "name": "summary",
           "type": "application/json"
         }
       ],
       "name": "flow_actions",
       "outputs": [
         {
-          "description": "One entry per composable action: its name, description, and its input and output ports.",
+          "description": "One entry per composable action: its name, description, and its input/output ports and their payload JSON Schemas, including fields, constraints and local definitions.",
           "name": "actions",
           "required": true,
           "type": "application/json"
@@ -370,6 +380,11 @@ inline constexpr std::string_view kCatalogueSnapshot = R"catalogue(
         {
           "description": "The downstream provider.",
           "name": "x-a11-llm-provider",
+          "type": "string"
+        },
+        {
+          "description": "Optional comma-separated regex filter for model-visible tools. Does not grant or revoke execution permissions; Flow can still discover and invoke the underlying allowed actions. Omit for default exposure or supply an empty value to show no tools.",
+          "name": "x-a11-model-tool-actions",
           "type": "string"
         },
         {
@@ -1087,6 +1102,80 @@ inline constexpr std::string_view kCatalogueSnapshot = R"catalogue(
       ]
     },
     {
+      "description": "Run a program inside an owned native pseudoterminal (POSIX PTY on macOS/Linux, ConPTY on Windows). Emits `pid` on start and raw terminal bytes on `output`. Supports streaming binary `stdin` and `control_events` commands (`stop`, `signal`, and `resize`).",
+      "headers": [
+        {
+          "description": "Absolute execution deadline: a base-10 count of milliseconds since the Unix epoch, or nanoseconds with an 'ns' suffix. Sends SIGTERM on deadline, escalates to SIGKILL after options.grace, and fails with deadline_exceeded.",
+          "name": "x-a11-deadline",
+          "type": "string"
+        }
+      ],
+      "inputs": [
+        {
+          "description": "Arguments as a list of strings (or a single string, never shell-split).",
+          "name": "arguments",
+          "type": "application/json"
+        },
+        {
+          "description": "Control commands: {\"command\": \"stop\"}, {\"command\": \"signal\", \"signal\": \"TERM\"}, or {\"command\": \"resize\", \"columns\": 120, \"rows\": 40}.",
+          "name": "control_events",
+          "type": "application/json",
+          "unary": false
+        },
+        {
+          "description": "Optional cwd, environment, clear_environment, columns (default 80), rows (default 24), grace (default 5s), max_output_bytes, and omit.",
+          "name": "options",
+          "type": "application/json"
+        },
+        {
+          "description": "The program to run.",
+          "name": "program",
+          "required": true,
+          "type": "text/plain"
+        },
+        {
+          "description": "Binary input bytes written to the pseudoterminal in order.",
+          "name": "stdin",
+          "type": "application/octet-stream",
+          "unary": false
+        }
+      ],
+      "name": "spawn_terminal",
+      "outputs": [
+        {
+          "description": "The exit code, or 128 plus the signal number when killed.",
+          "name": "exit_code",
+          "type": "integer"
+        },
+        {
+          "description": "Raw pseudoterminal output bytes.",
+          "name": "output",
+          "type": "application/octet-stream",
+          "unary": false
+        },
+        {
+          "description": "The process id, written as soon as there is one.",
+          "name": "pid",
+          "type": "integer"
+        },
+        {
+          "description": "Confinement applied to the child, or why none was.",
+          "name": "sandbox",
+          "type": "text/plain"
+        },
+        {
+          "description": "Signal name if killed, or empty on normal exit.",
+          "name": "signal",
+          "type": "text/plain"
+        },
+        {
+          "description": "{user_ms, system_ms, max_rss_bytes, output_bytes} after exit.",
+          "name": "usage",
+          "type": "application/json"
+        }
+      ]
+    },
+    {
       "description": "Read metadata for one path. An absent path returns `exists: false` without failing the action.",
       "headers": [
         {
@@ -1752,6 +1841,62 @@ inline constexpr std::string_view kCatalogueSnapshot = R"catalogue(
       "tag": "a11.sdk.AudioControlEvent"
     },
     {
+      "description": "Static metadata describing one host audio device.",
+      "fields": [
+        {
+          "description": "Suggested latency for robust, buffered input use.",
+          "name": "default_high_input_latency",
+          "type": "json"
+        },
+        {
+          "description": "Suggested latency for interactive input use.",
+          "name": "default_low_input_latency",
+          "type": "json"
+        },
+        {
+          "description": "Default sample rate in hertz.",
+          "name": "default_sample_rate",
+          "type": "json"
+        },
+        {
+          "description": "Host API backing the device (e.g. Core Audio, ALSA).",
+          "name": "host_api",
+          "type": "json"
+        },
+        {
+          "description": "PortAudio device index, stable within a process run.",
+          "name": "index",
+          "type": "json"
+        },
+        {
+          "description": "Whether this is the host default input device.",
+          "name": "is_default_input",
+          "type": "json"
+        },
+        {
+          "description": "Whether this is the host default output device.",
+          "name": "is_default_output",
+          "type": "json"
+        },
+        {
+          "description": "Maximum capture channels the device offers.",
+          "name": "max_input_channels",
+          "type": "json"
+        },
+        {
+          "description": "Maximum playback channels the device offers.",
+          "name": "max_output_channels",
+          "type": "json"
+        },
+        {
+          "description": "Human-readable name.",
+          "name": "name",
+          "type": "json"
+        }
+      ],
+      "tag": "a11.sdk.AudioDeviceInfo"
+    },
+    {
       "description": "How an AudioInput opens its capture stream.",
       "fields": [
         {
@@ -2182,6 +2327,108 @@ inline constexpr std::string_view kCatalogueSnapshot = R"catalogue(
         }
       ],
       "tag": "a11.sdk.InteractWithOllamaConfig"
+    },
+    {
+      "description": "Parameters for one OpenRouter chat completion.",
+      "fields": [
+        {
+          "name": "max_completion_tokens",
+          "type": "integer"
+        },
+        {
+          "name": "temperature",
+          "type": "number"
+        },
+        {
+          "name": "top_p",
+          "type": "number"
+        },
+        {
+          "name": "top_k",
+          "type": "integer"
+        },
+        {
+          "name": "min_p",
+          "type": "number"
+        },
+        {
+          "name": "presence_penalty",
+          "type": "number"
+        },
+        {
+          "name": "frequency_penalty",
+          "type": "number"
+        },
+        {
+          "name": "seed",
+          "type": "integer"
+        },
+        {
+          "element": "string",
+          "name": "stop",
+          "type": "list"
+        },
+        {
+          "description": "OpenRouter reasoning options, such as effort or max_tokens.",
+          "name": "reasoning",
+          "type": "object"
+        },
+        {
+          "description": "OpenRouter provider routing preferences.",
+          "name": "provider",
+          "type": "object"
+        },
+        {
+          "description": "Ordered fallback model slugs.",
+          "element": "string",
+          "name": "models",
+          "type": "list"
+        },
+        {
+          "description": "Requested output modalities.",
+          "element": "string",
+          "name": "modalities",
+          "type": "list"
+        },
+        {
+          "description": "Sticky OpenRouter routing key.",
+          "name": "session_id",
+          "type": "string"
+        },
+        {
+          "description": "OpenRouter end-user ID.",
+          "name": "user",
+          "type": "string"
+        },
+        {
+          "description": "Caller-supplied OpenRouter metadata.",
+          "name": "metadata",
+          "type": "object"
+        },
+        {
+          "description": "Choice of available A11 tools.",
+          "name": "tool_choice",
+          "type": "json"
+        },
+        {
+          "name": "parallel_tool_calls",
+          "type": "bool"
+        },
+        {
+          "name": "json_output",
+          "type": "bool"
+        },
+        {
+          "name": "json_schema",
+          "type": "object"
+        },
+        {
+          "description": "Additional OpenRouter request fields.",
+          "name": "extra_body",
+          "type": "object"
+        }
+      ],
+      "tag": "a11.sdk.InteractWithOpenRouterConfig"
     },
     {
       "description": "Parameters for a single vLLM chat completion.",

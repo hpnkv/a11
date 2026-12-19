@@ -13,11 +13,11 @@
 # limitations under the License.
 
 # This optional native capability is independent of Flow, actions and services.
-add_library(a11_process STATIC process.h internal/pipe.cc internal/pipe.h)
+add_library(a11_process STATIC process.h terminal.h internal/pipe.cc internal/pipe.h)
 if(WIN32)
-    target_sources(a11_process PRIVATE process_windows.cc)
+    target_sources(a11_process PRIVATE process_windows.cc terminal_windows.cc)
 else()
-    target_sources(a11_process PRIVATE process.cc internal/launch.cc
+    target_sources(a11_process PRIVATE process.cc terminal.cc internal/launch.cc
         internal/launch.h internal/working_directory.h)
 endif()
 if(APPLE)

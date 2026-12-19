@@ -21,6 +21,10 @@
 
 #include <absl/strings/str_cat.h>
 #include <gtest/gtest.h>
+#if defined(_WIN32)
+#include <windows.h>
+#include <winioctl.h>
+#endif
 
 #include "a11/flow/complete.h"
 #include "a11/flow/contract.h"
@@ -1253,6 +1257,60 @@ TEST(FlowModule, FilesystemImportsRequireExplicitApprovedRoots) {
             existing.status());
 }
 
+#if defined(_WIN32)
+bool CreateDirectoryJunction(const std::filesystem::path& link,
+                             const std::filesystem::path& target) {
+  if (!CreateDirectoryW(link.c_str(), nullptr)) {
+    return false;
+  }
+  HANDLE directory = CreateFileW(
+      link.c_str(), GENERIC_WRITE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+      nullptr);
+  if (directory == INVALID_HANDLE_VALUE) {
+    RemoveDirectoryW(link.c_str());
+    return false;
+  }
+  std::wstring substitute = L"\\??\\" + target.native();
+  std::wstring print_name = target.native();
+  const USHORT sub_bytes =
+      static_cast<USHORT>(substitute.size() * sizeof(wchar_t));
+  const USHORT print_bytes =
+      static_cast<USHORT>(print_name.size() * sizeof(wchar_t));
+  // REPARSE_DATA_BUFFER mount-point layout: 8-byte header + 8-byte mount header
+  // + substitute + NUL + print_name + NUL.
+  const size_t data_length =
+      8 + sub_bytes + sizeof(wchar_t) + print_bytes + sizeof(wchar_t);
+  std::vector<unsigned char> buffer(8 + data_length, 0);
+  auto* tag = reinterpret_cast<DWORD*>(buffer.data());
+  *tag = IO_REPARSE_TAG_MOUNT_POINT;
+  auto* length = reinterpret_cast<USHORT*>(buffer.data() + 4);
+  *length = static_cast<USHORT>(data_length);
+  auto* sub_offset = reinterpret_cast<USHORT*>(buffer.data() + 8);
+  *sub_offset = 0;
+  auto* sub_len = reinterpret_cast<USHORT*>(buffer.data() + 10);
+  *sub_len = sub_bytes;
+  auto* print_offset = reinterpret_cast<USHORT*>(buffer.data() + 12);
+  *print_offset = static_cast<USHORT>(sub_bytes + sizeof(wchar_t));
+  auto* print_len = reinterpret_cast<USHORT*>(buffer.data() + 14);
+  *print_len = print_bytes;
+  std::memcpy(buffer.data() + 16, substitute.data(), sub_bytes);
+  std::memcpy(buffer.data() + 16 + sub_bytes + sizeof(wchar_t),
+              print_name.data(), print_bytes);
+  DWORD returned = 0;
+  const BOOL ok = DeviceIoControl(
+      directory, FSCTL_SET_REPARSE_POINT, buffer.data(),
+      static_cast<DWORD>(buffer.size()), nullptr, 0, &returned, nullptr);
+  CloseHandle(directory);
+  if (!ok) {
+    RemoveDirectoryW(link.c_str());
+    return false;
+  }
+  return true;
+}
+#endif
+
 TEST(FlowModule, ApprovedImportsRejectSymlinksAndEnforceFileSize) {
   const auto base =
       std::filesystem::canonical(std::filesystem::temp_directory_path()) /
@@ -1268,16 +1326,43 @@ TEST(FlowModule, ApprovedImportsRejectSymlinksAndEnforceFileSize) {
   const auto approved = base / "approved";
   std::ofstream(approved / "library.flow") << "flow work exported {}";
   std::ofstream(base / "secret.flow") << "secret";
-  std::filesystem::create_symlink(base / "secret.flow", approved / "link.flow");
-  std::filesystem::create_directory_symlink(base, approved / "escape");
   auto resolver = FileModuleResolver(1024, {}, {approved.string()});
   const auto source =
       resolver("library.flow", (approved / "root.flow").string());
   ASSERT_TRUE(source.ok()) << source.status();
   EXPECT_EQ(source->source, "flow work exported {}");
+#if defined(_WIN32)
+  // Directory junctions require no elevation on Windows and exercise the same
+  // kernel OBJ_DONT_REPARSE / FILE_OPEN_REPARSE_POINT enforcement unconditionally.
+  ASSERT_TRUE(CreateDirectoryJunction(approved / "junction", base));
+  EXPECT_FALSE(
+      resolver("junction/secret.flow", (approved / "root.flow").string()).ok());
+  std::error_code file_symlink_error;
+  std::filesystem::create_symlink(base / "secret.flow", approved / "link.flow",
+                                  file_symlink_error);
+  if (!file_symlink_error) {
+    EXPECT_FALSE(resolver("link.flow", (approved / "root.flow").string()).ok());
+  } else {
+    EXPECT_EQ(file_symlink_error.value(), ERROR_PRIVILEGE_NOT_HELD)
+        << file_symlink_error.message();
+  }
+  std::error_code dir_symlink_error;
+  std::filesystem::create_directory_symlink(base, approved / "escape",
+                                            dir_symlink_error);
+  if (!dir_symlink_error) {
+    EXPECT_FALSE(
+        resolver("escape/secret.flow", (approved / "root.flow").string()).ok());
+  } else {
+    EXPECT_EQ(dir_symlink_error.value(), ERROR_PRIVILEGE_NOT_HELD)
+        << dir_symlink_error.message();
+  }
+#else
+  std::filesystem::create_symlink(base / "secret.flow", approved / "link.flow");
+  std::filesystem::create_directory_symlink(base, approved / "escape");
   EXPECT_FALSE(resolver("link.flow", (approved / "root.flow").string()).ok());
   EXPECT_FALSE(
       resolver("escape/secret.flow", (approved / "root.flow").string()).ok());
+#endif
   EXPECT_TRUE(absl::IsResourceExhausted(
       FileModuleResolver(1, {}, {approved.string()})(
           "library.flow", (approved / "root.flow").string())

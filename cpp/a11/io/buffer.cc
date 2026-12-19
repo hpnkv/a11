@@ -264,16 +264,26 @@ absl::StatusOr<Bytes> BufferSliceOrCopy(const Buffer& buffer, size_t offset,
   if (const auto flat = buffer.TryFlat(); flat.has_value()) {
     return flat->substr(offset, length);
   }
-  const Buffer sub = buffer.Subcord(offset, length);
-  if (const auto flat = sub.TryFlat(); flat.has_value()) {
-    // Subcord shares backing chunks of `buffer`; since `buffer` stays alive
-    // and immutable, the chunk pointer remains valid after `sub` destructs.
-    return *flat;
+  // Seek directly into `buffer`'s own chunks instead of creating a temporary
+  // Subcord: absl::Cord::Subcord inlines slices <= 15 bytes into its stack
+  // object, so returning `sub.TryFlat()` after `sub` destructs dangles.
+  auto it = buffer.char_begin();
+  Buffer::Advance(&it, offset);
+  const Bytes first = Buffer::ChunkRemaining(it);
+  if (first.size() >= length) {
+    return first.substr(0, length);
   }
   scratch->clear();
   scratch->reserve(length);
-  for (Bytes chunk : sub.Chunks()) {
-    scratch->append(chunk);
+  size_t remaining = length;
+  while (remaining > 0) {
+    const Bytes chunk = Buffer::ChunkRemaining(it);
+    const size_t take = std::min(remaining, chunk.size());
+    scratch->append(chunk.data(), take);
+    remaining -= take;
+    if (remaining > 0) {
+      Buffer::Advance(&it, take);
+    }
   }
   return Bytes(*scratch);
 }

@@ -1270,5 +1270,41 @@ TEST(IoMonotonicArena, AlignmentGrowthBudgetAndReset) {
   EXPECT_EQ(arena.allocated_bytes(), 0U);
   EXPECT_EQ(arena.slab_count(), 0U);
 }
+
+TEST(IoBufferSliceOrCopy, ShortSlicesInMultiChunkBufferDoNotDangle) {
+  io::BufferBuilder builder({.slab_bytes = 4096});
+  std::string expected;
+  for (int i = 0; i < 200; ++i) {
+    const std::string block = "    {\n      \"id\": \"item." +
+                              std::to_string(i) +
+                              "\",\n      \"v\": 1\n      }\n    },\n";
+    builder.Append(block);
+    expected.append(block);
+  }
+  const io::Buffer buffer = builder.Finish();
+  ASSERT_FALSE(buffer.TryFlat().has_value());
+
+  // Repeatedly take slices of length 1..32 (including <= 15 bytes, which
+  // absl::Cord::Subcord would inline on the stack) and clobber the stack
+  // between taking the slice and inspecting its contents.
+  auto clobber_stack = []() __attribute__((noinline)) {
+    volatile char junk[256];
+    for (size_t i = 0; i < sizeof(junk); ++i) {
+      junk[i] = static_cast<char>(0xA5);
+    }
+    return junk[0];
+  };
+
+  std::string scratch;
+  for (size_t len = 1; len <= 32; ++len) {
+    for (size_t offset = 0; offset + len <= expected.size(); offset += 97) {
+      auto slice = io::BufferSliceOrCopy(buffer, offset, len, &scratch);
+      ASSERT_TRUE(slice.ok()) << slice.status();
+      (void)clobber_stack();
+      EXPECT_EQ(*slice, std::string_view(expected).substr(offset, len))
+          << "offset=" << offset << " len=" << len;
+    }
+  }
+}
 }  // namespace
 }  // namespace a11

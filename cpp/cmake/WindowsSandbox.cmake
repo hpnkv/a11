@@ -9,7 +9,8 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_LIST_DIR}/../../scripts/bootstrap_windows_mxc.ps1"
     "${CMAKE_CURRENT_LIST_DIR}/../../scripts/patches/mxc-external-process-enforcement.patch")
 execute_process(
-  COMMAND powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass
+  COMMAND "${CMAKE_COMMAND}" -E env --unset=PSModulePath
+          powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass
           -File "${CMAKE_CURRENT_LIST_DIR}/../../scripts/bootstrap_windows_mxc.ps1"
           -Prefix "${A11_DEPS_PREFIX}" -Architecture "${A11_WINDOWS_ARCHITECTURE}"
           -NoDownload "${_a11_mxc_offline}" -Jobs "${A11_DEPS_JOBS}"

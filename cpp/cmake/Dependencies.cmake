@@ -245,7 +245,8 @@ if(_a11_managed_components)
       endif()
     endif()
     execute_process(
-      COMMAND powershell -NoProfile -ExecutionPolicy Bypass -File
+      COMMAND "${CMAKE_COMMAND}" -E env --unset=PSModulePath
+        powershell -NoProfile -ExecutionPolicy Bypass -File
         "${CMAKE_CURRENT_LIST_DIR}/../../scripts/bootstrap_windows_deps.ps1"
         -Prefix "${A11_DEPS_PREFIX}" -Components "${_a11_components}"
         -NoDownload "${_a11_no_download}"

@@ -64,7 +64,7 @@ jobs:
         env:
           A11_CI_PACKAGE: ${{ inputs.package || false }}
         run: |
-          $python = (Get-Command python -CommandType Application).Source
+          $python = Join-Path $env:pythonLocation 'python.exe'
           & ./scripts/windows/ci.ps1 -Architecture '${{ matrix.arch }}' `
             -WorkDirectory "$env:RUNNER_TEMP/a11-windows" -Python $python `
             -Package:($env:A11_CI_PACKAGE -eq 'true')

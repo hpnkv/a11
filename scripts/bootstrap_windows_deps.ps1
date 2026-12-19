@@ -105,12 +105,11 @@ try {
             $clExe = (Get-Command cl.exe -CommandType Application | Select-Object -First 1).Source
             if (!$clExe) { throw 'cl.exe is not available in the active MSVC toolchain.' }
             $clJam = $clExe.Replace('\', '/')
-            $userConfig = Join-Path $work 'a11-boost-user-config.jam'
-            "using msvc : 14.3 : `"$clJam`" : <setup>`"`" ;" | Set-Content -Encoding ASCII -LiteralPath $userConfig
+            "using msvc : 14.3 : `"$clJam`" : <setup>`"`" ;" | Set-Content -Encoding ASCII -LiteralPath '.\project-config.jam'
             $boostArchitecture = if ($Architecture -eq 'arm64') { 'arm' } else { 'x86' }
             $contextFlags = @("context-impl=$ContextBackend")
             if ($Architecture -eq 'arm64') { $contextFlags += 'abi=aapcs' }
-            & .\b2.exe -d0 --abbreviate-paths "-j$Jobs" "--user-config=$userConfig" toolset=msvc-14.3 "architecture=$boostArchitecture" @contextFlags address-model=64 target-os=windows binary-format=pe cxxstd=20 variant=release link=static runtime-link=shared threading=multi define=BOOST_FIBERS_SPINLOCK_TTAS --with-atomic --with-chrono --with-container --with-context --with-date_time --with-fiber --with-filesystem --with-thread "--prefix=$Prefix" install
+            & .\b2.exe -d0 --abbreviate-paths "-j$Jobs" toolset=msvc-14.3 "architecture=$boostArchitecture" @contextFlags address-model=64 target-os=windows binary-format=pe cxxstd=20 variant=release link=static runtime-link=shared threading=multi define=BOOST_FIBERS_SPINLOCK_TTAS --with-atomic --with-chrono --with-container --with-context --with-date_time --with-fiber --with-filesystem --with-thread "--prefix=$Prefix" install
             if ($LASTEXITCODE -ne 0) { throw "Boost build failed: $LASTEXITCODE" }
         } finally { Pop-Location }
         $licenses = Join-Path $Prefix 'share\licenses\a11'

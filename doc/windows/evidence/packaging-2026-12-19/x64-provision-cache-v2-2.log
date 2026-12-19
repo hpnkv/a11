@@ -1,4 +1,0 @@
-MSVC 14.44.35207; host arm64; target x64
-Boost 1.90.0 ready in C:\whim-port-20261218\deps-x64 (x64, static libraries, dynamic release CRT).
-Pinned vcpkg dependencies already provisioned (x64).
-Whisper 1.9.2 CPU backend already provisioned (x64).

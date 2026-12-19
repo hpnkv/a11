@@ -1,8 +1,0 @@
-﻿{
-    "preset":  "windows-x64-python-dev",
-    "gitRoot":  "C:\\Program Files\\Git",
-    "ctest":  "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\CMake\\bin\\ctest.exe",
-    "exitCode":  0,
-    "wallTicks":  573332140,
-    "frequency":  24000000
-}

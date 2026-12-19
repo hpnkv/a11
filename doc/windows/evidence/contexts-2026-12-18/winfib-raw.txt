@@ -1,6 +1,0 @@
-thread_affinity_mask=1
-trial=1 switches=10000000 ns_per_switch=15.746
-trial=2 switches=10000000 ns_per_switch=24.306
-trial=3 switches=10000000 ns_per_switch=24.754
-trial=4 switches=10000000 ns_per_switch=24.207
-trial=5 switches=10000000 ns_per_switch=24.250

@@ -1,2 +1,0 @@
-(lldb) script import sys; print(sys.version)
-(lldb) quit

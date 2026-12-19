@@ -1,0 +1,15 @@
+﻿{
+    "schema":  1,
+    "script":  "C:\\whim-port-20261218\\cleanup-runner-regression-1\\native-failure.ps1",
+    "user":  "HELENAPANKO5AA4\\helena",
+    "userSid":  "S-1-5-21-1033965024-470211425-1112951318-1000",
+    "userProfile":  "C:\\Users\\helena",
+    "session":  1,
+    "pid":  5608,
+    "priorityClass":  "Normal",
+    "startedUtc":  "2026-12-19T10:11:27.2181986Z",
+    "status":  "failed",
+    "memoryPriority":  5,
+    "error":  "Native suite exit: 8",
+    "finishedUtc":  "2026-12-19T10:11:27.6182011Z"
+}

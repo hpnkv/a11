@@ -1,0 +1,8 @@
+﻿{
+    "version":  "0.10.1",
+    "architecture":  "arm64",
+    "archive":  "C:\\whim-port-20261218\\sdk-arm64-final-3\\a11-cpp-0.10.1-windows-arm64.zip",
+    "bytes":  255248835,
+    "sha256":  "e75fc529516164073a93ac564fa0303a8890c9d7e9be5cb064cab7755d8c7ee7",
+    "status":  "passed"
+}

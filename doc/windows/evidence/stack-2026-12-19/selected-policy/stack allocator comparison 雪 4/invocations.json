@@ -1,0 +1,91 @@
+{
+    "binaries":  {
+                     "primary":  {
+                                     "executable":  "C:\\whim-port-20261218\\stack-pool256-1\\a11_bench_variant.exe",
+                                     "sha256":  "ba875d8495e99890720420cb73cb9cfdf1bedad42a2479a4c618ed500188e0c6"
+                                 },
+                     "comparison":  {
+                                        "executable":  "C:\\whim-port-20261218\\stack-malloc-baseline-3\\a11_bench_variant.exe",
+                                        "sha256":  "f46a325108aeab8601ce92e2cd4e66b1497dc0a55edbc8ecb81dd33489b2d252"
+                                    }
+                 },
+    "suites":  [
+                   "scheduling",
+                   "server"
+               ],
+    "scale":  1,
+    "measurements":  [
+                         {
+                             "program":  "primary",
+                             "trial":  1,
+                             "exitCode":  0,
+                             "wallTicks":  111930672,
+                             "frequency":  24000000,
+                             "peakWorkingSetBytes":  422539264,
+                             "peakCommitBytes":  1328775168
+                         },
+                         {
+                             "program":  "comparison",
+                             "trial":  1,
+                             "exitCode":  0,
+                             "wallTicks":  88254759,
+                             "frequency":  24000000,
+                             "peakWorkingSetBytes":  465924096,
+                             "peakCommitBytes":  8270503936
+                         },
+                         {
+                             "program":  "comparison",
+                             "trial":  2,
+                             "exitCode":  0,
+                             "wallTicks":  82438629,
+                             "frequency":  24000000,
+                             "peakWorkingSetBytes":  479424512,
+                             "peakCommitBytes":  8104898560
+                         },
+                         {
+                             "program":  "primary",
+                             "trial":  2,
+                             "exitCode":  0,
+                             "wallTicks":  84337158,
+                             "frequency":  24000000,
+                             "peakWorkingSetBytes":  431697920,
+                             "peakCommitBytes":  1325150208
+                         },
+                         {
+                             "program":  "primary",
+                             "trial":  3,
+                             "exitCode":  0,
+                             "wallTicks":  83270936,
+                             "frequency":  24000000,
+                             "peakWorkingSetBytes":  422903808,
+                             "peakCommitBytes":  1316507648
+                         },
+                         {
+                             "program":  "comparison",
+                             "trial":  3,
+                             "exitCode":  0,
+                             "wallTicks":  83711796,
+                             "frequency":  24000000,
+                             "peakWorkingSetBytes":  471949312,
+                             "peakCommitBytes":  8086175744
+                         },
+                         {
+                             "program":  "comparison",
+                             "trial":  4,
+                             "exitCode":  0,
+                             "wallTicks":  84881815,
+                             "frequency":  24000000,
+                             "peakWorkingSetBytes":  464240640,
+                             "peakCommitBytes":  7992803328
+                         },
+                         {
+                             "program":  "primary",
+                             "trial":  4,
+                             "exitCode":  0,
+                             "wallTicks":  86257641,
+                             "frequency":  24000000,
+                             "peakWorkingSetBytes":  418205696,
+                             "peakCommitBytes":  1307570176
+                         }
+                     ]
+}

@@ -1,0 +1,19 @@
+ARM64 Windows native probe QPC=24000000 pid=9476 tid=6464
+Attempting ID_AA64ISAR2_EL1
+ID_AA64ISAR2_EL1 succeeded=0 exception=0xc000001d value=0x0 elapsed_qpc=585
+Attempting CNTVCT_EL0
+CNTVCT_EL0 succeeded=1 exception=0x00000000 value=0x90f11f1b35 elapsed_qpc=1
+Attempting CNTFRQ_EL0
+CNTFRQ_EL0 succeeded=1 exception=0x00000000 value=0x16e3600 elapsed_qpc=1
+Attempting WFET past deadline
+WFET past deadline succeeded=1 exception=0x00000000 value=0x0 elapsed_qpc=1
+Attempting WFIT past deadline
+WFIT past deadline succeeded=1 exception=0x00000000 value=0x0 elapsed_qpc=2
+Attempting WFE
+WFE succeeded=1 exception=0x00000000 value=0x0 elapsed_qpc=1
+Attempting WFI
+WFI succeeded=1 exception=0x00000000 value=0x0 elapsed_qpc=27
+WFET requested_ms=1 single_instruction_elapsed_p50_qpc=2 p95_qpc=23 early_returns=64/64
+WFET requested_ms=20 single_instruction_elapsed_p50_qpc=2 p95_qpc=25 early_returns=64/64
+WFIT requested_ms=1 single_instruction_elapsed_p50_qpc=22 p95_qpc=25 early_returns=64/64
+WFIT requested_ms=20 single_instruction_elapsed_p50_qpc=22 p95_qpc=25 early_returns=64/64

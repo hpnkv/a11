@@ -1,0 +1,68 @@
+{
+  "started_unix_ns": 1797675337084942300,
+  "free_before": 23035584512,
+  "removed": [
+    "C:\\whim-port-20261218\\LLVM-21.1.8-woa64.exe",
+    "C:\\whim-port-20261218\\asr-inference-standard-3\\temp",
+    "C:\\whim-port-20261218\\audio-inference-standard-4\\temp",
+    "C:\\whim-port-20261218\\audio-inference-standard-5\\temp",
+    "C:\\whim-port-20261218\\audio-inference-standard-6\\temp",
+    "C:\\whim-port-20261218\\audio-unicode-model-red-1\\temp",
+    "C:\\whim-port-20261218\\python-native-paths-2\\temp",
+    "C:\\whim-port-20261218\\python-native-paths-3\\temp",
+    "C:\\whim-port-20261218\\stack-commit128-1\\a11_bench_variant.exe",
+    "C:\\whim-port-20261218\\stack-commit128-1\\a11_bench_variant.pdb",
+    "C:\\whim-port-20261218\\stack-commit128-1\\ThreadMalloc.lib",
+    "C:\\whim-port-20261218\\stack-commit128-1\\thread_pool_malloc.obj"
+  ],
+  "failed": [],
+  "finished_unix_ns": 1797675337096845300,
+  "free_after": 24390860800,
+  "retained_artifacts": [
+    {
+      "path": "C:\\whim-port-20261218\\wheelhouse-arm64-final-2\\a11_kit-0.10.1-cp311-cp311-win_arm64.whl",
+      "bytes": 12819485,
+      "sha256": "4982bc7168fc0fbd91f55717a4cb5c63c7a414aa7e8e61181ab2d2238de07f93"
+    },
+    {
+      "path": "C:\\whim-port-20261218\\wheelhouse-arm64-final-2\\a11_kit-0.10.1-cp312-cp312-win_arm64.whl",
+      "bytes": 12834091,
+      "sha256": "00b3bda3308b91e03f2dc5c68b6db35ccab90e9559459872209df0ff795a5ce9"
+    },
+    {
+      "path": "C:\\whim-port-20261218\\wheelhouse-arm64-final-2\\a11_kit-0.10.1-cp313-cp313-win_arm64.whl",
+      "bytes": 12834549,
+      "sha256": "ef39debaa8f5c7c1f74332b656fb0d70bcee0e23f9d002f58b0ce5ee1f25fc11"
+    },
+    {
+      "path": "C:\\whim-port-20261218\\wheelhouse-arm64-final-2\\a11_kit-0.10.1-cp314-cp314-win_arm64.whl",
+      "bytes": 13369163,
+      "sha256": "1f5817afe4b1848ce72f6fd13aeaaa07ab8b17e7e59e8b0607102b620a7a6775"
+    },
+    {
+      "path": "C:\\whim-port-20261218\\wheelhouse-x64-final-2\\a11_kit-0.10.1-cp311-cp311-win_amd64.whl",
+      "bytes": 12774020,
+      "sha256": "625b29dc0998ad6ebf185e7d14d62d47f028316bbfa6387a8955f6a0c29a2bf1"
+    },
+    {
+      "path": "C:\\whim-port-20261218\\wheelhouse-x64-final-2\\a11_kit-0.10.1-cp312-cp312-win_amd64.whl",
+      "bytes": 12814826,
+      "sha256": "55287d81fbc95e9b6e568e1321e1fd49376d44dabbcfd0a50e08f0325cc64af5"
+    },
+    {
+      "path": "C:\\whim-port-20261218\\wheelhouse-x64-final-2\\a11_kit-0.10.1-cp313-cp313-win_amd64.whl",
+      "bytes": 12814907,
+      "sha256": "385b1bedf0b24518d64752595235ba3ee1bdb335207a51e24db215731dae2612"
+    },
+    {
+      "path": "C:\\whim-port-20261218\\wheelhouse-x64-final-2\\a11_kit-0.10.1-cp314-cp314-win_amd64.whl",
+      "bytes": 13287523,
+      "sha256": "e3740e57ec78b324fd8bda0770e1b83cd1a1e74f9c070ab068c62181610860ae"
+    },
+    {
+      "path": "C:\\whim-port-20261218\\sdk-arm64-final-2\\a11-cpp-0.10.1-windows-arm64.zip",
+      "bytes": 254516409,
+      "sha256": "b7efcd6fa963cce091c802e16479e6c5f8450127ad3a7a4f042c38043ff78e40"
+    }
+  ]
+}

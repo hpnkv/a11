@@ -1,0 +1,12 @@
+﻿{
+    "schema":  1,
+    "script":  "C:\\whim-port-20261218\\audio-inference-standard-6.ps1",
+    "user":  "HELENAPANKO5AA4\\A11PortTest",
+    "userSid":  "S-1-5-21-1033965024-470211425-1112951318-1002",
+    "userProfile":  "C:\\Users\\A11PortTest",
+    "session":  0,
+    "pid":  10688,
+    "startedUtc":  "2026-12-19T03:34:41.2662312Z",
+    "status":  "passed",
+    "finishedUtc":  "2026-12-19T03:34:47.1171549Z"
+}

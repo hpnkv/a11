@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="6" failures="0" disabled="0" errors="0" time="1.77" timestamp="2026-12-19T03:03:47.246" name="AllTests">
+  <testsuite name="SandboxProcessTest" tests="4" failures="0" disabled="0" skipped="0" errors="0" time="1.65" timestamp="2026-12-19T03:03:47.246">
+    <testcase name="PreservesOrdinaryWindowsRuntimeInitialization" file="cpp\tests\sandbox_process_test.cc" line="166" status="run" result="completed" time="0.047" timestamp="2026-12-19T03:03:47.246" classname="SandboxProcessTest" />
+    <testcase name="ClearedEnvironmentDoesNotInheritCallerValues" file="cpp\tests\sandbox_process_test.cc" line="177" status="run" result="completed" time="0.114" timestamp="2026-12-19T03:03:47.293" classname="SandboxProcessTest" />
+    <testcase name="NativeProcessEnforcesWorkspaceRightsAndReadConfinement" file="cpp\tests\sandbox_process_test.cc" line="264" status="run" result="completed" time="0.368" timestamp="2026-12-19T03:03:47.408" classname="SandboxProcessTest" />
+    <testcase name="NativeProcessEnforcesNetworkDenialAndPermission" file="cpp\tests\sandbox_process_test.cc" line="313" status="run" result="completed" time="1.12" timestamp="2026-12-19T03:03:47.776" classname="SandboxProcessTest" />
+  </testsuite>
+  <testsuite name="NativeProducers/SandboxCancellationTest" tests="2" failures="0" disabled="0" skipped="0" errors="0" time="0.12" timestamp="2026-12-19T03:03:48.896">
+    <testcase name="CancelsRunningProcessAndClosesItsPipes/0" value_param="&quot;noisy-stdout&quot;" file="cpp\tests\sandbox_process_test.cc" line="202" status="run" result="completed" time="0.06" timestamp="2026-12-19T03:03:48.896" classname="NativeProducers/SandboxCancellationTest" />
+    <testcase name="CancelsRunningProcessAndClosesItsPipes/1" value_param="&quot;tree-wait&quot;" file="cpp\tests\sandbox_process_test.cc" line="202" status="run" result="completed" time="0.059" timestamp="2026-12-19T03:03:48.957" classname="NativeProducers/SandboxCancellationTest" />
+  </testsuite>
+</testsuites>

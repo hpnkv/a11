@@ -1,0 +1,22 @@
+{
+  "started_unix_ns": 1797674315556889800,
+  "free_before": 3779633152,
+  "preserved_builds": [
+    "cmake-build-windows-arm64-python-dev",
+    "cmake-build-windows-arm64-release",
+    "cmake-build-windows-x64-python-dev"
+  ],
+  "removed": [
+    "C:\\whim-port-20261218\\a11\\cmake-build-windows-arm64-debug",
+    "C:\\whim-port-20261218\\a11\\cmake-build-windows-arm64-fibers-release",
+    "C:\\whim-port-20261218\\a11\\cmake-build-windows-arm64-foundations",
+    "C:\\whim-port-20261218\\a11\\cmake-build-windows-arm64-winfib-release",
+    "C:\\whim-port-20261218\\a11\\cmake-build-windows-x64-foundations",
+    "C:\\whim-port-20261218\\a11\\build"
+  ],
+  "failed": [],
+  "referenced": [],
+  "retained_archives": [],
+  "free_after": 13222879232,
+  "finished_unix_ns": 1797674328074610600
+}

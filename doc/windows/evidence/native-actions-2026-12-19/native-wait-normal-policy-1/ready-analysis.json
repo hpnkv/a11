@@ -1,0 +1,534 @@
+﻿{
+  "default-1": {
+    "reference_drift_ns": 800,
+    "groups": [
+      {
+        "wait": "high_resolution_timer",
+        "requested_ms": 1,
+        "deadline_to_ready": {
+          "samples": 64,
+          "p50_ns": 1828700,
+          "p95_ns": 5788200,
+          "max_ns": 6148500
+        },
+        "ready_to_return": {
+          "samples": 64,
+          "p50_ns": 17600,
+          "p95_ns": 44100,
+          "max_ns": 63200
+        }
+      },
+      {
+        "wait": "high_resolution_timer",
+        "requested_ms": 2,
+        "deadline_to_ready": {
+          "samples": 64,
+          "p50_ns": 3897800,
+          "p95_ns": 6617000,
+          "max_ns": 10911900
+        },
+        "ready_to_return": {
+          "samples": 64,
+          "p50_ns": 32300,
+          "p95_ns": 143100,
+          "max_ns": 1257800
+        }
+      },
+      {
+        "wait": "high_resolution_timer",
+        "requested_ms": 10,
+        "deadline_to_ready": {
+          "samples": 64,
+          "p50_ns": 4964400,
+          "p95_ns": 56544500,
+          "max_ns": 78057500
+        },
+        "ready_to_return": {
+          "samples": 64,
+          "p50_ns": 87400,
+          "p95_ns": 941300,
+          "max_ns": 3129100
+        }
+      },
+      {
+        "wait": "high_resolution_timer",
+        "requested_ms": 20,
+        "deadline_to_ready": {
+          "samples": 64,
+          "p50_ns": 6153300,
+          "p95_ns": 73382200,
+          "max_ns": 110755800
+        },
+        "ready_to_return": {
+          "samples": 64,
+          "p50_ns": 145800,
+          "p95_ns": 3270100,
+          "max_ns": 4452600
+        }
+      },
+      {
+        "wait": "timer",
+        "requested_ms": 1,
+        "deadline_to_ready": {
+          "samples": 64,
+          "p50_ns": 15845700,
+          "p95_ns": 127846900,
+          "max_ns": 130900300
+        },
+        "ready_to_return": {
+          "samples": 64,
+          "p50_ns": 135200,
+          "p95_ns": 2272000,
+          "max_ns": 4312400
+        }
+      },
+      {
+        "wait": "timer",
+        "requested_ms": 2,
+        "deadline_to_ready": {
+          "samples": 64,
+          "p50_ns": 14695600,
+          "p95_ns": 131385000,
+          "max_ns": 134322400
+        },
+        "ready_to_return": {
+          "samples": 64,
+          "p50_ns": 74100,
+          "p95_ns": 1882000,
+          "max_ns": 16593900
+        }
+      },
+      {
+        "wait": "timer",
+        "requested_ms": 10,
+        "deadline_to_ready": {
+          "samples": 64,
+          "p50_ns": 6702400,
+          "p95_ns": 61180000,
+          "max_ns": 114979800
+        },
+        "ready_to_return": {
+          "samples": 64,
+          "p50_ns": 62000,
+          "p95_ns": 1047400,
+          "max_ns": 4301400
+        }
+      },
+      {
+        "wait": "timer",
+        "requested_ms": 20,
+        "deadline_to_ready": {
+          "samples": 64,
+          "p50_ns": 13436400,
+          "p95_ns": 122105900,
+          "max_ns": 148868700
+        },
+        "ready_to_return": {
+          "samples": 64,
+          "p50_ns": 85900,
+          "p95_ns": 1957700,
+          "max_ns": 9049800
+        }
+      }
+    ]
+  },
+  "honor-1": {
+    "reference_drift_ns": 1000,
+    "groups": [
+      {
+        "wait": "high_resolution_timer",
+        "requested_ms": 1,
+        "deadline_to_ready": {
+          "samples": 64,
+          "p50_ns": 2092700,
+          "p95_ns": 5742700,
+          "max_ns": 5833900
+        },
+        "ready_to_return": {
+          "samples": 64,
+          "p50_ns": 19500,
+          "p95_ns": 40900,
+          "max_ns": 47000
+        }
+      },
+      {
+        "wait": "high_resolution_timer",
+        "requested_ms": 2,
+        "deadline_to_ready": {
+          "samples": 64,
+          "p50_ns": 2528200,
+          "p95_ns": 6337300,
+          "max_ns": 6738300
+        },
+        "ready_to_return": {
+          "samples": 64,
+          "p50_ns": 41300,
+          "p95_ns": 319900,
+          "max_ns": 543700
+        }
+      },
+      {
+        "wait": "high_resolution_timer",
+        "requested_ms": 10,
+        "deadline_to_ready": {
+          "samples": 64,
+          "p50_ns": 4229300,
+          "p95_ns": 38525800,
+          "max_ns": 78831100
+        },
+        "ready_to_return": {
+          "samples": 64,
+          "p50_ns": 70000,
+          "p95_ns": 570100,
+          "max_ns": 2620000
+        }
+      },
+      {
+        "wait": "high_resolution_timer",
+        "requested_ms": 20,
+        "deadline_to_ready": {
+          "samples": 64,
+          "p50_ns": 5148800,
+          "p95_ns": 138711500,
+          "max_ns": 150235200
+        },
+        "ready_to_return": {
+          "samples": 64,
+          "p50_ns": 70100,
+          "p95_ns": 2077900,
+          "max_ns": 8112200
+        }
+      },
+      {
+        "wait": "timer",
+        "requested_ms": 1,
+        "deadline_to_ready": {
+          "samples": 64,
+          "p50_ns": 15607500,
+          "p95_ns": 134641800,
+          "max_ns": 138451000
+        },
+        "ready_to_return": {
+          "samples": 64,
+          "p50_ns": 78500,
+          "p95_ns": 1133300,
+          "max_ns": 2887600
+        }
+      },
+      {
+        "wait": "timer",
+        "requested_ms": 2,
+        "deadline_to_ready": {
+          "samples": 64,
+          "p50_ns": 14729200,
+          "p95_ns": 124301100,
+          "max_ns": 133721200
+        },
+        "ready_to_return": {
+          "samples": 64,
+          "p50_ns": 69500,
+          "p95_ns": 1966900,
+          "max_ns": 10095100
+        }
+      },
+      {
+        "wait": "timer",
+        "requested_ms": 10,
+        "deadline_to_ready": {
+          "samples": 64,
+          "p50_ns": 6876600,
+          "p95_ns": 62724400,
+          "max_ns": 130290800
+        },
+        "ready_to_return": {
+          "samples": 64,
+          "p50_ns": 63300,
+          "p95_ns": 992500,
+          "max_ns": 10211200
+        }
+      },
+      {
+        "wait": "timer",
+        "requested_ms": 20,
+        "deadline_to_ready": {
+          "samples": 64,
+          "p50_ns": 13537400,
+          "p95_ns": 138167600,
+          "max_ns": 147738600
+        },
+        "ready_to_return": {
+          "samples": 64,
+          "p50_ns": 78500,
+          "p95_ns": 1722800,
+          "max_ns": 3989500
+        }
+      }
+    ]
+  },
+  "period-1": {
+    "reference_drift_ns": 1200,
+    "groups": [
+      {
+        "wait": "high_resolution_timer",
+        "requested_ms": 1,
+        "deadline_to_ready": {
+          "samples": 64,
+          "p50_ns": 1370600,
+          "p95_ns": 5759400,
+          "max_ns": 7669200
+        },
+        "ready_to_return": {
+          "samples": 64,
+          "p50_ns": 19500,
+          "p95_ns": 51400,
+          "max_ns": 382100
+        }
+      },
+      {
+        "wait": "high_resolution_timer",
+        "requested_ms": 2,
+        "deadline_to_ready": {
+          "samples": 64,
+          "p50_ns": 2633600,
+          "p95_ns": 6291000,
+          "max_ns": 7510400
+        },
+        "ready_to_return": {
+          "samples": 64,
+          "p50_ns": 48800,
+          "p95_ns": 931000,
+          "max_ns": 1142200
+        }
+      },
+      {
+        "wait": "high_resolution_timer",
+        "requested_ms": 10,
+        "deadline_to_ready": {
+          "samples": 64,
+          "p50_ns": 4528100,
+          "p95_ns": 7021400,
+          "max_ns": 75566400
+        },
+        "ready_to_return": {
+          "samples": 64,
+          "p50_ns": 48400,
+          "p95_ns": 774300,
+          "max_ns": 3598800
+        }
+      },
+      {
+        "wait": "high_resolution_timer",
+        "requested_ms": 20,
+        "deadline_to_ready": {
+          "samples": 64,
+          "p50_ns": 5078800,
+          "p95_ns": 130884300,
+          "max_ns": 146861300
+        },
+        "ready_to_return": {
+          "samples": 64,
+          "p50_ns": 67600,
+          "p95_ns": 2137700,
+          "max_ns": 4226000
+        }
+      },
+      {
+        "wait": "timer",
+        "requested_ms": 1,
+        "deadline_to_ready": {
+          "samples": 64,
+          "p50_ns": 2603400,
+          "p95_ns": 6379500,
+          "max_ns": 7646700
+        },
+        "ready_to_return": {
+          "samples": 64,
+          "p50_ns": 7000,
+          "p95_ns": 71200,
+          "max_ns": 8937000
+        }
+      },
+      {
+        "wait": "timer",
+        "requested_ms": 2,
+        "deadline_to_ready": {
+          "samples": 64,
+          "p50_ns": 6400600,
+          "p95_ns": 15190800,
+          "max_ns": 15635100
+        },
+        "ready_to_return": {
+          "samples": 64,
+          "p50_ns": 29600,
+          "p95_ns": 406900,
+          "max_ns": 5795200
+        }
+      },
+      {
+        "wait": "timer",
+        "requested_ms": 10,
+        "deadline_to_ready": {
+          "samples": 64,
+          "p50_ns": 6634200,
+          "p95_ns": 64599700,
+          "max_ns": 73192800
+        },
+        "ready_to_return": {
+          "samples": 64,
+          "p50_ns": 66900,
+          "p95_ns": 842900,
+          "max_ns": 10413400
+        }
+      },
+      {
+        "wait": "timer",
+        "requested_ms": 20,
+        "deadline_to_ready": {
+          "samples": 64,
+          "p50_ns": 5408200,
+          "p95_ns": 137865500,
+          "max_ns": 148416000
+        },
+        "ready_to_return": {
+          "samples": 64,
+          "p50_ns": 78900,
+          "p95_ns": 1737300,
+          "max_ns": 9432600
+        }
+      }
+    ]
+  },
+  "period-honor-1": {
+    "reference_drift_ns": 1300,
+    "groups": [
+      {
+        "wait": "high_resolution_timer",
+        "requested_ms": 1,
+        "deadline_to_ready": {
+          "samples": 64,
+          "p50_ns": 1958700,
+          "p95_ns": 5762000,
+          "max_ns": 6414000
+        },
+        "ready_to_return": {
+          "samples": 64,
+          "p50_ns": 20800,
+          "p95_ns": 43400,
+          "max_ns": 65000
+        }
+      },
+      {
+        "wait": "high_resolution_timer",
+        "requested_ms": 2,
+        "deadline_to_ready": {
+          "samples": 64,
+          "p50_ns": 2204300,
+          "p95_ns": 5274100,
+          "max_ns": 6287600
+        },
+        "ready_to_return": {
+          "samples": 64,
+          "p50_ns": 104300,
+          "p95_ns": 1432900,
+          "max_ns": 2462800
+        }
+      },
+      {
+        "wait": "high_resolution_timer",
+        "requested_ms": 10,
+        "deadline_to_ready": {
+          "samples": 64,
+          "p50_ns": 4218100,
+          "p95_ns": 61177500,
+          "max_ns": 76511100
+        },
+        "ready_to_return": {
+          "samples": 64,
+          "p50_ns": 48600,
+          "p95_ns": 291900,
+          "max_ns": 1951800
+        }
+      },
+      {
+        "wait": "high_resolution_timer",
+        "requested_ms": 20,
+        "deadline_to_ready": {
+          "samples": 64,
+          "p50_ns": 5053200,
+          "p95_ns": 121448800,
+          "max_ns": 141873500
+        },
+        "ready_to_return": {
+          "samples": 64,
+          "p50_ns": 74800,
+          "p95_ns": 2125700,
+          "max_ns": 8322400
+        }
+      },
+      {
+        "wait": "timer",
+        "requested_ms": 1,
+        "deadline_to_ready": {
+          "samples": 64,
+          "p50_ns": 2986200,
+          "p95_ns": 6585400,
+          "max_ns": 7404400
+        },
+        "ready_to_return": {
+          "samples": 64,
+          "p50_ns": 7600,
+          "p95_ns": 68300,
+          "max_ns": 282100
+        }
+      },
+      {
+        "wait": "timer",
+        "requested_ms": 2,
+        "deadline_to_ready": {
+          "samples": 64,
+          "p50_ns": 6577800,
+          "p95_ns": 15473800,
+          "max_ns": 15624600
+        },
+        "ready_to_return": {
+          "samples": 64,
+          "p50_ns": 37400,
+          "p95_ns": 244000,
+          "max_ns": 1886200
+        }
+      },
+      {
+        "wait": "timer",
+        "requested_ms": 10,
+        "deadline_to_ready": {
+          "samples": 64,
+          "p50_ns": 6772600,
+          "p95_ns": 73821300,
+          "max_ns": 77783000
+        },
+        "ready_to_return": {
+          "samples": 64,
+          "p50_ns": 74600,
+          "p95_ns": 1241700,
+          "max_ns": 9864100
+        }
+      },
+      {
+        "wait": "timer",
+        "requested_ms": 20,
+        "deadline_to_ready": {
+          "samples": 64,
+          "p50_ns": 5103200,
+          "p95_ns": 107339200,
+          "max_ns": 129341900
+        },
+        "ready_to_return": {
+          "samples": 64,
+          "p50_ns": 78800,
+          "p95_ns": 2767300,
+          "max_ns": 69509600
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="27" failures="1" disabled="0" errors="0" time="4.018" timestamp="2026-12-19T03:00:18.843" name="AllTests">
+  <testsuite name="WorkQueueTest" tests="4" failures="0" disabled="0" skipped="0" errors="0" time="0.013" timestamp="2026-12-19T03:00:18.843">
+    <testcase name="PreservesOrderThroughAndPastTheRing" file="cpp\thread\tests\thread_test.cc" line="70" status="run" result="completed" time="0." timestamp="2026-12-19T03:00:18.843" classname="WorkQueueTest" />
+    <testcase name="MovesMoveOnlyPayloadsExactlyOnce" file="cpp\thread\tests\thread_test.cc" line="95" status="run" result="completed" time="0." timestamp="2026-12-19T03:00:18.843" classname="WorkQueueTest" />
+    <testcase name="LosesNothingUnderConcurrentPushersAndPoppers" file="cpp\thread\tests\thread_test.cc" line="108" status="run" result="completed" time="0.01" timestamp="2026-12-19T03:00:18.843" classname="WorkQueueTest" />
+    <testcase name="PreservesEachPushersOrderUnderOneConsumer" file="cpp\thread\tests\thread_test.cc" line="165" status="run" result="completed" time="0.002" timestamp="2026-12-19T03:00:18.854" classname="WorkQueueTest" />
+  </testsuite>
+  <testsuite name="ThreadMutexTest" tests="2" failures="0" disabled="0" skipped="0" errors="0" time="0.007" timestamp="2026-12-19T03:00:18.856">
+    <testcase name="ConditionVariableHandsOffBetweenFiberAndThread" file="cpp\thread\tests\thread_test.cc" line="214" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:00:18.856" classname="ThreadMutexTest" />
+    <testcase name="TimedWaitReportsTimeoutAndRetainsLock" file="cpp\thread\tests\thread_test.cc" line="238" status="run" result="completed" time="0.006" timestamp="2026-12-19T03:00:18.857" classname="ThreadMutexTest" />
+  </testsuite>
+  <testsuite name="ThreadSelectTest" tests="5" failures="0" disabled="0" skipped="0" errors="0" time="0.449" timestamp="2026-12-19T03:00:18.863">
+    <testcase name="SelectsReadyCaseAndTimesOutWithoutLeavingWaiters" file="cpp\thread\tests\thread_test.cc" line="247" status="run" result="completed" time="0.008" timestamp="2026-12-19T03:00:18.863" classname="ThreadSelectTest" />
+    <testcase name="NotificationWinsAConcurrentTimedSelection" file="cpp\thread\tests\thread_test.cc" line="265" status="run" result="completed" time="0.181" timestamp="2026-12-19T03:00:18.872" classname="ThreadSelectTest" />
+    <testcase name="SelectedCaseUnregistersBeforeSelectorIsDestroyed" file="cpp\thread\tests\thread_test.cc" line="281" status="run" result="completed" time="0." timestamp="2026-12-19T03:00:19.054" classname="ThreadSelectTest" />
+    <testcase name="CancellationUnregistersOtherCasesAndReleasesFibers" file="cpp\thread\tests\thread_test.cc" line="316" status="run" result="completed" time="0.255" timestamp="2026-12-19T03:00:19.054" classname="ThreadSelectTest" />
+    <testcase name="ChannelTimeoutsLeaveNoWaiters" file="cpp\thread\tests\thread_test.cc" line="342" status="run" result="completed" time="0.002" timestamp="2026-12-19T03:00:19.310" classname="ThreadSelectTest" />
+  </testsuite>
+  <testsuite name="ThreadFiberTest" tests="6" failures="0" disabled="0" skipped="0" errors="0" time="0.217" timestamp="2026-12-19T03:00:19.313">
+    <testcase name="ContextTransfersPreserveStackAndFinishCleanly" file="cpp\thread\tests\thread_test.cc" line="360" status="run" result="completed" time="0.036" timestamp="2026-12-19T03:00:19.313" classname="ThreadFiberTest" />
+    <testcase name="ContinuousCreateJoinBoundsCommittedStackMemory" file="cpp\thread\tests\thread_test.cc" line="401" status="run" result="completed" time="0.17" timestamp="2026-12-19T03:00:19.349" classname="ThreadFiberTest" />
+    <testcase name="CancellationPropagatesAcrossMultipleChildren" file="cpp\thread\tests\thread_test.cc" line="429" status="run" result="completed" time="0." timestamp="2026-12-19T03:00:19.519" classname="ThreadFiberTest" />
+    <testcase name="CancelInterruptsBlockedChannelOperation" file="cpp\thread\tests\thread_test.cc" line="457" status="run" result="completed" time="0.008" timestamp="2026-12-19T03:00:19.520" classname="ThreadFiberTest" />
+    <testcase name="JoinedAndDetachedFibersReleaseCapturedState" file="cpp\thread\tests\thread_test.cc" line="471" status="run" result="completed" time="0." timestamp="2026-12-19T03:00:19.528" classname="ThreadFiberTest" />
+    <testcase name="PlaceholderFibersRetireCleanlyOnThreadExit" file="cpp\thread\tests\thread_test.cc" line="514" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:00:19.529" classname="ThreadFiberTest" />
+  </testsuite>
+  <testsuite name="ThreadSleepTest" tests="2" failures="0" disabled="0" skipped="0" errors="0" time="0.017" timestamp="2026-12-19T03:00:19.530">
+    <testcase name="SleepSuspendsOnlyTheCallingFiber" file="cpp\thread\tests\thread_test.cc" line="542" status="run" result="completed" time="0.017" timestamp="2026-12-19T03:00:19.530" classname="ThreadSleepTest" />
+    <testcase name="NonpositiveSleepCooperativelyYields" file="cpp\thread\tests\thread_test.cc" line="562" status="run" result="completed" time="0." timestamp="2026-12-19T03:00:19.548" classname="ThreadSleepTest" />
+  </testsuite>
+  <testsuite name="ThreadExecutorTest" tests="5" failures="1" disabled="0" skipped="0" errors="0" time="3.304" timestamp="2026-12-19T03:00:19.548">
+    <testcase name="StacklessCallbacksAndTimersDoNotAllocateFibers" file="cpp\thread\tests\thread_test.cc" line="574" status="run" result="completed" time="0.015" timestamp="2026-12-19T03:00:19.548" classname="ThreadExecutorTest" />
+    <testcase name="TimersRegisteredInDecreasingOrderRunOnTime" file="cpp\thread\tests\thread_test.cc" line="609" status="run" result="completed" time="0.355" timestamp="2026-12-19T03:00:19.564" classname="ThreadExecutorTest">
+      <failure message="cpp\thread\tests\thread_test.cc:640&#x0A;Expected: (lateness) &lt; (absl::Milliseconds(25)), actual: 26.8661ms vs 25ms&#x0A;delay 60ms&#x0A;=== A11 fiber dump: 1 live fibers at 2026-12-19T03:00:19.8454965+00:00&#x0A;census: os-thread=1&#x0A;&#x0A;--- 0 fibers waiting at least 0 ---&#x0A;&#x0A;" type=""><![CDATA[cpp\thread\tests\thread_test.cc:640
+Expected: (lateness) < (absl::Milliseconds(25)), actual: 26.8661ms vs 25ms
+delay 60ms
+=== A11 fiber dump: 1 live fibers at 2026-12-19T03:00:19.8454965+00:00
+census: os-thread=1
+
+--- 0 fibers waiting at least 0 ---
+
+]]></failure>
+      <failure message="cpp\thread\tests\thread_test.cc:640&#x0A;Expected: (lateness) &lt; (absl::Milliseconds(25)), actual: 60.9349ms vs 25ms&#x0A;delay 10ms&#x0A;=== A11 fiber dump: 1 live fibers at 2026-12-19T03:00:19.9190277+00:00&#x0A;census: os-thread=1&#x0A;&#x0A;--- 0 fibers waiting at least 0 ---&#x0A;&#x0A;" type=""><![CDATA[cpp\thread\tests\thread_test.cc:640
+Expected: (lateness) < (absl::Milliseconds(25)), actual: 60.9349ms vs 25ms
+delay 10ms
+=== A11 fiber dump: 1 live fibers at 2026-12-19T03:00:19.9190277+00:00
+census: os-thread=1
+
+--- 0 fibers waiting at least 0 ---
+
+]]></failure>
+    </testcase>
+    <testcase name="CompletedBurstsLeaveWorkersQuiescent" file="cpp\thread\tests\thread_test.cc" line="645" status="run" result="completed" time="2.84" timestamp="2026-12-19T03:00:19.919" classname="ThreadExecutorTest" />
+    <testcase name="ASchedulerParkDropsAndRestoresTheHostLock" file="cpp\thread\tests\thread_test.cc" line="668" status="run" result="completed" time="0.011" timestamp="2026-12-19T03:00:22.760" classname="ThreadExecutorTest" />
+    <testcase name="ParksRunWithNoGuardInstalled" file="cpp\thread\tests\thread_test.cc" line="710" status="run" result="completed" time="0.08" timestamp="2026-12-19T03:00:22.772" classname="ThreadExecutorTest" />
+  </testsuite>
+  <testsuite name="ThreadChannelTest" tests="3" failures="0" disabled="0" skipped="0" errors="0" time="0.008" timestamp="2026-12-19T03:00:22.853">
+    <testcase name="PreservesFifoAndCloseWakesReader" file="cpp\thread\tests\thread_test.cc" line="719" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:00:22.853" classname="ThreadChannelTest" />
+    <testcase name="ConcurrentProducersAndConsumerDoNotDeadlock" file="cpp\thread\tests\thread_test.cc" line="741" status="run" result="completed" time="0.006" timestamp="2026-12-19T03:00:22.855" classname="ThreadChannelTest" />
+    <testcase name="LosingWriteCaseDoesNotMovePayload" file="cpp\thread\tests\thread_test.cc" line="773" status="run" result="completed" time="0." timestamp="2026-12-19T03:00:22.861" classname="ThreadChannelTest" />
+  </testsuite>
+</testsuites>

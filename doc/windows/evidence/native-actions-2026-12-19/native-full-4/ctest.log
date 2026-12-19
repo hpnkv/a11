@@ -1,0 +1,153 @@
+Test project C:/whim-port-20261218/a11/cmake-build-windows-arm64-python-dev
+      Start  1: thread_test
+ 1/21 Test  #1: thread_test ......................***Failed    4.57 sec
+Running main() from cmake-build-windows-arm64-python-dev\_deps\googletest-src\googletest\src\gtest_main.cc
+[==========] Running 27 tests from 7 test suites.
+[----------] Global test environment set-up.
+[----------] 4 tests from WorkQueueTest
+[ RUN      ] WorkQueueTest.PreservesOrderThroughAndPastTheRing
+[       OK ] WorkQueueTest.PreservesOrderThroughAndPastTheRing (0 ms)
+[ RUN      ] WorkQueueTest.MovesMoveOnlyPayloadsExactlyOnce
+[       OK ] WorkQueueTest.MovesMoveOnlyPayloadsExactlyOnce (0 ms)
+[ RUN      ] WorkQueueTest.LosesNothingUnderConcurrentPushersAndPoppers
+[       OK ] WorkQueueTest.LosesNothingUnderConcurrentPushersAndPoppers (12 ms)
+[ RUN      ] WorkQueueTest.PreservesEachPushersOrderUnderOneConsumer
+[       OK ] WorkQueueTest.PreservesEachPushersOrderUnderOneConsumer (1 ms)
+[----------] 4 tests from WorkQueueTest (14 ms total)
+
+[----------] 2 tests from ThreadMutexTest
+[ RUN      ] ThreadMutexTest.ConditionVariableHandsOffBetweenFiberAndThread
+[       OK ] ThreadMutexTest.ConditionVariableHandsOffBetweenFiberAndThread (1 ms)
+[ RUN      ] ThreadMutexTest.TimedWaitReportsTimeoutAndRetainsLock
+[       OK ] ThreadMutexTest.TimedWaitReportsTimeoutAndRetainsLock (4 ms)
+[----------] 2 tests from ThreadMutexTest (5 ms total)
+
+[----------] 5 tests from ThreadSelectTest
+[ RUN      ] ThreadSelectTest.SelectsReadyCaseAndTimesOutWithoutLeavingWaiters
+[       OK ] ThreadSelectTest.SelectsReadyCaseAndTimesOutWithoutLeavingWaiters (8 ms)
+[ RUN      ] ThreadSelectTest.NotificationWinsAConcurrentTimedSelection
+[       OK ] ThreadSelectTest.NotificationWinsAConcurrentTimedSelection (304 ms)
+[ RUN      ] ThreadSelectTest.SelectedCaseUnregistersBeforeSelectorIsDestroyed
+[       OK ] ThreadSelectTest.SelectedCaseUnregistersBeforeSelectorIsDestroyed (0 ms)
+[ RUN      ] ThreadSelectTest.CancellationUnregistersOtherCasesAndReleasesFibers
+[       OK ] ThreadSelectTest.CancellationUnregistersOtherCasesAndReleasesFibers (269 ms)
+[ RUN      ] ThreadSelectTest.ChannelTimeoutsLeaveNoWaiters
+[       OK ] ThreadSelectTest.ChannelTimeoutsLeaveNoWaiters (0 ms)
+[----------] 5 tests from ThreadSelectTest (585 ms total)
+
+[----------] 6 tests from ThreadFiberTest
+[ RUN      ] ThreadFiberTest.ContextTransfersPreserveStackAndFinishCleanly
+[       OK ] ThreadFiberTest.ContextTransfersPreserveStackAndFinishCleanly (41 ms)
+[ RUN      ] ThreadFiberTest.ContinuousCreateJoinBoundsCommittedStackMemory
+[       OK ] ThreadFiberTest.ContinuousCreateJoinBoundsCommittedStackMemory (130 ms)
+[ RUN      ] ThreadFiberTest.CancellationPropagatesAcrossMultipleChildren
+[       OK ] ThreadFiberTest.CancellationPropagatesAcrossMultipleChildren (0 ms)
+[ RUN      ] ThreadFiberTest.CancelInterruptsBlockedChannelOperation
+[       OK ] ThreadFiberTest.CancelInterruptsBlockedChannelOperation (2 ms)
+[ RUN      ] ThreadFiberTest.JoinedAndDetachedFibersReleaseCapturedState
+[       OK ] ThreadFiberTest.JoinedAndDetachedFibersReleaseCapturedState (0 ms)
+[ RUN      ] ThreadFiberTest.PlaceholderFibersRetireCleanlyOnThreadExit
+[       OK ] ThreadFiberTest.PlaceholderFibersRetireCleanlyOnThreadExit (1 ms)
+[----------] 6 tests from ThreadFiberTest (175 ms total)
+
+[----------] 2 tests from ThreadSleepTest
+[ RUN      ] ThreadSleepTest.SleepSuspendsOnlyTheCallingFiber
+[       OK ] ThreadSleepTest.SleepSuspendsOnlyTheCallingFiber (5 ms)
+[ RUN      ] ThreadSleepTest.NonpositiveSleepCooperativelyYields
+[       OK ] ThreadSleepTest.NonpositiveSleepCooperativelyYields (0 ms)
+[----------] 2 tests from ThreadSleepTest (5 ms total)
+
+[----------] 5 tests from ThreadExecutorTest
+[ RUN      ] ThreadExecutorTest.StacklessCallbacksAndTimersDoNotAllocateFibers
+[       OK ] ThreadExecutorTest.StacklessCallbacksAndTimersDoNotAllocateFibers (9 ms)
+[ RUN      ] ThreadExecutorTest.TimersRegisteredInDecreasingOrderRunOnTime
+cpp\thread\tests\thread_test.cc(640): error: Expected: (lateness) < (absl::Milliseconds(25)), actual: 47.697ms vs 25ms
+delay 120ms
+=== A11 fiber dump: 1 live fibers at 2026-12-19T03:55:16.2995055+00:00
+census: os-thread=1
+
+--- 0 fibers waiting at least 0 ---
+
+
+cpp\thread\tests\thread_test.cc(640): error: Expected: (lateness) < (absl::Milliseconds(25)), actual: 110.4388ms vs 25ms
+delay 60ms
+=== A11 fiber dump: 1 live fibers at 2026-12-19T03:55:16.4718623+00:00
+census: os-thread=1
+
+--- 0 fibers waiting at least 0 ---
+
+
+[  FAILED  ] ThreadExecutorTest.TimersRegisteredInDecreasingOrderRunOnTime (407 ms)
+[ RUN      ] ThreadExecutorTest.CompletedBurstsLeaveWorkersQuiescent
+[       OK ] ThreadExecutorTest.CompletedBurstsLeaveWorkersQuiescent (3095 ms)
+[ RUN      ] ThreadExecutorTest.ASchedulerParkDropsAndRestoresTheHostLock
+[       OK ] ThreadExecutorTest.ASchedulerParkDropsAndRestoresTheHostLock (42 ms)
+[ RUN      ] ThreadExecutorTest.ParksRunWithNoGuardInstalled
+[       OK ] ThreadExecutorTest.ParksRunWithNoGuardInstalled (197 ms)
+[----------] 5 tests from ThreadExecutorTest (3752 ms total)
+
+[----------] 3 tests from ThreadChannelTest
+[ RUN      ] ThreadChannelTest.PreservesFifoAndCloseWakesReader
+[       OK ] ThreadChannelTest.PreservesFifoAndCloseWakesReader (2 ms)
+[ RUN      ] ThreadChannelTest.ConcurrentProducersAndConsumerDoNotDeadlock
+[       OK ] ThreadChannelTest.ConcurrentProducersAndConsumerDoNotDeadlock (14 ms)
+[ RUN      ] ThreadChannelTest.LosingWriteCaseDoesNotMovePayload
+[       OK ] ThreadChannelTest.LosingWriteCaseDoesNotMovePayload (0 ms)
+[----------] 3 tests from ThreadChannelTest (17 ms total)
+
+[----------] Global test environment tear-down
+[==========] 27 tests from 7 test suites ran. (4556 ms total)
+[  PASSED  ] 26 tests.
+[  FAILED  ] 1 test, listed below:
+[  FAILED  ] ThreadExecutorTest.TimersRegisteredInDecreasingOrderRunOnTime
+
+ 1 FAILED TEST
+
+      Start  2: fiber_introspect_test
+ 2/21 Test  #2: fiber_introspect_test ............   Passed    2.21 sec
+      Start  3: thread_affinity_test
+ 3/21 Test  #3: thread_affinity_test .............   Passed    0.08 sec
+      Start  4: a11_core_test
+ 4/21 Test  #4: a11_core_test ....................   Passed    3.89 sec
+      Start  5: a11_allocator_test
+ 5/21 Test  #5: a11_allocator_test ...............   Passed    0.01 sec
+      Start  6: a11_uv_test
+ 6/21 Test  #6: a11_uv_test ......................   Passed    0.02 sec
+      Start  7: a11_flow_test
+ 7/21 Test  #7: a11_flow_test ....................   Passed    1.29 sec
+      Start  8: a11_flow_module_codec_test
+ 8/21 Test  #8: a11_flow_module_codec_test .......   Passed    0.05 sec
+      Start  9: a11_flow_runtime_test
+ 9/21 Test  #9: a11_flow_runtime_test ............   Passed    3.14 sec
+      Start 10: a11_redis_test
+10/21 Test #10: a11_redis_test ...................   Passed    1.12 sec
+      Start 11: a11_sqlite_test
+11/21 Test #11: a11_sqlite_test ..................   Passed    1.26 sec
+      Start 12: a11_http_actions_test
+12/21 Test #12: a11_http_actions_test ............   Passed    0.94 sec
+      Start 13: a11_flow_actions_test
+13/21 Test #13: a11_flow_actions_test ............   Passed    3.02 sec
+      Start 14: a11_audio_test
+14/21 Test #14: a11_audio_test ...................   Passed    0.68 sec
+      Start 15: a11_audio_actions_test
+15/21 Test #15: a11_audio_actions_test ...........   Passed   17.46 sec
+      Start 16: a11_llm_context_test
+16/21 Test #16: a11_llm_context_test .............   Passed    0.02 sec
+      Start 17: a11_dependency_fetch
+17/21 Test #17: a11_dependency_fetch .............   Passed   13.68 sec
+      Start 18: a11_process_contract_test
+18/21 Test #18: a11_process_contract_test ........   Passed    0.76 sec
+      Start 19: a11_sandbox_process_test
+19/21 Test #19: a11_sandbox_process_test .........   Passed    2.42 sec
+      Start 20: a11_io_search_test
+20/21 Test #20: a11_io_search_test ...............   Passed    1.93 sec
+      Start 21: a11_search_actions_test
+21/21 Test #21: a11_search_actions_test ..........   Passed    0.71 sec
+
+95% tests passed, 1 tests failed out of 21
+
+Total Test time (real) =  59.42 sec
+
+The following tests FAILED:
+	  1 - thread_test (Failed)
+Errors while running CTest

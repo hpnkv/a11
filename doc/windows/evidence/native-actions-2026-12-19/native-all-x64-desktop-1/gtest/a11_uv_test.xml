@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="1" failures="0" disabled="0" errors="0" time="0.021" timestamp="2026-12-19T04:52:06.591" name="AllTests">
+  <testsuite name="UvLoop" tests="1" failures="0" disabled="0" skipped="0" errors="0" time="0.02" timestamp="2026-12-19T04:52:06.592">
+    <testcase name="ExecutorHandleListSurvivesClosingOtherHandles" file="cpp\tests\uv_loop_test.cc" line="25" status="run" result="completed" time="0.02" timestamp="2026-12-19T04:52:06.592" classname="UvLoop" />
+  </testsuite>
+</testsuites>

@@ -1,0 +1,102 @@
+{
+  "measured_unix_ns": 1797675171399835600,
+  "directories": [
+    {
+      "directory": "$Recycle.Bin",
+      "GiB": 1.2014061212539673e-07,
+      "files": 1,
+      "unreadable": 0,
+      "large_files": []
+    },
+    {
+      "directory": "inetpub",
+      "GiB": 0.0,
+      "files": 0,
+      "unreadable": 0,
+      "large_files": []
+    },
+    {
+      "directory": "Mac",
+      "GiB": 166.05357376299798,
+      "files": 3,
+      "unreadable": 0,
+      "large_files": [
+        {
+          "path": "C:\\Mac\\Mac disk",
+          "GiB": 166.05357360839844,
+          "modified": 1797616452.3842123
+        }
+      ]
+    },
+    {
+      "directory": "PerfLogs",
+      "GiB": 0.0,
+      "files": 0,
+      "unreadable": 0,
+      "large_files": []
+    },
+    {
+      "directory": "Program Files",
+      "GiB": 5.317389990203083,
+      "files": 47829,
+      "unreadable": 0,
+      "large_files": []
+    },
+    {
+      "directory": "Program Files (x86)",
+      "GiB": 15.324852363206446,
+      "files": 32888,
+      "unreadable": 0,
+      "large_files": []
+    },
+    {
+      "directory": "ProgramData",
+      "GiB": 3.5392058845609426,
+      "files": 3139,
+      "unreadable": 0,
+      "large_files": []
+    },
+    {
+      "directory": "Recovery",
+      "GiB": 0.0,
+      "files": 0,
+      "unreadable": 0,
+      "large_files": []
+    },
+    {
+      "directory": "System Volume Information",
+      "GiB": 1.4688111171126366,
+      "files": 5,
+      "unreadable": 0,
+      "large_files": [
+        {
+          "path": "C:\\System Volume Information\\{4ed5937c-fb13-11f1-9d88-90088e2c1e72}{3808876b-c176-4e48-b7ae-04046e6cc752}",
+          "GiB": 1.46875,
+          "modified": 1797674796.2373266
+        }
+      ]
+    },
+    {
+      "directory": "Users",
+      "GiB": 3.427189826965332,
+      "files": 51701,
+      "unreadable": 0,
+      "large_files": []
+    },
+    {
+      "directory": "whim-port-20261218",
+      "GiB": 25.919707807712257,
+      "files": 365593,
+      "unreadable": 0,
+      "large_files": []
+    },
+    {
+      "directory": "Windows",
+      "GiB": 23.588759924285114,
+      "files": 125146,
+      "unreadable": 0,
+      "large_files": []
+    }
+  ],
+  "free": 18513735680
+}

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="4" failures="0" disabled="0" errors="0" time="0.014" timestamp="2026-12-19T04:52:32.760" name="AllTests">
+  <testsuite name="LlmContextTransform" tests="4" failures="0" disabled="0" skipped="0" errors="0" time="0.013" timestamp="2026-12-19T04:52:32.762">
+    <testcase name="JsonPreservesDuplicateKeysAndNumericTokens" file="cpp\tests\llm_context_transform_test.cc" line="24" status="run" result="completed" time="0.002" timestamp="2026-12-19T04:52:32.762" classname="LlmContextTransform" />
+    <testcase name="RejectsDepthAndInvalidUtf8" file="cpp\tests\llm_context_transform_test.cc" line="31" status="run" result="completed" time="0." timestamp="2026-12-19T04:52:32.765" classname="LlmContextTransform" />
+    <testcase name="FormatsRoundtripExactly" file="cpp\tests\llm_context_transform_test.cc" line="39" status="run" result="completed" time="0.008" timestamp="2026-12-19T04:52:32.766" classname="LlmContextTransform" />
+    <testcase name="RejectsUnknownEmptyEnvelopeAndExpansionBomb" file="cpp\tests\llm_context_transform_test.cc" line="50" status="run" result="completed" time="0." timestamp="2026-12-19T04:52:32.774" classname="LlmContextTransform" />
+  </testsuite>
+</testsuites>

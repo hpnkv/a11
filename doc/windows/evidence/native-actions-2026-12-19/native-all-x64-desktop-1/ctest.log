@@ -1,0 +1,47 @@
+Test project C:/whim-port-20261218/a11/cmake-build-windows-x64-python-dev
+      Start  1: thread_test
+ 1/21 Test  #1: thread_test ......................   Passed    4.78 sec
+      Start  2: fiber_introspect_test
+ 2/21 Test  #2: fiber_introspect_test ............   Passed    2.92 sec
+      Start  3: thread_affinity_test
+ 3/21 Test  #3: thread_affinity_test .............   Passed    0.54 sec
+      Start  4: a11_core_test
+ 4/21 Test  #4: a11_core_test ....................   Passed    7.61 sec
+      Start  5: a11_allocator_test
+ 5/21 Test  #5: a11_allocator_test ...............   Passed    0.58 sec
+      Start  6: a11_uv_test
+ 6/21 Test  #6: a11_uv_test ......................   Passed    0.52 sec
+      Start  7: a11_flow_test
+ 7/21 Test  #7: a11_flow_test ....................   Passed    4.27 sec
+      Start  8: a11_flow_module_codec_test
+ 8/21 Test  #8: a11_flow_module_codec_test .......   Passed    0.96 sec
+      Start  9: a11_flow_runtime_test
+ 9/21 Test  #9: a11_flow_runtime_test ............   Passed    8.86 sec
+      Start 10: a11_redis_test
+10/21 Test #10: a11_redis_test ...................   Passed    1.51 sec
+      Start 11: a11_sqlite_test
+11/21 Test #11: a11_sqlite_test ..................   Passed    1.48 sec
+      Start 12: a11_http_actions_test
+12/21 Test #12: a11_http_actions_test ............   Passed    1.75 sec
+      Start 13: a11_flow_actions_test
+13/21 Test #13: a11_flow_actions_test ............   Passed    3.20 sec
+      Start 14: a11_audio_test
+14/21 Test #14: a11_audio_test ...................   Passed    0.74 sec
+      Start 15: a11_audio_actions_test
+15/21 Test #15: a11_audio_actions_test ...........   Passed    1.89 sec
+      Start 16: a11_llm_context_test
+16/21 Test #16: a11_llm_context_test .............   Passed    0.60 sec
+      Start 17: a11_dependency_fetch
+17/21 Test #17: a11_dependency_fetch .............   Passed   13.07 sec
+      Start 18: a11_process_contract_test
+18/21 Test #18: a11_process_contract_test ........   Passed    1.27 sec
+      Start 19: a11_sandbox_process_test
+19/21 Test #19: a11_sandbox_process_test .........   Passed    3.03 sec
+      Start 20: a11_io_search_test
+20/21 Test #20: a11_io_search_test ...............   Passed    3.64 sec
+      Start 21: a11_search_actions_test
+21/21 Test #21: a11_search_actions_test ..........   Passed    1.39 sec
+
+100% tests passed out of 21
+
+Total Test time (real) =  66.18 sec

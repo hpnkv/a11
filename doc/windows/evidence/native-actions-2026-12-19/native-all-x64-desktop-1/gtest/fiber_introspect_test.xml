@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="12" failures="0" disabled="0" errors="0" time="2.408" timestamp="2026-12-19T04:51:54.634" name="AllTests">
+  <testsuite name="FiberIntrospectTest" tests="10" failures="0" disabled="0" skipped="0" errors="0" time="2.396" timestamp="2026-12-19T04:51:54.635">
+    <testcase name="WindowsDumpSignalSurvivesRepeatedDelivery" file="cpp\thread\tests\fiber_introspect_test.cc" line="42" status="run" result="completed" time="0.001" timestamp="2026-12-19T04:51:54.635" classname="FiberIntrospectTest" />
+    <testcase name="EmptyAndTruncatedNamesKeepTheirDiagnosticContract" file="cpp\thread\tests\fiber_introspect_test.cc" line="90" status="run" result="completed" time="0.034" timestamp="2026-12-19T04:51:54.637" classname="FiberIntrospectTest" />
+    <testcase name="ParkedSelectShowsTheCallersFrames" file="cpp\thread\tests\fiber_introspect_test.cc" line="147" status="run" result="completed" time="0.044" timestamp="2026-12-19T04:51:54.672" classname="FiberIntrospectTest" />
+    <testcase name="MutexWaitNamesItsHolder" file="cpp\thread\tests\fiber_introspect_test.cc" line="224" status="run" result="completed" time="0.001" timestamp="2026-12-19T04:51:54.716" classname="FiberIntrospectTest" />
+    <testcase name="NamesParentsAndCreationSitesSurvive" file="cpp\thread\tests\fiber_introspect_test.cc" line="267" status="run" result="completed" time="0.001" timestamp="2026-12-19T04:51:54.718" classname="FiberIntrospectTest" />
+    <testcase name="ReportsJoinAndSleepWaits" file="cpp\thread\tests\fiber_introspect_test.cc" line="310" status="run" result="completed" time="1.556" timestamp="2026-12-19T04:51:54.719" classname="FiberIntrospectTest" />
+    <testcase name="SnapshotIsSafeWhileFibersChurn" file="cpp\thread\tests\fiber_introspect_test.cc" line="363" status="run" result="completed" time="0.011" timestamp="2026-12-19T04:51:56.275" classname="FiberIntrospectTest" />
+    <testcase name="ReportNamesTheWaitAndTheFiber" file="cpp\thread\tests\fiber_introspect_test.cc" line="387" status="run" result="completed" time="0.003" timestamp="2026-12-19T04:51:56.287" classname="FiberIntrospectTest" />
+    <testcase name="ProgressCounterAdvancesWithCompletedWaits" file="cpp\thread\tests\fiber_introspect_test.cc" line="414" status="run" result="completed" time="0.033" timestamp="2026-12-19T04:51:56.290" classname="FiberIntrospectTest" />
+    <testcase name="AnOsThreadsWaitIsReportedAndThenPlaceholderAgain" file="cpp\thread\tests\fiber_introspect_test.cc" line="425" status="run" result="completed" time="0.708" timestamp="2026-12-19T04:51:56.324" classname="FiberIntrospectTest" />
+  </testsuite>
+  <testsuite name="StackWalkTest" tests="1" failures="0" disabled="0" skipped="0" errors="0" time="0." timestamp="2026-12-19T04:51:57.032">
+    <testcase name="RejectsFramesItCannotTrust" file="cpp\thread\tests\fiber_introspect_test.cc" line="122" status="run" result="completed" time="0." timestamp="2026-12-19T04:51:57.032" classname="StackWalkTest" />
+  </testsuite>
+  <testsuite name="FindWaitCyclesTest" tests="1" failures="0" disabled="0" skipped="0" errors="0" time="0.009" timestamp="2026-12-19T04:51:57.033">
+    <testcase name="FindsCyclesAndIgnoresChains" file="cpp\thread\tests\fiber_introspect_test.cc" line="203" status="run" result="completed" time="0.009" timestamp="2026-12-19T04:51:57.033" classname="FindWaitCyclesTest" />
+  </testsuite>
+</testsuites>

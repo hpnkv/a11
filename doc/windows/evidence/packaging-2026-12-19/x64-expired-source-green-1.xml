@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="12" failures="0" disabled="0" errors="0" time="0.883" timestamp="2026-12-19T04:42:55.128" name="AllTests">
+  <testsuite name="StopSignalTest" tests="5" failures="0" disabled="0" skipped="0" errors="0" time="0.362" timestamp="2026-12-19T04:42:55.130">
+    <testcase name="ADeadlineNobodyAsksAboutStillStopsTheAction" file="cpp\tests\flow_actions_test.cc" line="252" status="run" result="completed" time="0.138" timestamp="2026-12-19T04:42:55.130" classname="StopSignalTest" />
+    <testcase name="ARunThatFinishesFirstIsNotStoppedByItsOwnDeadline" file="cpp\tests\flow_actions_test.cc" line="272" status="run" result="completed" time="0.148" timestamp="2026-12-19T04:42:55.269" classname="StopSignalTest" />
+    <testcase name="RefusesADeadlineThatHasAlreadyPassed" file="cpp\tests\flow_actions_test.cc" line="289" status="run" result="completed" time="0.003" timestamp="2026-12-19T04:42:55.418" classname="StopSignalTest" />
+    <testcase name="AnExpiredSourceStartsStoppedAndFinishesNormally" file="cpp\tests\flow_actions_test.cc" line="298" status="run" result="completed" time="0.002" timestamp="2026-12-19T04:42:55.421" classname="StopSignalTest" />
+    <testcase name="ManyDeadlinesShareTheOneLoop" file="cpp\tests\flow_actions_test.cc" line="314" status="run" result="completed" time="0.068" timestamp="2026-12-19T04:42:55.424" classname="StopSignalTest" />
+  </testsuite>
+  <testsuite name="TickerTest" tests="7" failures="0" disabled="0" skipped="0" errors="0" time="0.519" timestamp="2026-12-19T04:42:55.492">
+    <testcase name="DeliversTheCountItWasAskedFor" file="cpp\tests\flow_actions_test.cc" line="990" status="run" result="completed" time="0.19" timestamp="2026-12-19T04:42:55.492" classname="TickerTest" />
+    <testcase name="AnAlreadyExpiredSourceFinishesWithoutProducingTicks" file="cpp\tests\flow_actions_test.cc" line="1006" status="run" result="completed" time="0.005" timestamp="2026-12-19T04:42:55.682" classname="TickerTest" />
+    <testcase name="TicksAtRoughlyTheIntervalItWasGiven" file="cpp\tests\flow_actions_test.cc" line="1019" status="run" result="completed" time="0.17" timestamp="2026-12-19T04:42:55.688" classname="TickerTest" />
+    <testcase name="StopsGracefullyRatherThanFailing" file="cpp\tests\flow_actions_test.cc" line="1031" status="run" result="completed" time="0.043" timestamp="2026-12-19T04:42:55.858" classname="TickerTest" />
+    <testcase name="EndsOnItsOwnDurationBound" file="cpp\tests\flow_actions_test.cc" line="1057" status="run" result="completed" time="0.095" timestamp="2026-12-19T04:42:55.902" classname="TickerTest" />
+    <testcase name="DeliversOneImmediatelyWhenAsked" file="cpp\tests\flow_actions_test.cc" line="1070" status="run" result="completed" time="0.007" timestamp="2026-12-19T04:42:55.997" classname="TickerTest" />
+    <testcase name="RefusesAnIntervalTooShortToBeAClock" file="cpp\tests\flow_actions_test.cc" line="1081" status="run" result="completed" time="0.006" timestamp="2026-12-19T04:42:56.005" classname="TickerTest" />
+  </testsuite>
+</testsuites>

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="1" skipped="0" tests="1" time="0.085" timestamp="2026-12-19T01:56:51.956764+00:00" hostname="HELENAPANKO5AA4"><testcase classname="a11.gateway.tests.test_windows_daemon" name="test_ready_state_is_readable_while_atomic_rename_handle_is_open" time="0.004"><failure message="AssertionError: assert None == {'pid': 10992, 'start_token': 'published'}&#10; +  where None = &lt;function _read_state at 0x000001A107837690&gt;()&#10; +    where &lt;function _read_state at 0x000001A107837690&gt; = daemon._read_state">tmp_path = WindowsPath('C:/whim-port-20261218/rename-sharing-red-1-tmp/test_ready_state_is_readable_w0')
+monkeypatch = &lt;_pytest.monkeypatch.MonkeyPatch object at 0x000001A1077FC8A0&gt;
+
+    def test_ready_state_is_readable_while_atomic_rename_handle_is_open(
+        tmp_path, monkeypatch
+    ):
+        from a11._windows_process import _api
+    
+        monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+        directory = daemon.runtime_dir()
+        directory.mkdir(parents=True)
+        temporary = directory / "state.tmp"
+        payload = {"pid": os.getpid(), "start_token": "published"}
+        temporary.write_text(json.dumps(payload), encoding="utf-8")
+        # AtomicFile publishes before closing its DELETE-access rename handle.
+        handle = _api.CreateFileW(str(temporary), 0x10000, 7, None, 3, 0, None)
+        assert handle != ctypes.c_void_p(-1).value, ctypes.get_last_error()
+        try:
+            temporary.replace(daemon.state_file())
+&gt;           assert daemon._read_state() == payload
+E           AssertionError: assert None == {'pid': 10992, 'start_token': 'published'}
+E            +  where None = &lt;function _read_state at 0x000001A107837690&gt;()
+E            +    where &lt;function _read_state at 0x000001A107837690&gt; = daemon._read_state
+
+a11\gateway\tests\test_windows_daemon.py:36: AssertionError</failure></testcase></testsuite></testsuites>

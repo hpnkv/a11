@@ -1,0 +1,14 @@
+{
+    "schema":  1,
+    "script":  "C:\\whim-port-20261218\\native-bench-arm64-stack-final-1.ps1",
+    "user":  "HELENAPANKO5AA4\\helena",
+    "userSid":  "S-1-5-21-1033965024-470211425-1112951318-1000",
+    "userProfile":  "C:\\Users\\helena",
+    "session":  1,
+    "pid":  2712,
+    "priorityClass":  "Normal",
+    "startedUtc":  "2026-12-19T09:20:58.1345707Z",
+    "status":  "passed",
+    "memoryPriority":  5,
+    "finishedUtc":  "2026-12-19T09:24:45.5471406Z"
+}

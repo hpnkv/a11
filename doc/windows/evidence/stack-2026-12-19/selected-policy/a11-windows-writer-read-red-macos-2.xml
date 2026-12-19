@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="1" failures="1" disabled="0" errors="0" time="2.038" timestamp="2026-12-19T09:27:10.072" name="AllTests">
+  <testsuite name="WriteStdoutTest" tests="1" failures="1" disabled="0" skipped="0" errors="0" time="2.038" timestamp="2026-12-19T09:27:10.072">
+    <testcase name="DeadlineReleasesAnInputThatNeverCloses" file="cpp/tests/flow_actions_test.cc" line="1868" status="run" result="completed" time="2.038" timestamp="2026-12-19T09:27:10.072" classname="WriteStdoutTest">
+      <failure message="cpp/tests/flow_actions_test.cc:1884&#x0A;Value of: completed&#x0A;  Actual: false&#x0A;Expected: true&#x0A;=== A11 fiber dump: 2 live fibers at 2026-12-19T09:27:12.077062+00:00&#x0A;census: select=2&#x0A;&#x0A;--- 2 fibers waiting at least 0 ---&#x0A;F#2  created-at thread::internal::CreateTree()::MakeUniqueEnabler::MakeUniqueEnabler() (0x1004f5b2c)&#x0A;     select(0x874ba71b8) waited=2.001439s deadline=in 7.987167s&#x0A;     case 0x102bc9070&#x0A;     case 0x102bc9320&#x0A;     #0  a11::Future&lt;&gt;::Await() (0x10032e7bc)&#x0A;     #1  a11::ThenAfterWaiting&lt;&gt;()::{lambda()#1}::operator()() (0x10048bce8)&#x0A;     #2  std::__1::__invoke[abi:nqn210106]&lt;&gt;() (0x10048bc78)&#x0A;     #3  std::__1::invoke[abi:nqn210106]&lt;&gt;() (0x10048bc4c)&#x0A;     #4  absl::lts_20260526::internal_any_invocable::InvokeR&lt;&gt;() (0x10048bc20)&#x0A;     #5  absl::lts_20260526::internal_any_invocable::RemoteInvoker&lt;&gt;() (0x10048bab0)&#x0A;     #6  absl::lts_20260526::internal_any_invocable::Impl&lt;&gt;::operator()() (0x10048af48)&#x0A;     #7  a11::SubmitWithCancellationHook&lt;&gt;()::{lambda()#1}::operator()()::{lambda()#1}::operator()() (0x10048aebc)&#x0A;     #8  a11::exception_guard::Attempt&lt;&gt;() (0x10048ae1c)&#x0A;     #9  a11::SubmitWithCancellationHook&lt;&gt;()::{lambda()#1}::operator()() (0x10048ad38)&#x0A;     #10 std::__1::__invoke[abi:nqn210106]&lt;&gt;() (0x10048ac70)&#x0A;     #11 std::__1::invoke[abi:nqn210106]&lt;&gt;() (0x10048ac4c)&#x0A;     #12 absl::lts_20260526::internal_any_invocable::InvokeR&lt;&gt;() (0x10048ac28)&#x0A;     #13 absl::lts_20260526::internal_any_invocable::RemoteInvoker&lt;&gt;() (0x10048aad4)&#x0A;     #14 absl::lts_20260526::internal_any_invocable::Impl&lt;&gt;::operator()() (0x1004f1d00)&#x0A;     #15 a11::exception_guard::WrapConsuming&lt;&gt;()::{lambda()#1}::operator()() (0x1004f1b50)&#x0A;     #16 std::__1::__invoke[abi:nqe210106]&lt;&gt;() (0x1004f1b28)&#x0A;     #17 std::__1::invoke[abi:nqe210106]&lt;&gt;() (0x1004f1b04)&#x0A;     #18 absl::lts_20260526::internal_any_invocable::InvokeR&lt;&gt;() (0x1004f1ae0)&#x0A;     #19 absl::lts_20260526::internal_any_invocable::RemoteInvoker&lt;&gt;() (0x1004f1980)&#x0A;     #20 absl::lts_20260526::internal_any_invocable::Impl&lt;&gt;::operator()() (0x1004f1d00)&#x0A;     #21 a11::ScheduleCancelable()::$_2::operator()() (0x1004f6ec4)&#x0A;     #22 std::__1::__invoke[abi:nqn210106]&lt;&gt;() (0x1004f6ea0)&#x0A;     #23 std::__1::invoke[abi:nqn210106]&lt;&gt;() (0x1004f6e7c)&#x0A;F#1  created-at thread::internal::CreateTree()::MakeUniqueEnabler::MakeUniqueEnabler() (0x1004f5b2c)&#x0A;     select(0x874b06b98) waited=2.000939s&#x0A;     case 0x102bc46d0&#x0A;     case 0x102bcd2c0&#x0A;     #0  a11::Future&lt;&gt;::Await() (0x100303824)&#x0A;     #1  a11::sdk::flow::(anonymous namespace)::RunWriteStream() (0x100423340)&#x0A;     #2  a11::sdk::flow::WriteStderrHandler()::$_0::operator()()::{lambda()#1}::operator()() (0x1004240dc)&#x0A;     #3  std::__1::__invoke[abi:nqn210106]&lt;&gt;() (0x100424088)&#x0A;     #4  std::__1::invoke[abi:nqn210106]&lt;&gt;() (0x10042405c)&#x0A;     #5  absl::lts_20260526::internal_any_invocable::InvokeR&lt;&gt;() (0x100423ff8)&#x0A;     #6  absl::lts_20260526::internal_any_invocable::LocalInvoker&lt;&gt;() (0x100423ed8)&#x0A;     #7  absl::lts_20260526::internal_any_invocable::Impl&lt;&gt;::operator()() (0x1003b6a8c)&#x0A;     #8  a11::SubmitTask()::{lambda()#1}::operator()() (0x1003b697c)&#x0A;     #9  std::__1::__invoke[abi:nqn210106]&lt;&gt;() (0x1003b6948)&#x0A;     #10 std::__1::invoke[abi:nqn210106]&lt;&gt;() (0x1003b691c)&#x0A;     #11 absl::lts_20260526::internal_any_invocable::InvokeR&lt;&gt;() (0x1003b68f0)&#x0A;     #12 absl::lts_20260526::internal_any_invocable::RemoteInvoker&lt;&gt;() (0x1003b67a8)&#x0A;     #13 absl::lts_20260526::internal_any_invocable::Impl&lt;&gt;::operator()() (0x1003b48b4)&#x0A;     #14 a11::SubmitWithCancellationHook&lt;&gt;()::{lambda()#1}::operator()()::{lambda()#1}::operator()() (0x1003b4828)&#x0A;     #15 a11::exception_guard::Attempt&lt;&gt;() (0x1003b44fc)&#x0A;     #16 a11::SubmitWithCancellationHook&lt;&gt;()::{lambda()#1}::operator()() (0x1003b43bc)&#x0A;     #17 std::__1::__invoke[abi:nqn210106]&lt;&gt;() (0x1003b42f4)&#x0A;     #18 std::__1::invoke[abi:nqn210106]&lt;&gt;() (0x1003b42d0)&#x0A;     #19 absl::lts_20260526::internal_any_invocable::InvokeR&lt;&gt;() (0x1003b42ac)&#x0A;     #20 absl::lts_20260526::internal_any_invocable::RemoteInvoker&lt;&gt;() (0x1003b4158)&#x0A;     #21 absl::lts_20260526::internal_any_invocable::Impl&lt;&gt;::operator()() (0x1004f1d00)&#x0A;     #22 a11::exception_guard::WrapConsuming&lt;&gt;()::{lambda()#1}::operator()() (0x1004f1b50)&#x0A;     #23 std::__1::__invoke[abi:nqe210106]&lt;&gt;() (0x1004f1b28)&#x0A;&#x0A;" type=""><![CDATA[cpp/tests/flow_actions_test.cc:1884
+Value of: completed
+  Actual: false
+Expected: true
+=== A11 fiber dump: 2 live fibers at 2026-12-19T09:27:12.077062+00:00
+census: select=2
+
+--- 2 fibers waiting at least 0 ---
+F#2  created-at thread::internal::CreateTree()::MakeUniqueEnabler::MakeUniqueEnabler() (0x1004f5b2c)
+     select(0x874ba71b8) waited=2.001439s deadline=in 7.987167s
+     case 0x102bc9070
+     case 0x102bc9320
+     #0  a11::Future<>::Await() (0x10032e7bc)
+     #1  a11::ThenAfterWaiting<>()::{lambda()#1}::operator()() (0x10048bce8)
+     #2  std::__1::__invoke[abi:nqn210106]<>() (0x10048bc78)
+     #3  std::__1::invoke[abi:nqn210106]<>() (0x10048bc4c)
+     #4  absl::lts_20260526::internal_any_invocable::InvokeR<>() (0x10048bc20)
+     #5  absl::lts_20260526::internal_any_invocable::RemoteInvoker<>() (0x10048bab0)
+     #6  absl::lts_20260526::internal_any_invocable::Impl<>::operator()() (0x10048af48)
+     #7  a11::SubmitWithCancellationHook<>()::{lambda()#1}::operator()()::{lambda()#1}::operator()() (0x10048aebc)
+     #8  a11::exception_guard::Attempt<>() (0x10048ae1c)
+     #9  a11::SubmitWithCancellationHook<>()::{lambda()#1}::operator()() (0x10048ad38)
+     #10 std::__1::__invoke[abi:nqn210106]<>() (0x10048ac70)
+     #11 std::__1::invoke[abi:nqn210106]<>() (0x10048ac4c)
+     #12 absl::lts_20260526::internal_any_invocable::InvokeR<>() (0x10048ac28)
+     #13 absl::lts_20260526::internal_any_invocable::RemoteInvoker<>() (0x10048aad4)
+     #14 absl::lts_20260526::internal_any_invocable::Impl<>::operator()() (0x1004f1d00)
+     #15 a11::exception_guard::WrapConsuming<>()::{lambda()#1}::operator()() (0x1004f1b50)
+     #16 std::__1::__invoke[abi:nqe210106]<>() (0x1004f1b28)
+     #17 std::__1::invoke[abi:nqe210106]<>() (0x1004f1b04)
+     #18 absl::lts_20260526::internal_any_invocable::InvokeR<>() (0x1004f1ae0)
+     #19 absl::lts_20260526::internal_any_invocable::RemoteInvoker<>() (0x1004f1980)
+     #20 absl::lts_20260526::internal_any_invocable::Impl<>::operator()() (0x1004f1d00)
+     #21 a11::ScheduleCancelable()::$_2::operator()() (0x1004f6ec4)
+     #22 std::__1::__invoke[abi:nqn210106]<>() (0x1004f6ea0)
+     #23 std::__1::invoke[abi:nqn210106]<>() (0x1004f6e7c)
+F#1  created-at thread::internal::CreateTree()::MakeUniqueEnabler::MakeUniqueEnabler() (0x1004f5b2c)
+     select(0x874b06b98) waited=2.000939s
+     case 0x102bc46d0
+     case 0x102bcd2c0
+     #0  a11::Future<>::Await() (0x100303824)
+     #1  a11::sdk::flow::(anonymous namespace)::RunWriteStream() (0x100423340)
+     #2  a11::sdk::flow::WriteStderrHandler()::$_0::operator()()::{lambda()#1}::operator()() (0x1004240dc)
+     #3  std::__1::__invoke[abi:nqn210106]<>() (0x100424088)
+     #4  std::__1::invoke[abi:nqn210106]<>() (0x10042405c)
+     #5  absl::lts_20260526::internal_any_invocable::InvokeR<>() (0x100423ff8)
+     #6  absl::lts_20260526::internal_any_invocable::LocalInvoker<>() (0x100423ed8)
+     #7  absl::lts_20260526::internal_any_invocable::Impl<>::operator()() (0x1003b6a8c)
+     #8  a11::SubmitTask()::{lambda()#1}::operator()() (0x1003b697c)
+     #9  std::__1::__invoke[abi:nqn210106]<>() (0x1003b6948)
+     #10 std::__1::invoke[abi:nqn210106]<>() (0x1003b691c)
+     #11 absl::lts_20260526::internal_any_invocable::InvokeR<>() (0x1003b68f0)
+     #12 absl::lts_20260526::internal_any_invocable::RemoteInvoker<>() (0x1003b67a8)
+     #13 absl::lts_20260526::internal_any_invocable::Impl<>::operator()() (0x1003b48b4)
+     #14 a11::SubmitWithCancellationHook<>()::{lambda()#1}::operator()()::{lambda()#1}::operator()() (0x1003b4828)
+     #15 a11::exception_guard::Attempt<>() (0x1003b44fc)
+     #16 a11::SubmitWithCancellationHook<>()::{lambda()#1}::operator()() (0x1003b43bc)
+     #17 std::__1::__invoke[abi:nqn210106]<>() (0x1003b42f4)
+     #18 std::__1::invoke[abi:nqn210106]<>() (0x1003b42d0)
+     #19 absl::lts_20260526::internal_any_invocable::InvokeR<>() (0x1003b42ac)
+     #20 absl::lts_20260526::internal_any_invocable::RemoteInvoker<>() (0x1003b4158)
+     #21 absl::lts_20260526::internal_any_invocable::Impl<>::operator()() (0x1004f1d00)
+     #22 a11::exception_guard::WrapConsuming<>()::{lambda()#1}::operator()() (0x1004f1b50)
+     #23 std::__1::__invoke[abi:nqe210106]<>() (0x1004f1b28)
+
+]]></failure>
+    </testcase>
+  </testsuite>
+</testsuites>

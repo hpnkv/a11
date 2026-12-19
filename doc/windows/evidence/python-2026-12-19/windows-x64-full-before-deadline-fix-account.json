@@ -1,0 +1,15 @@
+﻿{
+    "schema":  1,
+    "script":  "C:\\whim-port-20261218\\a11-python-full-x64-desktop-1.ps1",
+    "user":  "HELENAPANKO5AA4\\helena",
+    "userSid":  "S-1-5-21-1033965024-470211425-1112951318-1000",
+    "userProfile":  "C:\\Users\\helena",
+    "session":  1,
+    "pid":  6264,
+    "priorityClass":  "Normal",
+    "startedUtc":  "2026-12-19T04:31:08.0165852Z",
+    "status":  "failed",
+    "memoryPriority":  5,
+    "error":  "Full Python suite exit: 1",
+    "finishedUtc":  "2026-12-19T04:34:24.0478921Z"
+}

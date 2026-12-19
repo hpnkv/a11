@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="32" failures="0" disabled="0" errors="0" time="0.522" timestamp="2026-12-19T04:52:25.523" name="AllTests">
+  <testsuite name="HttpActionsTest" tests="32" failures="0" disabled="0" skipped="0" errors="0" time="0.521" timestamp="2026-12-19T04:52:25.524">
+    <testcase name="SchemasValidate" file="cpp\tests\http_actions_test.cc" line="311" status="run" result="completed" time="0.011" timestamp="2026-12-19T04:52:25.524" classname="HttpActionsTest" />
+    <testcase name="RegistersAllActions" file="cpp\tests\http_actions_test.cc" line="317" status="run" result="completed" time="0.007" timestamp="2026-12-19T04:52:25.536" classname="HttpActionsTest" />
+    <testcase name="WebRenderReportsUnimplementedOnUnsupportedPlatforms" file="cpp\tests\http_actions_test.cc" line="327" status="run" result="completed" time="0." timestamp="2026-12-19T04:52:25.544" classname="HttpActionsTest" />
+    <testcase name="WebRenderDeclaresUtf8OutputsAsText" file="cpp\tests\http_actions_test.cc" line="334" status="run" result="completed" time="0." timestamp="2026-12-19T04:52:25.544" classname="HttpActionsTest" />
+    <testcase name="WebRenderDescribesEveryOption" file="cpp\tests\http_actions_test.cc" line="343" status="run" result="completed" time="0.005" timestamp="2026-12-19T04:52:25.545" classname="HttpActionsTest" />
+    <testcase name="MakeHttpRequestDeclaresAPortPerConcern" file="cpp\tests\http_actions_test.cc" line="384" status="run" result="completed" time="0." timestamp="2026-12-19T04:52:25.551" classname="HttpActionsTest" />
+    <testcase name="SeparatesStatusHeadersAndBody" file="cpp\tests\http_actions_test.cc" line="396" status="run" result="completed" time="0.21" timestamp="2026-12-19T04:52:25.551" classname="HttpActionsTest" />
+    <testcase name="DeliversTrailersOnTheirOwnPort" file="cpp\tests\http_actions_test.cc" line="432" status="run" result="completed" time="0.018" timestamp="2026-12-19T04:52:25.761" classname="HttpActionsTest" />
+    <testcase name="ReportsAnEmptyTrailerObjectWhenThereAreNone" file="cpp\tests\http_actions_test.cc" line="449" status="run" result="completed" time="0.008" timestamp="2026-12-19T04:52:25.780" classname="HttpActionsTest" />
+    <testcase name="ReportsTheRedirectChainItFollowed" file="cpp\tests\http_actions_test.cc" line="464" status="run" result="completed" time="0.013" timestamp="2026-12-19T04:52:25.789" classname="HttpActionsTest" />
+    <testcase name="GivesUpAfterTooManyRedirects" file="cpp\tests\http_actions_test.cc" line="485" status="run" result="completed" time="0.013" timestamp="2026-12-19T04:52:25.802" classname="HttpActionsTest" />
+    <testcase name="RewritesASeeOtherToABodylessGet" file="cpp\tests\http_actions_test.cc" line="496" status="run" result="completed" time="0.01" timestamp="2026-12-19T04:52:25.815" classname="HttpActionsTest" />
+    <testcase name="DeliversAnErrorResponseRatherThanFailing" file="cpp\tests\http_actions_test.cc" line="509" status="run" result="completed" time="0.007" timestamp="2026-12-19T04:52:25.826" classname="HttpActionsTest" />
+    <testcase name="FailsWhenThereIsNoResponseAtAll" file="cpp\tests\http_actions_test.cc" line="524" status="run" result="completed" time="0.004" timestamp="2026-12-19T04:52:25.833" classname="HttpActionsTest" />
+    <testcase name="SendsActionHeadersAsRequestHeaders" file="cpp\tests\http_actions_test.cc" line="533" status="run" result="completed" time="0.008" timestamp="2026-12-19T04:52:25.838" classname="HttpActionsTest" />
+    <testcase name="OptionsHeadersBeatActionHeaders" file="cpp\tests\http_actions_test.cc" line="556" status="run" result="completed" time="0.007" timestamp="2026-12-19T04:52:25.846" classname="HttpActionsTest" />
+    <testcase name="BuffersARequestBodyWithAContentLength" file="cpp\tests\http_actions_test.cc" line="575" status="run" result="completed" time="0.011" timestamp="2026-12-19T04:52:25.854" classname="HttpActionsTest" />
+    <testcase name="StreamsARequestBodyWithoutAContentLength" file="cpp\tests\http_actions_test.cc" line="588" status="run" result="completed" time="0.011" timestamp="2026-12-19T04:52:25.865" classname="HttpActionsTest" />
+    <testcase name="OmitClosesPortsWithoutWritingThem" file="cpp\tests\http_actions_test.cc" line="633" status="run" result="completed" time="0.007" timestamp="2026-12-19T04:52:25.877" classname="HttpActionsTest" />
+    <testcase name="DeliversAPushedResponseWithItsBodyOnANode" file="cpp\tests\http_actions_test.cc" line="655" status="run" result="completed" time="0.014" timestamp="2026-12-19T04:52:25.885" classname="HttpActionsTest" />
+    <testcase name="DeliversNoPushesWhenNotAskedFor" file="cpp\tests\http_actions_test.cc" line="697" status="run" result="completed" time="0.006" timestamp="2026-12-19T04:52:25.899" classname="HttpActionsTest" />
+    <testcase name="RejectsANonHttpUrlAndAPassedDeadline" file="cpp\tests\http_actions_test.cc" line="710" status="run" result="completed" time="0.004" timestamp="2026-12-19T04:52:25.906" classname="HttpActionsTest" />
+    <testcase name="RejectsUnusableOptions" file="cpp\tests\http_actions_test.cc" line="727" status="run" result="completed" time="0.001" timestamp="2026-12-19T04:52:25.911" classname="HttpActionsTest" />
+    <testcase name="WebFetchHandsBackTextAndJson" file="cpp\tests\http_actions_test.cc" line="758" status="run" result="completed" time="0.008" timestamp="2026-12-19T04:52:25.913" classname="HttpActionsTest" />
+    <testcase name="WebFetchClosesJsonEmptyForAPageThatIsNotJson" file="cpp\tests\http_actions_test.cc" line="785" status="run" result="completed" time="0.006" timestamp="2026-12-19T04:52:25.921" classname="HttpActionsTest" />
+    <testcase name="WebFetchReportsAnErrorResponseAsData" file="cpp\tests\http_actions_test.cc" line="800" status="run" result="completed" time="0.006" timestamp="2026-12-19T04:52:25.928" classname="HttpActionsTest" />
+    <testcase name="WebFetchStreamsTheElementsOfAJsonArray" file="cpp\tests\http_actions_test.cc" line="815" status="run" result="completed" time="0.007" timestamp="2026-12-19T04:52:25.934" classname="HttpActionsTest" />
+    <testcase name="WebFetchStreamsNdjsonLines" file="cpp\tests\http_actions_test.cc" line="830" status="run" result="completed" time="0.006" timestamp="2026-12-19T04:52:25.941" classname="HttpActionsTest" />
+    <testcase name="WebFetchDecodesServerSentEvents" file="cpp\tests\http_actions_test.cc" line="846" status="run" result="completed" time="0.007" timestamp="2026-12-19T04:52:25.948" classname="HttpActionsTest" />
+    <testcase name="WebFetchFollowsRedirects" file="cpp\tests\http_actions_test.cc" line="872" status="run" result="completed" time="0.007" timestamp="2026-12-19T04:52:25.956" classname="HttpActionsTest" />
+    <testcase name="WebFetchStreamsTheBodyForACallerThatWantsBytes" file="cpp\tests\http_actions_test.cc" line="885" status="run" result="completed" time="0.006" timestamp="2026-12-19T04:52:25.963" classname="HttpActionsTest" />
+    <testcase name="WebFetchLimitsTotalStreamedBodyBytes" file="cpp\tests\http_actions_test.cc" line="899" status="run" result="completed" time="0.075" timestamp="2026-12-19T04:52:25.970" classname="HttpActionsTest" />
+  </testsuite>
+</testsuites>

@@ -1,0 +1,3511 @@
+{
+  "environment": {
+    "a11": "unknown",
+    "allocator": "system",
+    "clock_call_ns": 95.6,
+    "clocksource": "",
+    "cpu_count": 4,
+    "event_loop": "asyncio",
+    "machine": "ARM64",
+    "native": {
+      "built": "2026-12-19T11:30:01",
+      "bytes": 50169344,
+      "path": "C:\\whim-port-20261218\\a11\\a11\\_native.cp314-win_amd64.pyd"
+    },
+    "platform": "Windows-11-10.0.26300-SP0",
+    "python": "3.14.11",
+    "python_architecture": "win-amd64",
+    "revision": "unknown",
+    "rss_source": "GetProcessMemoryInfo.WorkingSetSize"
+  },
+  "recorded_at": 1797685272.150147,
+  "results": [
+    {
+      "metrics": {
+        "max_us": 28.125,
+        "mean_us": 0.44783025,
+        "ops_per_s": 2232988.9506124253,
+        "p50_us": 0.417,
+        "p90_us": 0.459,
+        "p99_us": 0.625,
+        "stdev_us": 0.3373009607632983
+      },
+      "name": "bare_coroutine",
+      "note": "",
+      "params": {},
+      "suite": "runtime"
+    },
+    {
+      "metrics": {
+        "max_us": 95.25,
+        "mean_us": 3.8419596499999997,
+        "ops_per_s": 260283.8371818923,
+        "p50_us": 3.708,
+        "p90_us": 4.084,
+        "p99_us": 5.084,
+        "stdev_us": 1.058481220970233
+      },
+      "name": "event_loop_turn",
+      "note": "",
+      "params": {},
+      "suite": "runtime"
+    },
+    {
+      "metrics": {
+        "max_us": 239.083,
+        "mean_us": 11.002323899999999,
+        "ops_per_s": 90889.88918059393,
+        "p50_us": 11.208,
+        "p90_us": 11.417,
+        "p99_us": 14.666,
+        "stdev_us": 2.0707857032924095
+      },
+      "name": "native_await",
+      "note": "7.5us above an event-loop turn -- that excess is A11's per-await marshalling",
+      "params": {},
+      "suite": "runtime"
+    },
+    {
+      "metrics": {
+        "max_us": 4708.5,
+        "mean_us": 90.46143185,
+        "ops_per_s": 11054.434796678492,
+        "p50_us": 89.0,
+        "p90_us": 93.292,
+        "p99_us": 114.875,
+        "stdev_us": 39.79975097778942
+      },
+      "name": "thread_offload",
+      "note": "",
+      "params": {},
+      "suite": "runtime"
+    },
+    {
+      "metrics": {
+        "max_us": 28.083,
+        "mean_us": 0.9892052,
+        "ops_per_s": 1010912.5993272174,
+        "p50_us": 0.958,
+        "p90_us": 1.083,
+        "p99_us": 1.125,
+        "stdev_us": 0.2997492316471448
+      },
+      "name": "await_already_resolved",
+      "note": "no loop turn at all -- this is Python's scheduling cost",
+      "params": {},
+      "suite": "runtime"
+    },
+    {
+      "metrics": {
+        "max_us": 48.667,
+        "mean_us": 7.9325995,
+        "ops_per_s": 126062.08091055146,
+        "p50_us": 8.041,
+        "p90_us": 8.375,
+        "p99_us": 10.0,
+        "stdev_us": 0.9622420206918161
+      },
+      "name": "call_soon_round_trip",
+      "note": "one full turn, scheduled the way A11's callbacks are",
+      "params": {},
+      "suite": "runtime"
+    },
+    {
+      "metrics": {
+        "max_us": 8.875,
+        "mean_us": 1.4480849,
+        "ops_per_s": 690567.2450558665,
+        "p50_us": 1.417,
+        "p90_us": 1.583,
+        "p99_us": 1.625,
+        "stdev_us": 0.21669743210486836
+      },
+      "name": "io_poll_syscall",
+      "note": "the kernel poll a turn ends with; on macOS this is most of the turn, on Linux it is not",
+      "params": {},
+      "suite": "runtime"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.223886959,
+        "ns_per_op": 11194.34795,
+        "ops_per_s": 89330.79483204737,
+        "window": 1.0
+      },
+      "name": "native_await",
+      "note": "",
+      "params": {
+        "in_flight": 1
+      },
+      "suite": "runtime"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.388392709,
+        "ns_per_op": 19419.63545,
+        "ops_per_s": 51494.27251478091,
+        "window": 8.0
+      },
+      "name": "native_await",
+      "note": "0.58x sequential -- LOSS",
+      "params": {
+        "in_flight": 8
+      },
+      "suite": "runtime"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.346886083,
+        "ns_per_op": 17344.30415,
+        "ops_per_s": 57655.81549721613,
+        "window": 64.0
+      },
+      "name": "native_await",
+      "note": "0.65x sequential -- LOSS",
+      "params": {
+        "in_flight": 64
+      },
+      "suite": "runtime"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.324392292,
+        "ns_per_op": 16219.6146,
+        "ops_per_s": 61653.74607606274,
+        "window": 512.0
+      },
+      "name": "native_await",
+      "note": "0.69x sequential -- LOSS; best window is 0.69x one-at-a-time",
+      "params": {
+        "in_flight": 512
+      },
+      "suite": "runtime"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 1.704027375,
+        "mib_per_s": 3.5818178243762078,
+        "ns_per_op": 17040.27375,
+        "ops_per_s": 58684.50323457979
+      },
+      "name": "to_chunk",
+      "note": "",
+      "params": {
+        "repr": "json",
+        "size": "64B"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 1.548874542,
+        "mib_per_s": 3.9406133030753887,
+        "ns_per_op": 15488.74542,
+        "ops_per_s": 64563.00835758717
+      },
+      "name": "from_chunk",
+      "note": "",
+      "params": {
+        "repr": "json",
+        "size": "64B"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 1.947210417,
+        "mib_per_s": 50.15187323743657,
+        "ns_per_op": 19472.10417,
+        "ops_per_s": 51355.518195135046
+      },
+      "name": "to_chunk",
+      "note": "",
+      "params": {
+        "repr": "json",
+        "size": "1K"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 1.598550167,
+        "mib_per_s": 61.09051315122098,
+        "ns_per_op": 15985.50167,
+        "ops_per_s": 62556.685466850286
+      },
+      "name": "from_chunk",
+      "note": "",
+      "params": {
+        "repr": "json",
+        "size": "1K"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 1.698018209,
+        "mib_per_s": 368.07614705620625,
+        "ns_per_op": 169801.8209,
+        "ops_per_s": 5889.2183528993
+      },
+      "name": "to_chunk",
+      "note": "",
+      "params": {
+        "repr": "json",
+        "size": "64K"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.571443625,
+        "mib_per_s": 1093.7211872824726,
+        "ns_per_op": 57144.3625,
+        "ops_per_s": 17499.53899651956
+      },
+      "name": "from_chunk",
+      "note": "",
+      "params": {
+        "repr": "json",
+        "size": "64K"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 1.888907791,
+        "mib_per_s": 264.70323346768384,
+        "ns_per_op": 3777815.582,
+        "ops_per_s": 264.70323346768384
+      },
+      "name": "to_chunk",
+      "note": "",
+      "params": {
+        "repr": "json",
+        "size": "1M"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.812063166,
+        "mib_per_s": 615.7156498833245,
+        "ns_per_op": 1624126.332,
+        "ops_per_s": 615.7156498833245
+      },
+      "name": "from_chunk",
+      "note": "",
+      "params": {
+        "repr": "json",
+        "size": "1M"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 1.528708125,
+        "mib_per_s": 3.5559067912428506,
+        "ns_per_op": 15287.08125,
+        "ops_per_s": 65414.710869022165
+      },
+      "name": "to_chunk",
+      "note": "",
+      "params": {
+        "repr": "msgpack",
+        "size": "64B"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 1.341463291,
+        "mib_per_s": 4.05224924154531,
+        "ns_per_op": 13414.63291,
+        "ops_per_s": 74545.46141583535
+      },
+      "name": "from_chunk",
+      "note": "",
+      "params": {
+        "repr": "msgpack",
+        "size": "64B"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 1.475944375,
+        "mib_per_s": 65.77757743082712,
+        "ns_per_op": 14759.44375,
+        "ops_per_s": 67753.230876333
+      },
+      "name": "to_chunk",
+      "note": "",
+      "params": {
+        "repr": "msgpack",
+        "size": "1K"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 1.341618625,
+        "mib_per_s": 72.36337033570643,
+        "ns_per_op": 13416.18625,
+        "ops_per_s": 74536.83046476789
+      },
+      "name": "from_chunk",
+      "note": "",
+      "params": {
+        "repr": "msgpack",
+        "size": "1K"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.212240625,
+        "mib_per_s": 2944.501221389711,
+        "ns_per_op": 21224.0625,
+        "ops_per_s": 47116.33317137094
+      },
+      "name": "to_chunk",
+      "note": "",
+      "params": {
+        "repr": "msgpack",
+        "size": "64K"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.223986833,
+        "mib_per_s": 2790.0871277599413,
+        "ns_per_op": 22398.6833,
+        "ops_per_s": 44645.48146006422
+      },
+      "name": "from_chunk",
+      "note": "",
+      "params": {
+        "repr": "msgpack",
+        "size": "64K"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.549158917,
+        "mib_per_s": 910.4797849460527,
+        "ns_per_op": 1098317.834,
+        "ops_per_s": 910.483258164048
+      },
+      "name": "to_chunk",
+      "note": "",
+      "params": {
+        "repr": "msgpack",
+        "size": "1M"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.379318708,
+        "mib_per_s": 1318.1477267168357,
+        "ns_per_op": 758637.416,
+        "ops_per_s": 1318.1527550705462
+      },
+      "name": "from_chunk",
+      "note": "",
+      "params": {
+        "repr": "msgpack",
+        "size": "1M"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 1.00302775,
+        "mib_per_s": 6.085091489243443,
+        "ns_per_op": 10030.2775,
+        "ops_per_s": 99698.13895976458
+      },
+      "name": "to_chunk",
+      "note": "",
+      "params": {
+        "repr": "bytes-default",
+        "size": "64B"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 1.281491417,
+        "mib_per_s": 4.762822086852885,
+        "ns_per_op": 12814.91417,
+        "ops_per_s": 78034.07707099766
+      },
+      "name": "from_chunk",
+      "note": "",
+      "params": {
+        "repr": "bytes-default",
+        "size": "64B"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.943773166,
+        "mib_per_s": 103.47428123422614,
+        "ns_per_op": 9437.73166,
+        "ops_per_s": 105957.66398384757
+      },
+      "name": "to_chunk",
+      "note": "",
+      "params": {
+        "repr": "bytes-default",
+        "size": "1K"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 1.297174125,
+        "mib_per_s": 75.28384055610114,
+        "ns_per_op": 12971.74125,
+        "ops_per_s": 77090.65272944757
+      },
+      "name": "from_chunk",
+      "note": "",
+      "params": {
+        "repr": "bytes-default",
+        "size": "1K"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.120459125,
+        "mib_per_s": 5188.4819850716995,
+        "ns_per_op": 12045.9125,
+        "ops_per_s": 83015.71176114719
+      },
+      "name": "to_chunk",
+      "note": "",
+      "params": {
+        "repr": "bytes-default",
+        "size": "64K"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.14827525,
+        "mib_per_s": 4215.133678749488,
+        "ns_per_op": 14827.525,
+        "ops_per_s": 67442.13885999181
+      },
+      "name": "from_chunk",
+      "note": "",
+      "params": {
+        "repr": "bytes-default",
+        "size": "64K"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.188318917,
+        "mib_per_s": 2655.070494059819,
+        "ns_per_op": 376637.834,
+        "ops_per_s": 2655.070494059819
+      },
+      "name": "to_chunk",
+      "note": "",
+      "params": {
+        "repr": "bytes-default",
+        "size": "1M"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.185638375,
+        "mib_per_s": 2693.4086230823773,
+        "ns_per_op": 371276.75,
+        "ops_per_s": 2693.4086230823773
+      },
+      "name": "from_chunk",
+      "note": "",
+      "params": {
+        "repr": "bytes-default",
+        "size": "1M"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 1.246563417,
+        "mib_per_s": 5.049282212556099,
+        "ns_per_op": 12465.63417,
+        "ops_per_s": 80220.54765626095
+      },
+      "name": "to_chunk",
+      "note": "",
+      "params": {
+        "repr": "bytes-msgpack",
+        "size": "64B"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 1.778399042,
+        "mib_per_s": 3.5392790592164802,
+        "ns_per_op": 17783.99042,
+        "ops_per_s": 56230.349678742125
+      },
+      "name": "from_chunk",
+      "note": "",
+      "params": {
+        "repr": "bytes-msgpack",
+        "size": "64B"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 1.157144542,
+        "mib_per_s": 84.64141577822166,
+        "ns_per_op": 11571.44542,
+        "ops_per_s": 86419.62725517484
+      },
+      "name": "to_chunk",
+      "note": "",
+      "params": {
+        "repr": "bytes-msgpack",
+        "size": "1K"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 1.759758375,
+        "mib_per_s": 55.65670474216204,
+        "ns_per_op": 17597.58375,
+        "ops_per_s": 56825.983283074296
+      },
+      "name": "from_chunk",
+      "note": "",
+      "params": {
+        "repr": "bytes-msgpack",
+        "size": "1K"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.18734725,
+        "mib_per_s": 3336.305623465625,
+        "ns_per_op": 18734.725,
+        "ops_per_s": 53376.81764744345
+      },
+      "name": "to_chunk",
+      "note": "",
+      "params": {
+        "repr": "bytes-msgpack",
+        "size": "64K"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.224788834,
+        "mib_per_s": 2780.5993411390723,
+        "ns_per_op": 22478.8834,
+        "ops_per_s": 44486.195430863794
+      },
+      "name": "from_chunk",
+      "note": "",
+      "params": {
+        "repr": "bytes-msgpack",
+        "size": "64K"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.528113042,
+        "mib_per_s": 946.7715137127612,
+        "ns_per_op": 1056226.084,
+        "ops_per_s": 946.7669991759076
+      },
+      "name": "to_chunk",
+      "note": "",
+      "params": {
+        "repr": "bytes-msgpack",
+        "size": "1M"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.3531345,
+        "mib_per_s": 1415.897863804842,
+        "ns_per_op": 706269.0,
+        "ops_per_s": 1415.8911123098987
+      },
+      "name": "from_chunk",
+      "note": "",
+      "params": {
+        "repr": "bytes-msgpack",
+        "size": "1M"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.94026325,
+        "mib_per_s": 6.491283823971638,
+        "ns_per_op": 9402.6325,
+        "ops_per_s": 106353.19417195131
+      },
+      "name": "to_chunk",
+      "note": "",
+      "params": {
+        "repr": "text",
+        "size": "64B"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 1.258372458,
+        "mib_per_s": 4.850325184882583,
+        "ns_per_op": 12583.72458,
+        "ops_per_s": 79467.72782911624
+      },
+      "name": "from_chunk",
+      "note": "",
+      "params": {
+        "repr": "text",
+        "size": "64B"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 1.01300575,
+        "mib_per_s": 96.40246365827637,
+        "ns_per_op": 10130.0575,
+        "ops_per_s": 98716.12278607501
+      },
+      "name": "to_chunk",
+      "note": "",
+      "params": {
+        "repr": "text",
+        "size": "1K"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 1.285421042,
+        "mib_per_s": 75.97218872973762,
+        "ns_per_op": 12854.21042,
+        "ops_per_s": 77795.52125925133
+      },
+      "name": "from_chunk",
+      "note": "",
+      "params": {
+        "repr": "text",
+        "size": "1K"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.144293416,
+        "mib_per_s": 4331.451963130459,
+        "ns_per_op": 14429.3416,
+        "ops_per_s": 69303.23141008735
+      },
+      "name": "to_chunk",
+      "note": "",
+      "params": {
+        "repr": "text",
+        "size": "64K"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.210160167,
+        "mib_per_s": 2973.922265678443,
+        "ns_per_op": 21016.0167,
+        "ops_per_s": 47582.75625085509
+      },
+      "name": "from_chunk",
+      "note": "",
+      "params": {
+        "repr": "text",
+        "size": "64K"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.33868625,
+        "mib_per_s": 1476.292586427704,
+        "ns_per_op": 677372.5,
+        "ops_per_s": 1476.292586427704
+      },
+      "name": "to_chunk",
+      "note": "",
+      "params": {
+        "repr": "text",
+        "size": "1M"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.372134584,
+        "mib_per_s": 1343.5999272779227,
+        "ns_per_op": 744269.168,
+        "ops_per_s": 1343.5999272779227
+      },
+      "name": "from_chunk",
+      "note": "",
+      "params": {
+        "repr": "text",
+        "size": "1M"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "dispatch_tax_us": 14.619458340000001,
+        "elapsed_s": 0.824361167,
+        "encoder_ops_per_s": 535399.2606136211,
+        "ns_per_op": 16487.22334,
+        "ops_per_s": 60653.02685467231,
+        "p50_us": 16.48722334
+      },
+      "name": "to_chunk_dispatch",
+      "note": "bare encoder 1868ns, registry adds 14619ns",
+      "params": {
+        "repr": "json"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "dispatch_tax_us": 15.893665,
+        "elapsed_s": 0.807310667,
+        "encoder_ops_per_s": 3959637.9845537688,
+        "ns_per_op": 16146.21334,
+        "ops_per_s": 61934.02619812034,
+        "p50_us": 16.14621334
+      },
+      "name": "to_chunk_dispatch",
+      "note": "bare encoder 253ns, registry adds 15894ns",
+      "params": {
+        "repr": "msgpack"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "dispatch_tax_us": 10.94462834,
+        "elapsed_s": 0.757195042,
+        "encoder_ops_per_s": 238136.4867366907,
+        "ns_per_op": 15143.90084,
+        "ops_per_s": 66033.1846177091,
+        "p50_us": 15.14390084
+      },
+      "name": "from_chunk_dispatch",
+      "note": "bare encoder 4199ns, registry adds 10945ns",
+      "params": {
+        "repr": "json"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "dispatch_tax_us": 11.8359825,
+        "elapsed_s": 0.682697,
+        "encoder_ops_per_s": 550067.8646227978,
+        "ns_per_op": 13653.94,
+        "ops_per_s": 73238.93323099412,
+        "p50_us": 13.65394
+      },
+      "name": "from_chunk_dispatch",
+      "note": "bare encoder 1818ns, registry adds 11836ns",
+      "params": {
+        "repr": "msgpack"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.006437833,
+        "inflation": 1.0,
+        "mib_per_s": 15533.177079927362,
+        "ns_per_op": 16094.5825,
+        "ops_per_s": 62132.70831970945,
+        "wire_bytes": 262144.0
+      },
+      "name": "bytes_payload",
+      "note": "application/octet-stream -> 1.00x the payload",
+      "params": {
+        "asked_for": "default"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.014153791,
+        "inflation": 1.0000190734863281,
+        "mib_per_s": 7065.244922720704,
+        "ns_per_op": 35384.4775,
+        "ops_per_s": 28260.979690882818,
+        "wire_bytes": 262149.0
+      },
+      "name": "bytes_payload",
+      "note": "application/x-msgpack;type=bytes -> 1.00x the payload",
+      "params": {
+        "asked_for": "msgpack"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.580419041,
+        "inflation": 1.3333511352539062,
+        "mib_per_s": 172.28931674555454,
+        "ns_per_op": 1451047.6025,
+        "ops_per_s": 689.1572669822182,
+        "wire_bytes": 349530.0
+      },
+      "name": "bytes_payload",
+      "note": "application/json;type=bytes -> 1.33x the payload",
+      "params": {
+        "asked_for": "json"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.528396292,
+        "mib_per_s": 2.2380099373289126,
+        "ns_per_op": 26419.8146,
+        "ops_per_s": 37850.37916200971
+      },
+      "name": "model_to_chunk",
+      "note": "",
+      "params": {
+        "floats": 4,
+        "repr": "json"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.309251166,
+        "mib_per_s": 3.8239343367382808,
+        "ns_per_op": 15462.5583,
+        "ops_per_s": 64672.35114644644
+      },
+      "name": "model_from_chunk",
+      "note": "",
+      "params": {
+        "floats": 4,
+        "repr": "json"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.459111542,
+        "mib_per_s": 2.7419264873464018,
+        "ns_per_op": 22955.5771,
+        "ops_per_s": 43562.39861205668
+      },
+      "name": "model_to_chunk",
+      "note": "",
+      "params": {
+        "floats": 4,
+        "repr": "msgpack"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.319753083,
+        "mib_per_s": 3.9369443629609977,
+        "ns_per_op": 15987.65415,
+        "ops_per_s": 62548.26321721502
+      },
+      "name": "model_from_chunk",
+      "note": "",
+      "params": {
+        "floats": 4,
+        "repr": "msgpack"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.356432167,
+        "mib_per_s": 4.762590025167748,
+        "ns_per_op": 71286.4334,
+        "ops_per_s": 14027.914601770495
+      },
+      "name": "model_to_chunk",
+      "note": "",
+      "params": {
+        "floats": 64,
+        "repr": "json"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.101151958,
+        "mib_per_s": 16.78208031527304,
+        "ns_per_op": 20230.3916,
+        "ops_per_s": 49430.58047378578
+      },
+      "name": "model_from_chunk",
+      "note": "",
+      "params": {
+        "floats": 64,
+        "repr": "json"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.307987792,
+        "mib_per_s": 9.41326246423105,
+        "ns_per_op": 61597.5584,
+        "ops_per_s": 16234.409706732793
+      },
+      "name": "model_to_chunk",
+      "note": "",
+      "params": {
+        "floats": 64,
+        "repr": "msgpack"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.101630375,
+        "mib_per_s": 28.526608525010364,
+        "ns_per_op": 20326.075,
+        "ops_per_s": 49197.88990250209
+      },
+      "name": "model_from_chunk",
+      "note": "",
+      "params": {
+        "floats": 64,
+        "repr": "msgpack"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.24834525,
+        "mib_per_s": 7.313299306232956,
+        "ns_per_op": 795978.3653846154,
+        "ops_per_s": 1256.3155526429437
+      },
+      "name": "model_to_chunk",
+      "note": "",
+      "params": {
+        "floats": 1024,
+        "repr": "json"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.022408833,
+        "mib_per_s": 81.04943013012993,
+        "ns_per_op": 71823.18269230769,
+        "ops_per_s": 13923.081135014929
+      },
+      "name": "model_from_chunk",
+      "note": "",
+      "params": {
+        "floats": 1024,
+        "repr": "json"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.203082583,
+        "mib_per_s": 13.549704478473172,
+        "ns_per_op": 650905.7147435897,
+        "ops_per_s": 1536.3208178221762
+      },
+      "name": "model_to_chunk",
+      "note": "",
+      "params": {
+        "floats": 1024,
+        "repr": "msgpack"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.019455167,
+        "mib_per_s": 141.4384664174304,
+        "ns_per_op": 62356.304487179485,
+        "ops_per_s": 16036.870822028925
+      },
+      "name": "model_from_chunk",
+      "note": "",
+      "params": {
+        "floats": 1024,
+        "repr": "msgpack"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 1.023693958,
+        "mib_per_s": 14.905616022498787,
+        "ns_per_op": 5118.46979,
+        "ops_per_s": 195370.8903300961
+      },
+      "name": "wire_to_msgpack",
+      "note": "",
+      "params": {
+        "frags": 1,
+        "size": "64B"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 3.32999625,
+        "mib_per_s": 4.582224097849959,
+        "ns_per_op": 16649.98125,
+        "ops_per_s": 60060.12769533899
+      },
+      "name": "wire_from_msgpack",
+      "note": "",
+      "params": {
+        "frags": 1,
+        "size": "64B"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.016281334,
+        "mib_per_s": 753.2340815891757,
+        "ns_per_op": 5210.02688,
+        "ops_per_s": 191937.5893891741
+      },
+      "name": "wire_to_msgpack",
+      "note": "",
+      "params": {
+        "frags": 1,
+        "size": "4K"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.048441791,
+        "mib_per_s": 253.16272188484157,
+        "ns_per_op": 15501.37312,
+        "ops_per_s": 64510.414158716805
+      },
+      "name": "wire_from_msgpack",
+      "note": "",
+      "params": {
+        "frags": 1,
+        "size": "4K"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.485121834,
+        "items_per_s": 412267.57070678455,
+        "mib_per_s": 30.077428015774746,
+        "ns_per_op": 19404.87336,
+        "ops_per_s": 51533.44633834807
+      },
+      "name": "wire_to_msgpack",
+      "note": "",
+      "params": {
+        "frags": 8,
+        "size": "64B"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 1.647612625,
+        "items_per_s": 121387.75642120368,
+        "mib_per_s": 8.855975500318605,
+        "ns_per_op": 65904.505,
+        "ops_per_s": 15173.46955265046
+      },
+      "name": "wire_from_msgpack",
+      "note": "",
+      "params": {
+        "frags": 8,
+        "size": "64B"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.009663916,
+        "items_per_s": 322850.48835275474,
+        "mib_per_s": 1265.9070805190574,
+        "ns_per_op": 24779.271794871795,
+        "ops_per_s": 40356.31104409434
+      },
+      "name": "wire_to_msgpack",
+      "note": "",
+      "params": {
+        "frags": 8,
+        "size": "4K"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.027067375,
+        "items_per_s": 115267.91940481853,
+        "mib_per_s": 451.9691950158228,
+        "ns_per_op": 69403.52564102564,
+        "ops_per_s": 14408.489925602316
+      },
+      "name": "wire_from_msgpack",
+      "note": "",
+      "params": {
+        "frags": 8,
+        "size": "4K"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.405740167,
+        "items_per_s": 492926.3017728289,
+        "mib_per_s": 35.770998740698055,
+        "ns_per_op": 129836.85344,
+        "ops_per_s": 7701.973465200452
+      },
+      "name": "wire_to_msgpack",
+      "note": "",
+      "params": {
+        "frags": 64,
+        "size": "64B"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 1.439742542,
+        "items_per_s": 138913.72531242465,
+        "mib_per_s": 10.080782208912193,
+        "ns_per_op": 460717.61344,
+        "ops_per_s": 2170.526958006635
+      },
+      "name": "wire_from_msgpack",
+      "note": "",
+      "params": {
+        "frags": 64,
+        "size": "64B"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.034160917,
+        "items_per_s": 374697.20148320374,
+        "mib_per_s": 1469.0545302964113,
+        "ns_per_op": 170804.585,
+        "ops_per_s": 5854.643773175058
+      },
+      "name": "wire_to_msgpack",
+      "note": "",
+      "params": {
+        "frags": 64,
+        "size": "4K"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.0954735,
+        "items_per_s": 134068.6158986525,
+        "mib_per_s": 525.6353844567308,
+        "ns_per_op": 477367.5,
+        "ops_per_s": 2094.8221234164453
+      },
+      "name": "wire_from_msgpack",
+      "note": "",
+      "params": {
+        "frags": 64,
+        "size": "4K"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "bytes_each": 471.16288
+      },
+      "name": "chunk_resident",
+      "note": "64 payload bytes; the rest is the value's own. 5-point fit over 50000:121532K 100000:144596K 150000:168532K 200000:189788K 250000:211800K 300000:237992K",
+      "params": {
+        "payload": "64B"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "bytes_each": 530.767872
+      },
+      "name": "fragment_resident",
+      "note": "5-point fit over 50000:130560K 100000:156320K 150000:182468K 200000:208196K 250000:234072K 300000:260100K",
+      "params": {
+        "payload": "64B"
+      },
+      "suite": "data"
+    },
+    {
+      "metrics": {
+        "max_us": 1441.917,
+        "mean_us": 51.350152,
+        "mib_per_s": 1.1886071194102794,
+        "ops_per_s": 19474.139044418018,
+        "p50_us": 47.167,
+        "p90_us": 59.625,
+        "p99_us": 83.834,
+        "stdev_us": 39.28091915482274
+      },
+      "name": "put",
+      "note": "",
+      "params": {
+        "backend": "local",
+        "size": "64B"
+      },
+      "suite": "stores"
+    },
+    {
+      "metrics": {
+        "max_us": 1459.708,
+        "mean_us": 49.372364000000005,
+        "mib_per_s": 79.11814795823834,
+        "ops_per_s": 20254.245877309015,
+        "p50_us": 46.292,
+        "p90_us": 51.167,
+        "p99_us": 138.75,
+        "stdev_us": 38.30983927614662
+      },
+      "name": "put",
+      "note": "",
+      "params": {
+        "backend": "local",
+        "size": "4096B"
+      },
+      "suite": "stores"
+    },
+    {
+      "metrics": {
+        "max_us": 1123.208,
+        "mean_us": 304.17874,
+        "mib_per_s": 0.20065556274577243,
+        "ops_per_s": 3287.5407400267354,
+        "p50_us": 293.375,
+        "p90_us": 331.709,
+        "p99_us": 423.0,
+        "stdev_us": 48.88500052483566
+      },
+      "name": "put",
+      "note": "",
+      "params": {
+        "backend": "sqlite",
+        "size": "64B"
+      },
+      "suite": "stores"
+    },
+    {
+      "metrics": {
+        "max_us": 449.208,
+        "mean_us": 312.8791925,
+        "mib_per_s": 12.484850682424337,
+        "ops_per_s": 3196.1217747006303,
+        "p50_us": 303.292,
+        "p90_us": 341.459,
+        "p99_us": 406.375,
+        "stdev_us": 24.637682611735936
+      },
+      "name": "put",
+      "note": "",
+      "params": {
+        "backend": "sqlite",
+        "size": "4096B"
+      },
+      "suite": "stores"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.208282958,
+        "mib_per_s": 4.688633719135101,
+        "ns_per_op": 52070.7395,
+        "ops_per_s": 19204.643713577374,
+        "window": 1.0
+      },
+      "name": "put_in_flight",
+      "note": "",
+      "params": {
+        "backend": "local",
+        "in_flight": 1
+      },
+      "suite": "stores"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.192800375,
+        "mib_per_s": 5.065148343202133,
+        "ns_per_op": 48200.09375,
+        "ops_per_s": 20746.847613755937,
+        "window": 32.0
+      },
+      "name": "put_in_flight",
+      "note": "",
+      "params": {
+        "backend": "local",
+        "in_flight": 32
+      },
+      "suite": "stores"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.200182375,
+        "mib_per_s": 4.878364041789394,
+        "ns_per_op": 50045.59375,
+        "ops_per_s": 19981.779115169356,
+        "window": 256.0
+      },
+      "name": "put_in_flight",
+      "note": "",
+      "params": {
+        "backend": "local",
+        "in_flight": 256
+      },
+      "suite": "stores"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.239689959,
+        "mib_per_s": 0.8148547432477136,
+        "ns_per_op": 299612.44875,
+        "ops_per_s": 3337.6450283426348,
+        "window": 1.0
+      },
+      "name": "put_in_flight",
+      "note": "",
+      "params": {
+        "backend": "sqlite",
+        "in_flight": 1
+      },
+      "suite": "stores"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.18383675,
+        "mib_per_s": 1.0624235904953716,
+        "ns_per_op": 229795.9375,
+        "ops_per_s": 4351.687026669042,
+        "window": 32.0
+      },
+      "name": "put_in_flight",
+      "note": "",
+      "params": {
+        "backend": "sqlite",
+        "in_flight": 32
+      },
+      "suite": "stores"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.111041792,
+        "mib_per_s": 1.7589098345963292,
+        "ns_per_op": 138802.24,
+        "ops_per_s": 7204.4946825065645,
+        "window": 256.0
+      },
+      "name": "put_in_flight",
+      "note": "",
+      "params": {
+        "backend": "sqlite",
+        "in_flight": 256
+      },
+      "suite": "stores"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.09848975,
+        "items_per_s": 32490.6906556266,
+        "mib_per_s": 7.932297523346338,
+        "ns_per_op": 246224.375,
+        "ops_per_s": 4061.336331953325
+      },
+      "name": "put_many",
+      "note": "",
+      "params": {
+        "backend": "local",
+        "batch": 8
+      },
+      "suite": "stores"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.643947959,
+        "items_per_s": 39754.765338110185,
+        "mib_per_s": 9.705753256374557,
+        "ns_per_op": 1609869.8975,
+        "ops_per_s": 621.1682084079716
+      },
+      "name": "put_many",
+      "note": "",
+      "params": {
+        "backend": "local",
+        "batch": 64
+      },
+      "suite": "stores"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 2.6339845,
+        "items_per_s": 38876.46263673913,
+        "mib_per_s": 9.49132388592264,
+        "ns_per_op": 6584961.25,
+        "ops_per_s": 151.86118217476223
+      },
+      "name": "put_many",
+      "note": "",
+      "params": {
+        "backend": "local",
+        "batch": 256
+      },
+      "suite": "stores"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.032062458,
+        "items_per_s": 14970.77984476424,
+        "mib_per_s": 3.6549755480381445,
+        "ns_per_op": 534374.3,
+        "ops_per_s": 1871.34748059553
+      },
+      "name": "put_many",
+      "note": "",
+      "params": {
+        "backend": "sqlite",
+        "batch": 8
+      },
+      "suite": "stores"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.140221958,
+        "items_per_s": 27385.154613231116,
+        "mib_per_s": 6.685828762995878,
+        "ns_per_op": 2337032.6333333333,
+        "ops_per_s": 427.8930408317362
+      },
+      "name": "put_many",
+      "note": "",
+      "params": {
+        "backend": "sqlite",
+        "batch": 64
+      },
+      "suite": "stores"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.493348958,
+        "items_per_s": 31134.1490661464,
+        "mib_per_s": 7.601110611852149,
+        "ns_per_op": 8222482.633333334,
+        "ops_per_s": 121.61776978963438
+      },
+      "name": "put_many",
+      "note": "",
+      "params": {
+        "backend": "sqlite",
+        "batch": 256
+      },
+      "suite": "stores"
+    },
+    {
+      "metrics": {
+        "max_us": 157.083,
+        "mean_us": 20.072015999999998,
+        "ops_per_s": 49820.60596205184,
+        "p50_us": 19.791,
+        "p90_us": 20.667,
+        "p99_us": 30.75,
+        "stdev_us": 4.70023405926236
+      },
+      "name": "get_by_seq",
+      "note": "",
+      "params": {
+        "backend": "local"
+      },
+      "suite": "stores"
+    },
+    {
+      "metrics": {
+        "max_us": 60.166,
+        "mean_us": 19.533844000000002,
+        "ops_per_s": 51193.200887649145,
+        "p50_us": 19.834,
+        "p90_us": 20.25,
+        "p99_us": 26.542,
+        "stdev_us": 1.8389705299348829
+      },
+      "name": "get_by_arrival",
+      "note": "",
+      "params": {
+        "backend": "local"
+      },
+      "suite": "stores"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.009846917,
+        "items_per_s": 203109.25744575687,
+        "mib_per_s": 49.587221056092986,
+        "ops_per_s": 203109.25744575687
+      },
+      "name": "next_drain",
+      "note": "2000 fragments, limit=64",
+      "params": {
+        "backend": "local"
+      },
+      "suite": "stores"
+    },
+    {
+      "metrics": {
+        "max_us": 300.166,
+        "mean_us": 170.351892,
+        "ops_per_s": 5870.201899489322,
+        "p50_us": 166.083,
+        "p90_us": 187.25,
+        "p99_us": 256.625,
+        "stdev_us": 18.073048164497557
+      },
+      "name": "get_by_seq",
+      "note": "",
+      "params": {
+        "backend": "sqlite"
+      },
+      "suite": "stores"
+    },
+    {
+      "metrics": {
+        "max_us": 407.417,
+        "mean_us": 167.797062,
+        "ops_per_s": 5959.579912072597,
+        "p50_us": 165.125,
+        "p90_us": 171.416,
+        "p99_us": 210.334,
+        "stdev_us": 14.329138672381555
+      },
+      "name": "get_by_arrival",
+      "note": "",
+      "params": {
+        "backend": "sqlite"
+      },
+      "suite": "stores"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.006565959,
+        "items_per_s": 76150.33843494911,
+        "mib_per_s": 18.591391219469998,
+        "ops_per_s": 76150.33843494911
+      },
+      "name": "next_drain",
+      "note": "500 fragments, limit=64",
+      "params": {
+        "backend": "sqlite"
+      },
+      "suite": "stores"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.01975075,
+        "items_per_s": 202523.9547865271,
+        "ops_per_s": 202523.9547865271
+      },
+      "name": "next_fanout",
+      "note": "",
+      "params": {
+        "backend": "local",
+        "consumers": 1
+      },
+      "suite": "stores"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.020112041,
+        "items_per_s": 198885.83162693432,
+        "ops_per_s": 198885.83162693432
+      },
+      "name": "next_fanout",
+      "note": "",
+      "params": {
+        "backend": "local",
+        "consumers": 4
+      },
+      "suite": "stores"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.020652875,
+        "items_per_s": 193677.63568026244,
+        "ops_per_s": 193677.63568026244
+      },
+      "name": "next_fanout",
+      "note": "",
+      "params": {
+        "backend": "local",
+        "consumers": 16
+      },
+      "suite": "stores"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.06038175,
+        "items_per_s": 66245.18169811243,
+        "ops_per_s": 66245.18169811243
+      },
+      "name": "next_fanout",
+      "note": "",
+      "params": {
+        "backend": "sqlite",
+        "consumers": 1
+      },
+      "suite": "stores"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.032159583,
+        "items_per_s": 124379.72221219412,
+        "ops_per_s": 124379.72221219412
+      },
+      "name": "next_fanout",
+      "note": "",
+      "params": {
+        "backend": "sqlite",
+        "consumers": 4
+      },
+      "suite": "stores"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.036241417,
+        "items_per_s": 110370.96038490991,
+        "ops_per_s": 110370.96038490991
+      },
+      "name": "next_fanout",
+      "note": "",
+      "params": {
+        "backend": "sqlite",
+        "consumers": 16
+      },
+      "suite": "stores"
+    },
+    {
+      "metrics": {
+        "bytes_each": 1201.9712
+      },
+      "name": "empty_store",
+      "note": "5-point fit over 2000:111404K 4000:114000K 6000:116480K 8000:118780K 10000:121268K 12000:123344K",
+      "params": {
+        "backend": "local"
+      },
+      "suite": "stores"
+    },
+    {
+      "metrics": {
+        "bytes_each": 686.16192
+      },
+      "name": "stored_fragment",
+      "note": "256 payload bytes; the rest is bookkeeping. 5-point fit over 20000:126016K 40000:137508K 60000:156116K 80000:161904K 100000:167364K 120000:198892K",
+      "params": {
+        "backend": "local",
+        "payload": "256B"
+      },
+      "suite": "stores"
+    },
+    {
+      "metrics": {
+        "max_us": 288.667,
+        "mean_us": 117.2342625,
+        "ops_per_s": 8529.929550245603,
+        "p50_us": 113.917,
+        "p90_us": 124.959,
+        "p99_us": 182.084,
+        "stdev_us": 14.88174035045093
+      },
+      "name": "blocked_get_wakeup",
+      "note": "park, write, wake -- includes one event-loop turn",
+      "params": {
+        "backend": "local"
+      },
+      "suite": "stores"
+    },
+    {
+      "metrics": {
+        "max_us": 725.333,
+        "mean_us": 503.2541725,
+        "ops_per_s": 1987.0674793063938,
+        "p50_us": 495.25,
+        "p90_us": 533.375,
+        "p99_us": 604.417,
+        "stdev_us": 28.264577392394717
+      },
+      "name": "blocked_get_wakeup",
+      "note": "park, write, wake -- includes one event-loop turn",
+      "params": {
+        "backend": "sqlite"
+      },
+      "suite": "stores"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.825486333,
+        "ns_per_op": 41274.31665,
+        "ops_per_s": 24228.141884936576
+      },
+      "name": "node_create",
+      "note": "",
+      "params": {},
+      "suite": "nodes"
+    },
+    {
+      "metrics": {
+        "bytes_each": 1281.2288
+      },
+      "name": "node_resident",
+      "note": "idle node, in-memory store. 5-point fit over 2000:99112K 4000:101808K 6000:104484K 8000:106808K 10000:109508K 12000:111808K",
+      "params": {},
+      "suite": "nodes"
+    },
+    {
+      "metrics": {
+        "max_us": 224.917,
+        "mean_us": 56.223107000000006,
+        "ops_per_s": 17786.281359370623,
+        "p50_us": 54.792,
+        "p90_us": 60.708,
+        "p99_us": 92.167,
+        "stdev_us": 8.493414748041278
+      },
+      "name": "put",
+      "note": "",
+      "params": {
+        "path": "object",
+        "stage": "admitted"
+      },
+      "suite": "nodes"
+    },
+    {
+      "metrics": {
+        "max_us": 1906.458,
+        "mean_us": 103.832995,
+        "ops_per_s": 9630.850001004015,
+        "p50_us": 101.292,
+        "p90_us": 111.167,
+        "p99_us": 131.708,
+        "stdev_us": 38.73810184176654
+      },
+      "name": "put",
+      "note": "",
+      "params": {
+        "path": "object",
+        "stage": "confirmed"
+      },
+      "suite": "nodes"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.583945042,
+        "ns_per_op": 194648.34733333334,
+        "ops_per_s": 5137.469768944455,
+        "window": 2.0
+      },
+      "name": "put_in_flight",
+      "note": "",
+      "params": {
+        "in_flight": 2,
+        "path": "object"
+      },
+      "suite": "nodes"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.351313,
+        "ns_per_op": 117104.33333333333,
+        "ops_per_s": 8539.393646121835,
+        "window": 8.0
+      },
+      "name": "put_in_flight",
+      "note": "",
+      "params": {
+        "in_flight": 8,
+        "path": "object"
+      },
+      "suite": "nodes"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.335629083,
+        "ns_per_op": 111876.361,
+        "ops_per_s": 8938.438746680364,
+        "window": 32.0
+      },
+      "name": "put_in_flight",
+      "note": "",
+      "params": {
+        "in_flight": 32,
+        "path": "object"
+      },
+      "suite": "nodes"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.336853125,
+        "ns_per_op": 112284.375,
+        "ops_per_s": 8905.958642954552,
+        "window": 256.0
+      },
+      "name": "put_in_flight",
+      "note": "",
+      "params": {
+        "in_flight": 256,
+        "path": "object"
+      },
+      "suite": "nodes"
+    },
+    {
+      "metrics": {
+        "max_us": 111.584,
+        "mean_us": 26.025754666666668,
+        "ops_per_s": 38423.47754398771,
+        "p50_us": 25.667,
+        "p90_us": 27.083,
+        "p99_us": 50.792,
+        "stdev_us": 5.513636073354378
+      },
+      "name": "put",
+      "note": "",
+      "params": {
+        "path": "chunk",
+        "stage": "admitted"
+      },
+      "suite": "nodes"
+    },
+    {
+      "metrics": {
+        "max_us": 1855.0,
+        "mean_us": 70.103137,
+        "ops_per_s": 14264.696885105155,
+        "p50_us": 68.542,
+        "p90_us": 74.625,
+        "p99_us": 84.458,
+        "stdev_us": 37.66415577486074
+      },
+      "name": "put",
+      "note": "",
+      "params": {
+        "path": "chunk",
+        "stage": "confirmed"
+      },
+      "suite": "nodes"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.480206958,
+        "ns_per_op": 160068.986,
+        "ops_per_s": 6247.30639575614,
+        "window": 2.0
+      },
+      "name": "put_in_flight",
+      "note": "",
+      "params": {
+        "in_flight": 2,
+        "path": "chunk"
+      },
+      "suite": "nodes"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.258216042,
+        "ns_per_op": 86072.014,
+        "ops_per_s": 11618.178238515484,
+        "window": 8.0
+      },
+      "name": "put_in_flight",
+      "note": "",
+      "params": {
+        "in_flight": 8,
+        "path": "chunk"
+      },
+      "suite": "nodes"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.241924125,
+        "ns_per_op": 80641.375,
+        "ops_per_s": 12400.582207334635,
+        "window": 32.0
+      },
+      "name": "put_in_flight",
+      "note": "",
+      "params": {
+        "in_flight": 32,
+        "path": "chunk"
+      },
+      "suite": "nodes"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.233466292,
+        "ns_per_op": 77822.09733333334,
+        "ops_per_s": 12849.820735577538,
+        "window": 256.0
+      },
+      "name": "put_in_flight",
+      "note": "",
+      "params": {
+        "in_flight": 256,
+        "path": "chunk"
+      },
+      "suite": "nodes"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 1.627313834,
+        "items_per_s": 12290.192329305793,
+        "mib_per_s": 0.304741859971953,
+        "ops_per_s": 12290.192329305793
+      },
+      "name": "drain",
+      "note": "20000 values",
+      "params": {
+        "path": "object"
+      },
+      "suite": "nodes"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.756031583,
+        "items_per_s": 26453.921303972827,
+        "mib_per_s": 0.6559390582116065,
+        "ops_per_s": 26453.921303972827
+      },
+      "name": "drain",
+      "note": "20000 values",
+      "params": {
+        "path": "chunk"
+      },
+      "suite": "nodes"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.814302541,
+        "items_per_s": 24560.895972937902,
+        "ops_per_s": 24560.895972937902,
+        "p50_us": 40.71512705
+      },
+      "name": "read_one_at_a_time",
+      "note": "",
+      "params": {
+        "via": "AsyncNode.next_fragment"
+      },
+      "suite": "nodes"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.264631042,
+        "items_per_s": 75576.92343591347,
+        "ops_per_s": 75576.92343591347,
+        "p50_us": 13.231552099999998
+      },
+      "name": "read_batched",
+      "note": "3.08x the node's one-at-a-time read, same layer, same data",
+      "params": {
+        "via": "AsyncNode.next_fragments(64)"
+      },
+      "suite": "nodes"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.484560584,
+        "items_per_s": 41274.50861748177,
+        "ops_per_s": 41274.50861748177,
+        "p50_us": 24.2280292
+      },
+      "name": "read_one_at_a_time",
+      "note": "",
+      "params": {
+        "via": "ChunkStore.next(limit=1)"
+      },
+      "suite": "nodes"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.116112875,
+        "items_per_s": 172246.1871691662,
+        "ops_per_s": 172246.1871691662,
+        "p50_us": 5.805643750000001
+      },
+      "name": "read_batched",
+      "note": "7x the node's one-at-a-time read and 2.3x the node's batched one -- the second ratio is the reader pump, the first is that plus the batching",
+      "params": {
+        "via": "ChunkStore.next(limit=64)"
+      },
+      "suite": "nodes"
+    },
+    {
+      "metrics": {
+        "max_us": 1908.083,
+        "mean_us": 228.72433850000002,
+        "ops_per_s": 4372.075165057259,
+        "p50_us": 192.125,
+        "p90_us": 357.166,
+        "p99_us": 492.416,
+        "stdev_us": 84.7780333863752
+      },
+      "name": "put_then_read",
+      "note": "",
+      "params": {
+        "pacing": "sequential"
+      },
+      "suite": "nodes"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.265306542,
+        "items_per_s": 7538.449617273291,
+        "ops_per_s": 7538.449617273291
+      },
+      "name": "producer_consumer",
+      "note": "2000 values through one node, writer and reader in flight",
+      "params": {
+        "pacing": "concurrent"
+      },
+      "suite": "nodes"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.20131675,
+        "items_per_s": 24836.482806323867,
+        "ops_per_s": 24836.482806323867
+      },
+      "name": "replicated_read",
+      "note": "5000 reads total",
+      "params": {
+        "readers": 1
+      },
+      "suite": "nodes"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.201947125,
+        "items_per_s": 24758.956088134455,
+        "ops_per_s": 24758.956088134455
+      },
+      "name": "replicated_read",
+      "note": "5000 reads total",
+      "params": {
+        "readers": 4
+      },
+      "suite": "nodes"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.198177541,
+        "items_per_s": 25229.902312694452,
+        "ops_per_s": 25229.902312694452
+      },
+      "name": "replicated_read",
+      "note": "5000 reads total",
+      "params": {
+        "readers": 16
+      },
+      "suite": "nodes"
+    },
+    {
+      "metrics": {
+        "max_us": 653.625,
+        "mean_us": 347.88541875,
+        "mib_per_s": 0.1754461468069219,
+        "ops_per_s": 2874.509669284608,
+        "p50_us": 351.083,
+        "p90_us": 377.708,
+        "p99_us": 420.208,
+        "stdev_us": 34.823421618214056
+      },
+      "name": "message_round_trip",
+      "note": "",
+      "params": {
+        "size": "64B",
+        "transport": "in-process"
+      },
+      "suite": "wire"
+    },
+    {
+      "metrics": {
+        "max_us": 1748.208,
+        "mean_us": 328.90317,
+        "mib_per_s": 11.876595777413758,
+        "ops_per_s": 3040.408519017922,
+        "p50_us": 341.25,
+        "p90_us": 373.875,
+        "p99_us": 410.916,
+        "stdev_us": 70.25910407670081
+      },
+      "name": "message_round_trip",
+      "note": "",
+      "params": {
+        "size": "4K",
+        "transport": "in-process"
+      },
+      "suite": "wire"
+    },
+    {
+      "metrics": {
+        "max_us": 461.667,
+        "mean_us": 339.01826625,
+        "mib_per_s": 184.3558481120632,
+        "ops_per_s": 2949.693569793011,
+        "p50_us": 351.125,
+        "p90_us": 374.375,
+        "p99_us": 398.792,
+        "stdev_us": 40.44272665665165
+      },
+      "name": "message_round_trip",
+      "note": "",
+      "params": {
+        "size": "64K",
+        "transport": "in-process"
+      },
+      "suite": "wire"
+    },
+    {
+      "metrics": {
+        "max_us": 672.042,
+        "mean_us": 556.7637566666667,
+        "mib_per_s": 0.10962487324141974,
+        "ops_per_s": 1796.093923187421,
+        "p50_us": 558.459,
+        "p90_us": 595.292,
+        "p99_us": 640.875,
+        "stdev_us": 32.86279281705342
+      },
+      "name": "message_round_trip",
+      "note": "",
+      "params": {
+        "size": "64B",
+        "transport": "websocket"
+      },
+      "suite": "wire"
+    },
+    {
+      "metrics": {
+        "max_us": 713.542,
+        "mean_us": 563.7375433333333,
+        "mib_per_s": 6.9291996713624355,
+        "ops_per_s": 1773.8751158687835,
+        "p50_us": 565.458,
+        "p90_us": 599.25,
+        "p99_us": 631.459,
+        "stdev_us": 29.192713461047976
+      },
+      "name": "message_round_trip",
+      "note": "",
+      "params": {
+        "size": "4K",
+        "transport": "websocket"
+      },
+      "suite": "wire"
+    },
+    {
+      "metrics": {
+        "max_us": 1142.459,
+        "mean_us": 844.70961,
+        "mib_per_s": 73.98992418234712,
+        "ops_per_s": 1183.838786917554,
+        "p50_us": 837.0,
+        "p90_us": 875.625,
+        "p99_us": 975.0,
+        "stdev_us": 34.950921706659614
+      },
+      "name": "message_round_trip",
+      "note": "",
+      "params": {
+        "size": "64K",
+        "transport": "websocket"
+      },
+      "suite": "wire"
+    },
+    {
+      "metrics": {
+        "max_us": 1080.75,
+        "mean_us": 823.1765300000001,
+        "mib_per_s": 0.07414588976437411,
+        "ops_per_s": 1214.8062578995055,
+        "p50_us": 810.25,
+        "p90_us": 882.75,
+        "p99_us": 919.583,
+        "stdev_us": 42.35910081120956
+      },
+      "name": "message_round_trip",
+      "note": "",
+      "params": {
+        "size": "64B",
+        "transport": "sse"
+      },
+      "suite": "wire"
+    },
+    {
+      "metrics": {
+        "max_us": 1551.459,
+        "mean_us": 1331.0004233333334,
+        "mib_per_s": 2.9348225075821226,
+        "ops_per_s": 751.3145619410234,
+        "p50_us": 1329.542,
+        "p90_us": 1377.333,
+        "p99_us": 1422.125,
+        "stdev_us": 37.35416522929378
+      },
+      "name": "message_round_trip",
+      "note": "",
+      "params": {
+        "size": "4K",
+        "transport": "sse"
+      },
+      "suite": "wire"
+    },
+    {
+      "metrics": {
+        "max_us": 9695.791,
+        "mean_us": 8988.533073333334,
+        "mib_per_s": 6.953303669251819,
+        "ops_per_s": 111.25285870802911,
+        "p50_us": 8980.459,
+        "p90_us": 9205.917,
+        "p99_us": 9362.458,
+        "stdev_us": 174.60034054771833
+      },
+      "name": "message_round_trip",
+      "note": "",
+      "params": {
+        "size": "64K",
+        "transport": "sse"
+      },
+      "suite": "wire"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.66031725,
+        "items_per_s": 6057.694237126169,
+        "mib_per_s": 0.3697323142777203,
+        "ops_per_s": 6057.694237126169
+      },
+      "name": "one_way",
+      "note": "",
+      "params": {
+        "size": "64B",
+        "transport": "in-process"
+      },
+      "suite": "wire"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.612542834,
+        "items_per_s": 6530.155571128598,
+        "mib_per_s": 25.508420199721087,
+        "ops_per_s": 6530.155571128598
+      },
+      "name": "one_way",
+      "note": "",
+      "params": {
+        "size": "4K",
+        "transport": "in-process"
+      },
+      "suite": "wire"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.069266292,
+        "items_per_s": 5774.814681865749,
+        "mib_per_s": 360.9259176166093,
+        "ops_per_s": 5774.814681865749
+      },
+      "name": "one_way",
+      "note": "",
+      "params": {
+        "size": "64K",
+        "transport": "in-process"
+      },
+      "suite": "wire"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.2437145,
+        "items_per_s": 8206.323382482371,
+        "mib_per_s": 0.50087422988784,
+        "ops_per_s": 8206.323382482371
+      },
+      "name": "one_way",
+      "note": "",
+      "params": {
+        "size": "64B",
+        "transport": "websocket"
+      },
+      "suite": "wire"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.255567667,
+        "items_per_s": 7825.716075422013,
+        "mib_per_s": 30.56920341961724,
+        "ops_per_s": 7825.716075422013
+      },
+      "name": "one_way",
+      "note": "",
+      "params": {
+        "size": "4K",
+        "transport": "websocket"
+      },
+      "suite": "wire"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.061432791,
+        "items_per_s": 3255.590324717625,
+        "mib_per_s": 203.47439529485158,
+        "ops_per_s": 3255.590324717625
+      },
+      "name": "one_way",
+      "note": "",
+      "params": {
+        "size": "64K",
+        "transport": "websocket"
+      },
+      "suite": "wire"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.413171708,
+        "items_per_s": 4840.602493527945,
+        "mib_per_s": 0.2954469295366177,
+        "ops_per_s": 4840.602493527945
+      },
+      "name": "one_way",
+      "note": "",
+      "params": {
+        "size": "64B",
+        "transport": "sse"
+      },
+      "suite": "wire"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.716150291,
+        "items_per_s": 2792.7098894385563,
+        "mib_per_s": 10.90902300561936,
+        "ops_per_s": 2792.7098894385563
+      },
+      "name": "one_way",
+      "note": "",
+      "params": {
+        "size": "4K",
+        "transport": "sse"
+      },
+      "suite": "wire"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.905425666,
+        "items_per_s": 220.89057943714178,
+        "mib_per_s": 13.805661214821361,
+        "ops_per_s": 220.89057943714178
+      },
+      "name": "one_way",
+      "note": "",
+      "params": {
+        "size": "64K",
+        "transport": "sse"
+      },
+      "suite": "wire"
+    },
+    {
+      "metrics": {
+        "bytes_each": 129856.0,
+        "ops_per_s": 2029.0
+      },
+      "name": "unread_messages_before_abort",
+      "note": "2029 unread messages (0.1 MiB) -> send raised StatusException",
+      "params": {
+        "size": "64B",
+        "transport": "in-process"
+      },
+      "suite": "wire"
+    },
+    {
+      "metrics": {
+        "bytes_each": 67108864.0,
+        "ops_per_s": 1024.0
+      },
+      "name": "unread_messages_before_abort",
+      "note": "1024 unread messages (64.0 MiB) -> survived the probe's ceiling",
+      "params": {
+        "size": "64K",
+        "transport": "in-process"
+      },
+      "suite": "wire"
+    },
+    {
+      "metrics": {
+        "bytes_each": 1280000.0,
+        "ops_per_s": 20000.0
+      },
+      "name": "unread_messages_before_abort",
+      "note": "20000 unread messages (1.2 MiB) -> survived the probe's ceiling",
+      "params": {
+        "size": "64B",
+        "transport": "websocket"
+      },
+      "suite": "wire"
+    },
+    {
+      "metrics": {
+        "bytes_each": 38010880.0,
+        "ops_per_s": 580.0
+      },
+      "name": "unread_messages_before_abort",
+      "note": "580 unread messages (36.2 MiB) -> aborted UNAVAILABLE",
+      "params": {
+        "size": "64K",
+        "transport": "websocket"
+      },
+      "suite": "wire"
+    },
+    {
+      "metrics": {
+        "bytes_each": 1280000.0,
+        "ops_per_s": 20000.0
+      },
+      "name": "unread_messages_before_abort",
+      "note": "20000 unread messages (1.2 MiB) -> aborted RESOURCE_EXHAUSTED",
+      "params": {
+        "size": "64B",
+        "transport": "sse"
+      },
+      "suite": "wire"
+    },
+    {
+      "metrics": {
+        "bytes_each": 67108864.0,
+        "ops_per_s": 1024.0
+      },
+      "name": "unread_messages_before_abort",
+      "note": "1024 unread messages (64.0 MiB) -> survived the probe's ceiling",
+      "params": {
+        "size": "64K",
+        "transport": "sse"
+      },
+      "suite": "wire"
+    },
+    {
+      "metrics": {
+        "bytes_each": 53299.2,
+        "elapsed_s": 0.508816209,
+        "ops_per_s": 2358.4154332630546
+      },
+      "name": "live_stream",
+      "note": "1200 live connections, both endpoints in this process -- halve for a server's own share. ops/s is the open rate. 5-point fit over 200:312512K 400:322556K 600:332576K 800:342748K 1000:353372K 1200:364208K",
+      "params": {
+        "transport": "in-process"
+      },
+      "suite": "wire"
+    },
+    {
+      "metrics": {
+        "bytes_each": 86724.608,
+        "elapsed_s": 0.797259709,
+        "ops_per_s": 752.5778528963641
+      },
+      "name": "live_stream",
+      "note": "600 live connections, both endpoints in this process -- halve for a server's own share. ops/s is the open rate. 5-point fit over 100:353300K 200:361336K 300:369360K 400:377372K 500:386052K 600:395336K",
+      "params": {
+        "transport": "websocket"
+      },
+      "suite": "wire"
+    },
+    {
+      "metrics": {
+        "bytes_each": 184078.336,
+        "elapsed_s": 0.915645542,
+        "ops_per_s": 655.2754013189964
+      },
+      "name": "live_stream",
+      "note": "600 live connections, both endpoints in this process -- halve for a server's own share. ops/s is the open rate. 5-point fit over 100:360256K 200:377112K 300:395708K 400:413100K 500:431304K 600:449196K",
+      "params": {
+        "transport": "sse"
+      },
+      "suite": "wire"
+    },
+    {
+      "metrics": {
+        "max_us": 1614.0,
+        "mean_us": 1255.054885,
+        "ops_per_s": 796.777903461967,
+        "p50_us": 1245.083,
+        "p90_us": 1293.209,
+        "p99_us": 1451.0,
+        "stdev_us": 44.071831445835016
+      },
+      "name": "local_action",
+      "note": "",
+      "params": {
+        "ports": "1in/1out",
+        "used": "1in/1out"
+      },
+      "suite": "actions"
+    },
+    {
+      "metrics": {
+        "max_us": 3131.166,
+        "mean_us": 1358.06992,
+        "ops_per_s": 736.3391127903046,
+        "p50_us": 1346.584,
+        "p90_us": 1386.291,
+        "p99_us": 1512.042,
+        "stdev_us": 98.32965973550283
+      },
+      "name": "local_action",
+      "note": "1.08x the 1-in/1-out call for the same work through a schema 8x as wide",
+      "params": {
+        "ports": "8in/8out",
+        "used": "1in/1out"
+      },
+      "suite": "actions"
+    },
+    {
+      "metrics": {
+        "max_us": 1528.167,
+        "mean_us": 1245.4510216666667,
+        "ops_per_s": 802.921979751397,
+        "p50_us": 1238.875,
+        "p90_us": 1275.459,
+        "p99_us": 1353.083,
+        "ports_per_s": 1605.843959502794,
+        "stdev_us": 30.718748892661864
+      },
+      "name": "local_action",
+      "note": "",
+      "params": {
+        "ports": "1in/1out"
+      },
+      "suite": "actions"
+    },
+    {
+      "metrics": {
+        "max_us": 3046.292,
+        "mean_us": 2696.1681366666667,
+        "ops_per_s": 370.8967502435966,
+        "p50_us": 2696.417,
+        "p90_us": 2736.125,
+        "p99_us": 2884.208,
+        "ports_per_s": 2225.3805014615796,
+        "stdev_us": 48.46795233313384
+      },
+      "name": "local_action",
+      "note": "",
+      "params": {
+        "ports": "2in/4out"
+      },
+      "suite": "actions"
+    },
+    {
+      "metrics": {
+        "max_us": 7060.959,
+        "mean_us": 6552.451321666666,
+        "ops_per_s": 152.6146400650623,
+        "p50_us": 6554.0,
+        "p90_us": 6658.041,
+        "p99_us": 6959.792,
+        "ports_per_s": 2441.834241040997,
+        "stdev_us": 111.81992410900858
+      },
+      "name": "local_action",
+      "note": "5.3x the 1-in/1-out call; 16 ports means 16 nodes per call",
+      "params": {
+        "ports": "8in/8out"
+      },
+      "suite": "actions"
+    },
+    {
+      "metrics": {
+        "max_us": 4315.459,
+        "mean_us": 3489.180283333333,
+        "ops_per_s": 286.600266766573,
+        "p50_us": 3466.083,
+        "p90_us": 3685.125,
+        "p99_us": 3918.041,
+        "stdev_us": 157.5670260312019
+      },
+      "name": "dispatched_action",
+      "note": "in-process transport, so this is the session's own cost",
+      "params": {
+        "ports": "1in/1out"
+      },
+      "suite": "actions"
+    },
+    {
+      "metrics": {
+        "max_us": 17570.291,
+        "mean_us": 14858.037253333334,
+        "ops_per_s": 67.30364064578278,
+        "p50_us": 14807.958,
+        "p90_us": 15282.375,
+        "p99_us": 16136.541,
+        "stdev_us": 405.0368124533007
+      },
+      "name": "dispatched_action",
+      "note": "in-process transport, so this is the session's own cost",
+      "params": {
+        "ports": "8in/8out"
+      },
+      "suite": "actions"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 1.405609209,
+        "max_us": 20291.792,
+        "mean_us": 3379.0044975,
+        "ops_per_s": 284.5741173569673,
+        "p50_us": 3308.0,
+        "p90_us": 3576.625,
+        "p99_us": 3795.083,
+        "stdev_us": 863.9736422343707
+      },
+      "name": "actions_in_flight",
+      "note": "ops/s is aggregate; percentiles are per action, so they grow with the queue",
+      "params": {
+        "in_flight": 1
+      },
+      "suite": "actions"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 1.380687917,
+        "max_us": 27437.375,
+        "mean_us": 18294.486995,
+        "ops_per_s": 289.71065443169226,
+        "p50_us": 17851.625,
+        "p90_us": 23622.458,
+        "p99_us": 26928.125,
+        "stdev_us": 3781.311792454349
+      },
+      "name": "actions_in_flight",
+      "note": "ops/s is aggregate; percentiles are per action, so they grow with the queue",
+      "params": {
+        "in_flight": 8
+      },
+      "suite": "actions"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 1.377584416,
+        "max_us": 112303.667,
+        "mean_us": 67633.70825,
+        "ops_per_s": 290.36333117171387,
+        "p50_us": 66779.375,
+        "p90_us": 88313.125,
+        "p99_us": 105125.042,
+        "stdev_us": 16530.54091688802
+      },
+      "name": "actions_in_flight",
+      "note": "ops/s is aggregate; percentiles are per action, so they grow with the queue",
+      "params": {
+        "in_flight": 32
+      },
+      "suite": "actions"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 1.405018542,
+        "max_us": 425705.375,
+        "mean_us": 268951.0967925,
+        "ops_per_s": 284.69375174979007,
+        "p50_us": 261283.208,
+        "p90_us": 378439.833,
+        "p99_us": 413140.542,
+        "stdev_us": 84310.03023262351
+      },
+      "name": "actions_in_flight",
+      "note": "ops/s is aggregate; percentiles are per action, so they grow with the queue. peak 290 actions/s",
+      "params": {
+        "in_flight": 128
+      },
+      "suite": "actions"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.396514333,
+        "ops_per_s": 756.5930788181622
+      },
+      "name": "local_in_flight",
+      "note": "",
+      "params": {
+        "in_flight": 1
+      },
+      "suite": "actions"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.325370083,
+        "ops_per_s": 922.0269953338028
+      },
+      "name": "local_in_flight",
+      "note": "",
+      "params": {
+        "in_flight": 32
+      },
+      "suite": "actions"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 1.038659917,
+        "ops_per_s": 288.8337126424414
+      },
+      "name": "sessions_in_flight",
+      "note": "",
+      "params": {
+        "in_flight": 32,
+        "sessions": 1
+      },
+      "suite": "actions"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.846395334,
+        "ops_per_s": 354.44429801169014
+      },
+      "name": "sessions_in_flight",
+      "note": "",
+      "params": {
+        "in_flight": 32,
+        "sessions": 4
+      },
+      "suite": "actions"
+    },
+    {
+      "metrics": {
+        "bytes_each": 5360.298666666667
+      },
+      "name": "live_action",
+      "note": "5-point fit over 300:116456K 600:117804K 900:119172K 1200:120912K 1500:122460K 1800:124012K",
+      "params": {
+        "ports": "1in/1out"
+      },
+      "suite": "actions"
+    },
+    {
+      "metrics": {
+        "bytes_each": 28158.634666666665
+      },
+      "name": "live_action",
+      "note": "5-point fit over 300:123232K 600:131312K 900:139500K 1200:148368K 1500:156108K 1800:164256K",
+      "params": {
+        "ports": "8in/8out"
+      },
+      "suite": "actions"
+    },
+    {
+      "metrics": {
+        "bytes_each": 107667.456,
+        "elapsed_s": 0.25927375,
+        "ops_per_s": 2314.1563694743486
+      },
+      "name": "live_session",
+      "note": "600 sessions served at once (service reports 600); ops/s is the accept rate. 5-point fit over 100:109636K 200:119980K 300:130328K 400:140788K 500:151496K 600:161968K",
+      "params": {
+        "transport": "in-process"
+      },
+      "suite": "service"
+    },
+    {
+      "metrics": {
+        "bytes_each": 154910.72,
+        "elapsed_s": 0.562770083,
+        "ops_per_s": 639.6928530403063
+      },
+      "name": "live_session",
+      "note": "360 sessions served at once (service reports 360); ops/s is the accept rate. 5-point fit over 60:125000K 120:133132K 180:141896K 240:150744K 300:159992K 360:169468K",
+      "params": {
+        "transport": "websocket"
+      },
+      "suite": "service"
+    },
+    {
+      "metrics": {
+        "max_us": 6799.541,
+        "mean_us": 7.3349725,
+        "ops_per_s": 136333.16280326885,
+        "p50_us": 3.292,
+        "p90_us": 3.625,
+        "p99_us": 4.042,
+        "stdev_us": 153.35664965357137
+      },
+      "name": "loop_turn_under_load",
+      "note": "",
+      "params": {
+        "idle_sessions": 0
+      },
+      "suite": "service"
+    },
+    {
+      "metrics": {
+        "max_us": 24.625,
+        "mean_us": 3.5396129999999997,
+        "ops_per_s": 282516.761013139,
+        "p50_us": 3.5,
+        "p90_us": 3.709,
+        "p99_us": 4.084,
+        "stdev_us": 0.6460680584884998
+      },
+      "name": "loop_turn_under_load",
+      "note": "",
+      "params": {
+        "idle_sessions": 100
+      },
+      "suite": "service"
+    },
+    {
+      "metrics": {
+        "max_us": 11.542,
+        "mean_us": 3.411569,
+        "ops_per_s": 293120.26226056105,
+        "p50_us": 3.292,
+        "p90_us": 3.666,
+        "p99_us": 4.0,
+        "stdev_us": 0.363771571342592
+      },
+      "name": "loop_turn_under_load",
+      "note": "1.00x the empty-process loop turn -- anything near 1.0 means idle sessions are genuinely idle",
+      "params": {
+        "idle_sessions": 400
+      },
+      "suite": "service"
+    },
+    {
+      "metrics": {
+        "max_us": 11811.875,
+        "mean_us": 10632.405657500001,
+        "mib_per_s": 0.40757437529607354,
+        "ops_per_s": 94.0520924626883,
+        "p50_us": 10631.084,
+        "p90_us": 10731.541,
+        "p99_us": 11216.25,
+        "stdev_us": 150.06634308362226
+      },
+      "name": "tokens",
+      "note": "",
+      "params": {
+        "bytes": 4544,
+        "doc": "1x"
+      },
+      "suite": "flow"
+    },
+    {
+      "metrics": {
+        "max_us": 111335.458,
+        "mean_us": 109044.02083333333,
+        "mib_per_s": 0.3981863253009035,
+        "ops_per_s": 9.17060827689429,
+        "p50_us": 108919.166,
+        "p90_us": 110192.708,
+        "p99_us": 111335.458,
+        "stdev_us": 987.6970475889033
+      },
+      "name": "tokens",
+      "note": "",
+      "params": {
+        "bytes": 45529,
+        "doc": "10x"
+      },
+      "suite": "flow"
+    },
+    {
+      "metrics": {
+        "max_us": 572470.375,
+        "mean_us": 558495.1610666667,
+        "mib_per_s": 0.38900174520985326,
+        "ops_per_s": 1.7905258088362053,
+        "p50_us": 558139.042,
+        "p90_us": 562570.75,
+        "p99_us": 572470.375,
+        "stdev_us": 5279.963160239885
+      },
+      "name": "tokens",
+      "note": "",
+      "params": {
+        "bytes": 227809,
+        "doc": "50x"
+      },
+      "suite": "flow"
+    },
+    {
+      "metrics": {
+        "max_us": 4670.833,
+        "mean_us": 4472.8388425,
+        "mib_per_s": 0.9688469105065908,
+        "ops_per_s": 223.57165889774623,
+        "p50_us": 4481.0,
+        "p90_us": 4513.083,
+        "p99_us": 4625.583,
+        "stdev_us": 55.13719357817267
+      },
+      "name": "parse",
+      "note": "",
+      "params": {
+        "bytes": 4544,
+        "doc": "1x"
+      },
+      "suite": "flow"
+    },
+    {
+      "metrics": {
+        "max_us": 50918.917,
+        "mean_us": 44485.48536666667,
+        "mib_per_s": 0.9760450536568718,
+        "ops_per_s": 22.479242201307034,
+        "p50_us": 43984.333,
+        "p90_us": 46590.75,
+        "p99_us": 50918.917,
+        "stdev_us": 1455.168937205597
+      },
+      "name": "parse",
+      "note": "",
+      "params": {
+        "bytes": 45529,
+        "doc": "10x"
+      },
+      "suite": "flow"
+    },
+    {
+      "metrics": {
+        "max_us": 234083.5,
+        "mean_us": 227069.19433333335,
+        "mib_per_s": 0.9567814471005003,
+        "ops_per_s": 4.403943929672902,
+        "p50_us": 225421.667,
+        "p90_us": 233537.167,
+        "p99_us": 234083.5,
+        "stdev_us": 3285.6800342392194
+      },
+      "name": "parse",
+      "note": "",
+      "params": {
+        "bytes": 227809,
+        "doc": "50x"
+      },
+      "suite": "flow"
+    },
+    {
+      "metrics": {
+        "max_us": 9843.042,
+        "mean_us": 9235.635185000001,
+        "mib_per_s": 0.469214732603148,
+        "ops_per_s": 108.27625604183066,
+        "p50_us": 9232.916,
+        "p90_us": 9347.709,
+        "p99_us": 9524.0,
+        "stdev_us": 108.65920406023265
+      },
+      "name": "check",
+      "note": "",
+      "params": {
+        "bytes": 4544,
+        "doc": "1x"
+      },
+      "suite": "flow"
+    },
+    {
+      "metrics": {
+        "max_us": 80258.333,
+        "mean_us": 78734.44586666666,
+        "mib_per_s": 0.5514719443785728,
+        "ops_per_s": 12.700921292993618,
+        "p50_us": 78629.667,
+        "p90_us": 79230.792,
+        "p99_us": 80258.333,
+        "stdev_us": 449.64326113560276
+      },
+      "name": "check",
+      "note": "",
+      "params": {
+        "bytes": 45529,
+        "doc": "10x"
+      },
+      "suite": "flow"
+    },
+    {
+      "metrics": {
+        "max_us": 416712.166,
+        "mean_us": 408728.16106666665,
+        "mib_per_s": 0.5315405519874501,
+        "ops_per_s": 2.446613899542127,
+        "p50_us": 407619.0,
+        "p90_us": 415991.709,
+        "p99_us": 416712.166,
+        "stdev_us": 4610.704565964457
+      },
+      "name": "check",
+      "note": "",
+      "params": {
+        "bytes": 227809,
+        "doc": "50x"
+      },
+      "suite": "flow"
+    },
+    {
+      "metrics": {
+        "max_us": 21949.959,
+        "mean_us": 18224.71585,
+        "mib_per_s": 0.237781270743379,
+        "ops_per_s": 54.87053999802143,
+        "p50_us": 18225.917,
+        "p90_us": 18391.166,
+        "p99_us": 18627.917,
+        "stdev_us": 247.83080871072715
+      },
+      "name": "format",
+      "note": "",
+      "params": {
+        "bytes": 4544,
+        "doc": "1x"
+      },
+      "suite": "flow"
+    },
+    {
+      "metrics": {
+        "max_us": 182957.042,
+        "mean_us": 178193.3923,
+        "mib_per_s": 0.24366693619345925,
+        "ops_per_s": 5.611880368248649,
+        "p50_us": 177752.625,
+        "p90_us": 180104.041,
+        "p99_us": 182957.042,
+        "stdev_us": 1503.949840916925
+      },
+      "name": "format",
+      "note": "",
+      "params": {
+        "bytes": 45529,
+        "doc": "10x"
+      },
+      "suite": "flow"
+    },
+    {
+      "metrics": {
+        "max_us": 938394.917,
+        "mean_us": 918788.1916666667,
+        "mib_per_s": 0.23645884254573774,
+        "ops_per_s": 1.0883901306850892,
+        "p50_us": 917402.208,
+        "p90_us": 926314.0,
+        "p99_us": 938394.917,
+        "stdev_us": 6348.636468578191
+      },
+      "name": "format",
+      "note": "",
+      "params": {
+        "bytes": 227809,
+        "doc": "50x"
+      },
+      "suite": "flow"
+    },
+    {
+      "metrics": {
+        "max_us": 16891.0,
+        "mean_us": 13049.41168,
+        "ops_per_s": 76.63180720496665,
+        "p50_us": 12413.792,
+        "p90_us": 15412.458,
+        "p99_us": 16775.416,
+        "stdev_us": 1394.9835432785605
+      },
+      "name": "complete",
+      "note": "",
+      "params": {
+        "bytes": 4544,
+        "doc": "1x"
+      },
+      "suite": "flow"
+    },
+    {
+      "metrics": {
+        "max_us": 112209.25,
+        "mean_us": 105926.61254999999,
+        "ops_per_s": 9.440498246160521,
+        "p50_us": 104956.041,
+        "p90_us": 110463.708,
+        "p99_us": 112209.25,
+        "stdev_us": 2588.855106750452
+      },
+      "name": "complete",
+      "note": "",
+      "params": {
+        "bytes": 45529,
+        "doc": "10x"
+      },
+      "suite": "flow"
+    },
+    {
+      "metrics": {
+        "max_us": 567154.792,
+        "mean_us": 549394.96765,
+        "ops_per_s": 1.8201841277822997,
+        "p50_us": 548055.375,
+        "p90_us": 554112.125,
+        "p99_us": 567154.792,
+        "stdev_us": 5581.992861390048
+      },
+      "name": "complete",
+      "note": "",
+      "params": {
+        "bytes": 227809,
+        "doc": "50x"
+      },
+      "suite": "flow"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 1.213299458,
+        "mib_per_s": 0.7143324865393618,
+        "ns_per_op": 6066497.29,
+        "ops_per_s": 164.8397670346606,
+        "p50_us": 6066.49729
+      },
+      "name": "compile_source",
+      "note": "",
+      "params": {
+        "bytes": 4544,
+        "doc": "1x"
+      },
+      "suite": "flow"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 1.74283575,
+        "mib_per_s": 0.7473998272928499,
+        "ns_per_op": 58094525.0,
+        "ops_per_s": 17.213326040620867,
+        "p50_us": 58094.525
+      },
+      "name": "compile_source",
+      "note": "",
+      "params": {
+        "bytes": 45529,
+        "doc": "10x"
+      },
+      "suite": "flow"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 9.146150542,
+        "mib_per_s": 0.7126132180370295,
+        "ns_per_op": 304871684.73333335,
+        "ops_per_s": 3.280068468394121,
+        "p50_us": 304871.68473333336
+      },
+      "name": "compile_source",
+      "note": "",
+      "params": {
+        "bytes": 227809,
+        "doc": "50x"
+      },
+      "suite": "flow"
+    },
+    {
+      "metrics": {
+        "bytes_each": 311508.992
+      },
+      "name": "program_resident",
+      "note": "a compiled 4-flow program held in memory. 5-point fit over 200:172288K 400:234268K 600:295840K 800:356772K 1000:418024K 1200:477384K",
+      "params": {
+        "doc": "1x"
+      },
+      "suite": "flow"
+    },
+    {
+      "metrics": {
+        "max_us": 2025.875,
+        "mean_us": 1264.6054299999998,
+        "ops_per_s": 790.760482500854,
+        "p50_us": 1247.917,
+        "p90_us": 1319.5,
+        "p99_us": 1434.25,
+        "stdev_us": 69.91653097165685
+      },
+      "name": "action_direct",
+      "note": "no flow involved -- the baseline the flow is charged against",
+      "params": {
+        "steps": 0
+      },
+      "suite": "flow"
+    },
+    {
+      "metrics": {
+        "max_us": 3179.167,
+        "mean_us": 2633.825,
+        "ops_per_s": 379.67594657959427,
+        "p50_us": 2606.292,
+        "p90_us": 2759.583,
+        "p99_us": 3032.875,
+        "stdev_us": 117.87785469897288,
+        "steps_per_s": 379.67594657959427
+      },
+      "name": "flow_run",
+      "note": "1358us over the bare action -- the whole cost of expressing it as a flow",
+      "params": {
+        "steps": 1
+      },
+      "suite": "flow"
+    },
+    {
+      "metrics": {
+        "max_us": 4294.375,
+        "mean_us": 3433.10187,
+        "ops_per_s": 291.2817731214017,
+        "p50_us": 3425.792,
+        "p90_us": 3601.208,
+        "p99_us": 3778.0,
+        "stdev_us": 153.09104149444002,
+        "steps_per_s": 582.5635462428035
+      },
+      "name": "flow_run",
+      "note": "",
+      "params": {
+        "steps": 2
+      },
+      "suite": "flow"
+    },
+    {
+      "metrics": {
+        "max_us": 55701.25,
+        "mean_us": 9637.58748,
+        "ops_per_s": 103.76040705987967,
+        "p50_us": 9322.042,
+        "p90_us": 9754.625,
+        "p99_us": 10539.375,
+        "stdev_us": 3414.706066369863,
+        "steps_per_s": 830.0832564790373
+      },
+      "name": "flow_run",
+      "note": "959us per additional step",
+      "params": {
+        "steps": 8
+      },
+      "suite": "flow"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.238019583,
+        "items_per_s": 4033.281580868915,
+        "ops_per_s": 252.0800988043072,
+        "p50_us": 3966.99305
+      },
+      "name": "pipe_values",
+      "note": "16 values out per run",
+      "params": {
+        "values": 16
+      },
+      "suite": "flow"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 2.340668916,
+        "items_per_s": 6562.226675889262,
+        "ops_per_s": 25.63369795269243,
+        "p50_us": 39011.14859999999
+      },
+      "name": "pipe_values",
+      "note": "256 values out per run",
+      "params": {
+        "values": 256
+      },
+      "suite": "flow"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 5.801909167,
+        "items_per_s": 7059.745132338781,
+        "ops_per_s": 1.7235705889498978,
+        "p50_us": 580190.9167000001
+      },
+      "name": "pipe_values",
+      "note": "4096 values out per run",
+      "params": {
+        "values": 4096
+      },
+      "suite": "flow"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.327271709,
+        "ops_per_s": 366.66780751280885
+      },
+      "name": "flows_in_flight",
+      "note": "",
+      "params": {
+        "in_flight": 1
+      },
+      "suite": "flow"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.224307042,
+        "ops_per_s": 534.9809748728263
+      },
+      "name": "flows_in_flight",
+      "note": "",
+      "params": {
+        "in_flight": 8
+      },
+      "suite": "flow"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 0.219875083,
+        "ops_per_s": 545.7644329803392
+      },
+      "name": "flows_in_flight",
+      "note": "",
+      "params": {
+        "in_flight": 32
+      },
+      "suite": "flow"
+    },
+    {
+      "metrics": {
+        "items_per_s": 162.95292337300103,
+        "max_us": 7865.834,
+        "mean_us": 6136.7417000000005,
+        "ops_per_s": 162.95292337300103,
+        "p50_us": 6087.375,
+        "p90_us": 6279.417,
+        "p99_us": 7865.834,
+        "stdev_us": 256.7790314662705
+      },
+      "name": "interact_with_llm",
+      "note": "fixed cost of a turn: 6087us",
+      "params": {
+        "tokens": 1
+      },
+      "suite": "workload"
+    },
+    {
+      "metrics": {
+        "items_per_s": 2163.226311162986,
+        "max_us": 15552.375,
+        "mean_us": 14792.719483333332,
+        "ops_per_s": 67.60082222384331,
+        "p50_us": 14770.542,
+        "p90_us": 15194.084,
+        "p99_us": 15552.375,
+        "stdev_us": 298.53605953569735
+      },
+      "name": "interact_with_llm",
+      "note": "",
+      "params": {
+        "tokens": 32
+      },
+      "suite": "workload"
+    },
+    {
+      "metrics": {
+        "items_per_s": 3570.1331903383425,
+        "max_us": 147799.791,
+        "mean_us": 143412.0165,
+        "ops_per_s": 6.972916387379575,
+        "p50_us": 143018.916,
+        "p90_us": 145239.417,
+        "p99_us": 147799.791,
+        "stdev_us": 1719.7261126765293
+      },
+      "name": "interact_with_llm",
+      "note": "268us per streamed token above the fixed cost -- compare against the model's own inter-token time",
+      "params": {
+        "tokens": 512
+      },
+      "suite": "workload"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 1.133623583,
+        "items_per_s": 2709.894224210048,
+        "ops_per_s": 42.342097253282
+      },
+      "name": "turns_in_flight",
+      "note": "",
+      "params": {
+        "in_flight": 1,
+        "tokens": 64
+      },
+      "suite": "workload"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 1.127798875,
+        "items_per_s": 2723.889931172346,
+        "ops_per_s": 42.56078017456791
+      },
+      "name": "turns_in_flight",
+      "note": "",
+      "params": {
+        "in_flight": 8,
+        "tokens": 64
+      },
+      "suite": "workload"
+    },
+    {
+      "metrics": {
+        "elapsed_s": 1.124267791,
+        "items_per_s": 2732.4450852296986,
+        "ops_per_s": 42.69445445671404
+      },
+      "name": "turns_in_flight",
+      "note": "",
+      "params": {
+        "in_flight": 32,
+        "tokens": 64
+      },
+      "suite": "workload"
+    }
+  ]
+}

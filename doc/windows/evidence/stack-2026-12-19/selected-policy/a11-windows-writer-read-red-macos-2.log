@@ -1,0 +1,82 @@
+Running main() from /private/tmp/googletest-20260810-2300-tbptpn/googletest-1.18.0/googletest/src/gtest_main.cc
+Note: Google Test filter = WriteStdoutTest.DeadlineReleasesAnInputThatNeverCloses
+[==========] Running 1 test from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 1 test from WriteStdoutTest
+[ RUN      ] WriteStdoutTest.DeadlineReleasesAnInputThatNeverCloses
+cpp/tests/flow_actions_test.cc:1884: Failure
+Value of: completed
+  Actual: false
+Expected: true
+=== A11 fiber dump: 2 live fibers at 2026-12-19T09:27:12.077062+00:00
+census: select=2
+
+--- 2 fibers waiting at least 0 ---
+F#2  created-at thread::internal::CreateTree()::MakeUniqueEnabler::MakeUniqueEnabler() (0x1004f5b2c)
+     select(0x874ba71b8) waited=2.001439s deadline=in 7.987167s
+     case 0x102bc9070
+     case 0x102bc9320
+     #0  a11::Future<>::Await() (0x10032e7bc)
+     #1  a11::ThenAfterWaiting<>()::{lambda()#1}::operator()() (0x10048bce8)
+     #2  std::__1::__invoke[abi:nqn210106]<>() (0x10048bc78)
+     #3  std::__1::invoke[abi:nqn210106]<>() (0x10048bc4c)
+     #4  absl::lts_20260526::internal_any_invocable::InvokeR<>() (0x10048bc20)
+     #5  absl::lts_20260526::internal_any_invocable::RemoteInvoker<>() (0x10048bab0)
+     #6  absl::lts_20260526::internal_any_invocable::Impl<>::operator()() (0x10048af48)
+     #7  a11::SubmitWithCancellationHook<>()::{lambda()#1}::operator()()::{lambda()#1}::operator()() (0x10048aebc)
+     #8  a11::exception_guard::Attempt<>() (0x10048ae1c)
+     #9  a11::SubmitWithCancellationHook<>()::{lambda()#1}::operator()() (0x10048ad38)
+     #10 std::__1::__invoke[abi:nqn210106]<>() (0x10048ac70)
+     #11 std::__1::invoke[abi:nqn210106]<>() (0x10048ac4c)
+     #12 absl::lts_20260526::internal_any_invocable::InvokeR<>() (0x10048ac28)
+     #13 absl::lts_20260526::internal_any_invocable::RemoteInvoker<>() (0x10048aad4)
+     #14 absl::lts_20260526::internal_any_invocable::Impl<>::operator()() (0x1004f1d00)
+     #15 a11::exception_guard::WrapConsuming<>()::{lambda()#1}::operator()() (0x1004f1b50)
+     #16 std::__1::__invoke[abi:nqe210106]<>() (0x1004f1b28)
+     #17 std::__1::invoke[abi:nqe210106]<>() (0x1004f1b04)
+     #18 absl::lts_20260526::internal_any_invocable::InvokeR<>() (0x1004f1ae0)
+     #19 absl::lts_20260526::internal_any_invocable::RemoteInvoker<>() (0x1004f1980)
+     #20 absl::lts_20260526::internal_any_invocable::Impl<>::operator()() (0x1004f1d00)
+     #21 a11::ScheduleCancelable()::$_2::operator()() (0x1004f6ec4)
+     #22 std::__1::__invoke[abi:nqn210106]<>() (0x1004f6ea0)
+     #23 std::__1::invoke[abi:nqn210106]<>() (0x1004f6e7c)
+F#1  created-at thread::internal::CreateTree()::MakeUniqueEnabler::MakeUniqueEnabler() (0x1004f5b2c)
+     select(0x874b06b98) waited=2.000939s
+     case 0x102bc46d0
+     case 0x102bcd2c0
+     #0  a11::Future<>::Await() (0x100303824)
+     #1  a11::sdk::flow::(anonymous namespace)::RunWriteStream() (0x100423340)
+     #2  a11::sdk::flow::WriteStderrHandler()::$_0::operator()()::{lambda()#1}::operator()() (0x1004240dc)
+     #3  std::__1::__invoke[abi:nqn210106]<>() (0x100424088)
+     #4  std::__1::invoke[abi:nqn210106]<>() (0x10042405c)
+     #5  absl::lts_20260526::internal_any_invocable::InvokeR<>() (0x100423ff8)
+     #6  absl::lts_20260526::internal_any_invocable::LocalInvoker<>() (0x100423ed8)
+     #7  absl::lts_20260526::internal_any_invocable::Impl<>::operator()() (0x1003b6a8c)
+     #8  a11::SubmitTask()::{lambda()#1}::operator()() (0x1003b697c)
+     #9  std::__1::__invoke[abi:nqn210106]<>() (0x1003b6948)
+     #10 std::__1::invoke[abi:nqn210106]<>() (0x1003b691c)
+     #11 absl::lts_20260526::internal_any_invocable::InvokeR<>() (0x1003b68f0)
+     #12 absl::lts_20260526::internal_any_invocable::RemoteInvoker<>() (0x1003b67a8)
+     #13 absl::lts_20260526::internal_any_invocable::Impl<>::operator()() (0x1003b48b4)
+     #14 a11::SubmitWithCancellationHook<>()::{lambda()#1}::operator()()::{lambda()#1}::operator()() (0x1003b4828)
+     #15 a11::exception_guard::Attempt<>() (0x1003b44fc)
+     #16 a11::SubmitWithCancellationHook<>()::{lambda()#1}::operator()() (0x1003b43bc)
+     #17 std::__1::__invoke[abi:nqn210106]<>() (0x1003b42f4)
+     #18 std::__1::invoke[abi:nqn210106]<>() (0x1003b42d0)
+     #19 absl::lts_20260526::internal_any_invocable::InvokeR<>() (0x1003b42ac)
+     #20 absl::lts_20260526::internal_any_invocable::RemoteInvoker<>() (0x1003b4158)
+     #21 absl::lts_20260526::internal_any_invocable::Impl<>::operator()() (0x1004f1d00)
+     #22 a11::exception_guard::WrapConsuming<>()::{lambda()#1}::operator()() (0x1004f1b50)
+     #23 std::__1::__invoke[abi:nqe210106]<>() (0x1004f1b28)
+
+
+[  FAILED  ] WriteStdoutTest.DeadlineReleasesAnInputThatNeverCloses (2038 ms)
+[----------] 1 test from WriteStdoutTest (2038 ms total)
+
+[----------] Global test environment tear-down
+[==========] 1 test from 1 test suite ran. (2038 ms total)
+[  PASSED  ] 0 tests.
+[  FAILED  ] 1 test, listed below:
+[  FAILED  ] WriteStdoutTest.DeadlineReleasesAnInputThatNeverCloses
+
+ 1 FAILED TEST

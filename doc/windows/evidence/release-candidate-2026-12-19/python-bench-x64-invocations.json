@@ -1,0 +1,39 @@
+﻿{
+    "python":  "C:\\whim-port-20261218\\a11-python-x64\\Scripts\\python.exe",
+    "nativeExtension":  "C:\\whim-port-20261218\\a11\\a11\\_native.cp314-win_amd64.pyd",
+    "nativeSha256":  "dfdd466b3db3379027eb25e4fc12a346414bfa645ddf87362480dc111340d75f",
+    "installedPackage":  "",
+    "suites":  [
+
+               ],
+    "scale":  1,
+    "peer":  "",
+    "measurements":  [
+                         {
+                             "trial":  1,
+                             "exitCode":  0,
+                             "rows":  225,
+                             "wallTicks":  7543688321,
+                             "frequency":  24000000,
+                             "launcherPeakWorkingSetBytes":  12533760,
+                             "launcherPeakCommitBytes":  9891840,
+                             "failures":  [
+
+                                          ],
+                             "skips":  [
+                                           "  skip workload/bash_tool: bash is not on PATH",
+                                           "  skip link/raw_socket_floor: no A11_BENCH_PEER=host:port -- start `python -m bench.peer` on the other host (or on this one, for the loopback control)",
+                                           "  skip link/message_round_trip: no A11_BENCH_PEER=host:port -- start `python -m bench.peer` on the other host (or on this one, for the loopback control)",
+                                           "  skip link/window_sweep: no A11_BENCH_PEER=host:port -- start `python -m bench.peer` on the other host (or on this one, for the loopback control)",
+                                           "  skip link/stream_throughput: no A11_BENCH_PEER=host:port -- start `python -m bench.peer` on the other host (or on this one, for the loopback control)",
+                                           "  skip link/wire_inflation: no A11_BENCH_PEER=host:port -- start `python -m bench.peer` on the other host (or on this one, for the loopback control)",
+                                           "  skip link/connect_cost: no A11_BENCH_PEER=host:port -- start `python -m bench.peer` on the other host (or on this one, for the loopback control)",
+                                           "  skip link/peer_environment: no A11_BENCH_PEER=host:port -- start `python -m bench.peer` on the other host (or on this one, for the loopback control)",
+                                           "  skip server/join_rate: no A11_BENCH_PEER=host:port -- start `python -m bench.peer` on the host that is to be the server",
+                                           "  skip server/churn_under_load: no A11_BENCH_PEER=host:port -- start `python -m bench.peer` on the host that is to be the server",
+                                           "  skip server/mixed_workload: no A11_BENCH_PEER=host:port -- start `python -m bench.peer` on the host that is to be the server",
+                                           "  skip server/disconnect_storm: no A11_BENCH_PEER=host:port -- start `python -m bench.peer` on the host that is to be the server"
+                                       ]
+                         }
+                     ]
+}

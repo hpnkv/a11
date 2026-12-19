@@ -1,0 +1,19 @@
+Note: Google Test filter = StackWalkTest.WindowsReservedAndGuardPagesAreNotRead
+[==========] Running 1 test from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 1 test from StackWalkTest
+[ RUN      ] StackWalkTest.WindowsReservedAndGuardPagesAreNotRead
+unknown file: error: SEH exception with code 0xc0000005 thrown in the test body.
+Stack trace:
+
+
+[  FAILED  ] StackWalkTest.WindowsReservedAndGuardPagesAreNotRead (3 ms)
+[----------] 1 test from StackWalkTest (4 ms total)
+
+[----------] Global test environment tear-down
+[==========] 1 test from 1 test suite ran. (5 ms total)
+[  PASSED  ] 0 tests.
+[  FAILED  ] 1 test, listed below:
+[  FAILED  ] StackWalkTest.WindowsReservedAndGuardPagesAreNotRead
+
+ 1 FAILED TEST

@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="2" skipped="0" tests="2" time="0.068" timestamp="2026-12-19T03:20:31.294338+00:00" hostname="HELENAPANKO5AA4"><testcase classname="a11.sdk.audio.tests.test_audio" name="test_model_resolution_releases_progress_callback_safely[resolve_asr_model]" time="0.004"><failure message="a11.status.StatusException: INVALID_ARGUMENT: model must be a path to an existing file or one of: tiny, tiny.en, base, base.en; got: C:\whim-port-20261218\audio-unicode-model-red-1\temp\test_model_resolution_releases0\local-model-λ-雪-😀.bin">tmp_path = WindowsPath('C:/whim-port-20261218/audio-unicode-model-red-1/temp/test_model_resolution_releases0')
+name = 'resolve_asr_model'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("name", ["resolve_asr_model", "resolve_vad_model"])
+    async def test_model_resolution_releases_progress_callback_safely(
+        tmp_path, name
+    ):
+        from a11 import _native
+    
+        model = tmp_path / "local-model-λ-雪-😀.bin"
+        model.write_bytes(b"local model")
+    
+        class Progress:
+            def __call__(self, done, total):
+                pytest.fail("a local model does not report download progress")
+    
+        callback = Progress()
+        reference = weakref.ref(callback)
+&gt;       assert await getattr(_native, name)(str(model), callback) == str(model)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       a11.status.StatusException: INVALID_ARGUMENT: model must be a path to an existing file or one of: tiny, tiny.en, base, base.en; got: C:\whim-port-20261218\audio-unicode-model-red-1\temp\test_model_resolution_releases0\local-model-λ-雪-😀.bin
+
+a11\sdk\audio\tests\test_audio.py:60: StatusException</failure></testcase><testcase classname="a11.sdk.audio.tests.test_audio" name="test_model_resolution_releases_progress_callback_safely[resolve_vad_model]" time="0.002"><failure message="a11.status.StatusException: INVALID_ARGUMENT: model must be a path to an existing file or one of: silero-v5.1.2; got: C:\whim-port-20261218\audio-unicode-model-red-1\temp\test_model_resolution_releases1\local-model-λ-雪-😀.bin">tmp_path = WindowsPath('C:/whim-port-20261218/audio-unicode-model-red-1/temp/test_model_resolution_releases1')
+name = 'resolve_vad_model'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("name", ["resolve_asr_model", "resolve_vad_model"])
+    async def test_model_resolution_releases_progress_callback_safely(
+        tmp_path, name
+    ):
+        from a11 import _native
+    
+        model = tmp_path / "local-model-λ-雪-😀.bin"
+        model.write_bytes(b"local model")
+    
+        class Progress:
+            def __call__(self, done, total):
+                pytest.fail("a local model does not report download progress")
+    
+        callback = Progress()
+        reference = weakref.ref(callback)
+&gt;       assert await getattr(_native, name)(str(model), callback) == str(model)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       a11.status.StatusException: INVALID_ARGUMENT: model must be a path to an existing file or one of: silero-v5.1.2; got: C:\whim-port-20261218\audio-unicode-model-red-1\temp\test_model_resolution_releases1\local-model-λ-雪-😀.bin
+
+a11\sdk\audio\tests\test_audio.py:60: StatusException</failure></testcase></testsuite></testsuites>

@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="44" failures="0" disabled="0" errors="0" time="16.779" timestamp="2026-12-19T03:55:38.342" name="AllTests">
+  <testsuite name="AudioSerializationTest" tests="14" failures="0" disabled="0" skipped="0" errors="0" time="0.002" timestamp="2026-12-19T03:55:38.342">
+    <testcase name="AudioBufferRoundTripsMsgpack" file="cpp\tests\audio_serialization_test.cc" line="47" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:38.342" classname="AudioSerializationTest" />
+    <testcase name="AudioBufferChunkEncodeDecode" file="cpp\tests\audio_serialization_test.cc" line="73" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:38.343" classname="AudioSerializationTest" />
+    <testcase name="RejectsOverflowingAudioDimensions" file="cpp\tests\audio_serialization_test.cc" line="91" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:38.343" classname="AudioSerializationTest" />
+    <testcase name="AudioBufferHasNoJsonCodec" file="cpp\tests\audio_serialization_test.cc" line="108" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:38.343" classname="AudioSerializationTest" />
+    <testcase name="AudioInputOptionsJsonOmitsDefaults" file="cpp\tests\audio_serialization_test.cc" line="118" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:38.343" classname="AudioSerializationTest" />
+    <testcase name="AudioInputOptionsJsonRoundTripAndDefaults" file="cpp\tests\audio_serialization_test.cc" line="129" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:38.343" classname="AudioSerializationTest" />
+    <testcase name="AudioInputOptionsMsgpackRoundTrip" file="cpp\tests\audio_serialization_test.cc" line="153" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:38.343" classname="AudioSerializationTest" />
+    <testcase name="SpeechRecognizerOptionsRoundTrip" file="cpp\tests\audio_serialization_test.cc" line="169" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:38.343" classname="AudioSerializationTest" />
+    <testcase name="DeviceInfoRoundTrip" file="cpp\tests\audio_serialization_test.cc" line="189" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:38.344" classname="AudioSerializationTest" />
+    <testcase name="ControlEventRoundTrip" file="cpp\tests\audio_serialization_test.cc" line="217" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:38.344" classname="AudioSerializationTest" />
+    <testcase name="CaptureEventRoundTrip" file="cpp\tests\audio_serialization_test.cc" line="231" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:38.344" classname="AudioSerializationTest" />
+    <testcase name="CaptureEventRejectsDropOnNonDropKind" file="cpp\tests\audio_serialization_test.cc" line="243" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:38.344" classname="AudioSerializationTest" />
+    <testcase name="PythonStyleJsonDecodesOnGlobalRegistry" file="cpp\tests\audio_serialization_test.cc" line="255" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:38.344" classname="AudioSerializationTest" />
+    <testcase name="TranscriptionEventRoundTrip" file="cpp\tests\audio_serialization_test.cc" line="270" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:38.344" classname="AudioSerializationTest" />
+  </testsuite>
+  <testsuite name="AudioActionsTest" tests="10" failures="0" disabled="0" skipped="0" errors="0" time="0.197" timestamp="2026-12-19T03:55:38.344">
+    <testcase name="SchemasValidate" file="cpp\tests\audio_actions_test.cc" line="44" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:38.344" classname="AudioActionsTest" />
+    <testcase name="RegistersAllActions" file="cpp\tests\audio_actions_test.cc" line="51" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:38.345" classname="AudioActionsTest" />
+    <testcase name="ParseDeadlineHeaderSemantics" file="cpp\tests\audio_actions_test.cc" line="62" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:38.345" classname="AudioActionsTest" />
+    <testcase name="DeadlineAlreadyPassedIsRejected" file="cpp\tests\audio_actions_test.cc" line="78" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:38.345" classname="AudioActionsTest" />
+    <testcase name="SchemasDeclareDeadlineHeader" file="cpp\tests\audio_actions_test.cc" line="90" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:38.346" classname="AudioActionsTest" />
+    <testcase name="TranscribeAudioRejectsAnUnresolvableModel" file="cpp\tests\audio_actions_test.cc" line="99" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:38.346" classname="AudioActionsTest" />
+    <testcase name="CaptureTranscriptionRejectsAnUnresolvableModel" file="cpp\tests\audio_actions_test.cc" line="124" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:38.347" classname="AudioActionsTest" />
+    <testcase name="ListAudioInputsStreamsDevices" file="cpp\tests\audio_actions_test.cc" line="152" status="run" result="completed" time="0.029" timestamp="2026-12-19T03:55:38.347" classname="AudioActionsTest" />
+    <testcase name="CaptureAudioDecodesRawJsonOptionsNodePath" file="cpp\tests\audio_actions_test.cc" line="179" status="run" result="completed" time="0.1" timestamp="2026-12-19T03:55:38.377" classname="AudioActionsTest" />
+    <testcase name="CaptureAudioStopsGracefully" file="cpp\tests\audio_actions_test.cc" line="204" status="run" result="completed" time="0.064" timestamp="2026-12-19T03:55:38.477" classname="AudioActionsTest" />
+  </testsuite>
+  <testsuite name="AudioModelRegistryTest" tests="8" failures="0" disabled="0" skipped="0" errors="0" time="16.571" timestamp="2026-12-19T03:55:38.542">
+    <testcase name="ListsTheAcceptedShorthands" file="cpp\tests\audio_model_registry_test.cc" line="27" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:38.542" classname="AudioModelRegistryTest" />
+    <testcase name="DescribesEachArtifactCompletely" file="cpp\tests\audio_model_registry_test.cc" line="35" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:38.542" classname="AudioModelRegistryTest" />
+    <testcase name="RejectsAnUnknownShorthand" file="cpp\tests\audio_model_registry_test.cc" line="55" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:38.542" classname="AudioModelRegistryTest" />
+    <testcase name="CachesUnderTheDirectoryTheCliHasAlwaysUsed" file="cpp\tests\audio_model_registry_test.cc" line="63" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:38.542" classname="AudioModelRegistryTest" />
+    <testcase name="AnExistingFileResolvesToItself" file="cpp\tests\audio_model_registry_test.cc" line="72" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:38.542" classname="AudioModelRegistryTest" />
+    <testcase name="AnUnresolvableSpecNamesTheShorthands" file="cpp\tests\audio_model_registry_test.cc" line="86" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:38.543" classname="AudioModelRegistryTest" />
+    <testcase name="AnEmptyVadSpecMeansNoVad" file="cpp\tests\audio_model_registry_test.cc" line="96" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:38.543" classname="AudioModelRegistryTest" />
+    <testcase name="AShorthandBeatsASameNamedFile" file="cpp\tests\audio_model_registry_test.cc" line="104" status="run" result="completed" time="16.57" timestamp="2026-12-19T03:55:38.543" classname="AudioModelRegistryTest" />
+  </testsuite>
+  <testsuite name="SerialTagsTest" tests="11" failures="0" disabled="0" skipped="0" errors="0" time="0.004" timestamp="2026-12-19T03:55:55.114">
+    <testcase name="CppConstantsMatchTheSharedTable" file="cpp\tests\serial_tags_test.cc" line="126" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:55.114" classname="SerialTagsTest" />
+    <testcase name="StatusChunksMatchTheSharedShape" file="cpp\tests\serial_tags_test.cc" line="149" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:55.115" classname="SerialTagsTest" />
+    <testcase name="AClosureMarkerOnlyAddsTheSharedAttribute" file="cpp\tests\serial_tags_test.cc" line="177" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:55.116" classname="SerialTagsTest" />
+    <testcase name="AGenericPayloadCarriesNoTypeParameter" file="cpp\tests\serial_tags_test.cc" line="194" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:55.116" classname="SerialTagsTest" />
+    <testcase name="ABareMimetypeIsACompleteDescription" file="cpp\tests\serial_tags_test.cc" line="209" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:55.116" classname="SerialTagsTest" />
+    <testcase name="ATaggedPayloadIsStillReadableAsPlainJson" file="cpp\tests\serial_tags_test.cc" line="221" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:55.117" classname="SerialTagsTest" />
+    <testcase name="RuntimeTypesPublishTheCanonicalTags" file="cpp\tests\serial_tags_test.cc" line="237" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:55.117" classname="SerialTagsTest" />
+    <testcase name="ARuntimeTypeIsTaggedForEveryLanguageToRead" file="cpp\tests\serial_tags_test.cc" line="247" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:55.117" classname="SerialTagsTest" />
+    <testcase name="AudioTypesPublishTheCanonicalTags" file="cpp\tests\serial_tags_test.cc" line="266" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:55.117" classname="SerialTagsTest" />
+    <testcase name="MediaTypesMatchTheFixture" file="cpp\tests\serial_tags_test.cc" line="286" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:55.117" classname="SerialTagsTest" />
+    <testcase name="AStdStringDefaultsToThePinnedBytesMediaType" file="cpp\tests\serial_tags_test.cc" line="297" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:55.118" classname="SerialTagsTest" />
+  </testsuite>
+  <testsuite name="LogChunkTest" tests="1" failures="0" disabled="0" skipped="0" errors="0" time="0.003" timestamp="2026-12-19T03:55:55.118">
+    <testcase name="TheReservedPortAndItsMetadataMatchTheFixture" file="cpp\tests\serial_tags_test.cc" line="327" status="run" result="completed" time="0.003" timestamp="2026-12-19T03:55:55.118" classname="LogChunkTest" />
+  </testsuite>
+</testsuites>

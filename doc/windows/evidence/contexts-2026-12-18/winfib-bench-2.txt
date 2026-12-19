@@ -1,0 +1,6 @@
+A11_FIBER_OWNER_TRACKING=1
+uncontended lock/unlock              20000000 ops      10.0 ns/op
+channel round trip                     200000 ops    2689.5 ns/op
+fiber create + join                    200000 ops   10723.5 ns/op
+snapshot, 65 fibers, no unwind           2000 ops    4708.7 ns/op
+snapshot, 65 fibers, unwound             2000 ops    8220.4 ns/op

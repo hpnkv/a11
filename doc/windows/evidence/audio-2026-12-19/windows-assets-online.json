@@ -1,0 +1,9 @@
+﻿{
+    "schema":  1,
+    "model":  "C:\\whim-port-20261218\\audio-test-assets\\ggml-tiny.en.bin",
+    "wav":  "C:\\whim-port-20261218\\audio-test-assets\\jfk.wav",
+    "vad_model":  "C:\\whim-port-20261218\\audio-test-assets\\ggml-silero-v5.1.2.bin",
+    "model_sha1":  "c78c86eb1a8faa21b369bcd33207cc90d64ae9df",
+    "wav_sha256":  "59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e",
+    "vad_sha1":  "a372f48dcf0bd9e4330eef2802bc46e061c19634"
+}

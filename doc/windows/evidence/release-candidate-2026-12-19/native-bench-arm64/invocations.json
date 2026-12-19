@@ -1,0 +1,23 @@
+{
+    "binaries":  {
+                     "primary":  {
+                                     "executable":  "C:\\whim-port-20261218\\a11\\cmake-build-windows-arm64-release\\cpp\\bench\\a11_bench.exe",
+                                     "sha256":  "734b30a2b750c82c6ff49456ba4d8f22c03f8e47078859407619df40fbfaea82"
+                                 }
+                 },
+    "suites":  [
+
+               ],
+    "scale":  1,
+    "measurements":  [
+                         {
+                             "program":  "primary",
+                             "trial":  1,
+                             "exitCode":  0,
+                             "wallTicks":  5463967165,
+                             "frequency":  24000000,
+                             "peakWorkingSetBytes":  449454080,
+                             "peakCommitBytes":  1325395968
+                         }
+                     ]
+}

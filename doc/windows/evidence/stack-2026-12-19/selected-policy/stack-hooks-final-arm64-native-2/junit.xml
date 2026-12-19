@@ -1,0 +1,547 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="(empty)"
+	tests="23"
+	failures="1"
+	disabled="0"
+	skipped="0"
+	hostname=""
+	time="53"
+	timestamp="2026-12-19T09:02:53"
+	>
+	<testcase name="thread_test" classname="thread_test" time="5.48834" status="fail">
+		<failure message="Failed"/>
+		<properties/>
+		<system-out>Running main() from cmake-build-windows-arm64-python-dev\_deps\googletest-src\googletest\src\gtest_main.cc
+[==========] Running 31 tests from 8 test suites.
+[----------] Global test environment set-up.
+[----------] 1 test from ThreadFiberDeathTest
+[ RUN      ] ThreadFiberDeathTest.WindowsStackOverflowStopsAtTheReservation
+[       OK ] ThreadFiberDeathTest.WindowsStackOverflowStopsAtTheReservation (76 ms)
+[----------] 1 test from ThreadFiberDeathTest (76 ms total)
+
+[----------] 4 tests from WorkQueueTest
+[ RUN      ] WorkQueueTest.PreservesOrderThroughAndPastTheRing
+[       OK ] WorkQueueTest.PreservesOrderThroughAndPastTheRing (0 ms)
+[ RUN      ] WorkQueueTest.MovesMoveOnlyPayloadsExactlyOnce
+[       OK ] WorkQueueTest.MovesMoveOnlyPayloadsExactlyOnce (0 ms)
+[ RUN      ] WorkQueueTest.LosesNothingUnderConcurrentPushersAndPoppers
+[       OK ] WorkQueueTest.LosesNothingUnderConcurrentPushersAndPoppers (13 ms)
+[ RUN      ] WorkQueueTest.PreservesEachPushersOrderUnderOneConsumer
+[       OK ] WorkQueueTest.PreservesEachPushersOrderUnderOneConsumer (2 ms)
+[----------] 4 tests from WorkQueueTest (15 ms total)
+
+[----------] 2 tests from ThreadMutexTest
+[ RUN      ] ThreadMutexTest.ConditionVariableHandsOffBetweenFiberAndThread
+[       OK ] ThreadMutexTest.ConditionVariableHandsOffBetweenFiberAndThread (0 ms)
+[ RUN      ] ThreadMutexTest.TimedWaitReportsTimeoutAndRetainsLock
+[       OK ] ThreadMutexTest.TimedWaitReportsTimeoutAndRetainsLock (16 ms)
+[----------] 2 tests from ThreadMutexTest (17 ms total)
+
+[----------] 5 tests from ThreadSelectTest
+[ RUN      ] ThreadSelectTest.SelectsReadyCaseAndTimesOutWithoutLeavingWaiters
+[       OK ] ThreadSelectTest.SelectsReadyCaseAndTimesOutWithoutLeavingWaiters (23 ms)
+[ RUN      ] ThreadSelectTest.NotificationWinsAConcurrentTimedSelection
+[       OK ] ThreadSelectTest.NotificationWinsAConcurrentTimedSelection (304 ms)
+[ RUN      ] ThreadSelectTest.SelectedCaseUnregistersBeforeSelectorIsDestroyed
+[       OK ] ThreadSelectTest.SelectedCaseUnregistersBeforeSelectorIsDestroyed (0 ms)
+[ RUN      ] ThreadSelectTest.CancellationUnregistersOtherCasesAndReleasesFibers
+[       OK ] ThreadSelectTest.CancellationUnregistersOtherCasesAndReleasesFibers (199 ms)
+[ RUN      ] ThreadSelectTest.ChannelTimeoutsLeaveNoWaiters
+[       OK ] ThreadSelectTest.ChannelTimeoutsLeaveNoWaiters (1 ms)
+[----------] 5 tests from ThreadSelectTest (530 ms total)
+
+[----------] 9 tests from ThreadFiberTest
+[ RUN      ] ThreadFiberTest.ContextTransfersPreserveStackAndFinishCleanly
+[       OK ] ThreadFiberTest.ContextTransfersPreserveStackAndFinishCleanly (37 ms)
+[ RUN      ] ThreadFiberTest.WindowsStackCommitsOnDemandAndSurvivesDeepSuspension
+[       OK ] ThreadFiberTest.WindowsStackCommitsOnDemandAndSurvivesDeepSuspension (0 ms)
+[ RUN      ] ThreadFiberTest.WindowsGrownStackUnwindsAfterCancellation
+[       OK ] ThreadFiberTest.WindowsGrownStackUnwindsAfterCancellation (0 ms)
+[ RUN      ] ThreadFiberTest.ContinuousCreateJoinBoundsCommittedStackMemory
+[       OK ] ThreadFiberTest.ContinuousCreateJoinBoundsCommittedStackMemory (128 ms)
+[ RUN      ] ThreadFiberTest.WindowsFiberBurstsBoundActiveAndRetainedCommit
+[       OK ] ThreadFiberTest.WindowsFiberBurstsBoundActiveAndRetainedCommit (51 ms)
+[ RUN      ] ThreadFiberTest.CancellationPropagatesAcrossMultipleChildren
+[       OK ] ThreadFiberTest.CancellationPropagatesAcrossMultipleChildren (0 ms)
+[ RUN      ] ThreadFiberTest.CancelInterruptsBlockedChannelOperation
+[       OK ] ThreadFiberTest.CancelInterruptsBlockedChannelOperation (8 ms)
+[ RUN      ] ThreadFiberTest.JoinedAndDetachedFibersReleaseCapturedState
+[       OK ] ThreadFiberTest.JoinedAndDetachedFibersReleaseCapturedState (0 ms)
+[ RUN      ] ThreadFiberTest.PlaceholderFibersRetireCleanlyOnThreadExit
+[       OK ] ThreadFiberTest.PlaceholderFibersRetireCleanlyOnThreadExit (2 ms)
+[----------] 9 tests from ThreadFiberTest (230 ms total)
+
+[----------] 2 tests from ThreadSleepTest
+[ RUN      ] ThreadSleepTest.SleepSuspendsOnlyTheCallingFiber
+[       OK ] ThreadSleepTest.SleepSuspendsOnlyTheCallingFiber (36 ms)
+[ RUN      ] ThreadSleepTest.NonpositiveSleepCooperativelyYields
+[       OK ] ThreadSleepTest.NonpositiveSleepCooperativelyYields (0 ms)
+[----------] 2 tests from ThreadSleepTest (36 ms total)
+
+[----------] 5 tests from ThreadExecutorTest
+[ RUN      ] ThreadExecutorTest.StacklessCallbacksAndTimersDoNotAllocateFibers
+[       OK ] ThreadExecutorTest.StacklessCallbacksAndTimersDoNotAllocateFibers (44 ms)
+[ RUN      ] ThreadExecutorTest.TimersRegisteredInDecreasingOrderRunOnTime
+cpp\thread\tests\thread_test.cc(763): error: Expected: (lateness) &lt; (absl::Milliseconds(25)), actual: 98.377ms vs 25ms
+delay 120ms
+=== A11 fiber dump: 1 live fibers at 2026-12-19T09:02:55.9766732+00:00
+census: os-thread=1
+
+--- 0 fibers waiting at least 0 ---
+
+
+[  FAILED  ] ThreadExecutorTest.TimersRegisteredInDecreasingOrderRunOnTime (421 ms)
+[ RUN      ] ThreadExecutorTest.CompletedBurstsLeaveWorkersQuiescent
+[       OK ] ThreadExecutorTest.CompletedBurstsLeaveWorkersQuiescent (2968 ms)
+[ RUN      ] ThreadExecutorTest.ASchedulerParkDropsAndRestoresTheHostLock
+[       OK ] ThreadExecutorTest.ASchedulerParkDropsAndRestoresTheHostLock (42 ms)
+[ RUN      ] ThreadExecutorTest.ParksRunWithNoGuardInstalled
+[       OK ] ThreadExecutorTest.ParksRunWithNoGuardInstalled (85 ms)
+[----------] 5 tests from ThreadExecutorTest (3563 ms total)
+
+[----------] 3 tests from ThreadChannelTest
+[ RUN      ] ThreadChannelTest.PreservesFifoAndCloseWakesReader
+[       OK ] ThreadChannelTest.PreservesFifoAndCloseWakesReader (5 ms)
+[ RUN      ] ThreadChannelTest.ConcurrentProducersAndConsumerDoNotDeadlock
+[       OK ] ThreadChannelTest.ConcurrentProducersAndConsumerDoNotDeadlock (8 ms)
+[ RUN      ] ThreadChannelTest.LosingWriteCaseDoesNotMovePayload
+[       OK ] ThreadChannelTest.LosingWriteCaseDoesNotMovePayload (0 ms)
+[----------] 3 tests from ThreadChannelTest (14 ms total)
+
+[----------] Global test environment tear-down
+[==========] 31 tests from 8 test suites ran. (4485 ms total)
+[  PASSED  ] 30 tests.
+[  FAILED  ] 1 test, listed below:
+[  FAILED  ] ThreadExecutorTest.TimersRegisteredInDecreasingOrderRunOnTime
+
+ 1 FAILED TEST
+</system-out>
+	</testcase>
+	<testcase name="fiber_introspect_test" classname="fiber_introspect_test" time="2.781" status="run">
+		<properties/>
+		<system-out>[==========] Running 13 tests from 3 test suites.
+[----------] Global test environment set-up.
+[----------] 10 tests from FiberIntrospectTest
+[ RUN      ] FiberIntrospectTest.WindowsDumpSignalSurvivesRepeatedDelivery
+[       OK ] FiberIntrospectTest.WindowsDumpSignalSurvivesRepeatedDelivery (0 ms)
+[ RUN      ] FiberIntrospectTest.EmptyAndTruncatedNamesKeepTheirDiagnosticContract
+[       OK ] FiberIntrospectTest.EmptyAndTruncatedNamesKeepTheirDiagnosticContract (1 ms)
+[ RUN      ] FiberIntrospectTest.ParkedSelectShowsTheCallersFrames
+[       OK ] FiberIntrospectTest.ParkedSelectShowsTheCallersFrames (20 ms)
+[ RUN      ] FiberIntrospectTest.MutexWaitNamesItsHolder
+[       OK ] FiberIntrospectTest.MutexWaitNamesItsHolder (0 ms)
+[ RUN      ] FiberIntrospectTest.NamesParentsAndCreationSitesSurvive
+[       OK ] FiberIntrospectTest.NamesParentsAndCreationSitesSurvive (0 ms)
+[ RUN      ] FiberIntrospectTest.ReportsJoinAndSleepWaits
+E1219 09:03:00.003285    4608 introspect.cc:653] === A11 fiber dump: 2 live fibers at ...
+[This part of the test output was removed since it exceeds the threshold of 1024 bytes.]
+</system-out>
+	</testcase>
+	<testcase name="windows_context_lifecycle_test" classname="windows_context_lifecycle_test" time="0.025548" status="run">
+		<properties/>
+		<system-out>Running main() from cmake-build-windows-arm64-python-dev\_deps\googletest-src\googletest\src\gtest_main.cc
+[==========] Running 3 tests from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 3 tests from WindowsContextLifecycleTest
+[ RUN      ] WindowsContextLifecycleTest.UnstartedContextStillLeavesItsStack
+[       OK ] WindowsContextLifecycleTest.UnstartedContextStillLeavesItsStack (0 ms)
+[ RUN      ] WindowsContextLifecycleTest.ForcedUnwindLeavesAfterBodyDestruction
+[       OK ] WindowsContextLifecycleTest.ForcedUnwindLeavesAfterBodyDestruction (0 ms)
+[ RUN      ] WindowsContextLifecycleTest.MigrationRestoresEachCallersStackBounds
+[       OK ] WindowsContextLifecycleTest.MigrationRestoresEachCallersStackBounds (0 ms)
+[----------] 3 tests from WindowsContextLifecycleTest (0 ms total)
+
+[----------] Global test environment tear-down
+[==========] 3 tests from 1 test suite ran. (0 ms total)
+[  PASSED  ] 3 tests.
+</system-out>
+	</testcase>
+	<testcase name="thread_affinity_test" classname="thread_affinity_test" time="0.558025" status="run">
+		<properties/>
+		<system-out>[==========] Running 9 tests from 2 test suites.
+[----------] Global test environment set-up.
+[----------] 6 tests from PoolAffinitySpecTest
+[ RUN      ] PoolAffinitySpecTest.OffSpellingsDisablePinning
+[       OK ] PoolAffinitySpecTest.OffSpellingsDisablePinning (0 ms)
+[ RUN      ] PoolAffinitySpecTest.OnSpellingsTakeTheWholeAllowedMask
+[       OK ] PoolAffinitySpecTest.OnSpellingsTakeTheWholeAllowedMask (0 ms)
+[ RUN      ] PoolAffinitySpecTest.ListsRangesAndMixturesKeepTheirGivenOrder
+[       OK ] PoolAffinitySpecTest.ListsRangesAndMixturesKeepTheirGivenOrder (0 ms)
+[ RUN      ] PoolAffinitySpecTest.DropsDuplicatesAndCpusOutsideTheProcessMask
+[       OK ] PoolAffinitySpecTest.DropsDuplicatesAndCpusOutsideTheProcessMask (0 ms)
+[ RUN      ] PoolAffinitySpecTest.RefusesSpecsItCannotHonour
+[       OK ] PoolAffinitySpecTest.RefusesSpecsItCannotHonour (0 ms)
+[ RUN      ] PoolAffinitySpecTest.HugeRangesAreBoundedByTheAllowedCpuSet
+[       OK ] PoolAffinitySpecTest.HugeRangesAreBoundedByTheAllowedCpuSet (0 ms)
+[----...
+[This part of the test output was removed since it exceeds the threshold of 1024 bytes.]
+</system-out>
+	</testcase>
+	<testcase name="a11_flow_cli_contract" classname="a11_flow_cli_contract" time="1.84016" status="run">
+		<properties/>
+		<system-out></system-out>
+	</testcase>
+	<testcase name="a11_core_test" classname="a11_core_test" time="4.14236" status="run">
+		<properties/>
+		<system-out>Running main() from cmake-build-windows-arm64-python-dev\_deps\googletest-src\googletest\src\gtest_main.cc
+[==========] Running 470 tests from 68 test suites.
+[----------] Global test environment set-up.
+[----------] 1 test from ExclusiveConsumptionTest
+[ RUN      ] ExclusiveConsumptionTest.OriginalLogsSurviveReadingButCannotBeReplayed
+[       OK ] ExclusiveConsumptionTest.OriginalLogsSurviveReadingButCannotBeReplayed (36 ms)
+[----------] 1 test from ExclusiveConsumptionTest (36 ms total)
+
+[----------] 3 tests from StatusValueTest
+[ RUN      ] StatusValueTest.TypedDataKeepsAllPayloadsAndExplicitOkIsNotControl
+[       OK ] StatusValueTest.TypedDataKeepsAllPayloadsAndExplicitOkIsNotControl (0 ms)
+[ RUN      ] StatusValueTest.ConflictingDetailsAndMalformedPayloadsAreRejected
+[       OK ] StatusValueTest.ConflictingDetailsAndMalformedPayloadsAreRejected (0 ms)
+[ RUN      ] StatusValueTest.OutboundPayloadBudgetsMatchTheDecoder
+[       OK ] StatusValueTest.OutboundPayloadBudgetsMatchTheDecoder (13 ms)
+[----------] ...
+[This part of the test output was removed since it exceeds the threshold of 1024 bytes.]
+</system-out>
+	</testcase>
+	<testcase name="a11_allocator_test" classname="a11_allocator_test" time="0.0132835" status="run">
+		<properties/>
+		<system-out>Running main() from cmake-build-windows-arm64-python-dev\_deps\googletest-src\googletest\src\gtest_main.cc
+[==========] Running 1 test from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 1 test from Allocator
+[ RUN      ] Allocator.Registration
+[       OK ] Allocator.Registration (0 ms)
+[----------] 1 test from Allocator (0 ms total)
+
+[----------] Global test environment tear-down
+[==========] 1 test from 1 test suite ran. (0 ms total)
+[  PASSED  ] 1 test.
+</system-out>
+	</testcase>
+	<testcase name="a11_uv_test" classname="a11_uv_test" time="0.44393" status="run">
+		<properties/>
+		<system-out>Running main() from cmake-build-windows-arm64-python-dev\_deps\googletest-src\googletest\src\gtest_main.cc
+[==========] Running 1 test from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 1 test from UvLoop
+[ RUN      ] UvLoop.ExecutorHandleListSurvivesClosingOtherHandles
+[       OK ] UvLoop.ExecutorHandleListSurvivesClosingOtherHandles (3 ms)
+[----------] 1 test from UvLoop (3 ms total)
+
+[----------] Global test environment tear-down
+[==========] 1 test from 1 test suite ran. (3 ms total)
+[  PASSED  ] 1 test.
+</system-out>
+	</testcase>
+	<testcase name="a11_flow_test" classname="a11_flow_test" time="1.34515" status="run">
+		<properties/>
+		<system-out>Running main() from cmake-build-windows-arm64-python-dev\_deps\googletest-src\googletest\src\gtest_main.cc
+[==========] Running 509 tests from 28 test suites.
+[----------] Global test environment set-up.
+[----------] 43 tests from FlowComplete
+[ RUN      ] FlowComplete.PlainPipelineNamesOfferCompletionSubjects
+[       OK ] FlowComplete.PlainPipelineNamesOfferCompletionSubjects (10 ms)
+[ RUN      ] FlowComplete.NumericLiteralsDoNotOfferIdentifierReplacements
+[       OK ] FlowComplete.NumericLiteralsDoNotOfferIdentifierReplacements (10 ms)
+[ RUN      ] FlowComplete.OffersModuleConstantsAsValueSources
+[       OK ] FlowComplete.OffersModuleConstantsAsValueSources (1 ms)
+[ RUN      ] FlowComplete.InfersConstantTypesForCompletion
+[       OK ] FlowComplete.InfersConstantTypesForCompletion (5 ms)
+[ RUN      ] FlowComplete.CompletesConstantDeclarationsAndInitializers
+[       OK ] FlowComplete.CompletesConstantDeclarationsAndInitializers (4 ms)
+[ RUN      ] FlowComplete.FieldModifierValuesOfferModuleConstants
+[       O...
+[This part of the test output was removed since it exceeds the threshold of 1024 bytes.]
+</system-out>
+	</testcase>
+	<testcase name="a11_flow_module_codec_test" classname="a11_flow_module_codec_test" time="0.83392" status="run">
+		<properties/>
+		<system-out>Running main() from cmake-build-windows-arm64-python-dev\_deps\googletest-src\googletest\src\gtest_main.cc
+[==========] Running 4 tests from 2 test suites.
+[----------] Global test environment set-up.
+[----------] 3 tests from FlowModuleCodec
+[ RUN      ] FlowModuleCodec.RoundTripRebuildsCacheAndKeepsLogicalIdentity
+[       OK ] FlowModuleCodec.RoundTripRebuildsCacheAndKeepsLogicalIdentity (1 ms)
+[ RUN      ] FlowModuleCodec.ResolverAndUnboundAliasesCannotCrossBoundary
+[       OK ] FlowModuleCodec.ResolverAndUnboundAliasesCannotCrossBoundary (0 ms)
+[ RUN      ] FlowModuleCodec.MalformedOversizedAndNonUtf8InputsAreRejected
+[       OK ] FlowModuleCodec.MalformedOversizedAndNonUtf8InputsAreRejected (13 ms)
+[----------] 3 tests from FlowModuleCodec (15 ms total)
+
+[----------] 1 test from FlowModuleLsp
+[ RUN      ] FlowModuleLsp.RejectedUpdateKeepsAdmittedInputsAndOmissionClearsModules
+[       OK ] FlowModuleLsp.RejectedUpdateKeepsAdmittedInputsAndOmissionClearsModules (14 ms)
+[----------] 1 test from FlowModuleLs...
+[This part of the test output was removed since it exceeds the threshold of 1024 bytes.]
+</system-out>
+	</testcase>
+	<testcase name="a11_flow_runtime_test" classname="a11_flow_runtime_test" time="3.33264" status="run">
+		<properties/>
+		<system-out>Running main() from cmake-build-windows-arm64-python-dev\_deps\googletest-src\googletest\src\gtest_main.cc
+[==========] Running 348 tests from 7 test suites.
+[----------] Global test environment set-up.
+[----------] 10 tests from FlowInteractive
+[ RUN      ] FlowInteractive.HostModulesStreamDirectlyAcrossSubmissionsAndReset
+[       OK ] FlowInteractive.HostModulesStreamDirectlyAcrossSubmissionsAndReset (12 ms)
+[ RUN      ] FlowInteractive.LocalDefinitionsDoNotCaptureHostAliases
+[       OK ] FlowInteractive.LocalDefinitionsDoNotCaptureHostAliases (6 ms)
+[ RUN      ] FlowInteractive.HostModulesSurviveRecreationAndValidateConfiguration
+[       OK ] FlowInteractive.HostModulesSurviveRecreationAndValidateConfiguration (5 ms)
+[ RUN      ] FlowInteractive.ValuesRebindAndSyntaxErrorsDoNotReplayPreviousCells
+[       OK ] FlowInteractive.ValuesRebindAndSyntaxErrorsDoNotReplayPreviousCells (3 ms)
+[ RUN      ] FlowInteractive.RebindingAtTheNameLimitDoesNotAllocateAnotherBinding
+[       OK ] FlowInteractive.RebindingAtThe...
+[This part of the test output was removed since it exceeds the threshold of 1024 bytes.]
+</system-out>
+	</testcase>
+	<testcase name="a11_redis_test" classname="a11_redis_test" time="4.33107" status="run">
+		<properties/>
+		<system-out>Running main() from cmake-build-windows-arm64-python-dev\_deps\googletest-src\googletest\src\gtest_main.cc
+[==========] Running 15 tests from 3 test suites.
+[----------] Global test environment set-up.
+[----------] 1 test from RedisClientOptionsTest
+[ RUN      ] RedisClientOptionsTest.ParsesUrlsAndEnvironmentIndependentValidation
+[       OK ] RedisClientOptionsTest.ParsesUrlsAndEnvironmentIndependentValidation (0 ms)
+[----------] 1 test from RedisClientOptionsTest (0 ms total)
+
+[----------] 3 tests from RedisClientTest
+[ RUN      ] RedisClientTest.CommandsAndPubSubAreBinarySafe
+cpp\tests\redis_client_test.cc(57): Skipped
+Redis is unavailable: UNAVAILABLE: Could not connect to Redis at 127.0.0.1:6379: Timeout
+=== Source Location Trace: === 
+cpp\redis\client.cc:854
+cpp\tests\redis_test_environment.h:41
+
+
+[  SKIPPED ] RedisClientTest.CommandsAndPubSubAreBinarySafe (257 ms)
+[ RUN      ] RedisClientTest.SubscriptionWaitSupportsCancellationAndReuse
+cpp\tests\redis_client_test.cc(91): Skipped
+Redis is unavailable: U...
+[This part of the test output was removed since it exceeds the threshold of 1024 bytes.]
+</system-out>
+	</testcase>
+	<testcase name="a11_sqlite_test" classname="a11_sqlite_test" time="1.31256" status="run">
+		<properties/>
+		<system-out>Running main() from cmake-build-windows-arm64-python-dev\_deps\googletest-src\googletest\src\gtest_main.cc
+[==========] Running 23 tests from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 23 tests from SQLiteChunkStoreTest
+[ RUN      ] SQLiteChunkStoreTest.BlobReadsObserveActualEofAfterGrowthOrTruncation
+[       OK ] SQLiteChunkStoreTest.BlobReadsObserveActualEofAfterGrowthOrTruncation (21 ms)
+[ RUN      ] SQLiteChunkStoreTest.UnicodeRootPersistsInlineAndExternalBytes
+[       OK ] SQLiteChunkStoreTest.UnicodeRootPersistsInlineAndExternalBytes (22 ms)
+[ RUN      ] SQLiteChunkStoreTest.MalformedWindowsRootReturnsStatus
+[       OK ] SQLiteChunkStoreTest.MalformedWindowsRootReturnsStatus (0 ms)
+[ RUN      ] SQLiteChunkStoreTest.WriterMaterializesObjectsForDurableStorage
+[       OK ] SQLiteChunkStoreTest.WriterMaterializesObjectsForDurableStorage (9 ms)
+[ RUN      ] SQLiteChunkStoreTest.PreservesSequenceAndArrivalOrder
+[       OK ] SQLiteChunkStoreTest.PreservesSequenceAndArrivalOrder (22...
+[This part of the test output was removed since it exceeds the threshold of 1024 bytes.]
+</system-out>
+	</testcase>
+	<testcase name="a11_http_actions_test" classname="a11_http_actions_test" time="0.678111" status="run">
+		<properties/>
+		<system-out>Running main() from cmake-build-windows-arm64-python-dev\_deps\googletest-src\googletest\src\gtest_main.cc
+[==========] Running 32 tests from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 32 tests from HttpActionsTest
+[ RUN      ] HttpActionsTest.SchemasValidate
+[       OK ] HttpActionsTest.SchemasValidate (0 ms)
+[ RUN      ] HttpActionsTest.RegistersAllActions
+[       OK ] HttpActionsTest.RegistersAllActions (0 ms)
+[ RUN      ] HttpActionsTest.WebRenderReportsUnimplementedOnUnsupportedPlatforms
+[       OK ] HttpActionsTest.WebRenderReportsUnimplementedOnUnsupportedPlatforms (0 ms)
+[ RUN      ] HttpActionsTest.WebRenderDeclaresUtf8OutputsAsText
+[       OK ] HttpActionsTest.WebRenderDeclaresUtf8OutputsAsText (0 ms)
+[ RUN      ] HttpActionsTest.WebRenderDescribesEveryOption
+[       OK ] HttpActionsTest.WebRenderDescribesEveryOption (0 ms)
+[ RUN      ] HttpActionsTest.MakeHttpRequestDeclaresAPortPerConcern
+[       OK ] HttpActionsTest.MakeHttpRequestDeclaresAPortPerConcern (0 ms)
+[ RUN ...
+[This part of the test output was removed since it exceeds the threshold of 1024 bytes.]
+</system-out>
+	</testcase>
+	<testcase name="a11_flow_actions_test" classname="a11_flow_actions_test" time="3.16952" status="run">
+		<properties/>
+		<system-out>Running main() from cmake-build-windows-arm64-python-dev\_deps\googletest-src\googletest\src\gtest_main.cc
+[==========] Running 99 tests from 19 test suites.
+[----------] Global test environment set-up.
+[----------] 5 tests from FlowOptionsTest
+[ RUN      ] FlowOptionsTest.AbsentOptionsTakeEveryFallback
+[       OK ] FlowOptionsTest.AbsentOptionsTakeEveryFallback (0 ms)
+[ RUN      ] FlowOptionsTest.SaysWhichKeyAndWhatArrived
+[       OK ] FlowOptionsTest.SaysWhichKeyAndWhatArrived (0 ms)
+[ RUN      ] FlowOptionsTest.ReadsDurationsTheWayFlowWritesThem
+[       OK ] FlowOptionsTest.ReadsDurationsTheWayFlowWritesThem (0 ms)
+[ RUN      ] FlowOptionsTest.RefusesANegativeDurationRatherThanMeaningForever
+[       OK ] FlowOptionsTest.RefusesANegativeDurationRatherThanMeaningForever (0 ms)
+[ RUN      ] FlowOptionsTest.ReadsTheDeadlineHeaderInBothUnits
+[       OK ] FlowOptionsTest.ReadsTheDeadlineHeaderInBothUnits (0 ms)
+[----------] 5 tests from FlowOptionsTest (0 ms total)
+
+[----------] 5 tests from StopSignalTest
+[ RUN...
+[This part of the test output was removed since it exceeds the threshold of 1024 bytes.]
+</system-out>
+	</testcase>
+	<testcase name="a11_audio_test" classname="a11_audio_test" time="0.630716" status="run">
+		<properties/>
+		<system-out>Running main() from cmake-build-windows-arm64-python-dev\_deps\googletest-src\googletest\src\gtest_main.cc
+[==========] Running 25 tests from 8 test suites.
+[----------] Global test environment set-up.
+[----------] 4 tests from AudioBufferTest
+[ RUN      ] AudioBufferTest.ChannelReturnsContiguousView
+[       OK ] AudioBufferTest.ChannelReturnsContiguousView (0 ms)
+[ RUN      ] AudioBufferTest.OutOfRangeChannelIsEmpty
+[       OK ] AudioBufferTest.OutOfRangeChannelIsEmpty (0 ms)
+[ RUN      ] AudioBufferTest.EmptyBufferChannelIsEmpty
+[       OK ] AudioBufferTest.EmptyBufferChannelIsEmpty (0 ms)
+[ RUN      ] AudioBufferTest.OverflowingDimensionsDoNotExposeSamples
+[       OK ] AudioBufferTest.OverflowingDimensionsDoNotExposeSamples (0 ms)
+[----------] 4 tests from AudioBufferTest (0 ms total)
+
+[----------] 4 tests from AudioInputOptionsTest
+[ RUN      ] AudioInputOptionsTest.RejectsTooSmallBlock
+[       OK ] AudioInputOptionsTest.RejectsTooSmallBlock (0 ms)
+[ RUN      ] AudioInputOptionsTest.RejectsTooShallowRing
+...
+[This part of the test output was removed since it exceeds the threshold of 1024 bytes.]
+</system-out>
+	</testcase>
+	<testcase name="a11_audio_actions_test" classname="a11_audio_actions_test" time="1.25873" status="run">
+		<properties/>
+		<system-out>Running main() from cmake-build-windows-arm64-python-dev\_deps\googletest-src\googletest\src\gtest_main.cc
+[==========] Running 44 tests from 5 test suites.
+[----------] Global test environment set-up.
+[----------] 14 tests from AudioSerializationTest
+[ RUN      ] AudioSerializationTest.AudioBufferRoundTripsMsgpack
+[       OK ] AudioSerializationTest.AudioBufferRoundTripsMsgpack (0 ms)
+[ RUN      ] AudioSerializationTest.AudioBufferChunkEncodeDecode
+[       OK ] AudioSerializationTest.AudioBufferChunkEncodeDecode (0 ms)
+[ RUN      ] AudioSerializationTest.RejectsOverflowingAudioDimensions
+[       OK ] AudioSerializationTest.RejectsOverflowingAudioDimensions (0 ms)
+[ RUN      ] AudioSerializationTest.AudioBufferHasNoJsonCodec
+[       OK ] AudioSerializationTest.AudioBufferHasNoJsonCodec (0 ms)
+[ RUN      ] AudioSerializationTest.AudioInputOptionsJsonOmitsDefaults
+[       OK ] AudioSerializationTest.AudioInputOptionsJsonOmitsDefaults (0 ms)
+[ RUN      ] AudioSerializationTest.AudioInputOptionsJsonRoundTripAndDe...
+[This part of the test output was removed since it exceeds the threshold of 1024 bytes.]
+</system-out>
+	</testcase>
+	<testcase name="a11_llm_context_test" classname="a11_llm_context_test" time="0.0148591" status="run">
+		<properties/>
+		<system-out>Running main() from cmake-build-windows-arm64-python-dev\_deps\googletest-src\googletest\src\gtest_main.cc
+[==========] Running 4 tests from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 4 tests from LlmContextTransform
+[ RUN      ] LlmContextTransform.JsonPreservesDuplicateKeysAndNumericTokens
+[       OK ] LlmContextTransform.JsonPreservesDuplicateKeysAndNumericTokens (0 ms)
+[ RUN      ] LlmContextTransform.RejectsDepthAndInvalidUtf8
+[       OK ] LlmContextTransform.RejectsDepthAndInvalidUtf8 (0 ms)
+[ RUN      ] LlmContextTransform.FormatsRoundtripExactly
+[       OK ] LlmContextTransform.FormatsRoundtripExactly (0 ms)
+[ RUN      ] LlmContextTransform.RejectsUnknownEmptyEnvelopeAndExpansionBomb
+[       OK ] LlmContextTransform.RejectsUnknownEmptyEnvelopeAndExpansionBomb (0 ms)
+[----------] 4 tests from LlmContextTransform (0 ms total)
+
+[----------] Global test environment tear-down
+[==========] 4 tests from 1 test suite ran. (0 ms total)
+[  PASSED  ] 4 tests.
+</system-out>
+	</testcase>
+	<testcase name="a11_dependency_fetch" classname="a11_dependency_fetch" time="14.7908" status="run">
+		<properties/>
+		<system-out>.
+----------------------------------------------------------------------
+Ran 1 test in 14.684s
+
+OK
+</system-out>
+	</testcase>
+	<testcase name="a11_process_contract_test" classname="a11_process_contract_test" time="0.767602" status="run">
+		<properties/>
+		<system-out>[==========] Running 10 tests from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 10 tests from ProcessContractTest
+[ RUN      ] ProcessContractTest.BinaryDuplexSeparatesErrorsAndWaitIsIdempotent
+[       OK ] ProcessContractTest.BinaryDuplexSeparatesErrorsAndWaitIsIdempotent (28 ms)
+[ RUN      ] ProcessContractTest.ArgumentsPreserveUnicodeQuotesEmptyAndTrailingSlashes
+[       OK ] ProcessContractTest.ArgumentsPreserveUnicodeQuotesEmptyAndTrailingSlashes (21 ms)
+[ RUN      ] ProcessContractTest.ExplicitEnvironmentIsUnicodeAndOverridesInheritedValues
+[       OK ] ProcessContractTest.ExplicitEnvironmentIsUnicodeAndOverridesInheritedValues (19 ms)
+[ RUN      ] ProcessContractTest.NativeCommandInterpreterReceivesItsSwitches
+[       OK ] ProcessContractTest.NativeCommandInterpreterReceivesItsSwitches (22 ms)
+[ RUN      ] ProcessContractTest.RelocatedUnicodeProgramUsesChildPathAndWorkingDirectory
+[       OK ] ProcessContractTest.RelocatedUnicodeProgramUsesChildPathAndWorkingDirectory (42 ms)...
+[This part of the test output was removed since it exceeds the threshold of 1024 bytes.]
+</system-out>
+	</testcase>
+	<testcase name="a11_sandbox_process_test" classname="a11_sandbox_process_test" time="2.60631" status="run">
+		<properties/>
+		<system-out>[==========] Running 6 tests from 2 test suites.
+[----------] Global test environment set-up.
+[----------] 4 tests from SandboxProcessTest
+[ RUN      ] SandboxProcessTest.PreservesOrdinaryWindowsRuntimeInitialization
+[       OK ] SandboxProcessTest.PreservesOrdinaryWindowsRuntimeInitialization (48 ms)
+[ RUN      ] SandboxProcessTest.ClearedEnvironmentDoesNotInheritCallerValues
+[       OK ] SandboxProcessTest.ClearedEnvironmentDoesNotInheritCallerValues (113 ms)
+[ RUN      ] SandboxProcessTest.NativeProcessEnforcesWorkspaceRightsAndReadConfinement
+[       OK ] SandboxProcessTest.NativeProcessEnforcesWorkspaceRightsAndReadConfinement (358 ms)
+[ RUN      ] SandboxProcessTest.NativeProcessEnforcesNetworkDenialAndPermission
+[       OK ] SandboxProcessTest.NativeProcessEnforcesNetworkDenialAndPermission (1224 ms)
+[----------] 4 tests from SandboxProcessTest (1744 ms total)
+
+[----------] 2 tests from NativeProducers/SandboxCancellationTest
+[ RUN      ] NativeProducers/SandboxCancellationTest.CancelsRunningProcessAnd...
+[This part of the test output was removed since it exceeds the threshold of 1024 bytes.]
+</system-out>
+	</testcase>
+	<testcase name="a11_io_search_test" classname="a11_io_search_test" time="2.29264" status="run">
+		<properties/>
+		<system-out>Running main() from cmake-build-windows-arm64-python-dev\_deps\googletest-src\googletest\src\gtest_main.cc
+[==========] Running 63 tests from 34 test suites.
+[----------] Global test environment set-up.
+[----------] 2 tests from IoSegments
+[ RUN      ] IoSegments.BorrowSliceCursor
+[       OK ] IoSegments.BorrowSliceCursor (0 ms)
+[ RUN      ] IoSegments.RandomSlicesAndPositionedReads
+[       OK ] IoSegments.RandomSlicesAndPositionedReads (20 ms)
+[----------] 2 tests from IoSegments (20 ms total)
+
+[----------] 4 tests from SearchQuery
+[ RUN      ] SearchQuery.BasicModes
+[       OK ] SearchQuery.BasicModes (1 ms)
+[ RUN      ] SearchQuery.Re2DifferentialAndZeroLength
+[       OK ] SearchQuery.Re2DifferentialAndZeroLength (32 ms)
+[ RUN      ] SearchQuery.WholeWordsAlternativesCaseAndCaptures
+[       OK ] SearchQuery.WholeWordsAlternativesCaseAndCaptures (1 ms)
+[ RUN      ] SearchQuery.PrefixPrefilterDifferentialRecordsAndCaptures
+[       OK ] SearchQuery.PrefixPrefilterDifferentialRecordsAndCaptures (236 ms)
+[-----...
+[This part of the test output was removed since it exceeds the threshold of 1024 bytes.]
+</system-out>
+	</testcase>
+	<testcase name="a11_search_actions_test" classname="a11_search_actions_test" time="0.741615" status="run">
+		<properties/>
+		<system-out>Running main() from cmake-build-windows-arm64-python-dev\_deps\googletest-src\googletest\src\gtest_main.cc
+[==========] Running 4 tests from 2 test suites.
+[----------] Global test environment set-up.
+[----------] 1 test from SearchLogs
+[ RUN      ] SearchLogs.AuthorizedRetainedViewSharesPayloadAndSupportsStaleIndexes
+[       OK ] SearchLogs.AuthorizedRetainedViewSharesPayloadAndSupportsStaleIndexes (0 ms)
+[----------] 1 test from SearchLogs (0 ms total)
+
+[----------] 3 tests from SearchActions
+[ RUN      ] SearchActions.CapabilitySearchRangeAndIndex
+[       OK ] SearchActions.CapabilitySearchRangeAndIndex (4 ms)
+[ RUN      ] SearchActions.TreeIndexUsesAuthorizedFactoryAndPublishesSnapshot
+[       OK ] SearchActions.TreeIndexUsesAuthorizedFactoryAndPublishesSnapshot (1 ms)
+[ RUN      ] SearchActions.NoImplicitHostFilesystemAccess
+[       OK ] SearchActions.NoImplicitHostFilesystemAccess (0 ms)
+[----------] 3 tests from SearchActions (5 ms total)
+
+[----------] Global test environment tear-down
+[==========] 4 t...
+[This part of the test output was removed since it exceeds the threshold of 1024 bytes.]
+</system-out>
+	</testcase>
+</testsuite>

@@ -1,0 +1,23 @@
+{
+    "version":  "21.1.8",
+    "architecture":  "arm64",
+    "installedThisRunFromVerifiedArchive":  true,
+    "expectedArchiveSha256":  "f214b1226d8de005b5f691dd29d9dfea2b49e22d0de445429916173dbb626f7f",
+    "binarySha256":  {
+                         "clang.exe":  "05b12eab89db6e3d04b2bf46eaee862b1267bde5c15382d8c831680b8fd3d4bd",
+                         "clang++.exe":  "05b12eab89db6e3d04b2bf46eaee862b1267bde5c15382d8c831680b8fd3d4bd",
+                         "clang-cl.exe":  "05b12eab89db6e3d04b2bf46eaee862b1267bde5c15382d8c831680b8fd3d4bd",
+                         "lld-link.exe":  "582ce983e7daa022ca6b6a6874d95bced5556bec18e7c99e8eab5234aa0e426c",
+                         "llvm-lib.exe":  "2a86ed02fbbcfa0a1322681eb8fb545097bdd6f0a53bf55a5b0c6b18e9f63c2b",
+                         "llvm-ar.exe":  "2a86ed02fbbcfa0a1322681eb8fb545097bdd6f0a53bf55a5b0c6b18e9f63c2b",
+                         "llvm-ranlib.exe":  "2a86ed02fbbcfa0a1322681eb8fb545097bdd6f0a53bf55a5b0c6b18e9f63c2b",
+                         "llvm-objdump.exe":  "d0ae86e5fd6beeb31704fbc1d59d48ce11f24d9077e7e29ad9b7500f548fe022",
+                         "llvm-nm.exe":  "bded2392d5c8cc379d3e8852aae8119787e0d4d40cac12cf06560a8b0761e7ca",
+                         "llvm-readobj.exe":  "36ab3cde959590c69ab6f5224903570ff40d4e627faf169d19628ecdfb878a7b",
+                         "clang-format.exe":  "b14e0a18fbb66c4430d389accd2ef8c524b44b3ab803662d357c51e10c3ad892",
+                         "clang-tidy.exe":  "2a5935f227676470bd93211b0135bf9ca22eb41eef73f828707be7a0010fbab9",
+                         "llvm-symbolizer.exe":  "c3c20c567a3f01d98783129c1085d442a0c850eea3a706242d8c7889389ff8eb",
+                         "lldb.exe":  "ab1cdd5ac843df7d76025bffcbf32543fbac1913bedf326f2d91df5fb83e3d81"
+                     },
+    "clang":  "clang version 21.1.8\nTarget: aarch64-pc-windows-msvc\nThread model: posix\nInstalledDir: C:\\whim-port-20261218\\fresh LLVM Θ¢¬ 1\\bin"
+}

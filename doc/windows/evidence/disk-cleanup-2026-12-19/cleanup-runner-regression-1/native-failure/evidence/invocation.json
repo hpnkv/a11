@@ -1,0 +1,8 @@
+﻿{
+    "preset":  "windows-arm64-python-dev",
+    "gitRoot":  "C:\\whim-port-20261218\\tools\\git-2.98-arm64-v2",
+    "ctest":  "C:\\Program Files\\CMake\\bin\\ctest.exe",
+    "exitCode":  8,
+    "wallTicks":  1435161,
+    "frequency":  24000000
+}

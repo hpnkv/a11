@@ -1,0 +1,11 @@
+﻿{
+    "architecture":  "arm64",
+    "buildType":  "RelWithDebInfo",
+    "scale":  1,
+    "binarySha256":  "aa6f9c9c936842b2b19c79d4e8a489ae9d1fed35fc33cea4521949cf6d7c2b60",
+    "exitCode":  0,
+    "wallTicks":  98652737,
+    "frequency":  24000000,
+    "peakWorkingSetBytes":  416288768,
+    "peakCommitBytes":  1300094976
+}

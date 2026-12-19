@@ -1,0 +1,140 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="99" failures="0" disabled="0" errors="0" time="2.354" timestamp="2026-12-19T04:51:24.010" name="AllTests">
+  <testsuite name="FlowOptionsTest" tests="5" failures="0" disabled="0" skipped="0" errors="0" time="0." timestamp="2026-12-19T04:51:24.010">
+    <testcase name="AbsentOptionsTakeEveryFallback" file="cpp\tests\flow_actions_test.cc" line="179" status="run" result="completed" time="0." timestamp="2026-12-19T04:51:24.010" classname="FlowOptionsTest" />
+    <testcase name="SaysWhichKeyAndWhatArrived" file="cpp\tests\flow_actions_test.cc" line="186" status="run" result="completed" time="0." timestamp="2026-12-19T04:51:24.010" classname="FlowOptionsTest" />
+    <testcase name="ReadsDurationsTheWayFlowWritesThem" file="cpp\tests\flow_actions_test.cc" line="198" status="run" result="completed" time="0." timestamp="2026-12-19T04:51:24.010" classname="FlowOptionsTest" />
+    <testcase name="RefusesANegativeDurationRatherThanMeaningForever" file="cpp\tests\flow_actions_test.cc" line="210" status="run" result="completed" time="0." timestamp="2026-12-19T04:51:24.010" classname="FlowOptionsTest" />
+    <testcase name="ReadsTheDeadlineHeaderInBothUnits" file="cpp\tests\flow_actions_test.cc" line="217" status="run" result="completed" time="0." timestamp="2026-12-19T04:51:24.010" classname="FlowOptionsTest" />
+  </testsuite>
+  <testsuite name="StopSignalTest" tests="5" failures="0" disabled="0" skipped="0" errors="0" time="0.323" timestamp="2026-12-19T04:51:24.010">
+    <testcase name="ADeadlineNobodyAsksAboutStillStopsTheAction" file="cpp\tests\flow_actions_test.cc" line="252" status="run" result="completed" time="0.053" timestamp="2026-12-19T04:51:24.010" classname="StopSignalTest" />
+    <testcase name="ARunThatFinishesFirstIsNotStoppedByItsOwnDeadline" file="cpp\tests\flow_actions_test.cc" line="272" status="run" result="completed" time="0.152" timestamp="2026-12-19T04:51:24.064" classname="StopSignalTest" />
+    <testcase name="RefusesADeadlineThatHasAlreadyPassed" file="cpp\tests\flow_actions_test.cc" line="289" status="run" result="completed" time="0.001" timestamp="2026-12-19T04:51:24.217" classname="StopSignalTest" />
+    <testcase name="AnExpiredSourceStartsStoppedAndFinishesNormally" file="cpp\tests\flow_actions_test.cc" line="298" status="run" result="completed" time="0." timestamp="2026-12-19T04:51:24.218" classname="StopSignalTest" />
+    <testcase name="ManyDeadlinesShareTheOneLoop" file="cpp\tests\flow_actions_test.cc" line="314" status="run" result="completed" time="0.114" timestamp="2026-12-19T04:51:24.219" classname="StopSignalTest" />
+  </testsuite>
+  <testsuite name="FlowPolicyTest" tests="9" failures="0" disabled="0" skipped="0" errors="0" time="0.007" timestamp="2026-12-19T04:51:24.333">
+    <testcase name="RefusesAPathOutsideEveryRoot" file="cpp\tests\flow_actions_test.cc" line="339" status="run" result="completed" time="0.001" timestamp="2026-12-19T04:51:24.333" classname="FlowPolicyTest" />
+    <testcase name="ResolvesRelativePathsAgainstTheCurrentDirectory" file="cpp\tests\flow_actions_test.cc" line="350" status="run" result="completed" time="0.001" timestamp="2026-12-19T04:51:24.335" classname="FlowPolicyTest" />
+    <testcase name="ResolvesDotDotBeforeCheckingContainment" file="cpp\tests\flow_actions_test.cc" line="361" status="run" result="completed" time="0." timestamp="2026-12-19T04:51:24.336" classname="FlowPolicyTest" />
+    <testcase name="ResolvesASymlinkOutOfARootAndRefusesIt" file="cpp\tests\flow_actions_test.cc" line="369" status="run" result="completed" time="0.002" timestamp="2026-12-19T04:51:24.337" classname="FlowPolicyTest" />
+    <testcase name="ARootPrefixIsNotAContainingRoot" file="cpp\tests\flow_actions_test.cc" line="385" status="run" result="completed" time="0." timestamp="2026-12-19T04:51:24.339" classname="FlowPolicyTest" />
+    <testcase name="RefusesWritesUnderAReadOnlyPolicy" file="cpp\tests\flow_actions_test.cc" line="393" status="run" result="completed" time="0.001" timestamp="2026-12-19T04:51:24.339" classname="FlowPolicyTest" />
+    <testcase name="RefusesTheMetadataEndpointByDefault" file="cpp\tests\flow_actions_test.cc" line="403" status="run" result="completed" time="0." timestamp="2026-12-19T04:51:24.340" classname="FlowPolicyTest" />
+    <testcase name="MatchesAHostPatternOneLabelAtATime" file="cpp\tests\flow_actions_test.cc" line="413" status="run" result="completed" time="0." timestamp="2026-12-19T04:51:24.340" classname="FlowPolicyTest" />
+    <testcase name="SystemCapabilitiesStillRefuseLinkLocal" file="cpp\tests\flow_actions_test.cc" line="422" status="run" result="completed" time="0." timestamp="2026-12-19T04:51:24.340" classname="FlowPolicyTest" />
+  </testsuite>
+  <testsuite name="FlowRegistrationTest" tests="7" failures="0" disabled="0" skipped="0" errors="0" time="0.003" timestamp="2026-12-19T04:51:24.340">
+    <testcase name="SchemasValidate" file="cpp\tests\flow_actions_test.cc" line="429" status="run" result="completed" time="0." timestamp="2026-12-19T04:51:24.340" classname="FlowRegistrationTest" />
+    <testcase name="NoActionDeclaresAPortCalledStatus" file="cpp\tests\flow_actions_test.cc" line="439" status="run" result="completed" time="0." timestamp="2026-12-19T04:51:24.341" classname="FlowRegistrationTest" />
+    <testcase name="NoActionSharesAPortNameAcrossDirections" file="cpp\tests\flow_actions_test.cc" line="451" status="run" result="completed" time="0." timestamp="2026-12-19T04:51:24.341" classname="FlowRegistrationTest" />
+    <testcase name="ReadOnlyPolicyRegistersNoWriters" file="cpp\tests\flow_actions_test.cc" line="466" status="run" result="completed" time="0.001" timestamp="2026-12-19T04:51:24.341" classname="FlowRegistrationTest" />
+    <testcase name="WorkspacePolicyRegistersBothHalves" file="cpp\tests\flow_actions_test.cc" line="479" status="run" result="completed" time="0.001" timestamp="2026-12-19T04:51:24.343" classname="FlowRegistrationTest" />
+    <testcase name="ReportsAWritablePolicyWithNoRoots" file="cpp\tests\flow_actions_test.cc" line="489" status="run" result="completed" time="0." timestamp="2026-12-19T04:51:24.344" classname="FlowRegistrationTest" />
+    <testcase name="ATimeOnlyHostGetsAClockAndNothingElse" file="cpp\tests\flow_actions_test.cc" line="496" status="run" result="completed" time="0." timestamp="2026-12-19T04:51:24.344" classname="FlowRegistrationTest" />
+  </testsuite>
+  <testsuite name="ReadFileTest" tests="11" failures="0" disabled="0" skipped="0" errors="0" time="0.387" timestamp="2026-12-19T04:51:24.344">
+    <testcase name="CallerOwnedBlockingPoolPreservesLongRecords" file="cpp\tests\flow_actions_test.cc" line="526" status="run" result="completed" time="0.362" timestamp="2026-12-19T04:51:24.344" classname="ReadFileTest" />
+    <testcase name="WritesInfoBeforeAnyContent" file="cpp\tests\flow_actions_test.cc" line="550" status="run" result="completed" time="0.003" timestamp="2026-12-19T04:51:24.706" classname="ReadFileTest" />
+    <testcase name="ChunksTheContentAndPutsItBackTogether" file="cpp\tests\flow_actions_test.cc" line="565" status="run" result="completed" time="0.004" timestamp="2026-12-19T04:51:24.710" classname="ReadFileTest" />
+    <testcase name="SplitsLinesAndKeepsALastOneWithoutANewline" file="cpp\tests\flow_actions_test.cc" line="579" status="run" result="completed" time="0.002" timestamp="2026-12-19T04:51:24.714" classname="ReadFileTest" />
+    <testcase name="ReadsAWindowWithOffsetAndLength" file="cpp\tests\flow_actions_test.cc" line="593" status="run" result="completed" time="0.002" timestamp="2026-12-19T04:51:24.717" classname="ReadFileTest" />
+    <testcase name="RefusesADirectoryWithAUsefulCode" file="cpp\tests\flow_actions_test.cc" line="603" status="run" result="completed" time="0.001" timestamp="2026-12-19T04:51:24.720" classname="ReadFileTest" />
+    <testcase name="ReportsAMissingFileAsNotFound" file="cpp\tests\flow_actions_test.cc" line="613" status="run" result="completed" time="0.001" timestamp="2026-12-19T04:51:24.721" classname="ReadFileTest" />
+    <testcase name="RejectsEmbeddedNulWithoutReadingThePathPrefix" file="cpp\tests\flow_actions_test.cc" line="623" status="run" result="completed" time="0.001" timestamp="2026-12-19T04:51:24.722" classname="ReadFileTest" />
+    <testcase name="RefusesToReadPastTheByteLimit" file="cpp\tests\flow_actions_test.cc" line="635" status="run" result="completed" time="0.004" timestamp="2026-12-19T04:51:24.723" classname="ReadFileTest" />
+    <testcase name="OmittingAPortClosesItWithoutWaitingForAReader" file="cpp\tests\flow_actions_test.cc" line="646" status="run" result="completed" time="0.002" timestamp="2026-12-19T04:51:24.727" classname="ReadFileTest" />
+    <testcase name="ReportsAMisspelledOmission" file="cpp\tests\flow_actions_test.cc" line="662" status="run" result="completed" time="0.001" timestamp="2026-12-19T04:51:24.730" classname="ReadFileTest" />
+  </testsuite>
+  <testsuite name="WriteFileTest" tests="6" failures="0" disabled="0" skipped="0" errors="0" time="0.023" timestamp="2026-12-19T04:51:24.731">
+    <testcase name="WritesAStreamAndReportsWhatItWrote" file="cpp\tests\flow_actions_test.cc" line="716" status="run" result="completed" time="0.003" timestamp="2026-12-19T04:51:24.731" classname="WriteFileTest" />
+    <testcase name="LeavesNoTemporaryBehind" file="cpp\tests\flow_actions_test.cc" line="735" status="run" result="completed" time="0.001" timestamp="2026-12-19T04:51:24.735" classname="WriteFileTest" />
+    <testcase name="AppendsWhenAskedTo" file="cpp\tests\flow_actions_test.cc" line="753" status="run" result="completed" time="0.004" timestamp="2026-12-19T04:51:24.737" classname="WriteFileTest" />
+    <testcase name="RefusesToClaimAnAtomicAppend" file="cpp\tests\flow_actions_test.cc" line="764" status="run" result="completed" time="0." timestamp="2026-12-19T04:51:24.741" classname="WriteFileTest" />
+    <testcase name="RefusesAPathOutsideTheWorkspace" file="cpp\tests\flow_actions_test.cc" line="775" status="run" result="completed" time="0." timestamp="2026-12-19T04:51:24.742" classname="WriteFileTest" />
+    <testcase name="ReadIntoWriteMovesAFileWithoutHoldingIt" file="cpp\tests\flow_actions_test.cc" line="786" status="run" result="completed" time="0.012" timestamp="2026-12-19T04:51:24.743" classname="WriteFileTest" />
+  </testsuite>
+  <testsuite name="ListDirectoryTest" tests="4" failures="0" disabled="0" skipped="0" errors="0" time="0.009" timestamp="2026-12-19T04:51:24.755">
+    <testcase name="ReportsEntriesAndACount" file="cpp\tests\flow_actions_test.cc" line="853" status="run" result="completed" time="0.001" timestamp="2026-12-19T04:51:24.755" classname="ListDirectoryTest" />
+    <testcase name="MatchesNamesAgainstAPattern" file="cpp\tests\flow_actions_test.cc" line="874" status="run" result="completed" time="0.001" timestamp="2026-12-19T04:51:24.757" classname="ListDirectoryTest" />
+    <testcase name="SaysWhenALimitCutTheListingShort" file="cpp\tests\flow_actions_test.cc" line="888" status="run" result="completed" time="0.004" timestamp="2026-12-19T04:51:24.759" classname="ListDirectoryTest" />
+    <testcase name="WalksRecursivelyWhenAskedTo" file="cpp\tests\flow_actions_test.cc" line="905" status="run" result="completed" time="0.002" timestamp="2026-12-19T04:51:24.763" classname="ListDirectoryTest" />
+  </testsuite>
+  <testsuite name="StatPathTest" tests="1" failures="0" disabled="0" skipped="0" errors="0" time="0.001" timestamp="2026-12-19T04:51:24.765">
+    <testcase name="AMissingPathIsAnAnswerRatherThanAFailure" file="cpp\tests\flow_actions_test.cc" line="924" status="run" result="completed" time="0.001" timestamp="2026-12-19T04:51:24.765" classname="StatPathTest" />
+  </testsuite>
+  <testsuite name="RemovePathTest" tests="1" failures="0" disabled="0" skipped="0" errors="0" time="0.001" timestamp="2026-12-19T04:51:24.766">
+    <testcase name="RefusesADirectoryUnlessRecursiveIsAsked" file="cpp\tests\flow_actions_test.cc" line="940" status="run" result="completed" time="0.001" timestamp="2026-12-19T04:51:24.766" classname="RemovePathTest" />
+  </testsuite>
+  <testsuite name="MakeTempTest" tests="1" failures="0" disabled="0" skipped="0" errors="0" time="0.001" timestamp="2026-12-19T04:51:24.768">
+    <testcase name="MakesScratchSpaceInsideTheFirstRoot" file="cpp\tests\flow_actions_test.cc" line="957" status="run" result="completed" time="0.001" timestamp="2026-12-19T04:51:24.768" classname="MakeTempTest" />
+  </testsuite>
+  <testsuite name="TickerTest" tests="7" failures="0" disabled="0" skipped="0" errors="0" time="0.341" timestamp="2026-12-19T04:51:24.769">
+    <testcase name="DeliversTheCountItWasAskedFor" file="cpp\tests\flow_actions_test.cc" line="990" status="run" result="completed" time="0.106" timestamp="2026-12-19T04:51:24.769" classname="TickerTest" />
+    <testcase name="AnAlreadyExpiredSourceFinishesWithoutProducingTicks" file="cpp\tests\flow_actions_test.cc" line="1006" status="run" result="completed" time="0.001" timestamp="2026-12-19T04:51:24.876" classname="TickerTest" />
+    <testcase name="TicksAtRoughlyTheIntervalItWasGiven" file="cpp\tests\flow_actions_test.cc" line="1019" status="run" result="completed" time="0.104" timestamp="2026-12-19T04:51:24.877" classname="TickerTest" />
+    <testcase name="StopsGracefullyRatherThanFailing" file="cpp\tests\flow_actions_test.cc" line="1031" status="run" result="completed" time="0.06" timestamp="2026-12-19T04:51:24.981" classname="TickerTest" />
+    <testcase name="EndsOnItsOwnDurationBound" file="cpp\tests\flow_actions_test.cc" line="1057" status="run" result="completed" time="0.065" timestamp="2026-12-19T04:51:25.041" classname="TickerTest" />
+    <testcase name="DeliversOneImmediatelyWhenAsked" file="cpp\tests\flow_actions_test.cc" line="1070" status="run" result="completed" time="0.002" timestamp="2026-12-19T04:51:25.107" classname="TickerTest" />
+    <testcase name="RefusesAnIntervalTooShortToBeAClock" file="cpp\tests\flow_actions_test.cc" line="1081" status="run" result="completed" time="0." timestamp="2026-12-19T04:51:25.109" classname="TickerTest" />
+  </testsuite>
+  <testsuite name="SpawnProcessTest" tests="20" failures="0" disabled="0" skipped="0" errors="0" time="0.806" timestamp="2026-12-19T04:51:25.110">
+    <testcase name="RejectsEmbeddedNulBeforeStartingAProcess" file="cpp\tests\flow_actions_test.cc" line="1145" status="run" result="completed" time="0.009" timestamp="2026-12-19T04:51:25.110" classname="SpawnProcessTest" />
+    <testcase name="PreservesNulInStandardInputAndOutput" file="cpp\tests\flow_actions_test.cc" line="1169" status="run" result="completed" time="0.06" timestamp="2026-12-19T04:51:25.120" classname="SpawnProcessTest" />
+    <testcase name="KeepsStandardOutputAndStandardErrorApart" file="cpp\tests\flow_actions_test.cc" line="1178" status="run" result="completed" time="0.056" timestamp="2026-12-19T04:51:25.181" classname="SpawnProcessTest" />
+    <testcase name="DrainsTrailingOutputBeforeReapingTheShell" file="cpp\tests\flow_actions_test.cc" line="1193" status="run" result="completed" time="0.157" timestamp="2026-12-19T04:51:25.237" classname="SpawnProcessTest" />
+    <testcase name="WritesThePidBeforeAnyOutput" file="cpp\tests\flow_actions_test.cc" line="1204" status="run" result="completed" time="0.05" timestamp="2026-12-19T04:51:25.395" classname="SpawnProcessTest" />
+    <testcase name="ANonZeroExitIsAnAnswerRatherThanAFailure" file="cpp\tests\flow_actions_test.cc" line="1215" status="run" result="completed" time="0.045" timestamp="2026-12-19T04:51:25.446" classname="SpawnProcessTest" />
+    <testcase name="FailsWhenTheProgramIsNotThere" file="cpp\tests\flow_actions_test.cc" line="1227" status="run" result="completed" time="0.001" timestamp="2026-12-19T04:51:25.491" classname="SpawnProcessTest" />
+    <testcase name="FeedsStandardInputFromAStream" file="cpp\tests\flow_actions_test.cc" line="1237" status="run" result="completed" time="0.036" timestamp="2026-12-19T04:51:25.492" classname="SpawnProcessTest" />
+    <testcase name="AProgramThatStopsReadingIsNotAnError" file="cpp\tests\flow_actions_test.cc" line="1246" status="run" result="completed" time="0.044" timestamp="2026-12-19T04:51:25.529" classname="SpawnProcessTest" />
+    <testcase name="RefusesAProgramThePolicyDoesNotName" file="cpp\tests\flow_actions_test.cc" line="1262" status="run" result="completed" time="0." timestamp="2026-12-19T04:51:25.573" classname="SpawnProcessTest" />
+    <testcase name="PassesArgumentsWithoutSplittingThem" file="cpp\tests\flow_actions_test.cc" line="1271" status="run" result="completed" time="0.041" timestamp="2026-12-19T04:51:25.574" classname="SpawnProcessTest" />
+    <testcase name="SetsTheEnvironmentItWasGiven" file="cpp\tests\flow_actions_test.cc" line="1281" status="run" result="completed" time="0.045" timestamp="2026-12-19T04:51:25.615" classname="SpawnProcessTest" />
+    <testcase name="ConcurrentChildrenUseTheirOwnPathDirectoryAndEnvironment" file="cpp\tests\flow_actions_test.cc" line="1292" status="run" result="completed" time="0.104" timestamp="2026-12-19T04:51:25.660" classname="SpawnProcessTest" />
+    <testcase name="StopsALongRunningProcessAndSaysHow" file="cpp\tests\flow_actions_test.cc" line="1324" status="run" result="completed" time="0.005" timestamp="2026-12-19T04:51:25.765" classname="SpawnProcessTest" />
+    <testcase name="CancellationClosesBlockedInputAndReapsAfterOutputEof" file="cpp\tests\flow_actions_test.cc" line="1347" status="run" result="completed" time="0.006" timestamp="2026-12-19T04:51:25.770" classname="SpawnProcessTest" />
+    <testcase name="StopsSuccessfullyAtTheOutputLineBound" file="cpp\tests\flow_actions_test.cc" line="1363" status="run" result="completed" time="0.048" timestamp="2026-12-19T04:51:25.777" classname="SpawnProcessTest" />
+    <testcase name="RunsInTheWorkingDirectoryItWasGiven" file="cpp\tests\flow_actions_test.cc" line="1379" status="run" result="completed" time="0.044" timestamp="2026-12-19T04:51:25.826" classname="SpawnProcessTest" />
+    <testcase name="RefusesAWorkingDirectoryOutsideThePolicysRoots" file="cpp\tests\flow_actions_test.cc" line="1392" status="run" result="completed" time="0.001" timestamp="2026-12-19T04:51:25.870" classname="SpawnProcessTest" />
+    <testcase name="ReportsUsageOnceItHasFinished" file="cpp\tests\flow_actions_test.cc" line="1406" status="run" result="completed" time="0.045" timestamp="2026-12-19T04:51:25.871" classname="SpawnProcessTest" />
+    <testcase name="RefusesToRegisterWithAPolicyThatAllowsNothing" file="cpp\tests\flow_actions_test.cc" line="1418" status="run" result="completed" time="0." timestamp="2026-12-19T04:51:25.917" classname="SpawnProcessTest" />
+  </testsuite>
+  <testsuite name="SandboxTest" tests="10" failures="0" disabled="0" skipped="0" errors="0" time="0.354" timestamp="2026-12-19T04:51:25.917">
+    <testcase name="SaysWhatTheRunningSystemCanDo" file="cpp\tests\flow_actions_test.cc" line="1430" status="run" result="completed" time="0." timestamp="2026-12-19T04:51:25.917" classname="SandboxTest" />
+    <testcase name="RefusesToPrepareWhenRequiredAndThereAreNoRoots" file="cpp\tests\flow_actions_test.cc" line="1440" status="run" result="completed" time="0." timestamp="2026-12-19T04:51:25.917" classname="SandboxTest" />
+    <testcase name="PreferredCarriesOnWhereThereIsNothingToConfine" file="cpp\tests\flow_actions_test.cc" line="1448" status="run" result="completed" time="0." timestamp="2026-12-19T04:51:25.917" classname="SandboxTest" />
+    <testcase name="DefaultPoliciesSupplyWritableProcessScratchRoots" file="cpp\tests\flow_actions_test.cc" line="1458" status="run" result="completed" time="0." timestamp="2026-12-19T04:51:25.917" classname="SandboxTest" />
+    <testcase name="ReadOnlyWorkspaceStillAllowsProcessScratchWrites" file="cpp\tests\flow_actions_test.cc" line="1469" status="run" result="completed" time="0.053" timestamp="2026-12-19T04:51:25.918" classname="SandboxTest" />
+    <testcase name="PreparesConfinementForARootedPolicy" file="cpp\tests\flow_actions_test.cc" line="1494" status="run" result="completed" time="0.016" timestamp="2026-12-19T04:51:25.971" classname="SandboxTest" />
+    <testcase name="TheKernelStopsAWriteThePolicyOnlyChecked" file="cpp\tests\flow_actions_test.cc" line="1521" status="run" result="completed" time="0.042" timestamp="2026-12-19T04:51:25.988" classname="SandboxTest" />
+    <testcase name="AWriteInsideTheRootStillWorks" file="cpp\tests\flow_actions_test.cc" line="1551" status="run" result="completed" time="0.041" timestamp="2026-12-19T04:51:26.031" classname="SandboxTest" />
+    <testcase name="StopsAReadOutsideTheRootWhereThePlatformCan" file="cpp\tests\flow_actions_test.cc" line="1568" status="run" result="completed" time="0.043" timestamp="2026-12-19T04:51:26.072" classname="SandboxTest" />
+    <testcase name="ConfinementDoesNotStopTheProgramDoingItsJob" file="cpp\tests\flow_actions_test.cc" line="1611" status="run" result="completed" time="0.155" timestamp="2026-12-19T04:51:26.116" classname="SandboxTest" />
+  </testsuite>
+  <testsuite name="EncodingTest" tests="5" failures="0" disabled="0" skipped="0" errors="0" time="0.052" timestamp="2026-12-19T04:51:26.272">
+    <testcase name="ReadsMsgpackOnAnInputPort" file="cpp\tests\flow_actions_test.cc" line="1631" status="run" result="completed" time="0.017" timestamp="2026-12-19T04:51:26.272" classname="EncodingTest" />
+    <testcase name="WritesMsgpackWhenAsked" file="cpp\tests\flow_actions_test.cc" line="1660" status="run" result="completed" time="0.007" timestamp="2026-12-19T04:51:26.290" classname="EncodingTest" />
+    <testcase name="TextDefaultsToUtf8AndMsgpackCarriesOtherBytes" file="cpp\tests\flow_actions_test.cc" line="1678" status="run" result="completed" time="0.011" timestamp="2026-12-19T04:51:26.297" classname="EncodingTest" />
+    <testcase name="RefusesAnUnknownEncoding" file="cpp\tests\flow_actions_test.cc" line="1704" status="run" result="completed" time="0.004" timestamp="2026-12-19T04:51:26.308" classname="EncodingTest" />
+    <testcase name="ANonUtf8NameIsAStatusUnderJsonAndAValueUnderMsgpack" file="cpp\tests\flow_actions_test.cc" line="1714" status="run" result="completed" time="0.01" timestamp="2026-12-19T04:51:26.313" classname="EncodingTest" />
+  </testsuite>
+  <testsuite name="EnvGetTest" tests="3" failures="0" disabled="0" skipped="0" errors="0" time="0.006" timestamp="2026-12-19T04:51:26.324">
+    <testcase name="ReadsOnlyWhatThePolicyNames" file="cpp\tests\flow_actions_test.cc" line="1751" status="run" result="completed" time="0.004" timestamp="2026-12-19T04:51:26.324" classname="EnvGetTest" />
+    <testcase name="ThereIsNoWayToAskForTheWholeEnvironment" file="cpp\tests\flow_actions_test.cc" line="1780" status="run" result="completed" time="0." timestamp="2026-12-19T04:51:26.329" classname="EnvGetTest" />
+    <testcase name="SaysWhichNamesWereNotSetAtAll" file="cpp\tests\flow_actions_test.cc" line="1793" status="run" result="completed" time="0." timestamp="2026-12-19T04:51:26.330" classname="EnvGetTest" />
+  </testsuite>
+  <testsuite name="RandomBytesTest" tests="1" failures="0" disabled="0" skipped="0" errors="0" time="0." timestamp="2026-12-19T04:51:26.330">
+    <testcase name="DrawsTheCountAndEncodingItWasAsked" file="cpp\tests\flow_actions_test.cc" line="1811" status="run" result="completed" time="0." timestamp="2026-12-19T04:51:26.330" classname="RandomBytesTest" />
+  </testsuite>
+  <testsuite name="NewUuidTest" tests="1" failures="0" disabled="0" skipped="0" errors="0" time="0." timestamp="2026-12-19T04:51:26.331">
+    <testcase name="MakesAsManyAsAsked" file="cpp\tests\flow_actions_test.cc" line="1833" status="run" result="completed" time="0." timestamp="2026-12-19T04:51:26.331" classname="NewUuidTest" />
+  </testsuite>
+  <testsuite name="WriteStdoutTest" tests="1" failures="0" disabled="0" skipped="0" errors="0" time="0." timestamp="2026-12-19T04:51:26.332">
+    <testcase name="TakesAStreamAndCountsWhatItWrote" file="cpp\tests\flow_actions_test.cc" line="1843" status="run" result="completed" time="0." timestamp="2026-12-19T04:51:26.332" classname="WriteStdoutTest" />
+  </testsuite>
+  <testsuite name="SleepTest" tests="1" failures="0" disabled="0" skipped="0" errors="0" time="0.032" timestamp="2026-12-19T04:51:26.332">
+    <testcase name="WaitsAndSaysItRanItsCourse" file="cpp\tests\flow_actions_test.cc" line="1869" status="run" result="completed" time="0.032" timestamp="2026-12-19T04:51:26.332" classname="SleepTest" />
+  </testsuite>
+</testsuites>

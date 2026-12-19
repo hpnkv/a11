@@ -1,0 +1,1608 @@
+MSVC 14.44.35207; host arm64; target arm64
+
+     _ _       _ _   _       _           _
+ ___|_| |_ _ _|_| |_| |_ _ _| |_ ___ ___| |
+|  _| | . | | | | | . | | | |   | -_| -_| |
+|___|_|___|___|_|_|___|_____|_|_|___|___|_|
+
+cibuildwheel version 4.1.1
+
+Build options:
+  platform: windows
+  allow_empty: False
+  architectures: ARM64
+  build_selector: 
+    build_config: cp314-*
+    skip_config: *-musllinux* *-win32
+    requires_python: >=3.11
+    enable: []
+  output_dir: C:\whim-port-20261218\wheelhouse-arm64
+  package_dir: C:\whim-port-20261218\a11
+  test_selector: 
+    skip_config:
+  audit_command: 
+    abi3audit --strict --report {abi3_wheel}
+  audit_requires: 
+    abi3audit
+  before_all: 
+  before_build: 
+  before_test: 
+  build_frontend: build
+  build_verbosity: 0
+  config_settings: 
+  container_engine: docker
+  dependency_constraints: pinned
+  environment: 
+    CMAKE_BUILD_PARALLEL_LEVEL="4"
+    CMAKE_GENERATOR="Ninja"
+    CMAKE_ARGS="$A11_WINDOWS_WHEEL_CMAKE_ARGS"
+  manylinux_images: None
+  musllinux_images: None
+  pyodide_version: None
+  repair_command: 
+  test_command: python "{project}/scripts/audit_wheel.py" "{wheel}" && python "{project}/scripts/tests/test_windows_wheel_audit.py" "{wheel}"
+  test_environment: 
+  test_extras: 
+  test_groups: 
+  test_requires: 
+  test_runtime: 
+    args: ()
+  test_sources: 
+  xbuild_files: 
+    numpy: ['numpy/_core/include/numpy/_numpyconfig.h', 'numpy/_core/include/numpy/numpyconfig.h', 'numpy/_core/lib/libnpymath.a', 'numpy/random/lib/libnpyrandom.a']
+  xbuild_tools: None
+
+Cache folder: C:\Users\helena\AppData\Local\pypa\cibuildwheel\Cache
+
+1 build selected:
+cp314-win_arm64
+
+Here we go!
+
+
+Building cp314-win_arm64 wheel
+CPython 3.14 Windows on ARM 64bit
+
+Installing Python cp314...
+
+
+                                                                       ✓ 0.00s
+Setting up build environment...
+
++ 'C:\whim-port-20261218\a11-python-arm64\Scripts\python.exe' -sS 'C:\Users\helena\AppData\Local\pypa\cibuildwheel\Cache\virtualenv-21.6.1.pyz' --activators= --no-periodic-update --pip=26.1.2 --no-setuptools --python 'C:\Users\helena\AppData\Local\pypa\cibuildwheel\Cache\nuget-cpython\pythonarm64.3.14.6\tools\python.exe' 'C:\Users\helena\AppData\Local\Temp\cibw-run-bauiaiz1\cp314-win_arm64\build\venv'
+created virtual environment CPython3.14.6.final.0-64-arm64 in 235ms
+  creator CPython3Windows(dest=C:\Users\helena\AppData\Local\Temp\cibw-run-bauiaiz1\cp314-win_arm64\build\venv, clear=False, no_vcs_ignore=False, global=False)
+  seeder FromAppData(download=False, pip=26.1.2, via=copy, app_data_dir=C:\Users\helena\AppData\Local\pypa\virtualenv\Cache)
+    added seed packages: pip==26.1.2
++ where python
+C:\Users\helena\AppData\Local\Temp\cibw-run-bauiaiz1\cp314-win_arm64\build\venv\Scripts\python.exe
++ python -V -V
+Python 3.14.6 (tags/v3.14.6:c63aec6, Jun 10 2026, 11:16:52) [MSC v.1944 64 bit (ARM64)]
++ python -c '"import struct; print(struct.calcsize('"'"'P'"'"') * 8)"'
++ where pip
+C:\Users\helena\AppData\Local\Temp\cibw-run-bauiaiz1\cp314-win_arm64\build\venv\Scripts\pip.exe
++ pip --version
+pip 26.1.2 from C:\Users\helena\AppData\Local\Temp\cibw-run-bauiaiz1\cp314-win_arm64\build\venv\Lib\site-packages\pip (python 3.14)
+
+                                                                       ✓ 1.99s
+Installing build tools...
+
++ pip install --upgrade 'build[virtualenv]' delvewheel -c file:///C:/whim-port-20261218/a11-python-arm64/Lib/site-packages/cibuildwheel/resources/constraints-python314.txt
+Collecting delvewheel
+  Using cached delvewheel-1.13.0-py3-none-any.whl.metadata (20 kB)
+Collecting build[virtualenv]
+  Using cached build-1.5.0-py3-none-any.whl.metadata (5.7 kB)
+Collecting packaging>=24.0 (from build[virtualenv])
+  Using cached packaging-26.2-py3-none-any.whl.metadata (3.5 kB)
+Collecting pyproject_hooks (from build[virtualenv])
+  Using cached pyproject_hooks-1.2.0-py3-none-any.whl.metadata (1.3 kB)
+Collecting colorama (from build[virtualenv])
+  Using cached colorama-0.4.6-py2.py3-none-any.whl.metadata (17 kB)
+Collecting virtualenv>=20.31 (from build[virtualenv])
+  Using cached virtualenv-21.6.1-py3-none-any.whl.metadata (3.4 kB)
+Collecting pefile>=2024.8.26 (from delvewheel)
+  Using cached pefile-2024.8.26-py3-none-any.whl.metadata (1.4 kB)
+Collecting distlib<1,>=0.3.7 (from virtualenv>=20.31->build[virtualenv])
+  Using cached distlib-0.4.3-py2.py3-none-any.whl.metadata (5.3 kB)
+Collecting filelock<4,>=3.24.2 (from virtualenv>=20.31->build[virtualenv])
+  Using cached filelock-3.31.1-py3-none-any.whl.metadata (2.0 kB)
+Collecting platformdirs<5,>=3.9.1 (from virtualenv>=20.31->build[virtualenv])
+  Using cached platformdirs-4.10.1-py3-none-any.whl.metadata (5.5 kB)
+Collecting python-discovery>=1.4.2 (from virtualenv>=20.31->build[virtualenv])
+  Using cached python_discovery-1.4.4-py3-none-any.whl.metadata (5.6 kB)
+Using cached build-1.5.0-py3-none-any.whl (26 kB)
+Using cached delvewheel-1.13.0-py3-none-any.whl (59 kB)
+Using cached packaging-26.2-py3-none-any.whl (100 kB)
+Using cached pefile-2024.8.26-py3-none-any.whl (74 kB)
+Using cached virtualenv-21.6.1-py3-none-any.whl (5.5 MB)
+Using cached distlib-0.4.3-py2.py3-none-any.whl (470 kB)
+Using cached filelock-3.31.1-py3-none-any.whl (97 kB)
+Using cached platformdirs-4.10.1-py3-none-any.whl (22 kB)
+Using cached python_discovery-1.4.4-py3-none-any.whl (34 kB)
+Using cached colorama-0.4.6-py2.py3-none-any.whl (25 kB)
+Using cached pyproject_hooks-1.2.0-py3-none-any.whl (10 kB)
+Installing collected packages: distlib, pyproject_hooks, platformdirs, pefile, packaging, filelock, colorama, python-discovery, delvewheel, build, virtualenv
+
+Successfully installed build-1.5.0 colorama-0.4.6 delvewheel-1.13.0 distlib-0.4.3 filelock-3.31.1 packaging-26.2 pefile-2024.8.26 platformdirs-4.10.1 pyproject_hooks-1.2.0 python-discovery-1.4.4 virtualenv-21.6.1
++ python -m pip freeze --all
+
+                                                                       ✓ 3.07s
+Building wheel...
+
++ python -m build 'C:\whim-port-20261218\a11' --wheel '--outdir=C:\Users\helena\AppData\Local\Temp\cibw-run-bauiaiz1\cp314-win_arm64\built_wheel'
+* Creating isolated environment: venv+pip...
+* Installing packages in isolated environment:
+  - scikit-build-core>=0.11.6
+* Getting build dependencies for wheel...
+* Building wheel...
+*** scikit-build-core 1.2.1 using CMake 3.31.6 (wheel)
+*** Configuring CMake...
+loading initial cache file build\wheel\cp314-cp314-win_arm64\CMakeInit.txt
+-- Building for: Ninja
+-- The C compiler identification is Clang 21.1.8 with GNU-like command-line
+-- The CXX compiler identification is Clang 21.1.8 with GNU-like command-line
+-- Detecting C compiler ABI info
+-- Detecting C compiler ABI info - done
+-- Check for working C compiler: C:/whim-port-20261218/tools/llvm-21.1.8/bin/clang.exe - skipped
+-- Detecting C compile features
+-- Detecting C compile features - done
+-- Detecting CXX compiler ABI info
+-- Detecting CXX compiler ABI info - done
+-- Check for working CXX compiler: C:/whim-port-20261218/tools/llvm-21.1.8/bin/clang++.exe - skipped
+-- Detecting CXX compile features
+-- Detecting CXX compile features - done
+-- A11 managed dependencies: boost json uvw openssl curl nghttp2 hiredis alsa portaudio whisper mimalloc
+-- A11 dependency prefix: C:/whim-port-20261218/deps-arm64
+MSVC 14.44.35207; host arm64; target arm64
+Boost 1.90.0 ready in C:\whim-port-20261218\deps-arm64 (arm64, static libraries, dynamic release CRT).
+warning: The vcpkg C:\whim-port-20261218\deps-arm64\.build\vcpkg\vcpkg.exe is using detected vcpkg root C:\whim-port-20261218\deps-arm64\.build\vcpkg and ignoring mismatched VCPKG_ROOT environment value C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\vcpkg. To suppress this message, unset the environment variable or use the --vcpkg-root command line switch.
+Detecting compiler hash for triplet arm64-windows...
+Compiler found: C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostarm64/arm64/cl.exe
+Detecting compiler hash for triplet arm64-windows-static-md...
+Compiler found: C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Tools/MSVC/14.44.35207/bin/Hostarm64/arm64/cl.exe
+All requested packages are currently installed.
+openssl is compatible with built-in CMake targets:
+
+  find_package(OpenSSL REQUIRED)
+  target_link_libraries(main PRIVATE OpenSSL::SSL)
+  target_link_libraries(main PRIVATE OpenSSL::Crypto)
+
+curl is compatible with built-in CMake targets:
+
+    find_package(CURL REQUIRED)
+    target_link_libraries(main PRIVATE CURL::libcurl)
+
+nghttp2 provides pkg-config modules:
+
+  # HTTP/2 C library
+  libnghttp2
+
+The package nlohmann-json provides CMake targets:
+
+    find_package(nlohmann_json CONFIG REQUIRED)
+    target_link_libraries(main PRIVATE nlohmann_json::nlohmann_json)
+
+The package nlohmann-json can be configured to not provide implicit conversions via a custom triplet file:
+
+    set(nlohmann-json_IMPLICIT_CONVERSIONS OFF)
+
+For more information, see the docs here:
+    
+    https://json.nlohmann.me/api/macros/json_use_implicit_conversions/
+
+uvw provides CMake targets:
+
+    find_package(uvw CONFIG REQUIRED)
+    target_link_libraries(main PRIVATE uvw::uvw)
+
+portaudio provides CMake targets:
+
+  # this is heuristically generated, and may not be correct
+  find_package(portaudio CONFIG REQUIRED)
+  target_link_libraries(main PRIVATE portaudio_static)
+
+portaudio provides pkg-config modules:
+
+  # Portable audio I/O
+  portaudio-2.0
+
+mimalloc provides CMake targets:
+
+  find_package(mimalloc CONFIG REQUIRED)
+  target_link_libraries(main PRIVATE $<IF:$<TARGET_EXISTS:mimalloc-static>,mimalloc-static,mimalloc>)
+
+On Windows with dynamic linkage, call a mimalloc API function (e.g.
+`mi_version()`) to ensure the allocator DLL (`mimalloc.dll`, or
+`mimalloc-secure.dll` with the secure feature; `-debug` variants in Debug)
+is loaded. Keep the matching `mimalloc-redirect*.dll` alongside it.
+See https://github.com/microsoft/mimalloc/blob/dev3/bin/readme.md
+
+hiredis provides CMake targets:
+
+  # this is heuristically generated, and may not be correct
+  find_package(hiredis CONFIG REQUIRED)
+  target_link_libraries(main PRIVATE hiredis::hiredis)
+
+hiredis provides pkg-config modules:
+
+  # Minimalistic C client library for Redis.
+  hiredis
+
+All requested installations completed successfully in: 238 us
+
+CMake Deprecation Warning at CMakeLists.txt:1 (cmake_minimum_required):
+  Compatibility with CMake < 3.10 will be removed from a future version of
+  CMake.
+
+  Update the VERSION argument <min> value.  Or, use the <min>...<max> syntax
+  to tell CMake that the project requires at least <min> but has been updated
+  to work with policies introduced by <max> or earlier.
+
+
+-- The C compiler identification is Clang 21.1.8 with GNU-like command-line
+-- The CXX compiler identification is Clang 21.1.8 with GNU-like command-line
+-- Detecting C compiler ABI info
+-- Detecting C compiler ABI info - done
+-- Check for working C compiler: C:/whim-port-20261218/tools/llvm-21.1.8/bin/clang.exe - skipped
+-- Detecting C compile features
+-- Detecting C compile features - done
+-- Detecting CXX compiler ABI info
+-- Detecting CXX compiler ABI info - done
+-- Check for working CXX compiler: C:/whim-port-20261218/tools/llvm-21.1.8/bin/clang++.exe - skipped
+-- Detecting CXX compile features
+-- Detecting CXX compile features - done
+-- Found Git: C:/Program Files/Git/bin/git.exe (found version "2.56.1.windows.2")
+fatal: not a git repository (or any of the parent directories): .git
+fatal: not a git repository (or any of the parent directories): .git
+-- The ASM compiler identification is Clang with GNU-like command-line
+-- Found assembler: C:/whim-port-20261218/tools/llvm-21.1.8/bin/clang.exe
+-- Setting GGML_NATIVE_DEFAULT to OFF
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD - Failed
+-- Check if compiler accepts -pthread
+-- Check if compiler accepts -pthread - no
+-- Looking for pthread_create in pthreads
+-- Looking for pthread_create in pthreads - not found
+-- Looking for pthread_create in pthread
+-- Looking for pthread_create in pthread - not found
+-- Found Threads: TRUE
+-- CMAKE_SYSTEM_PROCESSOR: ARM64
+-- GGML_SYSTEM_ARCH: ARM
+-- Including CPU backend
+-- ARM detected
+-- Performing Test GGML_COMPILER_SUPPORTS_FP16_FORMAT_I3E
+-- Performing Test GGML_COMPILER_SUPPORTS_FP16_FORMAT_I3E - Failed
+-- Checking for ARM features using flags:
+-- Performing Test HAVE_DOTPROD
+-- Performing Test HAVE_DOTPROD - Failed
+-- Performing Test HAVE_SVE
+-- Performing Test HAVE_SVE - Failed
+-- Performing Test HAVE_MATMUL_INT8
+-- Performing Test HAVE_MATMUL_INT8 - Failed
+-- Performing Test HAVE_FMA
+-- Performing Test HAVE_FMA - Success
+-- Performing Test HAVE_FP16_VECTOR_ARITHMETIC
+-- Performing Test HAVE_FP16_VECTOR_ARITHMETIC - Failed
+-- Performing Test HAVE_SME
+-- Performing Test HAVE_SME - Failed
+-- Adding CPU backend variant ggml-cpu:  
+-- ggml version: 0.18.1
+-- ggml commit:  unknown
+-- Configuring done (4.2s)
+-- Generating done (0.0s)
+-- Build files have been written to: C:/whim-port-20261218/deps-arm64/.build/whisper-1.9.2-arm64-clang
+[1/3] Building CXX object src/CMakeFiles/whisper.dir/whisper.cpp.obj
+[2/3] Linking CXX static library src\whisper.lib
+[2/3] Install the project...
+-- Install configuration: "Release"
+-- Installing: C:/whim-port-20261218/deps-arm64/lib/whisper.lib
+-- Up-to-date: C:/whim-port-20261218/deps-arm64/include/whisper.h
+-- Up-to-date: C:/whim-port-20261218/deps-arm64/lib/parakeet.lib
+-- Up-to-date: C:/whim-port-20261218/deps-arm64/include/parakeet.h
+-- Up-to-date: C:/whim-port-20261218/deps-arm64/lib/cmake/whisper/whisper-config.cmake
+-- Up-to-date: C:/whim-port-20261218/deps-arm64/lib/cmake/whisper/whisper-version.cmake
+-- Up-to-date: C:/whim-port-20261218/deps-arm64/lib/pkgconfig/whisper.pc
+-- Up-to-date: C:/whim-port-20261218/deps-arm64/lib/cmake/parakeet/parakeet-config.cmake
+-- Up-to-date: C:/whim-port-20261218/deps-arm64/lib/cmake/parakeet/parakeet-version.cmake
+-- Up-to-date: C:/whim-port-20261218/deps-arm64/lib/pkgconfig/parakeet.pc
+-- Up-to-date: C:/whim-port-20261218/deps-arm64/lib/ggml-cpu.lib
+-- Up-to-date: C:/whim-port-20261218/deps-arm64/lib/ggml.lib
+-- Up-to-date: C:/whim-port-20261218/deps-arm64/include/ggml.h
+-- Up-to-date: C:/whim-port-20261218/deps-arm64/include/ggml-cpu.h
+-- Up-to-date: C:/whim-port-20261218/deps-arm64/include/ggml-alloc.h
+-- Up-to-date: C:/whim-port-20261218/deps-arm64/include/ggml-backend.h
+-- Up-to-date: C:/whim-port-20261218/deps-arm64/include/ggml-blas.h
+-- Up-to-date: C:/whim-port-20261218/deps-arm64/include/ggml-cann.h
+-- Up-to-date: C:/whim-port-20261218/deps-arm64/include/ggml-cpp.h
+-- Up-to-date: C:/whim-port-20261218/deps-arm64/include/ggml-cuda.h
+-- Up-to-date: C:/whim-port-20261218/deps-arm64/include/ggml-opt.h
+-- Up-to-date: C:/whim-port-20261218/deps-arm64/include/ggml-metal.h
+-- Up-to-date: C:/whim-port-20261218/deps-arm64/include/ggml-rpc.h
+-- Up-to-date: C:/whim-port-20261218/deps-arm64/include/ggml-virtgpu.h
+-- Up-to-date: C:/whim-port-20261218/deps-arm64/include/ggml-sycl.h
+-- Up-to-date: C:/whim-port-20261218/deps-arm64/include/ggml-vulkan.h
+-- Up-to-date: C:/whim-port-20261218/deps-arm64/include/ggml-webgpu.h
+-- Up-to-date: C:/whim-port-20261218/deps-arm64/include/ggml-zendnn.h
+-- Up-to-date: C:/whim-port-20261218/deps-arm64/include/ggml-openvino.h
+-- Up-to-date: C:/whim-port-20261218/deps-arm64/include/gguf.h
+-- Up-to-date: C:/whim-port-20261218/deps-arm64/lib/ggml-base.lib
+-- Installing: C:/whim-port-20261218/deps-arm64/lib/cmake/ggml/ggml-config.cmake
+-- Up-to-date: C:/whim-port-20261218/deps-arm64/lib/cmake/ggml/ggml-version.cmake
+Whisper 1.9.2 ready with its static CPU backend (arm64).
+-- Performing Test ABSL_INTERNAL_AT_LEAST_CXX17
+-- Performing Test ABSL_INTERNAL_AT_LEAST_CXX17 - Success
+-- Performing Test ABSL_INTERNAL_AT_LEAST_CXX20
+-- Performing Test ABSL_INTERNAL_AT_LEAST_CXX20 - Success
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD - Failed
+-- Looking for pthread_create in pthreads
+-- Looking for pthread_create in pthreads - not found
+-- Looking for pthread_create in pthread
+-- Looking for pthread_create in pthread - not found
+-- Check if compiler accepts -pthread
+-- Check if compiler accepts -pthread - no
+-- Found Threads: TRUE
+-- Found nlohmann_json: C:/whim-port-20261218/deps-arm64/share/nlohmann_json/nlohmann_jsonConfig.cmake (found suitable exact version "3.12.0")
+CMake Deprecation Warning at C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/_deps/opentelemetry-cpp-src/CMakeLists.txt:4 (cmake_minimum_required):
+  Compatibility with CMake < 3.10 will be removed from a future version of
+  CMake.
+
+  Update the VERSION argument <min> value.  Or, use the <min>...<max> syntax
+  to tell CMake that the project requires at least <min> but has been updated
+  to work with policies introduced by <max> or earlier.
+
+
+-- Building for architecture ARCH=arm64
+-- OPENTELEMETRY_ABI_VERSION_NO=1
+-- OPENTELEMETRY_VERSION=1.16.1
+-- Performing Test check_cxx_compiler_flag_-Wno-type-limits
+-- Performing Test check_cxx_compiler_flag_-Wno-type-limits - Success
+-- Performing Test check_cxx_compiler_flag_-Wno-deprecated-declarations
+-- Performing Test check_cxx_compiler_flag_-Wno-deprecated-declarations - Success
+-- Performing Test check_cxx_compiler_flag_-Wno-unused-parameter
+-- Performing Test check_cxx_compiler_flag_-Wno-unused-parameter - Success
+-- nlohmann::json dependency satisfied by: package
+-- Building WITH_STL=CXX20
+-- Found OpenSSL: C:/whim-port-20261218/deps-arm64/lib/libcrypto.lib (found version "3.5.10")
+-- Found OpenSSL: C:/whim-port-20261218/deps-arm64/lib/libcrypto.lib (found suitable version "3.5.10", minimum required is "3")
+-- Found ZLIB: C:/whim-port-20261218/deps-arm64/lib/libzs.lib (found suitable version "1.4", minimum required is "1")
+-- Found C:/whim-port-20261218/deps-arm64/lib/ggml-cpu.lib
+-- Looking for include file sys/queue.h
+-- Looking for include file sys/queue.h - not found
+-- Looking for include files sys/socket.h, linux/if_addr.h
+-- Looking for include files sys/socket.h, linux/if_addr.h - not found
+-- Looking for include files sys/socket.h, linux/rtnetlink.h
+-- Looking for include files sys/socket.h, linux/rtnetlink.h - not found
+-- Looking for 4 include files sys/types.h, ..., netinet/ip_icmp.h
+-- Looking for 4 include files sys/types.h, ..., netinet/ip_icmp.h - not found
+-- Looking for 3 include files sys/types.h, ..., net/route.h
+-- Looking for 3 include files sys/types.h, ..., net/route.h - not found
+-- Looking for include file stdatomic.h
+-- Looking for include file stdatomic.h - found
+-- Looking for usrsctp.h
+-- Looking for usrsctp.h - found
+-- Performing Test have_sa_len
+-- Performing Test have_sa_len - Failed
+-- Performing Test have_sin_len
+-- Performing Test have_sin_len - Failed
+-- Performing Test have_sin6_len
+-- Performing Test have_sin6_len - Failed
+-- Performing Test have_sconn_len
+-- Performing Test have_sconn_len - Failed
+-- Performing Test has_wfloat_equal
+-- Performing Test has_wfloat_equal - Success
+-- Performing Test has_wshadow
+-- Performing Test has_wshadow - Success
+-- Performing Test has_wpointer_aritih
+-- Performing Test has_wpointer_aritih - Success
+-- Performing Test has_wunreachable_code
+-- Performing Test has_wunreachable_code - Success
+-- Performing Test has_winit_self
+-- Performing Test has_winit_self - Success
+-- Performing Test has_wno_unused_function
+-- Performing Test has_wno_unused_function - Success
+-- Performing Test has_wno_unused_parameter
+-- Performing Test has_wno_unused_parameter - Success
+-- Performing Test has_wno_unreachable_code
+-- Performing Test has_wno_unreachable_code - Success
+-- Performing Test has_wstrict_prototypes
+-- Performing Test has_wstrict_prototypes - Success
+-- Compiler flags (CMAKE_C_FLAGS):  -std=c99 -pedantic -Wall -Wextra -Wfloat-equal -Wshadow -Wpointer-arith -Wunreachable-code -Winit-self -Wno-unused-function -Wno-unused-parameter -Wno-unreachable-code -Wstrict-prototypes
+-- Performing Test has_wno_address_of_packed_member
+-- Performing Test has_wno_address_of_packed_member - Success
+-- Performing Test has_wno_deprecated_declarations
+-- Performing Test has_wno_deprecated_declarations - Success
+-- link library: ws2_32
+-- Found OpenSSL: C:/whim-port-20261218/deps-arm64/lib/libcrypto.lib (found version "3.5.10")
+-- A11 allocator: system
+CMake Deprecation Warning at C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/_deps/highway-src/CMakeLists.txt:28 (cmake_policy):
+  The OLD behavior for policy CMP0111 will be removed from a future version
+  of CMake.
+
+  The cmake-policies(7) manual explains that the OLD behaviors of all
+  policies are deprecated and that a policy should be set to OLD only under
+  specific short-term circumstances.  Projects should be ported to the NEW
+  behavior and not rely on setting a policy to OLD.
+
+
+-- Performing Test ATOMICS_LOCK_FREE_INSTRUCTIONS
+-- Performing Test ATOMICS_LOCK_FREE_INSTRUCTIONS - Success
+-- Performing Test HWY_EMSCRIPTEN
+-- Performing Test HWY_EMSCRIPTEN - Failed
+-- Performing Test HWY_RISCV
+-- Performing Test HWY_RISCV - Failed
+-- Performing Test HWY_HAVE_WIN32_SYNCHRONIZATION_LIB
+-- Performing Test HWY_HAVE_WIN32_SYNCHRONIZATION_LIB - Success
+-- Looking for sys/auxv.h
+-- Looking for sys/auxv.h - not found
+-- Looking for asm/hwcap.h
+-- Looking for asm/hwcap.h - not found
+MSVC 14.44.35207; host arm64; target arm64
+-- Found Python3: C:/Users/helena/AppData/Local/Temp/build-env-tmy4dv_i/Scripts/python.exe (found suitable version "3.14.6", minimum required is "3.11") found components: Interpreter Development.Module
+-- pybind11 v3.0.1 
+-- Performing Test HAS_FLTO_THIN
+-- Performing Test HAS_FLTO_THIN - Success
+-- Performing Test HAS_FLTO
+-- Performing Test HAS_FLTO - Success
+-- Found Python3: C:/Users/helena/AppData/Local/Temp/build-env-tmy4dv_i/Scripts/python.exe (found version "3.14.6") found components: Interpreter Development.Module
+-- Checking for external dependencies
+-- Checking for external dependencies - all dependencies found
+-- Configuring done (60.6s)
+-- Generating done (2.3s)
+-- Build files have been written to: C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64
+*** Building project with Ninja...
+[1/491] Scanning C:/whim-port-20261218/a11/cpp/a11/exception_guard.cc for CXX dependencies
+[2/491] Scanning C:/whim-port-20261218/a11/cpp/a11/status.cc for CXX dependencies
+[3/491] Scanning C:/whim-port-20261218/a11/cpp/a11/json_codec.cc for CXX dependencies
+[4/491] Scanning C:/whim-port-20261218/a11/cpp/a11/internal/environment.cc for CXX dependencies
+[5/491] Generating CXX dyndep file CMakeFiles/a11_exception_guard.dir/CXX.dd
+[6/491] Scanning C:/whim-port-20261218/a11/cpp/a11/uuid.cc for CXX dependencies
+[7/491] Scanning C:/whim-port-20261218/a11/cpp/a11/time.cc for CXX dependencies
+[8/491] Scanning C:/whim-port-20261218/a11/cpp/a11/concurrency/blocking_pool.cc for CXX dependencies
+[9/491] Generating CXX dyndep file CMakeFiles/a11_core.dir/CXX.dd
+[10/491] Scanning C:/whim-port-20261218/a11/cpp/a11/concurrency/blocking_boundary.cc for CXX dependencies
+[11/491] Scanning C:/whim-port-20261218/a11/cpp/a11/data/json.cc for CXX dependencies
+[12/491] Scanning C:/whim-port-20261218/a11/cpp/a11/data/msgpack.cc for CXX dependencies
+[13/491] Generating CXX dyndep file thread/CMakeFiles/Thread.dir/CXX.dd
+[14/481] Scanning C:/whim-port-20261218/a11/cpp/a11/data/serialization.cc for CXX dependencies
+[15/481] Generating CXX dyndep file CMakeFiles/a11_blocking.dir/CXX.dd
+[16/481] Scanning C:/whim-port-20261218/a11/cpp/a11/data/types.cc for CXX dependencies
+[17/481] Scanning C:/whim-port-20261218/a11/cpp/a11/io/buffer.cc for CXX dependencies
+[18/481] Scanning C:/whim-port-20261218/a11/cpp/a11/io/shared_memory.cc for CXX dependencies
+[19/481] Scanning C:/whim-port-20261218/a11/cpp/a11/io/native_transfer.cc for CXX dependencies
+[20/481] Scanning C:/whim-port-20261218/a11/cpp/a11/io/cache.cc for CXX dependencies
+[21/481] Scanning C:/whim-port-20261218/a11/cpp/a11/io/batch.cc for CXX dependencies
+[22/481] Scanning C:/whim-port-20261218/a11/cpp/a11/io/batch_windows.cc for CXX dependencies
+[23/481] Building CXX object CMakeFiles/a11_exception_guard.dir/a11/exception_guard.cc.obj
+[24/481] Scanning C:/whim-port-20261218/a11/cpp/a11/io/atomic_file.cc for CXX dependencies
+[25/481] Scanning C:/whim-port-20261218/a11/cpp/a11/io/source.cc for CXX dependencies
+[26/481] Linking CXX static library a11_exception_guard.lib
+[27/481] Scanning C:/whim-port-20261218/a11/cpp/a11/io/file_windows.cc for CXX dependencies
+[28/481] Scanning C:/whim-port-20261218/a11/cpp/a11/io/navigation.cc for CXX dependencies
+[29/481] Scanning C:/whim-port-20261218/a11/cpp/a11/io/byte_simd.cc for CXX dependencies
+[30/481] Scanning C:/whim-port-20261218/a11/cpp/a11/io/boundary.cc for CXX dependencies
+[31/481] Building CXX object CMakeFiles/a11_core.dir/a11/time.cc.obj
+[32/481] Building CXX object CMakeFiles/a11_core.dir/a11/internal/environment.cc.obj
+[33/481] Generating CXX dyndep file CMakeFiles/a11_data.dir/CXX.dd
+[34/481] Scanning C:/whim-port-20261218/a11/cpp/a11/obs/provider.cc for CXX dependencies
+[35/481] Building CXX object CMakeFiles/a11_core.dir/a11/status.cc.obj
+[36/481] Scanning C:/whim-port-20261218/a11/cpp/a11/obs/trace_context.cc for CXX dependencies
+[37/481] Building CXX object CMakeFiles/a11_core.dir/a11/uuid.cc.obj
+[38/481] Scanning C:/whim-port-20261218/a11/cpp/a11/obs/tracer.cc for CXX dependencies
+[39/481] Scanning C:/whim-port-20261218/a11/cpp/a11/concurrency/boundary.cc for CXX dependencies
+[40/481] Scanning C:/whim-port-20261218/a11/cpp/a11/obs/internal/otlp_http_exporter.cc for CXX dependencies
+[41/481] Scanning C:/whim-port-20261218/a11/cpp/a11/concurrency/callback_scheduler.cc for CXX dependencies
+[42/481] Scanning C:/whim-port-20261218/a11/cpp/a11/concurrency/executor.cc for CXX dependencies
+[43/481] Scanning C:/whim-port-20261218/a11/cpp/a11/concurrency/parallel.cc for CXX dependencies
+[44/481] Generating CXX dyndep file CMakeFiles/a11_io.dir/CXX.dd
+[45/481] Building CXX object CMakeFiles/a11_core.dir/a11/json_codec.cc.obj
+[46/481] Linking CXX static library a11_core.lib
+[47/481] Building CXX object CMakeFiles/a11_blocking.dir/a11/concurrency/blocking_boundary.cc.obj
+[48/481] Building CXX object CMakeFiles/a11_blocking.dir/a11/concurrency/blocking_pool.cc.obj
+[49/481] Building CXX object CMakeFiles/a11_data.dir/a11/data/json.cc.obj
+[50/481] Generating CXX dyndep file CMakeFiles/a11_obs.dir/CXX.dd
+[51/481] Generating CXX dyndep file CMakeFiles/a11_concurrency.dir/CXX.dd
+[52/481] Building CXX object CMakeFiles/a11_data.dir/a11/data/msgpack.cc.obj
+[53/481] Scanning C:/whim-port-20261218/a11/cpp/redis/client.cc for CXX dependencies
+[54/481] Scanning C:/whim-port-20261218/a11/cpp/redis/reply.cc for CXX dependencies
+[55/481] Scanning C:/whim-port-20261218/a11/cpp/a11/net/boundary.cc for CXX dependencies
+[56/481] Scanning C:/whim-port-20261218/a11/cpp/a11/net/byte_chunking.cc for CXX dependencies
+[57/481] Scanning C:/whim-port-20261218/a11/cpp/a11/net/channel_wire_stream.cc for CXX dependencies
+[58/481] Scanning C:/whim-port-20261218/a11/cpp/a11/net/in_process_wire_stream.cc for CXX dependencies
+[59/481] Scanning C:/whim-port-20261218/a11/cpp/a11/net/wire_stream.cc for CXX dependencies
+[60/481] Scanning C:/whim-port-20261218/a11/cpp/a11/net/wire_stream_with_recv.cc for CXX dependencies
+[61/481] Building CXX object CMakeFiles/a11_data.dir/a11/data/types.cc.obj
+[62/481] Scanning C:/whim-port-20261218/a11/cpp/a11/net/describe_endpoint.cc for CXX dependencies
+[63/481] Scanning C:/whim-port-20261218/a11/cpp/a11/net/server_headers.cc for CXX dependencies
+[64/481] Building CXX object CMakeFiles/a11_data.dir/a11/data/serialization.cc.obj
+[65/481] Scanning C:/whim-port-20261218/a11/cpp/a11/net/http/connection_pool.cc for CXX dependencies
+[66/481] Scanning C:/whim-port-20261218/a11/cpp/a11/net/http/fetch.cc for CXX dependencies
+[67/481] Scanning C:/whim-port-20261218/a11/cpp/a11/net/http/download.cc for CXX dependencies
+[68/481] Scanning C:/whim-port-20261218/a11/cpp/a11/net/http/relay.cc for CXX dependencies
+[69/481] Scanning C:/whim-port-20261218/a11/cpp/a11/net/http/url.cc for CXX dependencies
+[70/481] Scanning C:/whim-port-20261218/a11/cpp/a11/net/http_sse_wire_stream.cc for CXX dependencies
+[71/481] Scanning C:/whim-port-20261218/a11/cpp/a11/net/internal/http1_codec.cc for CXX dependencies
+[72/481] Scanning C:/whim-port-20261218/a11/cpp/a11/net/http2.cc for CXX dependencies
+[73/481] Scanning C:/whim-port-20261218/a11/cpp/a11/net/internal/http1_connection.cc for CXX dependencies
+[74/481] Scanning C:/whim-port-20261218/a11/cpp/a11/net/internal/http2_websocket_channel.cc for CXX dependencies
+[75/481] Scanning C:/whim-port-20261218/a11/cpp/a11/net/websocket_wire_stream.cc for CXX dependencies
+[76/481] Scanning C:/whim-port-20261218/a11/cpp/a11/net/internal/tls_windows.cc for CXX dependencies
+[77/481] Scanning C:/whim-port-20261218/a11/cpp/a11/net/internal/path_mtu.cc for CXX dependencies
+[78/481] Scanning C:/whim-port-20261218/a11/cpp/a11/net/internal/multiplexed_binary_channel.cc for CXX dependencies
+[79/481] Scanning C:/whim-port-20261218/a11/cpp/a11/net/internal/rtc_binary_channel.cc for CXX dependencies
+[80/481] Linking CXX static library a11_blocking.lib
+[81/481] Scanning C:/whim-port-20261218/a11/cpp/a11/net/websocket_signalling.cc for CXX dependencies
+[82/481] Scanning C:/whim-port-20261218/a11/cpp/a11/net/webrtc_wire_stream.cc for CXX dependencies
+[83/481] Scanning C:/whim-port-20261218/a11/cpp/a11/net/signalling.cc for CXX dependencies
+[84/481] Building CXX object CMakeFiles/a11_io.dir/a11/io/buffer.cc.obj
+[85/481] Building CXX object CMakeFiles/a11_io.dir/a11/io/cache.cc.obj
+[86/481] Building CXX object CMakeFiles/a11_io.dir/a11/io/shared_memory.cc.obj
+[87/481] Building CXX object CMakeFiles/a11_io.dir/a11/io/native_transfer.cc.obj
+[88/481] Building CXX object CMakeFiles/a11_io.dir/a11/io/batch.cc.obj
+[89/481] Building CXX object CMakeFiles/a11_io.dir/a11/io/batch_windows.cc.obj
+[90/481] Building CXX object CMakeFiles/a11_io.dir/a11/io/atomic_file.cc.obj
+[91/481] Building CXX object CMakeFiles/a11_io.dir/a11/io/source.cc.obj
+[92/481] Building CXX object CMakeFiles/a11_io.dir/a11/io/navigation.cc.obj
+[93/481] Building CXX object CMakeFiles/a11_io.dir/a11/io/boundary.cc.obj
+[94/481] Building CXX object CMakeFiles/a11_io.dir/a11/io/file_windows.cc.obj
+In file included from C:/whim-port-20261218/a11/cpp/a11/io/file_windows.cc:19:
+C:/whim-port-20261218/a11/cpp\a11/io/internal/windows_security.h:109:33: warning: pointer is missing a nullability type specifier (_Nonnull, _Nullable, or _Null_unspecified) [-Wnullability-completeness]
+  109 |   static absl::Status ReadToken(HANDLE token, TOKEN_INFORMATION_CLASS kind,
+      |                                 ^
+C:/whim-port-20261218/a11/cpp\a11/io/internal/windows_security.h:109:33: note: insert '_Nullable' if the pointer may be null
+  109 |   static absl::Status ReadToken(HANDLE token, TOKEN_INFORMATION_CLASS kind,
+      |                                 ^
+      |                                        _Nullable
+C:/whim-port-20261218/a11/cpp\a11/io/internal/windows_security.h:109:33: note: insert '_Nonnull' if the pointer should never be null
+  109 |   static absl::Status ReadToken(HANDLE token, TOKEN_INFORMATION_CLASS kind,
+      |                                 ^
+      |                                        _Nonnull
+1 warning generated.
+[95/481] Linking CXX static library a11_data.lib
+[96/481] Building CXX object CMakeFiles/a11_io.dir/a11/io/byte_simd.cc.obj
+[97/481] Building CXX object CMakeFiles/a11_obs.dir/a11/obs/trace_context.cc.obj
+C:/whim-port-20261218/a11/cpp/a11/obs/trace_context.cc:49:57: warning: implicit conversion changes signedness: 'const char' to 'unsigned char' [-Wsign-conversion]
+   49 |     if (percent::HexDigit(c) < 0 || absl::ascii_isupper(c)) {
+      |                                     ~~~~                ^
+1 warning generated.
+[98/481] Building CXX object CMakeFiles/a11_obs.dir/a11/obs/tracer.cc.obj
+[99/481] Building CXX object CMakeFiles/a11_obs.dir/a11/obs/provider.cc.obj
+[100/481] Building CXX object CMakeFiles/a11_concurrency.dir/a11/concurrency/boundary.cc.obj
+[101/481] Building CXX object CMakeFiles/a11_obs.dir/a11/obs/internal/otlp_http_exporter.cc.obj
+[102/481] Generating CXX dyndep file CMakeFiles/a11_redis.dir/CXX.dd
+[103/481] Scanning C:/whim-port-20261218/a11/cpp/a11/stores/chunk_store_reader.cc for CXX dependencies
+[104/481] Building CXX object CMakeFiles/a11_concurrency.dir/a11/concurrency/callback_scheduler.cc.obj
+[105/481] Scanning C:/whim-port-20261218/a11/cpp/a11/stores/chunk_store_reference_reader.cc for CXX dependencies
+[106/481] Scanning C:/whim-port-20261218/a11/cpp/a11/stores/chunk_store_writer.cc for CXX dependencies
+[107/481] Scanning C:/whim-port-20261218/a11/cpp/a11/stores/local_chunk_store.cc for CXX dependencies
+[108/481] Scanning C:/whim-port-20261218/a11/cpp/a11/stores/redis_chunk_store.cc for CXX dependencies
+[109/481] Building CXX object CMakeFiles/a11_concurrency.dir/a11/concurrency/executor.cc.obj
+[110/481] Generating CXX dyndep file CMakeFiles/a11_net.dir/CXX.dd
+[111/481] Scanning C:/whim-port-20261218/a11/cpp/a11/stores/internal/sqlite_database.cc for CXX dependencies
+[112/481] Scanning C:/whim-port-20261218/a11/cpp/a11/stores/sqlite_chunk_store.cc for CXX dependencies
+[113/481] Building CXX object CMakeFiles/a11_concurrency.dir/a11/concurrency/parallel.cc.obj
+[114/481] Scanning C:/whim-port-20261218/a11/cpp/a11/regex.cc for CXX dependencies
+[115/481] Linking CXX static library a11_io.lib
+[116/481] Linking CXX static library a11_obs.lib
+[117/481] Linking CXX static library a11_concurrency.lib
+[118/481] Generating CXX dyndep file CMakeFiles/a11_stores.dir/CXX.dd
+[119/481] Building CXX object CMakeFiles/a11_redis.dir/redis/reply.cc.obj
+[120/481] Building CXX object CMakeFiles/a11_net.dir/a11/net/boundary.cc.obj
+[121/481] Building CXX object CMakeFiles/a11_net.dir/a11/net/byte_chunking.cc.obj
+[122/481] Building CXX object CMakeFiles/a11_redis.dir/redis/client.cc.obj
+[123/481] Building CXX object CMakeFiles/a11_net.dir/a11/net/channel_wire_stream.cc.obj
+[124/481] Building CXX object CMakeFiles/a11_net.dir/a11/net/wire_stream.cc.obj
+[125/481] Building CXX object CMakeFiles/a11_net.dir/a11/net/in_process_wire_stream.cc.obj
+[126/481] Building CXX object CMakeFiles/a11_net.dir/a11/net/describe_endpoint.cc.obj
+[127/481] Building CXX object CMakeFiles/a11_net.dir/a11/net/wire_stream_with_recv.cc.obj
+[128/481] Building CXX object CMakeFiles/a11_net.dir/a11/net/server_headers.cc.obj
+[129/481] Building CXX object CMakeFiles/a11_net.dir/a11/net/http/connection_pool.cc.obj
+[130/481] Building CXX object CMakeFiles/a11_net.dir/a11/net/http/download.cc.obj
+[131/481] Building CXX object CMakeFiles/a11_net.dir/a11/net/http/fetch.cc.obj
+[132/481] Building CXX object CMakeFiles/a11_net.dir/a11/net/http/url.cc.obj
+[133/481] Building CXX object CMakeFiles/a11_net.dir/a11/net/http/relay.cc.obj
+[134/481] Building C object CMakeFiles/a11_sqlite3.dir/_deps/sqlite3-src/sqlite3.c.obj
+[135/481] Building CXX object CMakeFiles/a11_net.dir/a11/net/internal/http1_codec.cc.obj
+[136/481] Building CXX object CMakeFiles/a11_net.dir/a11/net/http_sse_wire_stream.cc.obj
+[137/481] Building CXX object CMakeFiles/a11_net.dir/a11/net/internal/http2_websocket_channel.cc.obj
+[138/481] Building CXX object CMakeFiles/a11_net.dir/a11/net/internal/http1_connection.cc.obj
+In file included from C:/whim-port-20261218/a11/cpp/a11/net/internal/http1_connection.cc:15:
+In file included from C:/whim-port-20261218/a11/cpp\a11/net/internal/http1_connection.h:50:
+In file included from C:/whim-port-20261218/a11/cpp\a11/net/internal/http_transport.h:72:
+C:/whim-port-20261218/a11/cpp\a11/uv/loop.h:265:34: warning: 'getenv' is deprecated: This function or variable may be unsafe. Consider using _dupenv_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details. [-Wdeprecated-declarations]
+  265 |       const char* setting = std::getenv("A11_UV_DRAIN_STATS");
+      |                                  ^
+C:\Program Files (x86)\Windows Kits\10\include\10.0.26100.0\ucrt\stdlib.h:1183:20: note: 'getenv' has been explicitly marked deprecated here
+ 1183 |     _Check_return_ _CRT_INSECURE_DEPRECATE(_dupenv_s)
+      |                    ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\vcruntime.h:368:55: note: expanded from macro '_CRT_INSECURE_DEPRECATE'
+  368 |         #define _CRT_INSECURE_DEPRECATE(_Replacement) _CRT_DEPRECATE_TEXT(    \
+      |                                                       ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\vcruntime.h:358:47: note: expanded from macro '_CRT_DEPRECATE_TEXT'
+  358 | #define _CRT_DEPRECATE_TEXT(_Text) __declspec(deprecated(_Text))
+      |                                               ^
+In file included from C:/whim-port-20261218/a11/cpp/a11/net/internal/http1_connection.cc:15:
+In file included from C:/whim-port-20261218/a11/cpp\a11/net/internal/http1_connection.h:50:
+In file included from C:/whim-port-20261218/a11/cpp\a11/net/internal/http_transport.h:72:
+C:/whim-port-20261218/a11/cpp\a11/uv/loop.h:378:34: warning: 'getenv' is deprecated: This function or variable may be unsafe. Consider using _dupenv_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details. [-Wdeprecated-declarations]
+  378 |       const char* setting = std::getenv("A11_UV_FAIR");
+      |                                  ^
+C:\Program Files (x86)\Windows Kits\10\include\10.0.26100.0\ucrt\stdlib.h:1183:20: note: 'getenv' has been explicitly marked deprecated here
+ 1183 |     _Check_return_ _CRT_INSECURE_DEPRECATE(_dupenv_s)
+      |                    ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\vcruntime.h:368:55: note: expanded from macro '_CRT_INSECURE_DEPRECATE'
+  368 |         #define _CRT_INSECURE_DEPRECATE(_Replacement) _CRT_DEPRECATE_TEXT(    \
+      |                                                       ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\vcruntime.h:358:47: note: expanded from macro '_CRT_DEPRECATE_TEXT'
+  358 | #define _CRT_DEPRECATE_TEXT(_Text) __declspec(deprecated(_Text))
+      |                                               ^
+2 warnings generated.
+[139/481] Building CXX object CMakeFiles/a11_net.dir/a11/net/http2.cc.obj
+In file included from C:/whim-port-20261218/a11/cpp/a11/net/http2.cc:56:
+In file included from C:/whim-port-20261218/a11/cpp\a11/net/internal/http1_connection.h:50:
+In file included from C:/whim-port-20261218/a11/cpp\a11/net/internal/http_transport.h:72:
+C:/whim-port-20261218/a11/cpp\a11/uv/loop.h:265:34: warning: 'getenv' is deprecated: This function or variable may be unsafe. Consider using _dupenv_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details. [-Wdeprecated-declarations]
+  265 |       const char* setting = std::getenv("A11_UV_DRAIN_STATS");
+      |                                  ^
+C:\Program Files (x86)\Windows Kits\10\include\10.0.26100.0\ucrt\stdlib.h:1183:20: note: 'getenv' has been explicitly marked deprecated here
+ 1183 |     _Check_return_ _CRT_INSECURE_DEPRECATE(_dupenv_s)
+      |                    ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\vcruntime.h:368:55: note: expanded from macro '_CRT_INSECURE_DEPRECATE'
+  368 |         #define _CRT_INSECURE_DEPRECATE(_Replacement) _CRT_DEPRECATE_TEXT(    \
+      |                                                       ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\vcruntime.h:358:47: note: expanded from macro '_CRT_DEPRECATE_TEXT'
+  358 | #define _CRT_DEPRECATE_TEXT(_Text) __declspec(deprecated(_Text))
+      |                                               ^
+In file included from C:/whim-port-20261218/a11/cpp/a11/net/http2.cc:56:
+In file included from C:/whim-port-20261218/a11/cpp\a11/net/internal/http1_connection.h:50:
+In file included from C:/whim-port-20261218/a11/cpp\a11/net/internal/http_transport.h:72:
+C:/whim-port-20261218/a11/cpp\a11/uv/loop.h:378:34: warning: 'getenv' is deprecated: This function or variable may be unsafe. Consider using _dupenv_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details. [-Wdeprecated-declarations]
+  378 |       const char* setting = std::getenv("A11_UV_FAIR");
+      |                                  ^
+C:\Program Files (x86)\Windows Kits\10\include\10.0.26100.0\ucrt\stdlib.h:1183:20: note: 'getenv' has been explicitly marked deprecated here
+ 1183 |     _Check_return_ _CRT_INSECURE_DEPRECATE(_dupenv_s)
+      |                    ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\vcruntime.h:368:55: note: expanded from macro '_CRT_INSECURE_DEPRECATE'
+  368 |         #define _CRT_INSECURE_DEPRECATE(_Replacement) _CRT_DEPRECATE_TEXT(    \
+      |                                                       ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\vcruntime.h:358:47: note: expanded from macro '_CRT_DEPRECATE_TEXT'
+  358 | #define _CRT_DEPRECATE_TEXT(_Text) __declspec(deprecated(_Text))
+      |                                               ^
+2 warnings generated.
+[140/481] Building CXX object CMakeFiles/a11_net.dir/a11/net/websocket_wire_stream.cc.obj
+[141/481] Building CXX object CMakeFiles/a11_net.dir/a11/net/internal/tls_windows.cc.obj
+In file included from C:/whim-port-20261218/a11/cpp/a11/net/internal/tls_windows.cc:26:
+C:/whim-port-20261218/a11/cpp\a11/uv/loop.h:265:34: warning: 'getenv' is deprecated: This function or variable may be unsafe. Consider using _dupenv_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details. [-Wdeprecated-declarations]
+  265 |       const char* setting = std::getenv("A11_UV_DRAIN_STATS");
+      |                                  ^
+C:\Program Files (x86)\Windows Kits\10\include\10.0.26100.0\ucrt\stdlib.h:1183:20: note: 'getenv' has been explicitly marked deprecated here
+ 1183 |     _Check_return_ _CRT_INSECURE_DEPRECATE(_dupenv_s)
+      |                    ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\vcruntime.h:368:55: note: expanded from macro '_CRT_INSECURE_DEPRECATE'
+  368 |         #define _CRT_INSECURE_DEPRECATE(_Replacement) _CRT_DEPRECATE_TEXT(    \
+      |                                                       ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\vcruntime.h:358:47: note: expanded from macro '_CRT_DEPRECATE_TEXT'
+  358 | #define _CRT_DEPRECATE_TEXT(_Text) __declspec(deprecated(_Text))
+      |                                               ^
+In file included from C:/whim-port-20261218/a11/cpp/a11/net/internal/tls_windows.cc:26:
+C:/whim-port-20261218/a11/cpp\a11/uv/loop.h:378:34: warning: 'getenv' is deprecated: This function or variable may be unsafe. Consider using _dupenv_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details. [-Wdeprecated-declarations]
+  378 |       const char* setting = std::getenv("A11_UV_FAIR");
+      |                                  ^
+C:\Program Files (x86)\Windows Kits\10\include\10.0.26100.0\ucrt\stdlib.h:1183:20: note: 'getenv' has been explicitly marked deprecated here
+ 1183 |     _Check_return_ _CRT_INSECURE_DEPRECATE(_dupenv_s)
+      |                    ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\vcruntime.h:368:55: note: expanded from macro '_CRT_INSECURE_DEPRECATE'
+  368 |         #define _CRT_INSECURE_DEPRECATE(_Replacement) _CRT_DEPRECATE_TEXT(    \
+      |                                                       ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\vcruntime.h:358:47: note: expanded from macro '_CRT_DEPRECATE_TEXT'
+  358 | #define _CRT_DEPRECATE_TEXT(_Text) __declspec(deprecated(_Text))
+      |                                               ^
+2 warnings generated.
+[142/481] Building CXX object CMakeFiles/a11_net.dir/a11/net/internal/multiplexed_binary_channel.cc.obj
+[143/481] Building CXX object CMakeFiles/a11_net.dir/a11/net/internal/path_mtu.cc.obj
+[144/481] Building CXX object CMakeFiles/a11_net.dir/a11/net/internal/rtc_binary_channel.cc.obj
+In file included from C:/whim-port-20261218/a11/cpp/a11/net/internal/rtc_binary_channel.cc:24:
+In file included from C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/_deps/libdatachannel-src/include\rtc/channel.hpp:12:
+In file included from C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/_deps/libdatachannel-src/include\rtc\common.hpp:45:
+C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/_deps/libdatachannel-src/include\rtc\utils.hpp:146:3: warning: extra ';' after member function definition [-Wextra-semi]
+  146 |         };
+      |          ^
+1 warning generated.
+[145/481] Scanning C:/whim-port-20261218/a11/cpp/a11/nodes/boundary.cc for CXX dependencies
+[146/481] Scanning C:/whim-port-20261218/a11/cpp/a11/nodes/async_node.cc for CXX dependencies
+[147/481] Scanning C:/whim-port-20261218/a11/cpp/a11/nodes/node_map.cc for CXX dependencies
+[148/481] Linking C static library a11_sqlite3.lib
+[149/481] Generating CXX dyndep file CMakeFiles/a11_regex.dir/CXX.dd
+[150/481] Linking CXX static library a11_redis.lib
+[151/481] Building CXX object CMakeFiles/a11_net.dir/a11/net/signalling.cc.obj
+[152/481] Building CXX object CMakeFiles/a11_net.dir/a11/net/websocket_signalling.cc.obj
+[153/481] Building CXX object CMakeFiles/a11_net.dir/a11/net/webrtc_wire_stream.cc.obj
+In file included from C:/whim-port-20261218/a11/cpp/a11/net/webrtc_wire_stream.cc:40:
+In file included from C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/_deps/libdatachannel-src/include\rtc/candidate.hpp:12:
+In file included from C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/_deps/libdatachannel-src/include\rtc\common.hpp:45:
+C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/_deps/libdatachannel-src/include\rtc\utils.hpp:146:3: warning: extra ';' after member function definition [-Wextra-semi]
+  146 |         };
+      |          ^
+In file included from C:/whim-port-20261218/a11/cpp/a11/net/webrtc_wire_stream.cc:43:
+C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/_deps/libdatachannel-src/include\rtc/description.hpp:259:4: warning: extra ';' after member function definition [-Wextra-semi]
+  259 |                 };
+      |                  ^
+In file included from C:/whim-port-20261218/a11/cpp/a11/net/webrtc_wire_stream.cc:45:
+In file included from C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/_deps/libdatachannel-src/include\rtc/peerconnection.hpp:18:
+In file included from C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/_deps/libdatachannel-src/include\rtc\track.hpp:15:
+In file included from C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/_deps/libdatachannel-src/include\rtc\mediahandler.hpp:15:
+In file included from C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/_deps/libdatachannel-src/include\rtc\message.hpp:13:
+C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/_deps/libdatachannel-src/include\rtc\frameinfo.hpp:19:57: warning: extra ';' after member function definition [-Wextra-semi]
+   19 |         FrameInfo(uint32_t timestamp) : timestamp(timestamp) {};
+      |                                                                ^
+C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/_deps/libdatachannel-src/include\rtc\frameinfo.hpp:20:135: warning: extra ';' after member function definition [-Wextra-semi]
+   20 |         template<typename Period = std::ratio<1>> FrameInfo(std::chrono::duration<double, Period> timestamp) : timestampSeconds(timestamp) {};
+      |                                                                                                                                              ^
+C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/_deps/libdatachannel-src/include\rtc\frameinfo.hpp:22:119: warning: extra ';' after member function definition [-Wextra-semi]
+   22 |         [[deprecated]] FrameInfo(uint8_t payloadType, uint32_t timestamp) : timestamp(timestamp), payloadType(payloadType) {};
+      |                                                                                                                              ^
+5 warnings generated.
+[154/481] Building CXX object CMakeFiles/a11_stores.dir/a11/stores/chunk_store_reader.cc.obj
+[155/481] Building CXX object CMakeFiles/a11_stores.dir/a11/stores/chunk_store_reference_reader.cc.obj
+[156/481] Building CXX object CMakeFiles/a11_stores.dir/a11/stores/chunk_store_writer.cc.obj
+[157/481] Building CXX object CMakeFiles/a11_stores.dir/a11/stores/local_chunk_store.cc.obj
+[158/481] Linking CXX static library a11_net.lib
+[159/481] Generating CXX dyndep file CMakeFiles/a11_nodes.dir/CXX.dd
+[160/481] Scanning C:/whim-port-20261218/a11/cpp/a11/service/boundary.cc for CXX dependencies
+[161/481] Scanning C:/whim-port-20261218/a11/cpp/a11/service/service.cc for CXX dependencies
+[162/481] Scanning C:/whim-port-20261218/a11/cpp/a11/service/session.cc for CXX dependencies
+[163/481] Building CXX object CMakeFiles/a11_stores.dir/a11/stores/internal/sqlite_database.cc.obj
+[164/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/catalogue.cc for CXX dependencies
+[165/481] Building CXX object CMakeFiles/a11_stores.dir/a11/stores/redis_chunk_store.cc.obj
+[166/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/complete.cc for CXX dependencies
+[167/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/contract.cc for CXX dependencies
+[168/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/document.cc for CXX dependencies
+[169/481] Building CXX object CMakeFiles/a11_regex.dir/a11/regex.cc.obj
+[170/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/diagnostic.cc for CXX dependencies
+[171/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/discover.cc for CXX dependencies
+[172/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/escape.cc for CXX dependencies
+[173/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/emit_json.cc for CXX dependencies
+[174/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/format.cc for CXX dependencies
+[175/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/generate.cc for CXX dependencies
+[176/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/graph.cc for CXX dependencies
+[177/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/highlight.cc for CXX dependencies
+[178/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/inspect.cc for CXX dependencies
+[179/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/lexer.cc for CXX dependencies
+[180/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/module.cc for CXX dependencies
+[181/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/navigate.cc for CXX dependencies
+[182/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/offsets.cc for CXX dependencies
+[183/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/parser.cc for CXX dependencies
+[184/481] Building CXX object CMakeFiles/a11_stores.dir/a11/stores/sqlite_chunk_store.cc.obj
+C:/whim-port-20261218/a11/cpp/a11/stores/sqlite_chunk_store.cc:561:27: warning: 'u8path<std::basic_string<char>, 0>' is deprecated: warning STL4021: The std::filesystem::u8path() overloads are deprecated in C++20. The constructors of std::filesystem::path provide equivalent functionality via construction from u8string, u8string_view, or iterators with value_type char8_t. You can define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING or _SILENCE_ALL_CXX20_DEPRECATION_WARNINGS to suppress this warning. [-Wdeprecated-declarations]
+  561 |         (std::filesystem::u8path(*cache) / "a11" / "chunks").u8string();
+      |                           ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\filesystem:1412:5: note: 'u8path<std::basic_string<char>, 0>' has been explicitly marked deprecated here
+ 1412 |     _CXX20_DEPRECATE_U8PATH _NODISCARD path u8path(const _Src& _Source) { // construct a path from UTF-8 _Source
+      |     ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\yvals_core.h:1261:7: note: expanded from macro '_CXX20_DEPRECATE_U8PATH'
+ 1261 |     [[deprecated("warning STL4021: "                                                                                 \
+      |       ^
+C:/whim-port-20261218/a11/cpp/a11/stores/sqlite_chunk_store.cc:565:25: warning: 'u8path<std::basic_string<char>, 0>' is deprecated: warning STL4021: The std::filesystem::u8path() overloads are deprecated in C++20. The constructors of std::filesystem::path provide equivalent functionality via construction from u8string, u8string_view, or iterators with value_type char8_t. You can define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING or _SILENCE_ALL_CXX20_DEPRECATION_WARNINGS to suppress this warning. [-Wdeprecated-declarations]
+  565 |       (std::filesystem::u8path(HomeDirectory()) / ".cache" / "a11" / "chunks")
+      |                         ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\filesystem:1412:5: note: 'u8path<std::basic_string<char>, 0>' has been explicitly marked deprecated here
+ 1412 |     _CXX20_DEPRECATE_U8PATH _NODISCARD path u8path(const _Src& _Source) { // construct a path from UTF-8 _Source
+      |     ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\yvals_core.h:1261:7: note: expanded from macro '_CXX20_DEPRECATE_U8PATH'
+ 1261 |     [[deprecated("warning STL4021: "                                                                                 \
+      |       ^
+C:/whim-port-20261218/a11/cpp/a11/stores/sqlite_chunk_store.cc:591:45: warning: 'u8path<std::basic_string<char>, 0>' is deprecated: warning STL4021: The std::filesystem::u8path() overloads are deprecated in C++20. The constructors of std::filesystem::path provide equivalent functionality via construction from u8string, u8string_view, or iterators with value_type char8_t. You can define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING or _SILENCE_ALL_CXX20_DEPRECATION_WARNINGS to suppress this warning. [-Wdeprecated-declarations]
+  591 |       SqliteDatabase::Open(std::filesystem::u8path(root), database_options));
+      |                                             ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\filesystem:1412:5: note: 'u8path<std::basic_string<char>, 0>' has been explicitly marked deprecated here
+ 1412 |     _CXX20_DEPRECATE_U8PATH _NODISCARD path u8path(const _Src& _Source) { // construct a path from UTF-8 _Source
+      |     ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\yvals_core.h:1261:7: note: expanded from macro '_CXX20_DEPRECATE_U8PATH'
+ 1261 |     [[deprecated("warning STL4021: "                                                                                 \
+      |       ^
+3 warnings generated.
+[185/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/pattern.cc for CXX dependencies
+[186/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/resolve.cc for CXX dependencies
+[187/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/schema.cc for CXX dependencies
+[188/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/single_item.cc for CXX dependencies
+[189/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/service.cc for CXX dependencies
+[190/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/temporal.cc for CXX dependencies
+[191/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/vocabulary.cc for CXX dependencies
+[192/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/syntax.cc for CXX dependencies
+[193/481] Linking CXX static library a11_stores.lib
+[194/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/file_modules_windows.cc for CXX dependencies
+[195/481] Scanning C:/whim-port-20261218/a11/cpp/a11/actions/boundary.cc for CXX dependencies
+[196/481] Scanning C:/whim-port-20261218/a11/cpp/a11/actions/action.cc for CXX dependencies
+[197/481] Scanning C:/whim-port-20261218/a11/cpp/a11/actions/authorization.cc for CXX dependencies
+[198/481] Scanning C:/whim-port-20261218/a11/cpp/a11/actions/authorization_codec.cc for CXX dependencies
+[199/481] Scanning C:/whim-port-20261218/a11/cpp/a11/actions/builtins.cc for CXX dependencies
+[200/481] Building CXX object CMakeFiles/a11_nodes.dir/a11/nodes/boundary.cc.obj
+[201/481] Scanning C:/whim-port-20261218/a11/cpp/a11/actions/describe.cc for CXX dependencies
+[202/481] Scanning C:/whim-port-20261218/a11/cpp/a11/actions/log.cc for CXX dependencies
+[203/481] Scanning C:/whim-port-20261218/a11/cpp/a11/actions/registry.cc for CXX dependencies
+[204/481] Scanning C:/whim-port-20261218/a11/cpp/a11/actions/reference_mirror.cc for CXX dependencies
+[205/481] Scanning C:/whim-port-20261218/a11/cpp/a11/actions/schema.cc for CXX dependencies
+[206/481] Scanning C:/whim-port-20261218/a11/cpp/a11/actions/schema_json.cc for CXX dependencies
+[207/481] Scanning C:/whim-port-20261218/a11/cpp/a11/actions/streams.cc for CXX dependencies
+[208/481] Scanning C:/whim-port-20261218/a11/cpp/a11/actions/stream_reference.cc for CXX dependencies
+[209/481] Generating CXX dyndep file CMakeFiles/a11_service.dir/CXX.dd
+[210/481] Linking CXX static library a11_regex.lib
+[211/481] Building CXX object CMakeFiles/a11_nodes.dir/a11/nodes/node_map.cc.obj
+[212/481] Scanning C:/whim-port-20261218/a11/cpp/a11/search/query.cc for CXX dependencies
+[213/481] Scanning C:/whim-port-20261218/a11/cpp/a11/search/query_boundary.cc for CXX dependencies
+[214/481] Scanning C:/whim-port-20261218/a11/cpp/a11/search/scan.cc for CXX dependencies
+[215/481] Scanning C:/whim-port-20261218/a11/cpp/a11/search/keys.cc for CXX dependencies
+[216/481] Scanning C:/whim-port-20261218/a11/cpp/a11/search/native_tree.cc for CXX dependencies
+[217/481] Scanning C:/whim-port-20261218/a11/cpp/a11/search/prefab.cc for CXX dependencies
+[218/481] Scanning C:/whim-port-20261218/a11/cpp/a11/search/tree.cc for CXX dependencies
+[219/481] Building CXX object CMakeFiles/a11_nodes.dir/a11/nodes/async_node.cc.obj
+[220/481] Scanning C:/whim-port-20261218/a11/cpp/a11/search/index.cc for CXX dependencies
+[221/481] Scanning C:/whim-port-20261218/a11/cpp/a11/search/walk.cc for CXX dependencies
+[222/481] Scanning C:/whim-port-20261218/a11/cpp/a11/search/index_budget.cc for CXX dependencies
+[223/481] Scanning C:/whim-port-20261218/a11/cpp/a11/search/indexing.cc for CXX dependencies
+[224/481] Generating CXX dyndep file CMakeFiles/a11_flow_lang.dir/CXX.dd
+[225/481] Scanning C:/whim-port-20261218/a11/cpp/a11/search/boundary.cc for CXX dependencies
+[226/481] Scanning C:/whim-port-20261218/a11/cpp/a11/search/persistence.cc for CXX dependencies
+[227/481] Scanning C:/whim-port-20261218/a11/cpp/sdk/audio/audio_buffer.cc for CXX dependencies
+[228/481] Scanning C:/whim-port-20261218/a11/cpp/sdk/audio/audio_input.cc for CXX dependencies
+[229/481] Scanning C:/whim-port-20261218/a11/cpp/sdk/audio/device.cc for CXX dependencies
+[230/481] Scanning C:/whim-port-20261218/a11/cpp/sdk/audio/speech_recognizer.cc for CXX dependencies
+[231/481] Scanning C:/whim-port-20261218/a11/cpp/sdk/audio/internal/audio_processing.cc for CXX dependencies
+[232/481] Generating CXX dyndep file CMakeFiles/a11_actions.dir/CXX.dd
+[233/481] Linking CXX static library a11_nodes.lib
+[234/481] Scanning C:/whim-port-20261218/a11/cpp/sdk/audio/internal/portaudio_session.cc for CXX dependencies
+[235/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/action_declaration.cc for CXX dependencies
+[236/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/interactive.cc for CXX dependencies
+[237/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/interactive_actions.cc for CXX dependencies
+[238/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/casefold.cc for CXX dependencies
+[239/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/runtime.cc for CXX dependencies
+[240/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/runtime_calls.cc for CXX dependencies
+[241/481] Building CXX object CMakeFiles/a11_service.dir/a11/service/boundary.cc.obj
+[242/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/runtime_destination.cc for CXX dependencies
+[243/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/runtime_expressions.cc for CXX dependencies
+[244/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/runtime_interactive.cc for CXX dependencies
+[245/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/runtime_layout.cc for CXX dependencies
+[246/481] Building CXX object CMakeFiles/a11_service.dir/a11/service/service.cc.obj
+[247/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/runtime_monitor.cc for CXX dependencies
+[248/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/runtime_schema.cc for CXX dependencies
+[249/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/runtime_scope.cc for CXX dependencies
+[250/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/runtime_steps.cc for CXX dependencies
+[251/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/runtime_streams.cc for CXX dependencies
+[252/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/values.cc for CXX dependencies
+[253/481] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/runtime_transport.cc for CXX dependencies
+[254/481] Scanning C:/whim-port-20261218/a11/cpp/sdk/flow/actions/ports.cc for CXX dependencies
+[255/481] Scanning C:/whim-port-20261218/a11/cpp/sdk/flow/actions/options.cc for CXX dependencies
+[256/481] Scanning C:/whim-port-20261218/a11/cpp/sdk/flow/actions/policy.cc for CXX dependencies
+[257/481] Scanning C:/whim-port-20261218/a11/cpp/sdk/flow/actions/stop.cc for CXX dependencies
+[258/481] Scanning C:/whim-port-20261218/a11/cpp/sdk/flow/actions/time_actions.cc for CXX dependencies
+[259/481] Scanning C:/whim-port-20261218/a11/cpp/sdk/flow/actions/fs_actions.cc for CXX dependencies
+[260/481] Scanning C:/whim-port-20261218/a11/cpp/sdk/flow/actions/sandbox.cc for CXX dependencies
+[261/481] Scanning C:/whim-port-20261218/a11/cpp/sdk/flow/actions/process_actions.cc for CXX dependencies
+[262/481] Scanning C:/whim-port-20261218/a11/cpp/sdk/flow/actions/system_actions.cc for CXX dependencies
+[263/481] Generating CXX dyndep file a11/process/CMakeFiles/a11_process.dir/CXX.dd
+[264/478] Scanning C:/whim-port-20261218/a11/cpp/sdk/flow/actions/flow_actions.cc for CXX dependencies
+[265/478] Generating CXX dyndep file CMakeFiles/a11_search.dir/CXX.dd
+[266/478] Scanning C:/whim-port-20261218/a11/cpp/sdk/flow/actions/sandbox_windows.cc for CXX dependencies
+[267/478] Building CXX object CMakeFiles/a11_service.dir/a11/service/session.cc.obj
+[268/478] Building CXX object CMakeFiles/a11_flow_lang.dir/a11/flow/complete.cc.obj
+[269/478] Building CXX object CMakeFiles/a11_flow_lang.dir/a11/flow/catalogue.cc.obj
+In file included from C:/whim-port-20261218/a11/cpp/a11/flow/catalogue.cc:28:
+C:/whim-port-20261218/a11/cpp\a11/flow/catalogue_data.h:29:56: warning: string literal of length 93049 exceeds maximum length 65536 that C++ compilers are required to support [-Woverlength-strings]
+   29 | inline constexpr std::string_view kCatalogueSnapshot = R"catalogue(
+      |                                                        ^~~~~~~~~~~~
+1 warning generated.
+[270/478] Building CXX object CMakeFiles/a11_flow_lang.dir/a11/flow/contract.cc.obj
+[271/478] Building CXX object CMakeFiles/a11_flow_lang.dir/a11/flow/diagnostic.cc.obj
+[272/478] Building CXX object CMakeFiles/a11_flow_lang.dir/a11/flow/escape.cc.obj
+[273/478] Building CXX object CMakeFiles/a11_flow_lang.dir/a11/flow/discover.cc.obj
+[274/478] Building CXX object CMakeFiles/a11_flow_lang.dir/a11/flow/document.cc.obj
+C:/whim-port-20261218/a11/cpp/a11/flow/document.cc:76:52: warning: missing field 'limits' initializer [-Wmissing-designated-field-initializers]
+   76 |          Lex(text, LexOptions{.keep_comments = true}).tokens) {
+      |                                                    ^
+1 warning generated.
+[275/478] Building CXX object CMakeFiles/a11_flow_lang.dir/a11/flow/emit_json.cc.obj
+C:/whim-port-20261218/a11/cpp/a11/flow/emit_json.cc:1098:71: warning: missing field 'limits' initializer [-Wmissing-designated-field-initializers]
+ 1098 |   const LexResult lexed = Lex(source, LexOptions{.keep_comments = true});
+      |                                                                       ^
+1 warning generated.
+[276/478] Building CXX object CMakeFiles/a11_flow_lang.dir/a11/flow/generate.cc.obj
+[277/478] Building CXX object CMakeFiles/a11_flow_lang.dir/a11/flow/graph.cc.obj
+[278/478] Building CXX object CMakeFiles/a11_flow_lang.dir/a11/flow/format.cc.obj
+[279/478] Building CXX object CMakeFiles/a11_flow_lang.dir/a11/flow/highlight.cc.obj
+[280/478] Building CXX object CMakeFiles/a11_flow_lang.dir/a11/flow/lexer.cc.obj
+[281/478] Building CXX object CMakeFiles/a11_flow_lang.dir/a11/flow/inspect.cc.obj
+[282/478] Building CXX object CMakeFiles/a11_flow_lang.dir/a11/flow/offsets.cc.obj
+[283/478] Building CXX object CMakeFiles/a11_flow_lang.dir/a11/flow/navigate.cc.obj
+[284/478] Building CXX object CMakeFiles/a11_flow_lang.dir/a11/flow/pattern.cc.obj
+[285/478] Building CXX object CMakeFiles/a11_flow_lang.dir/a11/flow/module.cc.obj
+[286/478] Building CXX object CMakeFiles/a11_flow_lang.dir/a11/flow/parser.cc.obj
+[287/478] Building CXX object CMakeFiles/a11_flow_lang.dir/a11/flow/schema.cc.obj
+[288/478] Building CXX object CMakeFiles/a11_flow_lang.dir/a11/flow/single_item.cc.obj
+[289/478] Building CXX object CMakeFiles/a11_flow_lang.dir/a11/flow/temporal.cc.obj
+[290/478] Building CXX object CMakeFiles/a11_flow_lang.dir/a11/flow/syntax.cc.obj
+C:/whim-port-20261218/a11/cpp/a11/flow/syntax.cc:148:64: warning: missing field 'limits' initializer [-Wmissing-designated-field-initializers]
+  148 |   const auto lexed = Lex(name, LexOptions{.keep_comments = true});
+      |                                                                ^
+1 warning generated.
+[291/478] Building CXX object CMakeFiles/a11_flow_lang.dir/a11/flow/service.cc.obj
+[292/478] Generating CXX dyndep file CMakeFiles/a11_audio.dir/CXX.dd
+[293/478] Building CXX object CMakeFiles/a11_flow_lang.dir/a11/flow/vocabulary.cc.obj
+[294/478] Building CXX object CMakeFiles/a11_flow_lang.dir/a11/flow/file_modules_windows.cc.obj
+In file included from C:/whim-port-20261218/a11/cpp/a11/flow/file_modules_windows.cc:25:
+C:/whim-port-20261218/a11/cpp\a11/flow/file_modules.h:68:50: warning: 'u8path<std::basic_string<char>, 0>' is deprecated: warning STL4021: The std::filesystem::u8path() overloads are deprecated in C++20. The constructors of std::filesystem::path provide equivalent functionality via construction from u8string, u8string_view, or iterators with value_type char8_t. You can define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING or _SILENCE_ALL_CXX20_DEPRECATION_WARNINGS to suppress this warning. [-Wdeprecated-declarations]
+   68 |       std::filesystem::absolute(std::filesystem::u8path(name), error);
+      |                                                  ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\filesystem:1412:5: note: 'u8path<std::basic_string<char>, 0>' has been explicitly marked deprecated here
+ 1412 |     _CXX20_DEPRECATE_U8PATH _NODISCARD path u8path(const _Src& _Source) { // construct a path from UTF-8 _Source
+      |     ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\yvals_core.h:1261:7: note: expanded from macro '_CXX20_DEPRECATE_U8PATH'
+ 1261 |     [[deprecated("warning STL4021: "                                                                                 \
+      |       ^
+In file included from C:/whim-port-20261218/a11/cpp/a11/flow/file_modules_windows.cc:25:
+C:/whim-port-20261218/a11/cpp\a11/flow/file_modules.h:87:41: warning: 'u8path<std::basic_string<char>, 0>' is deprecated: warning STL4021: The std::filesystem::u8path() overloads are deprecated in C++20. The constructors of std::filesystem::path provide equivalent functionality via construction from u8string, u8string_view, or iterators with value_type char8_t. You can define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING or _SILENCE_ALL_CXX20_DEPRECATION_WARNINGS to suppress this warning. [-Wdeprecated-declarations]
+   87 |     roots.emplace_back(std::filesystem::u8path(identity));
+      |                                         ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\filesystem:1412:5: note: 'u8path<std::basic_string<char>, 0>' has been explicitly marked deprecated here
+ 1412 |     _CXX20_DEPRECATE_U8PATH _NODISCARD path u8path(const _Src& _Source) { // construct a path from UTF-8 _Source
+      |     ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\yvals_core.h:1261:7: note: expanded from macro '_CXX20_DEPRECATE_U8PATH'
+ 1261 |     [[deprecated("warning STL4021: "                                                                                 \
+      |       ^
+In file included from C:/whim-port-20261218/a11/cpp/a11/flow/file_modules_windows.cc:25:
+C:/whim-port-20261218/a11/cpp\a11/flow/file_modules.h:113:51: warning: 'u8path<std::basic_string_view<char>, 0>' is deprecated: warning STL4021: The std::filesystem::u8path() overloads are deprecated in C++20. The constructors of std::filesystem::path provide equivalent functionality via construction from u8string, u8string_view, or iterators with value_type char8_t. You can define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING or _SILENCE_ALL_CXX20_DEPRECATION_WARNINGS to suppress this warning. [-Wdeprecated-declarations]
+  113 |     std::filesystem::path path = std::filesystem::u8path(reference);
+      |                                                   ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\filesystem:1412:5: note: 'u8path<std::basic_string_view<char>, 0>' has been explicitly marked deprecated here
+ 1412 |     _CXX20_DEPRECATE_U8PATH _NODISCARD path u8path(const _Src& _Source) { // construct a path from UTF-8 _Source
+      |     ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\yvals_core.h:1261:7: note: expanded from macro '_CXX20_DEPRECATE_U8PATH'
+ 1261 |     [[deprecated("warning STL4021: "                                                                                 \
+      |       ^
+In file included from C:/whim-port-20261218/a11/cpp/a11/flow/file_modules_windows.cc:25:
+C:/whim-port-20261218/a11/cpp\a11/flow/file_modules.h:119:31: warning: 'u8path<std::basic_string_view<char>, 0>' is deprecated: warning STL4021: The std::filesystem::u8path() overloads are deprecated in C++20. The constructors of std::filesystem::path provide equivalent functionality via construction from u8string, u8string_view, or iterators with value_type char8_t. You can define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING or _SILENCE_ALL_CXX20_DEPRECATION_WARNINGS to suppress this warning. [-Wdeprecated-declarations]
+  119 |       path = std::filesystem::u8path(importer).parent_path() / path;
+      |                               ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\filesystem:1412:5: note: 'u8path<std::basic_string_view<char>, 0>' has been explicitly marked deprecated here
+ 1412 |     _CXX20_DEPRECATE_U8PATH _NODISCARD path u8path(const _Src& _Source) { // construct a path from UTF-8 _Source
+      |     ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\yvals_core.h:1261:7: note: expanded from macro '_CXX20_DEPRECATE_U8PATH'
+ 1261 |     [[deprecated("warning STL4021: "                                                                                 \
+      |       ^
+In file included from C:/whim-port-20261218/a11/cpp/a11/flow/file_modules_windows.cc:25:
+C:/whim-port-20261218/a11/cpp\a11/flow/file_modules.h:121:29: warning: 'u8path<std::basic_string<char>, 0>' is deprecated: warning STL4021: The std::filesystem::u8path() overloads are deprecated in C++20. The constructors of std::filesystem::path provide equivalent functionality via construction from u8string, u8string_view, or iterators with value_type char8_t. You can define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING or _SILENCE_ALL_CXX20_DEPRECATION_WARNINGS to suppress this warning. [-Wdeprecated-declarations]
+  121 |     path = std::filesystem::u8path(
+      |                             ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\filesystem:1412:5: note: 'u8path<std::basic_string<char>, 0>' has been explicitly marked deprecated here
+ 1412 |     _CXX20_DEPRECATE_U8PATH _NODISCARD path u8path(const _Src& _Source) { // construct a path from UTF-8 _Source
+      |     ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\yvals_core.h:1261:7: note: expanded from macro '_CXX20_DEPRECATE_U8PATH'
+ 1261 |     [[deprecated("warning STL4021: "                                                                                 \
+      |       ^
+5 warnings generated.
+[295/478] Building CXX object CMakeFiles/a11_actions.dir/a11/actions/boundary.cc.obj
+[296/478] Building CXX object CMakeFiles/a11_flow_lang.dir/a11/flow/resolve.cc.obj
+[297/478] Building CXX object CMakeFiles/a11_actions.dir/a11/actions/authorization_codec.cc.obj
+[298/478] Building CXX object CMakeFiles/a11_actions.dir/a11/actions/authorization.cc.obj
+[299/478] Building CXX object CMakeFiles/a11_actions.dir/a11/actions/builtins.cc.obj
+[300/478] Building CXX object CMakeFiles/a11_actions.dir/a11/actions/action.cc.obj
+[301/478] Building CXX object CMakeFiles/a11_actions.dir/a11/actions/describe.cc.obj
+[302/478] Building CXX object CMakeFiles/a11_actions.dir/a11/actions/log.cc.obj
+[303/478] Building CXX object CMakeFiles/a11_actions.dir/a11/actions/schema.cc.obj
+[304/478] Building CXX object CMakeFiles/a11_actions.dir/a11/actions/registry.cc.obj
+[305/478] Building CXX object CMakeFiles/a11_actions.dir/a11/actions/reference_mirror.cc.obj
+[306/478] Linking CXX static library a11_service.lib
+[307/478] Generating CXX dyndep file CMakeFiles/a11_flow_runtime.dir/CXX.dd
+[308/478] Scanning C:/whim-port-20261218/a11/cpp/sdk/audio/actions/audio_events.cc for CXX dependencies
+[309/478] Building CXX object CMakeFiles/a11_actions.dir/a11/actions/schema_json.cc.obj
+[310/478] Scanning C:/whim-port-20261218/a11/cpp/sdk/audio/actions/audio_serialization.cc for CXX dependencies
+[311/478] Scanning C:/whim-port-20261218/a11/cpp/sdk/audio/actions/audio_actions.cc for CXX dependencies
+[312/478] Scanning C:/whim-port-20261218/a11/cpp/sdk/audio/model_registry.cc for CXX dependencies
+[313/478] Scanning C:/whim-port-20261218/a11/cpp/sdk/llm_context/transform.cc for CXX dependencies
+[314/478] Scanning C:/whim-port-20261218/a11/cpp/sdk/http/actions/http_actions.cc for CXX dependencies
+[315/478] Scanning C:/whim-port-20261218/a11/cpp/sdk/http/render/web_render.cc for CXX dependencies
+[316/478] Generating CXX dyndep file CMakeFiles/a11_flow_actions.dir/CXX.dd
+[317/478] Scanning C:/whim-port-20261218/a11/cpp/sdk/search/actions.cc for CXX dependencies
+[318/478] Scanning C:/whim-port-20261218/a11/cpp/sdk/search/log_tree.cc for CXX dependencies
+[319/478] Scanning C:/whim-port-20261218/a11/cpp/sdk/search/boundary.cc for CXX dependencies
+[320/478] Building CXX object CMakeFiles/a11_actions.dir/a11/actions/stream_reference.cc.obj
+[321/478] Generating CXX dyndep file python/CMakeFiles/a11_windows_console_signal.dir/CXX.dd
+[322/476] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/interpreter/interpreter.cc for CXX dependencies
+[323/476] Building CXX object CMakeFiles/a11_actions.dir/a11/actions/streams.cc.obj
+[324/476] Building CXX object CMakeFiles/a11_search.dir/a11/search/query_boundary.cc.obj
+[325/476] Building CXX object CMakeFiles/a11_search.dir/a11/search/keys.cc.obj
+[326/476] Building CXX object CMakeFiles/a11_search.dir/a11/search/query.cc.obj
+[327/476] Building CXX object CMakeFiles/a11_search.dir/a11/search/scan.cc.obj
+[328/476] Building CXX object CMakeFiles/a11_search.dir/a11/search/native_tree.cc.obj
+[329/476] Building CXX object CMakeFiles/a11_search.dir/a11/search/prefab.cc.obj
+[330/476] Building CXX object CMakeFiles/a11_search.dir/a11/search/walk.cc.obj
+[331/476] Building CXX object CMakeFiles/a11_search.dir/a11/search/tree.cc.obj
+[332/476] Building CXX object CMakeFiles/a11_search.dir/a11/search/index_budget.cc.obj
+[333/476] Building CXX object CMakeFiles/a11_search.dir/a11/search/index.cc.obj
+[334/476] Linking CXX static library a11_flow_lang.lib
+[335/476] Building CXX object CMakeFiles/a11_search.dir/a11/search/indexing.cc.obj
+[336/476] Building CXX object CMakeFiles/a11_search.dir/a11/search/persistence.cc.obj
+[337/476] Scanning C:/whim-port-20261218/a11/cpp/a11/flow/module_json.cc for CXX dependencies
+[338/476] Building CXX object CMakeFiles/a11_search.dir/a11/search/boundary.cc.obj
+[339/476] Building CXX object CMakeFiles/a11_audio.dir/sdk/audio/audio_buffer.cc.obj
+[340/476] Building CXX object CMakeFiles/a11_audio.dir/sdk/audio/device.cc.obj
+[341/476] Building CXX object CMakeFiles/a11_audio.dir/sdk/audio/audio_input.cc.obj
+C:/whim-port-20261218/a11/cpp/sdk/audio/audio_input.cc:369:16: warning: implicit conversion loses integer precision: 'const size_t' (aka 'const unsigned long long') to 'unsigned long' [-Wshorten-64-to-32]
+  367 |   PaError error = Pa_OpenStream(
+      |                   ~~~~~~~~~~~~~
+  368 |       &stream, &input_parameters, /*outputParameters=*/nullptr, sample_rate_,
+  369 |       options_.block_frames, paNoFlag, &PaCallback, ring);
+      |       ~~~~~~~~~^~~~~~~~~~~~
+1 warning generated.
+[342/476] Linking CXX static library a11_actions.lib
+[343/476] Building CXX object CMakeFiles/a11_audio.dir/sdk/audio/internal/audio_processing.cc.obj
+[344/476] Building CXX object CMakeFiles/a11_audio.dir/sdk/audio/internal/portaudio_session.cc.obj
+[345/476] Building CXX object CMakeFiles/a11_audio.dir/sdk/audio/speech_recognizer.cc.obj
+[346/476] Building CXX object CMakeFiles/a11_flow_runtime.dir/a11/flow/casefold.cc.obj
+[347/476] Building CXX object CMakeFiles/a11_flow_runtime.dir/a11/flow/action_declaration.cc.obj
+[348/476] Building CXX object CMakeFiles/a11_flow_runtime.dir/a11/flow/interactive_actions.cc.obj
+[349/476] Building CXX object CMakeFiles/a11_flow_runtime.dir/a11/flow/interactive.cc.obj
+[350/476] Building CXX object CMakeFiles/a11_flow_runtime.dir/a11/flow/runtime.cc.obj
+[351/476] Building CXX object CMakeFiles/a11_flow_runtime.dir/a11/flow/runtime_destination.cc.obj
+[352/476] Building CXX object CMakeFiles/a11_flow_runtime.dir/a11/flow/runtime_expressions.cc.obj
+[353/476] Building CXX object CMakeFiles/a11_flow_runtime.dir/a11/flow/runtime_calls.cc.obj
+[354/476] Building CXX object CMakeFiles/a11_flow_runtime.dir/a11/flow/runtime_interactive.cc.obj
+[355/476] Building CXX object CMakeFiles/a11_flow_runtime.dir/a11/flow/runtime_layout.cc.obj
+[356/476] Building CXX object CMakeFiles/a11_flow_runtime.dir/a11/flow/runtime_monitor.cc.obj
+[357/476] Building CXX object CMakeFiles/a11_flow_runtime.dir/a11/flow/runtime_schema.cc.obj
+[358/476] Building CXX object CMakeFiles/a11_flow_runtime.dir/a11/flow/runtime_scope.cc.obj
+[359/476] Building CXX object CMakeFiles/a11_flow_runtime.dir/a11/flow/runtime_steps.cc.obj
+[360/476] Generating CXX dyndep file CMakeFiles/a11_audio_actions.dir/CXX.dd
+[361/476] Generating CXX dyndep file CMakeFiles/a11_llm_context.dir/CXX.dd
+[362/476] Generating CXX dyndep file CMakeFiles/a11_http_actions.dir/CXX.dd
+[363/476] Building CXX object CMakeFiles/a11_flow_runtime.dir/a11/flow/runtime_transport.cc.obj
+[364/476] Building CXX object CMakeFiles/a11_flow_runtime.dir/a11/flow/runtime_streams.cc.obj
+[365/476] Building CXX object CMakeFiles/a11_flow_actions.dir/sdk/flow/actions/options.cc.obj
+[366/476] Building CXX object CMakeFiles/a11_flow_actions.dir/sdk/flow/actions/ports.cc.obj
+[367/476] Building CXX object CMakeFiles/a11_flow_actions.dir/sdk/flow/actions/policy.cc.obj
+[368/476] Building CXX object CMakeFiles/a11_flow_runtime.dir/a11/flow/values.cc.obj
+C:/whim-port-20261218/a11/cpp/a11/flow/values.cc:1978:42: warning: missing field 'pairs' initializer [-Wmissing-designated-field-initializers]
+ 1978 |     stack_.push_back(Frame{.object = true});
+      |                                          ^
+C:/whim-port-20261218/a11/cpp/a11/flow/values.cc:1996:43: warning: missing field 'pairs' initializer [-Wmissing-designated-field-initializers]
+ 1996 |     stack_.push_back(Frame{.object = false});
+      |                                           ^
+2 warnings generated.
+[369/476] Building CXX object CMakeFiles/a11_flow_actions.dir/sdk/flow/actions/time_actions.cc.obj
+[370/476] Building CXX object CMakeFiles/a11_flow_actions.dir/sdk/flow/actions/stop.cc.obj
+In file included from C:/whim-port-20261218/a11/cpp/sdk/flow/actions/stop.cc:39:
+C:/whim-port-20261218/a11/cpp\a11/uv/loop.h:265:34: warning: 'getenv' is deprecated: This function or variable may be unsafe. Consider using _dupenv_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details. [-Wdeprecated-declarations]
+  265 |       const char* setting = std::getenv("A11_UV_DRAIN_STATS");
+      |                                  ^
+C:\Program Files (x86)\Windows Kits\10\include\10.0.26100.0\ucrt\stdlib.h:1183:20: note: 'getenv' has been explicitly marked deprecated here
+ 1183 |     _Check_return_ _CRT_INSECURE_DEPRECATE(_dupenv_s)
+      |                    ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\vcruntime.h:368:55: note: expanded from macro '_CRT_INSECURE_DEPRECATE'
+  368 |         #define _CRT_INSECURE_DEPRECATE(_Replacement) _CRT_DEPRECATE_TEXT(    \
+      |                                                       ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\vcruntime.h:358:47: note: expanded from macro '_CRT_DEPRECATE_TEXT'
+  358 | #define _CRT_DEPRECATE_TEXT(_Text) __declspec(deprecated(_Text))
+      |                                               ^
+In file included from C:/whim-port-20261218/a11/cpp/sdk/flow/actions/stop.cc:39:
+C:/whim-port-20261218/a11/cpp\a11/uv/loop.h:378:34: warning: 'getenv' is deprecated: This function or variable may be unsafe. Consider using _dupenv_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details. [-Wdeprecated-declarations]
+  378 |       const char* setting = std::getenv("A11_UV_FAIR");
+      |                                  ^
+C:\Program Files (x86)\Windows Kits\10\include\10.0.26100.0\ucrt\stdlib.h:1183:20: note: 'getenv' has been explicitly marked deprecated here
+ 1183 |     _Check_return_ _CRT_INSECURE_DEPRECATE(_dupenv_s)
+      |                    ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\vcruntime.h:368:55: note: expanded from macro '_CRT_INSECURE_DEPRECATE'
+  368 |         #define _CRT_INSECURE_DEPRECATE(_Replacement) _CRT_DEPRECATE_TEXT(    \
+      |                                                       ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\vcruntime.h:358:47: note: expanded from macro '_CRT_DEPRECATE_TEXT'
+  358 | #define _CRT_DEPRECATE_TEXT(_Text) __declspec(deprecated(_Text))
+      |                                               ^
+2 warnings generated.
+[371/476] Building CXX object CMakeFiles/a11_flow_actions.dir/sdk/flow/actions/sandbox.cc.obj
+In file included from C:/whim-port-20261218/a11/cpp/sdk/flow/actions/sandbox.cc:15:
+C:/whim-port-20261218/a11/cpp\sdk/flow/actions/sandbox.h:152:7: warning: private field 'ruleset_fd_' is not used [-Wunused-private-field]
+  152 |   int ruleset_fd_ = -1;
+      |       ^
+1 warning generated.
+[372/476] Building CXX object CMakeFiles/a11_flow_actions.dir/sdk/flow/actions/fs_actions.cc.obj
+C:/whim-port-20261218/a11/cpp/sdk/flow/actions/fs_actions.cc:91:32: warning: 'strerror' is deprecated: This function or variable may be unsafe. Consider using strerror_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details. [-Wdeprecated-declarations]
+   91 |                    "': ", std::strerror(code));
+      |                                ^
+C:\Program Files (x86)\Windows Kits\10\include\10.0.26100.0\ucrt\string.h:177:16: note: 'strerror' has been explicitly marked deprecated here
+  177 | _Check_return_ _CRT_INSECURE_DEPRECATE(strerror_s)
+      |                ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\vcruntime.h:368:55: note: expanded from macro '_CRT_INSECURE_DEPRECATE'
+  368 |         #define _CRT_INSECURE_DEPRECATE(_Replacement) _CRT_DEPRECATE_TEXT(    \
+      |                                                       ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\vcruntime.h:358:47: note: expanded from macro '_CRT_DEPRECATE_TEXT'
+  358 | #define _CRT_DEPRECATE_TEXT(_Text) __declspec(deprecated(_Text))
+      |                                               ^
+C:/whim-port-20261218/a11/cpp/sdk/flow/actions/fs_actions.cc:968:41: warning: 'u8path<std::basic_string<char>, 0>' is deprecated: warning STL4021: The std::filesystem::u8path() overloads are deprecated in C++20. The constructors of std::filesystem::path provide equivalent functionality via construction from u8string, u8string_view, or iterators with value_type char8_t. You can define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING or _SILENCE_ALL_CXX20_DEPRECATION_WARNINGS to suppress this warning. [-Wdeprecated-declarations]
+  968 |                   PathUtf8(parent / fs::u8path(absl::StrCat(
+      |                                         ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\filesystem:1412:5: note: 'u8path<std::basic_string<char>, 0>' has been explicitly marked deprecated here
+ 1412 |     _CXX20_DEPRECATE_U8PATH _NODISCARD path u8path(const _Src& _Source) { // construct a path from UTF-8 _Source
+      |     ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\yvals_core.h:1261:7: note: expanded from macro '_CXX20_DEPRECATE_U8PATH'
+ 1261 |     [[deprecated("warning STL4021: "                                                                                 \
+      |       ^
+2 warnings generated.
+[373/476] Building CXX object CMakeFiles/a11_flow_actions.dir/sdk/flow/actions/flow_actions.cc.obj
+[374/476] Generating CXX dyndep file CMakeFiles/a11_search_actions.dir/CXX.dd
+[375/476] Generating CXX dyndep file CMakeFiles/a11_flow_interpreter_lib.dir/CXX.dd
+[376/476] Scanning C:/whim-port-20261218/a11/cpp/tests/header_canary.cc for CXX dependencies
+[377/476] Building CXX object CMakeFiles/a11_flow_actions.dir/sdk/flow/actions/sandbox_windows.cc.obj
+C:/whim-port-20261218/a11/cpp/sdk/flow/actions/sandbox_windows.cc:61:71: warning: implicit conversion changes signedness: 'int' to 'DWORD' (aka 'unsigned long') [-Wsign-conversion]
+   61 |     return a11::internal::WindowsError("Resolve sandbox grant", error.value());
+      |            ~~~                                                  ~~~~~~^~~~~~~
+1 warning generated.
+[378/476] Scanning C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/header-checks/a11_io_atomic_file_h.cc for CXX dependencies
+[379/476] Building CXX object CMakeFiles/a11_flow_actions.dir/sdk/flow/actions/process_actions.cc.obj
+C:/whim-port-20261218/a11/cpp/sdk/flow/actions/process_actions.cc:407:77: warning: missing field 'ready' initializer [-Wmissing-designated-field-initializers]
+  407 |                               .lines = LineSplitter(outputs["stdout_lines"])},
+      |                                                                             ^
+C:/whim-port-20261218/a11/cpp/sdk/flow/actions/process_actions.cc:410:77: warning: missing field 'ready' initializer [-Wmissing-designated-field-initializers]
+  410 |                               .lines = LineSplitter(outputs["stderr_lines"])}};
+      |                                                                             ^
+2 warnings generated.
+[380/476] Scanning C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/header-checks/a11_io_batch_h.cc for CXX dependencies
+[381/476] Scanning C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/header-checks/a11_io_buffer_h.cc for CXX dependencies
+[382/476] Building CXX object CMakeFiles/a11_flow_actions.dir/sdk/flow/actions/system_actions.cc.obj
+In file included from C:/whim-port-20261218/a11/cpp/sdk/flow/actions/system_actions.cc:60:
+C:/whim-port-20261218/a11/cpp\a11/uv/loop.h:265:34: warning: 'getenv' is deprecated: This function or variable may be unsafe. Consider using _dupenv_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details. [-Wdeprecated-declarations]
+  265 |       const char* setting = std::getenv("A11_UV_DRAIN_STATS");
+      |                                  ^
+C:\Program Files (x86)\Windows Kits\10\include\10.0.26100.0\ucrt\stdlib.h:1183:20: note: 'getenv' has been explicitly marked deprecated here
+ 1183 |     _Check_return_ _CRT_INSECURE_DEPRECATE(_dupenv_s)
+      |                    ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\vcruntime.h:368:55: note: expanded from macro '_CRT_INSECURE_DEPRECATE'
+  368 |         #define _CRT_INSECURE_DEPRECATE(_Replacement) _CRT_DEPRECATE_TEXT(    \
+      |                                                       ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\vcruntime.h:358:47: note: expanded from macro '_CRT_DEPRECATE_TEXT'
+  358 | #define _CRT_DEPRECATE_TEXT(_Text) __declspec(deprecated(_Text))
+      |                                               ^
+In file included from C:/whim-port-20261218/a11/cpp/sdk/flow/actions/system_actions.cc:60:
+C:/whim-port-20261218/a11/cpp\a11/uv/loop.h:378:34: warning: 'getenv' is deprecated: This function or variable may be unsafe. Consider using _dupenv_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details. [-Wdeprecated-declarations]
+  378 |       const char* setting = std::getenv("A11_UV_FAIR");
+      |                                  ^
+C:\Program Files (x86)\Windows Kits\10\include\10.0.26100.0\ucrt\stdlib.h:1183:20: note: 'getenv' has been explicitly marked deprecated here
+ 1183 |     _Check_return_ _CRT_INSECURE_DEPRECATE(_dupenv_s)
+      |                    ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\vcruntime.h:368:55: note: expanded from macro '_CRT_INSECURE_DEPRECATE'
+  368 |         #define _CRT_INSECURE_DEPRECATE(_Replacement) _CRT_DEPRECATE_TEXT(    \
+      |                                                       ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\vcruntime.h:358:47: note: expanded from macro '_CRT_DEPRECATE_TEXT'
+  358 | #define _CRT_DEPRECATE_TEXT(_Text) __declspec(deprecated(_Text))
+      |                                               ^
+C:/whim-port-20261218/a11/cpp/sdk/flow/actions/system_actions.cc:80:63: warning: 'strerror' is deprecated: This function or variable may be unsafe. Consider using strerror_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details. [-Wdeprecated-declarations]
+   80 |   return absl::UnavailableError(absl::StrCat(what, ": ", std::strerror(code)));
+      |                                                               ^
+C:\Program Files (x86)\Windows Kits\10\include\10.0.26100.0\ucrt\string.h:177:16: note: 'strerror' has been explicitly marked deprecated here
+  177 | _Check_return_ _CRT_INSECURE_DEPRECATE(strerror_s)
+      |                ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\vcruntime.h:368:55: note: expanded from macro '_CRT_INSECURE_DEPRECATE'
+  368 |         #define _CRT_INSECURE_DEPRECATE(_Replacement) _CRT_DEPRECATE_TEXT(    \
+      |                                                       ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\vcruntime.h:358:47: note: expanded from macro '_CRT_DEPRECATE_TEXT'
+  358 | #define _CRT_DEPRECATE_TEXT(_Text) __declspec(deprecated(_Text))
+      |                                               ^
+C:/whim-port-20261218/a11/cpp/sdk/flow/actions/system_actions.cc:454:46: warning: unused parameter 'name' [-Wunused-parameter]
+  454 |                             std::string_view name) {
+      |                                              ^
+C:/whim-port-20261218/a11/cpp/sdk/flow/actions/system_actions.cc:571:30: warning: 'getenv' is deprecated: This function or variable may be unsafe. Consider using _dupenv_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details. [-Wdeprecated-declarations]
+  571 |     const char* value = std::getenv(name.c_str());
+      |                              ^
+C:\Program Files (x86)\Windows Kits\10\include\10.0.26100.0\ucrt\stdlib.h:1183:20: note: 'getenv' has been explicitly marked deprecated here
+ 1183 |     _Check_return_ _CRT_INSECURE_DEPRECATE(_dupenv_s)
+      |                    ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\vcruntime.h:368:55: note: expanded from macro '_CRT_INSECURE_DEPRECATE'
+  368 |         #define _CRT_INSECURE_DEPRECATE(_Replacement) _CRT_DEPRECATE_TEXT(    \
+      |                                                       ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\vcruntime.h:358:47: note: expanded from macro '_CRT_DEPRECATE_TEXT'
+  358 | #define _CRT_DEPRECATE_TEXT(_Text) __declspec(deprecated(_Text))
+      |                                               ^
+C:/whim-port-20261218/a11/cpp/sdk/flow/actions/system_actions.cc:79:14: warning: unused function 'ErrnoStatus' [-Wunused-function]
+   79 | absl::Status ErrnoStatus(int code, std::string_view what) {
+      |              ^~~~~~~~~~~
+6 warnings generated.
+[383/476] Scanning C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/header-checks/a11_io_bytes_h.cc for CXX dependencies
+[384/476] Scanning C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/header-checks/a11_io_file_h.cc for CXX dependencies
+[385/476] Scanning C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/header-checks/a11_io_cache_h.cc for CXX dependencies
+[386/476] Scanning C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/header-checks/a11_io_native_transfer_h.cc for CXX dependencies
+[387/476] Scanning C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/header-checks/a11_io_navigation_h.cc for CXX dependencies
+[388/476] Scanning C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/header-checks/a11_io_read_all_h.cc for CXX dependencies
+[389/476] Scanning C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/header-checks/a11_io_read_buffer_h.cc for CXX dependencies
+[390/476] Scanning C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/header-checks/a11_io_record_buffer_h.cc for CXX dependencies
+[391/476] Scanning C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/header-checks/a11_io_source_h.cc for CXX dependencies
+[392/476] Scanning C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/header-checks/a11_search_sorted_table_h.cc for CXX dependencies
+[393/476] Scanning C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/header-checks/a11_io_shm_manager_h.cc for CXX dependencies
+[394/476] Scanning C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/header-checks/a11_search_git_tree_h.cc for CXX dependencies
+[395/476] Scanning C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/header-checks/a11_search_index_h.cc for CXX dependencies
+[396/476] Scanning C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/header-checks/a11_search_index_budget_h.cc for CXX dependencies
+[397/476] Scanning C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/header-checks/a11_search_indexing_h.cc for CXX dependencies
+[398/476] Scanning C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/header-checks/a11_search_keys_h.cc for CXX dependencies
+[399/476] Scanning C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/header-checks/a11_search_query_h.cc for CXX dependencies
+[400/476] Scanning C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/header-checks/a11_search_scan_h.cc for CXX dependencies
+[401/476] Scanning C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/header-checks/a11_search_tree_h.cc for CXX dependencies
+[402/476] Generating CXX dyndep file CMakeFiles/a11_flow_module_codec.dir/CXX.dd
+[403/476] Linking CXX static library a11_search.lib
+[404/476] Scanning C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/header-checks/sdk_search_actions_h.cc for CXX dependencies
+[405/476] Scanning C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/header-checks/sdk_search_log_tree_h.cc for CXX dependencies
+[406/476] Linking CXX static library a11_audio.lib
+[407/476] Linking CXX static library a11_flow_runtime.lib
+[408/476] Building CXX object CMakeFiles/a11_audio_actions.dir/sdk/audio/actions/audio_events.cc.obj
+[409/476] Building CXX object CMakeFiles/a11_audio_actions.dir/sdk/audio/model_registry.cc.obj
+[410/476] Building CXX object CMakeFiles/a11_audio_actions.dir/sdk/audio/actions/audio_serialization.cc.obj
+[411/476] Building CXX object CMakeFiles/a11_llm_context.dir/sdk/llm_context/transform.cc.obj
+[412/476] Linking CXX static library a11_flow_actions.lib
+[413/476] Building CXX object CMakeFiles/a11_audio_actions.dir/sdk/audio/actions/audio_actions.cc.obj
+[414/476] Building CXX object CMakeFiles/a11_http_actions.dir/sdk/http/render/web_render.cc.obj
+[415/476] Building CXX object CMakeFiles/a11_search_actions.dir/sdk/search/log_tree.cc.obj
+[416/476] Building CXX object CMakeFiles/a11_search_actions.dir/sdk/search/boundary.cc.obj
+[417/476] Generating CXX dyndep file CMakeFiles/a11_header_canary.dir/CXX.dd
+[418/476] Building CXX object CMakeFiles/a11_search_actions.dir/sdk/search/actions.cc.obj
+[419/476] Linking CXX static library a11_audio_actions.lib
+[420/476] Linking CXX static library a11_llm_context.lib
+[421/476] Linking CXX static library a11_search_actions.lib
+[422/476] Building CXX object CMakeFiles/a11_http_actions.dir/sdk/http/actions/http_actions.cc.obj
+[423/476] Linking CXX static library a11_http_actions.lib
+[424/476] Building CXX object CMakeFiles/a11_flow_module_codec.dir/a11/flow/module_json.cc.obj
+[425/476] Building CXX object CMakeFiles/a11_flow_interpreter_lib.dir/a11/flow/interpreter/interpreter.cc.obj
+In file included from C:/whim-port-20261218/a11/cpp/a11/flow/interpreter/interpreter.cc:38:
+C:/whim-port-20261218/a11/cpp\a11/flow/file_modules.h:68:50: warning: 'u8path<std::basic_string<char>, 0>' is deprecated: warning STL4021: The std::filesystem::u8path() overloads are deprecated in C++20. The constructors of std::filesystem::path provide equivalent functionality via construction from u8string, u8string_view, or iterators with value_type char8_t. You can define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING or _SILENCE_ALL_CXX20_DEPRECATION_WARNINGS to suppress this warning. [-Wdeprecated-declarations]
+   68 |       std::filesystem::absolute(std::filesystem::u8path(name), error);
+      |                                                  ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\filesystem:1412:5: note: 'u8path<std::basic_string<char>, 0>' has been explicitly marked deprecated here
+ 1412 |     _CXX20_DEPRECATE_U8PATH _NODISCARD path u8path(const _Src& _Source) { // construct a path from UTF-8 _Source
+      |     ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\yvals_core.h:1261:7: note: expanded from macro '_CXX20_DEPRECATE_U8PATH'
+ 1261 |     [[deprecated("warning STL4021: "                                                                                 \
+      |       ^
+In file included from C:/whim-port-20261218/a11/cpp/a11/flow/interpreter/interpreter.cc:38:
+C:/whim-port-20261218/a11/cpp\a11/flow/file_modules.h:87:41: warning: 'u8path<std::basic_string<char>, 0>' is deprecated: warning STL4021: The std::filesystem::u8path() overloads are deprecated in C++20. The constructors of std::filesystem::path provide equivalent functionality via construction from u8string, u8string_view, or iterators with value_type char8_t. You can define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING or _SILENCE_ALL_CXX20_DEPRECATION_WARNINGS to suppress this warning. [-Wdeprecated-declarations]
+   87 |     roots.emplace_back(std::filesystem::u8path(identity));
+      |                                         ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\filesystem:1412:5: note: 'u8path<std::basic_string<char>, 0>' has been explicitly marked deprecated here
+ 1412 |     _CXX20_DEPRECATE_U8PATH _NODISCARD path u8path(const _Src& _Source) { // construct a path from UTF-8 _Source
+      |     ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\yvals_core.h:1261:7: note: expanded from macro '_CXX20_DEPRECATE_U8PATH'
+ 1261 |     [[deprecated("warning STL4021: "                                                                                 \
+      |       ^
+In file included from C:/whim-port-20261218/a11/cpp/a11/flow/interpreter/interpreter.cc:38:
+C:/whim-port-20261218/a11/cpp\a11/flow/file_modules.h:113:51: warning: 'u8path<std::basic_string_view<char>, 0>' is deprecated: warning STL4021: The std::filesystem::u8path() overloads are deprecated in C++20. The constructors of std::filesystem::path provide equivalent functionality via construction from u8string, u8string_view, or iterators with value_type char8_t. You can define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING or _SILENCE_ALL_CXX20_DEPRECATION_WARNINGS to suppress this warning. [-Wdeprecated-declarations]
+  113 |     std::filesystem::path path = std::filesystem::u8path(reference);
+      |                                                   ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\filesystem:1412:5: note: 'u8path<std::basic_string_view<char>, 0>' has been explicitly marked deprecated here
+ 1412 |     _CXX20_DEPRECATE_U8PATH _NODISCARD path u8path(const _Src& _Source) { // construct a path from UTF-8 _Source
+      |     ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\yvals_core.h:1261:7: note: expanded from macro '_CXX20_DEPRECATE_U8PATH'
+ 1261 |     [[deprecated("warning STL4021: "                                                                                 \
+      |       ^
+In file included from C:/whim-port-20261218/a11/cpp/a11/flow/interpreter/interpreter.cc:38:
+C:/whim-port-20261218/a11/cpp\a11/flow/file_modules.h:119:31: warning: 'u8path<std::basic_string_view<char>, 0>' is deprecated: warning STL4021: The std::filesystem::u8path() overloads are deprecated in C++20. The constructors of std::filesystem::path provide equivalent functionality via construction from u8string, u8string_view, or iterators with value_type char8_t. You can define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING or _SILENCE_ALL_CXX20_DEPRECATION_WARNINGS to suppress this warning. [-Wdeprecated-declarations]
+  119 |       path = std::filesystem::u8path(importer).parent_path() / path;
+      |                               ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\filesystem:1412:5: note: 'u8path<std::basic_string_view<char>, 0>' has been explicitly marked deprecated here
+ 1412 |     _CXX20_DEPRECATE_U8PATH _NODISCARD path u8path(const _Src& _Source) { // construct a path from UTF-8 _Source
+      |     ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\yvals_core.h:1261:7: note: expanded from macro '_CXX20_DEPRECATE_U8PATH'
+ 1261 |     [[deprecated("warning STL4021: "                                                                                 \
+      |       ^
+In file included from C:/whim-port-20261218/a11/cpp/a11/flow/interpreter/interpreter.cc:38:
+C:/whim-port-20261218/a11/cpp\a11/flow/file_modules.h:121:29: warning: 'u8path<std::basic_string<char>, 0>' is deprecated: warning STL4021: The std::filesystem::u8path() overloads are deprecated in C++20. The constructors of std::filesystem::path provide equivalent functionality via construction from u8string, u8string_view, or iterators with value_type char8_t. You can define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING or _SILENCE_ALL_CXX20_DEPRECATION_WARNINGS to suppress this warning. [-Wdeprecated-declarations]
+  121 |     path = std::filesystem::u8path(
+      |                             ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\filesystem:1412:5: note: 'u8path<std::basic_string<char>, 0>' has been explicitly marked deprecated here
+ 1412 |     _CXX20_DEPRECATE_U8PATH _NODISCARD path u8path(const _Src& _Source) { // construct a path from UTF-8 _Source
+      |     ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\yvals_core.h:1261:7: note: expanded from macro '_CXX20_DEPRECATE_U8PATH'
+ 1261 |     [[deprecated("warning STL4021: "                                                                                 \
+      |       ^
+5 warnings generated.
+[426/476] Linking CXX static library a11_flow_interpreter_lib.lib
+[427/476] Building CXX object CMakeFiles/a11_python.dir/python/llm_context_bindings.cc.obj
+[428/476] Building CXX object CMakeFiles/a11_python.dir/python/local_chunk_object.cc.obj
+[429/476] Building CXX object CMakeFiles/a11_python.dir/python/debug_bindings.cc.obj
+[430/476] Building CXX object CMakeFiles/a11_python.dir/python/core_bindings.cc.obj
+[431/476] Building CXX object CMakeFiles/a11_python.dir/python/file_bindings.cc.obj
+[432/476] Building CXX object CMakeFiles/a11_python.dir/python/actions_bindings.cc.obj
+[433/476] Building CXX object CMakeFiles/a11_python.dir/python/data_bindings.cc.obj
+[434/476] Building CXX object CMakeFiles/a11_python.dir/python/interop.cc.obj
+[435/476] Building CXX object CMakeFiles/a11_python.dir/python/logging_bindings.cc.obj
+[436/476] Building CXX object CMakeFiles/a11_python.dir/python/module.cc.obj
+C:/whim-port-20261218/a11/cpp/python/module.cc:50:12: warning: 'getenv' is deprecated: This function or variable may be unsafe. Consider using _dupenv_s instead. To disable deprecation, use _CRT_SECURE_NO_WARNINGS. See online help for details. [-Wdeprecated-declarations]
+   50 |   if (std::getenv("A11_DISABLE_FAILURE_SIGNAL_HANDLER") != nullptr) {
+      |            ^
+C:\Program Files (x86)\Windows Kits\10\include\10.0.26100.0\ucrt\stdlib.h:1183:20: note: 'getenv' has been explicitly marked deprecated here
+ 1183 |     _Check_return_ _CRT_INSECURE_DEPRECATE(_dupenv_s)
+      |                    ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\vcruntime.h:368:55: note: expanded from macro '_CRT_INSECURE_DEPRECATE'
+  368 |         #define _CRT_INSECURE_DEPRECATE(_Replacement) _CRT_DEPRECATE_TEXT(    \
+      |                                                       ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\vcruntime.h:358:47: note: expanded from macro '_CRT_DEPRECATE_TEXT'
+  358 | #define _CRT_DEPRECATE_TEXT(_Text) __declspec(deprecated(_Text))
+      |                                               ^
+1 warning generated.
+[437/476] Building CXX object CMakeFiles/a11_python.dir/python/flow_bindings.cc.obj
+In file included from C:/whim-port-20261218/a11/cpp/python/flow_bindings.cc:46:
+C:/whim-port-20261218/a11/cpp\a11/flow/file_modules.h:68:50: warning: 'u8path<std::basic_string<char>, 0>' is deprecated: warning STL4021: The std::filesystem::u8path() overloads are deprecated in C++20. The constructors of std::filesystem::path provide equivalent functionality via construction from u8string, u8string_view, or iterators with value_type char8_t. You can define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING or _SILENCE_ALL_CXX20_DEPRECATION_WARNINGS to suppress this warning. [-Wdeprecated-declarations]
+   68 |       std::filesystem::absolute(std::filesystem::u8path(name), error);
+      |                                                  ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\filesystem:1412:5: note: 'u8path<std::basic_string<char>, 0>' has been explicitly marked deprecated here
+ 1412 |     _CXX20_DEPRECATE_U8PATH _NODISCARD path u8path(const _Src& _Source) { // construct a path from UTF-8 _Source
+      |     ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\yvals_core.h:1261:7: note: expanded from macro '_CXX20_DEPRECATE_U8PATH'
+ 1261 |     [[deprecated("warning STL4021: "                                                                                 \
+      |       ^
+In file included from C:/whim-port-20261218/a11/cpp/python/flow_bindings.cc:46:
+C:/whim-port-20261218/a11/cpp\a11/flow/file_modules.h:87:41: warning: 'u8path<std::basic_string<char>, 0>' is deprecated: warning STL4021: The std::filesystem::u8path() overloads are deprecated in C++20. The constructors of std::filesystem::path provide equivalent functionality via construction from u8string, u8string_view, or iterators with value_type char8_t. You can define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING or _SILENCE_ALL_CXX20_DEPRECATION_WARNINGS to suppress this warning. [-Wdeprecated-declarations]
+   87 |     roots.emplace_back(std::filesystem::u8path(identity));
+      |                                         ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\filesystem:1412:5: note: 'u8path<std::basic_string<char>, 0>' has been explicitly marked deprecated here
+ 1412 |     _CXX20_DEPRECATE_U8PATH _NODISCARD path u8path(const _Src& _Source) { // construct a path from UTF-8 _Source
+      |     ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\yvals_core.h:1261:7: note: expanded from macro '_CXX20_DEPRECATE_U8PATH'
+ 1261 |     [[deprecated("warning STL4021: "                                                                                 \
+      |       ^
+In file included from C:/whim-port-20261218/a11/cpp/python/flow_bindings.cc:46:
+C:/whim-port-20261218/a11/cpp\a11/flow/file_modules.h:113:51: warning: 'u8path<std::basic_string_view<char>, 0>' is deprecated: warning STL4021: The std::filesystem::u8path() overloads are deprecated in C++20. The constructors of std::filesystem::path provide equivalent functionality via construction from u8string, u8string_view, or iterators with value_type char8_t. You can define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING or _SILENCE_ALL_CXX20_DEPRECATION_WARNINGS to suppress this warning. [-Wdeprecated-declarations]
+  113 |     std::filesystem::path path = std::filesystem::u8path(reference);
+      |                                                   ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\filesystem:1412:5: note: 'u8path<std::basic_string_view<char>, 0>' has been explicitly marked deprecated here
+ 1412 |     _CXX20_DEPRECATE_U8PATH _NODISCARD path u8path(const _Src& _Source) { // construct a path from UTF-8 _Source
+      |     ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\yvals_core.h:1261:7: note: expanded from macro '_CXX20_DEPRECATE_U8PATH'
+ 1261 |     [[deprecated("warning STL4021: "                                                                                 \
+      |       ^
+In file included from C:/whim-port-20261218/a11/cpp/python/flow_bindings.cc:46:
+C:/whim-port-20261218/a11/cpp\a11/flow/file_modules.h:119:31: warning: 'u8path<std::basic_string_view<char>, 0>' is deprecated: warning STL4021: The std::filesystem::u8path() overloads are deprecated in C++20. The constructors of std::filesystem::path provide equivalent functionality via construction from u8string, u8string_view, or iterators with value_type char8_t. You can define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING or _SILENCE_ALL_CXX20_DEPRECATION_WARNINGS to suppress this warning. [-Wdeprecated-declarations]
+  119 |       path = std::filesystem::u8path(importer).parent_path() / path;
+      |                               ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\filesystem:1412:5: note: 'u8path<std::basic_string_view<char>, 0>' has been explicitly marked deprecated here
+ 1412 |     _CXX20_DEPRECATE_U8PATH _NODISCARD path u8path(const _Src& _Source) { // construct a path from UTF-8 _Source
+      |     ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\yvals_core.h:1261:7: note: expanded from macro '_CXX20_DEPRECATE_U8PATH'
+ 1261 |     [[deprecated("warning STL4021: "                                                                                 \
+      |       ^
+In file included from C:/whim-port-20261218/a11/cpp/python/flow_bindings.cc:46:
+C:/whim-port-20261218/a11/cpp\a11/flow/file_modules.h:121:29: warning: 'u8path<std::basic_string<char>, 0>' is deprecated: warning STL4021: The std::filesystem::u8path() overloads are deprecated in C++20. The constructors of std::filesystem::path provide equivalent functionality via construction from u8string, u8string_view, or iterators with value_type char8_t. You can define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING or _SILENCE_ALL_CXX20_DEPRECATION_WARNINGS to suppress this warning. [-Wdeprecated-declarations]
+  121 |     path = std::filesystem::u8path(
+      |                             ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\filesystem:1412:5: note: 'u8path<std::basic_string<char>, 0>' has been explicitly marked deprecated here
+ 1412 |     _CXX20_DEPRECATE_U8PATH _NODISCARD path u8path(const _Src& _Source) { // construct a path from UTF-8 _Source
+      |     ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\yvals_core.h:1261:7: note: expanded from macro '_CXX20_DEPRECATE_U8PATH'
+ 1261 |     [[deprecated("warning STL4021: "                                                                                 \
+      |       ^
+C:/whim-port-20261218/a11/cpp/python/flow_bindings.cc:161:72: warning: missing field 'limits' initializer [-Wmissing-designated-field-initializers]
+  161 |       flow::Lex(source, flow::LexOptions{.keep_comments = keep_comments});
+      |                                                                        ^
+6 warnings generated.
+[438/476] Building CXX object CMakeFiles/a11_python.dir/python/http_bindings.cc.obj
+[439/476] Building CXX object CMakeFiles/a11_python.dir/python/obs_bindings.cc.obj
+[440/476] Building CXX object CMakeFiles/a11_python.dir/python/net_bindings.cc.obj
+[441/476] Building CXX object CMakeFiles/a11_python.dir/python/nodes_bindings.cc.obj
+[442/476] Building CXX object CMakeFiles/a11_python.dir/python/process_bindings.cc.obj
+[443/476] Building CXX object CMakeFiles/a11_python.dir/python/service_bindings.cc.obj
+[444/476] Building CXX object CMakeFiles/a11_python.dir/python/redis_bindings.cc.obj
+[445/476] Building CXX object CMakeFiles/a11_python.dir/python/stores_bindings.cc.obj
+[446/476] Building CXX object CMakeFiles/a11_python.dir/python/webrtc_bindings.cc.obj
+In file included from C:/whim-port-20261218/a11/cpp/python/webrtc_bindings.cc:32:
+In file included from C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/_deps/libdatachannel-src/include\rtc/configuration.hpp:12:
+In file included from C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/_deps/libdatachannel-src/include\rtc\common.hpp:45:
+C:/whim-port-20261218/a11/build/wheel/cp314-cp314-win_arm64/_deps/libdatachannel-src/include\rtc\utils.hpp:146:3: warning: extra ';' after member function definition [-Wextra-semi]
+  146 |         };
+      |          ^
+1 warning generated.
+[447/476] Building CXX object CMakeFiles/a11_header_canary.dir/header-checks/a11_io_atomic_file_h.cc.obj
+[448/476] Building CXX object CMakeFiles/a11_header_canary.dir/header-checks/a11_io_batch_h.cc.obj
+[449/476] Building CXX object CMakeFiles/a11_header_canary.dir/tests/header_canary.cc.obj
+In file included from C:/whim-port-20261218/a11/cpp/tests/header_canary.cc:57:
+C:/whim-port-20261218/a11/cpp\a11/flow/file_modules.h:68:50: warning: 'u8path<std::basic_string<char>, 0>' is deprecated: warning STL4021: The std::filesystem::u8path() overloads are deprecated in C++20. The constructors of std::filesystem::path provide equivalent functionality via construction from u8string, u8string_view, or iterators with value_type char8_t. You can define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING or _SILENCE_ALL_CXX20_DEPRECATION_WARNINGS to suppress this warning. [-Wdeprecated-declarations]
+   68 |       std::filesystem::absolute(std::filesystem::u8path(name), error);
+      |                                                  ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\filesystem:1412:5: note: 'u8path<std::basic_string<char>, 0>' has been explicitly marked deprecated here
+ 1412 |     _CXX20_DEPRECATE_U8PATH _NODISCARD path u8path(const _Src& _Source) { // construct a path from UTF-8 _Source
+      |     ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\yvals_core.h:1261:7: note: expanded from macro '_CXX20_DEPRECATE_U8PATH'
+ 1261 |     [[deprecated("warning STL4021: "                                                                                 \
+      |       ^
+In file included from C:/whim-port-20261218/a11/cpp/tests/header_canary.cc:57:
+C:/whim-port-20261218/a11/cpp\a11/flow/file_modules.h:87:41: warning: 'u8path<std::basic_string<char>, 0>' is deprecated: warning STL4021: The std::filesystem::u8path() overloads are deprecated in C++20. The constructors of std::filesystem::path provide equivalent functionality via construction from u8string, u8string_view, or iterators with value_type char8_t. You can define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING or _SILENCE_ALL_CXX20_DEPRECATION_WARNINGS to suppress this warning. [-Wdeprecated-declarations]
+   87 |     roots.emplace_back(std::filesystem::u8path(identity));
+      |                                         ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\filesystem:1412:5: note: 'u8path<std::basic_string<char>, 0>' has been explicitly marked deprecated here
+ 1412 |     _CXX20_DEPRECATE_U8PATH _NODISCARD path u8path(const _Src& _Source) { // construct a path from UTF-8 _Source
+      |     ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\yvals_core.h:1261:7: note: expanded from macro '_CXX20_DEPRECATE_U8PATH'
+ 1261 |     [[deprecated("warning STL4021: "                                                                                 \
+      |       ^
+In file included from C:/whim-port-20261218/a11/cpp/tests/header_canary.cc:57:
+C:/whim-port-20261218/a11/cpp\a11/flow/file_modules.h:113:51: warning: 'u8path<std::basic_string_view<char>, 0>' is deprecated: warning STL4021: The std::filesystem::u8path() overloads are deprecated in C++20. The constructors of std::filesystem::path provide equivalent functionality via construction from u8string, u8string_view, or iterators with value_type char8_t. You can define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING or _SILENCE_ALL_CXX20_DEPRECATION_WARNINGS to suppress this warning. [-Wdeprecated-declarations]
+  113 |     std::filesystem::path path = std::filesystem::u8path(reference);
+      |                                                   ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\filesystem:1412:5: note: 'u8path<std::basic_string_view<char>, 0>' has been explicitly marked deprecated here
+ 1412 |     _CXX20_DEPRECATE_U8PATH _NODISCARD path u8path(const _Src& _Source) { // construct a path from UTF-8 _Source
+      |     ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\yvals_core.h:1261:7: note: expanded from macro '_CXX20_DEPRECATE_U8PATH'
+ 1261 |     [[deprecated("warning STL4021: "                                                                                 \
+      |       ^
+In file included from C:/whim-port-20261218/a11/cpp/tests/header_canary.cc:57:
+C:/whim-port-20261218/a11/cpp\a11/flow/file_modules.h:119:31: warning: 'u8path<std::basic_string_view<char>, 0>' is deprecated: warning STL4021: The std::filesystem::u8path() overloads are deprecated in C++20. The constructors of std::filesystem::path provide equivalent functionality via construction from u8string, u8string_view, or iterators with value_type char8_t. You can define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING or _SILENCE_ALL_CXX20_DEPRECATION_WARNINGS to suppress this warning. [-Wdeprecated-declarations]
+  119 |       path = std::filesystem::u8path(importer).parent_path() / path;
+      |                               ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\filesystem:1412:5: note: 'u8path<std::basic_string_view<char>, 0>' has been explicitly marked deprecated here
+ 1412 |     _CXX20_DEPRECATE_U8PATH _NODISCARD path u8path(const _Src& _Source) { // construct a path from UTF-8 _Source
+      |     ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\yvals_core.h:1261:7: note: expanded from macro '_CXX20_DEPRECATE_U8PATH'
+ 1261 |     [[deprecated("warning STL4021: "                                                                                 \
+      |       ^
+In file included from C:/whim-port-20261218/a11/cpp/tests/header_canary.cc:57:
+C:/whim-port-20261218/a11/cpp\a11/flow/file_modules.h:121:29: warning: 'u8path<std::basic_string<char>, 0>' is deprecated: warning STL4021: The std::filesystem::u8path() overloads are deprecated in C++20. The constructors of std::filesystem::path provide equivalent functionality via construction from u8string, u8string_view, or iterators with value_type char8_t. You can define _SILENCE_CXX20_U8PATH_DEPRECATION_WARNING or _SILENCE_ALL_CXX20_DEPRECATION_WARNINGS to suppress this warning. [-Wdeprecated-declarations]
+  121 |     path = std::filesystem::u8path(
+      |                             ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\filesystem:1412:5: note: 'u8path<std::basic_string<char>, 0>' has been explicitly marked deprecated here
+ 1412 |     _CXX20_DEPRECATE_U8PATH _NODISCARD path u8path(const _Src& _Source) { // construct a path from UTF-8 _Source
+      |     ^
+C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207\include\yvals_core.h:1261:7: note: expanded from macro '_CXX20_DEPRECATE_U8PATH'
+ 1261 |     [[deprecated("warning STL4021: "                                                                                 \
+      |       ^
+5 warnings generated.
+[450/476] Building CXX object CMakeFiles/a11_header_canary.dir/header-checks/a11_io_bytes_h.cc.obj
+[451/476] Building CXX object CMakeFiles/a11_header_canary.dir/header-checks/a11_io_buffer_h.cc.obj
+[452/476] Building CXX object CMakeFiles/a11_header_canary.dir/header-checks/a11_io_cache_h.cc.obj
+[453/476] Building CXX object CMakeFiles/a11_header_canary.dir/header-checks/a11_io_file_h.cc.obj
+[454/476] Building CXX object CMakeFiles/a11_header_canary.dir/header-checks/a11_io_native_transfer_h.cc.obj
+[455/476] Building CXX object CMakeFiles/a11_header_canary.dir/header-checks/a11_io_navigation_h.cc.obj
+[456/476] Building CXX object CMakeFiles/a11_header_canary.dir/header-checks/a11_io_read_all_h.cc.obj
+[457/476] Building CXX object CMakeFiles/a11_python.dir/python/audio_bindings.cc.obj
+[458/476] Building CXX object CMakeFiles/a11_header_canary.dir/header-checks/a11_io_read_buffer_h.cc.obj
+[459/476] Building CXX object CMakeFiles/a11_header_canary.dir/header-checks/a11_io_record_buffer_h.cc.obj
+[460/476] Building CXX object CMakeFiles/a11_header_canary.dir/header-checks/a11_search_sorted_table_h.cc.obj
+[461/476] Building CXX object CMakeFiles/a11_header_canary.dir/header-checks/a11_io_source_h.cc.obj
+[462/476] Building CXX object CMakeFiles/a11_header_canary.dir/header-checks/a11_io_shm_manager_h.cc.obj
+[463/476] Building CXX object CMakeFiles/a11_header_canary.dir/header-checks/a11_search_index_h.cc.obj
+[464/476] Building CXX object CMakeFiles/a11_header_canary.dir/header-checks/a11_search_git_tree_h.cc.obj
+[465/476] Building CXX object CMakeFiles/a11_header_canary.dir/header-checks/a11_search_index_budget_h.cc.obj
+[466/476] Building CXX object CMakeFiles/a11_header_canary.dir/header-checks/a11_search_indexing_h.cc.obj
+[467/476] Building CXX object CMakeFiles/a11_header_canary.dir/header-checks/a11_search_query_h.cc.obj
+[468/476] Building CXX object CMakeFiles/a11_header_canary.dir/header-checks/a11_search_keys_h.cc.obj
+[469/476] Building CXX object CMakeFiles/a11_header_canary.dir/header-checks/a11_search_scan_h.cc.obj
+[470/476] Linking CXX static library a11_flow_module_codec.lib
+[471/476] Building CXX object CMakeFiles/a11_header_canary.dir/header-checks/a11_search_tree_h.cc.obj
+[472/476] Linking CXX executable _deps\highway-build\hwy_list_targets.exe
+[473/476] Building CXX object CMakeFiles/a11_header_canary.dir/header-checks/sdk_search_log_tree_h.cc.obj
+[474/476] Building CXX object CMakeFiles/a11_header_canary.dir/header-checks/sdk_search_actions_h.cc.obj
+[475/476] Linking CXX static library a11_header_canary.lib
+[476/476] Linking CXX shared module _native.cp314-win_arm64.pyd
+*** Installing project into wheel...
+-- Install configuration: "Release"
+-- Installing: C:\Users\helena\AppData\Local\Temp\tmpuidqn97v\wheel\platlib/a11/licenses/RE2.txt
+-- Installing: C:\Users\helena\AppData\Local\Temp\tmpuidqn97v\wheel\platlib/a11/_windows_console_signal.exe
+-- Installing: C:\Users\helena\AppData\Local\Temp\tmpuidqn97v\wheel\platlib/a11/_native.cp314-win_arm64.pyd
+-- Installing: C:\Users\helena\AppData\Local\Temp\tmpuidqn97v\wheel\platlib/a11/msvcp140.dll
+-- Installing: C:\Users\helena\AppData\Local\Temp\tmpuidqn97v\wheel\platlib/a11/msvcp140_atomic_wait.dll
+-- Installing: C:\Users\helena\AppData\Local\Temp\tmpuidqn97v\wheel\platlib/a11/vcruntime140.dll
+-- Installing: C:\Users\helena\AppData\Local\Temp\tmpuidqn97v\wheel\platlib/pybind11_abseil/msvcp140.dll
+-- Installing: C:\Users\helena\AppData\Local\Temp\tmpuidqn97v\wheel\platlib/pybind11_abseil/msvcp140_atomic_wait.dll
+-- Installing: C:\Users\helena\AppData\Local\Temp\tmpuidqn97v\wheel\platlib/pybind11_abseil/vcruntime140.dll
+-- Installing: C:\Users\helena\AppData\Local\Temp\tmpuidqn97v\wheel\platlib/a11/py.typed
+-- Installing: C:\Users\helena\AppData\Local\Temp\tmpuidqn97v\wheel\platlib/a11/_native
+-- Installing: C:\Users\helena\AppData\Local\Temp\tmpuidqn97v\wheel\platlib/a11/_native/flow.pyi
+-- Installing: C:\Users\helena\AppData\Local\Temp\tmpuidqn97v\wheel\platlib/a11/_native/__init__.pyi
+-- Installing: C:\Users\helena\AppData\Local\Temp\tmpuidqn97v\wheel\platlib/pybind11_abseil/status.cp314-win_arm64.pyd
+-- Installing: C:\Users\helena\AppData\Local\Temp\tmpuidqn97v\wheel\platlib/pybind11_abseil/ok_status_singleton.cp314-win_arm64.pyd
+*** Making wheel...
+*** Created a11_kit-0.10.1-cp314-cp314-win_arm64.whl
+Successfully built a11_kit-0.10.1-cp314-cp314-win_arm64.whl
+No audit required for this wheel, as it is not abi3
+
+                                                                     ✓ 219.83s
+Testing wheel...
+
++ 'C:\whim-port-20261218\a11-python-arm64\Scripts\python.exe' -sS 'C:\Users\helena\AppData\Local\pypa\cibuildwheel\Cache\virtualenv-21.6.1.pyz' --activators= --no-periodic-update --pip=26.1.2 --no-setuptools --python 'C:\Users\helena\AppData\Local\pypa\cibuildwheel\Cache\nuget-cpython\pythonarm64.3.14.6\tools\python.exe' 'C:\Users\helena\AppData\Local\Temp\cibw-run-bauiaiz1\cp314-win_arm64\venv-test'
+created virtual environment CPython3.14.6.final.0-64-arm64 in 235ms
+  creator CPython3Windows(dest=C:\Users\helena\AppData\Local\Temp\cibw-run-bauiaiz1\cp314-win_arm64\venv-test, clear=False, no_vcs_ignore=False, global=False)
+  seeder FromAppData(download=False, pip=26.1.2, via=copy, app_data_dir=C:\Users\helena\AppData\Local\pypa\virtualenv\Cache)
+    added seed packages: pip==26.1.2
++ where python
+C:\Users\helena\AppData\Local\Temp\cibw-run-bauiaiz1\cp314-win_arm64\venv-test\Scripts\python.exe
+C:\Users\helena\AppData\Local\Temp\cibw-run-bauiaiz1\cp314-win_arm64\build\venv\Scripts\python.exe
+C:\Users\helena\AppData\Local\Programs\Python\Python313-arm64\python.exe
+C:\Users\helena\AppData\Local\Microsoft\WindowsApps\python.exe
++ pip install 'C:\Users\helena\AppData\Local\Temp\cibw-run-bauiaiz1\cp314-win_arm64\repaired_wheel\a11_kit-0.10.1-cp314-cp314-win_arm64.whl'
+Processing C:\Users\helena\AppData\Local\Temp\cibw-run-bauiaiz1\cp314-win_arm64\repaired_wheel\a11_kit-0.10.1-cp314-cp314-win_arm64.whl
+Collecting absl-py>=2.5.0 (from a11-kit==0.10.1)
+  Using cached absl_py-2.5.1-py3-none-any.whl.metadata (3.3 kB)
+Collecting fastapi>=0.139.0 (from a11-kit==0.10.1)
+  Using cached fastapi-0.168.3-py3-none-any.whl.metadata (27 kB)
+Collecting httpx>=0.28.1 (from a11-kit==0.10.1)
+  Using cached httpx-0.29.0-py3-none-any.whl.metadata (7.1 kB)
+Collecting msgpack>=1.2.1 (from a11-kit==0.10.1)
+  Using cached msgpack-1.2.4-cp314-cp314-win_arm64.whl.metadata (8.5 kB)
+Collecting ormsgpack>=1.12.2 (from a11-kit==0.10.1)
+  Using cached ormsgpack-1.13.1-cp314-cp314-win_arm64.whl.metadata (3.3 kB)
+Collecting prompt-toolkit>=3.0.0 (from a11-kit==0.10.1)
+  Using cached prompt_toolkit-3.0.53-py3-none-any.whl.metadata (6.4 kB)
+Collecting pydantic>=2.13.4 (from a11-kit==0.10.1)
+  Using cached pydantic-2.14.4-py3-none-any.whl.metadata (143 kB)
+Collecting rich>=13.0.0 (from a11-kit==0.10.1)
+  Using cached rich-15.0.0-py3-none-any.whl.metadata (18 kB)
+Collecting uvicorn>=0.52.1 (from a11-kit==0.10.1)
+  Using cached uvicorn-0.58.0-py3-none-any.whl.metadata (6.8 kB)
+Collecting starlette>=1.6.0 (from fastapi>=0.139.0->a11-kit==0.10.1)
+  Using cached starlette-1.11.1-py3-none-any.whl.metadata (6.8 kB)
+Collecting anyio>=4.1.0 (from fastapi>=0.139.0->a11-kit==0.10.1)
+  Using cached anyio-4.16.0-py3-none-any.whl.metadata (4.7 kB)
+Collecting typing-extensions>=4.13.0 (from fastapi>=0.139.0->a11-kit==0.10.1)
+  Using cached typing_extensions-4.16.0-py3-none-any.whl.metadata (3.3 kB)
+Collecting typing-inspection>=0.4.2 (from fastapi>=0.139.0->a11-kit==0.10.1)
+  Using cached typing_inspection-0.4.5-py3-none-any.whl.metadata (2.6 kB)
+Collecting annotated-doc>=0.0.2 (from fastapi>=0.139.0->a11-kit==0.10.1)
+  Using cached annotated_doc-0.0.7-py3-none-any.whl.metadata (6.4 kB)
+Collecting opentelemetry-api>=1.44.0 (from fastapi>=0.139.0->a11-kit==0.10.1)
+  Using cached opentelemetry_api-1.46.2-py3-none-any.whl.metadata (1.5 kB)
+Collecting idna>=2.8 (from anyio>=4.1.0->fastapi>=0.139.0->a11-kit==0.10.1)
+  Using cached idna-3.22-py3-none-any.whl.metadata (7.2 kB)
+Collecting certifi (from httpx>=0.28.1->a11-kit==0.10.1)
+  Using cached certifi-2026.11.20-py3-none-any.whl.metadata (2.5 kB)
+Collecting httpcore==1.* (from httpx>=0.28.1->a11-kit==0.10.1)
+  Using cached httpcore-1.0.9-py3-none-any.whl.metadata (21 kB)
+Collecting h11>=0.16 (from httpcore==1.*->httpx>=0.28.1->a11-kit==0.10.1)
+  Using cached h11-0.16.0-py3-none-any.whl.metadata (8.3 kB)
+Collecting wcwidth>=0.1.4 (from prompt-toolkit>=3.0.0->a11-kit==0.10.1)
+  Using cached wcwidth-0.9.6-cp310-abi3-win_arm64.whl.metadata (26 kB)
+Collecting annotated-types>=0.6.0 (from pydantic>=2.13.4->a11-kit==0.10.1)
+  Using cached annotated_types-0.8.0-py3-none-any.whl.metadata (15 kB)
+Collecting pydantic-core==2.50.5 (from pydantic>=2.13.4->a11-kit==0.10.1)
+  Using cached pydantic_core-2.50.5-cp314-cp314-win_arm64.whl.metadata (6.7 kB)
+Collecting markdown-it-py>=2.2.0 (from rich>=13.0.0->a11-kit==0.10.1)
+  Using cached markdown_it_py-4.4.0-py3-none-any.whl.metadata (8.1 kB)
+Collecting pygments<3.0.0,>=2.13.0 (from rich>=13.0.0->a11-kit==0.10.1)
+  Using cached pygments-2.21.0-py3-none-any.whl.metadata (2.5 kB)
+Collecting mdurl~=0.1 (from markdown-it-py>=2.2.0->rich>=13.0.0->a11-kit==0.10.1)
+  Using cached mdurl-0.1.2-py3-none-any.whl.metadata (1.6 kB)
+Collecting click>=7.0 (from uvicorn>=0.52.1->a11-kit==0.10.1)
+  Using cached click-8.5.1-py3-none-any.whl.metadata (2.6 kB)
+Using cached absl_py-2.5.1-py3-none-any.whl (137 kB)
+Using cached fastapi-0.168.3-py3-none-any.whl (165 kB)
+Using cached annotated_doc-0.0.7-py3-none-any.whl (5.3 kB)
+Using cached anyio-4.16.0-py3-none-any.whl (134 kB)
+Using cached httpx-0.29.0-py3-none-any.whl (73 kB)
+Using cached httpcore-1.0.9-py3-none-any.whl (78 kB)
+Using cached h11-0.16.0-py3-none-any.whl (37 kB)
+Using cached idna-3.22-py3-none-any.whl (70 kB)
+Using cached msgpack-1.2.4-cp314-cp314-win_arm64.whl (74 kB)
+Using cached opentelemetry_api-1.46.2-py3-none-any.whl (66 kB)
+Using cached ormsgpack-1.13.1-cp314-cp314-win_arm64.whl (167 kB)
+Using cached prompt_toolkit-3.0.53-py3-none-any.whl (392 kB)
+Using cached pydantic-2.14.4-py3-none-any.whl (494 kB)
+Using cached pydantic_core-2.50.5-cp314-cp314-win_arm64.whl (2.2 MB)
+Using cached annotated_types-0.8.0-py3-none-any.whl (13 kB)
+Using cached rich-15.0.0-py3-none-any.whl (310 kB)
+Using cached pygments-2.21.0-py3-none-any.whl (1.3 MB)
+Using cached markdown_it_py-4.4.0-py3-none-any.whl (100 kB)
+Using cached mdurl-0.1.2-py3-none-any.whl (10.0 kB)
+Using cached starlette-1.11.1-py3-none-any.whl (81 kB)
+Using cached typing_extensions-4.16.0-py3-none-any.whl (45 kB)
+Using cached typing_inspection-0.4.5-py3-none-any.whl (14 kB)
+Using cached uvicorn-0.58.0-py3-none-any.whl (89 kB)
+Using cached click-8.5.1-py3-none-any.whl (126 kB)
+Using cached wcwidth-0.9.6-cp310-abi3-win_arm64.whl (620 kB)
+Using cached certifi-2026.11.20-py3-none-any.whl (127 kB)
+Installing collected packages: wcwidth, typing-extensions, pygments, ormsgpack, msgpack, mdurl, idna, h11, click, certifi, annotated-types, annotated-doc, absl-py, uvicorn, typing-inspection, pydantic-core, prompt-toolkit, opentelemetry-api, markdown-it-py, httpcore, anyio, starlette, rich, pydantic, httpx, fastapi, a11-kit
+
+Successfully installed a11-kit-0.10.1 absl-py-2.5.1 annotated-doc-0.0.7 annotated-types-0.8.0 anyio-4.16.0 certifi-2026.11.20 click-8.5.1 fastapi-0.168.3 h11-0.16.0 httpcore-1.0.9 httpx-0.29.0 idna-3.22 markdown-it-py-4.4.0 mdurl-0.1.2 msgpack-1.2.4 opentelemetry-api-1.46.2 ormsgpack-1.13.1 prompt-toolkit-3.0.53 pydantic-2.14.4 pydantic-core-2.50.5 pygments-2.21.0 rich-15.0.0 starlette-1.11.1 typing-extensions-4.16.0 typing-inspection-0.4.5 uvicorn-0.58.0 wcwidth-0.9.6
++ python "C:\whim-port-20261218\a11/scripts/audit_wheel.py" "C:\Users\helena\AppData\Local\Temp\cibw-run-bauiaiz1\cp314-win_arm64\repaired_wheel\a11_kit-0.10.1-cp314-cp314-win_arm64.whl" && python "C:\whim-port-20261218\a11/scripts/tests/test_windows_wheel_audit.py" "C:\Users\helena\AppData\Local\Temp\cibw-run-bauiaiz1\cp314-win_arm64\repaired_wheel\a11_kit-0.10.1-cp314-cp314-win_arm64.whl"
+....
+----------------------------------------------------------------------
+Ran 4 tests in 6.134s
+
+OK
+
+                                                                      ✓ 23.25s
+
+✓ cp314-win_arm64 finished in 4 minutes
+
+1 wheel produced in 4 minutes
+
+  cp314-win_arm64: a11_kit-0.10.1-cp314-cp314-win_arm64.whl 79.6 MB in 4 minutes, SHA256=9680580314861c21dc44fddc2aef2d8c9f0c1959698a371094b9ec9524c4949e
+

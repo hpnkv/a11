@@ -1,0 +1,303 @@
+{
+  "environment": {
+    "architecture": "arm64",
+    "build": "release",
+    "compiler": "Clang 21.1.8",
+    "context_switch_counts": "unavailable",
+    "cpu_count": 4,
+    "cpu_source": "GetProcessTimes",
+    "native_processor_architecture": 12,
+    "os": "Windows",
+    "rss_source": "GetProcessMemoryInfo.WorkingSetSize",
+    "runtime": "native c++"
+  },
+  "recorded_at": 1797670036,
+  "results": [
+    {
+      "metrics": {
+        "max_us": 8.208,
+        "mean_us": 0.1081662,
+        "ops_per_s": 9245032.181957025,
+        "p50_us": 0.125,
+        "p90_us": 0.125,
+        "p95_us": 0.125,
+        "p99_us": 0.167,
+        "process_peak_commit_bytes": 4231168.0,
+        "process_private_commit_bytes": 4067328.0,
+        "process_working_set_bytes": 12525568.0
+      },
+      "name": "fiber_yield",
+      "note": "",
+      "params": {},
+      "suite": "scheduling"
+    },
+    {
+      "metrics": {
+        "max_us": 30.0,
+        "mean_us": 0.47658345,
+        "ops_per_s": 2098268.414482291,
+        "p50_us": 0.459,
+        "p90_us": 0.5,
+        "p95_us": 0.5,
+        "p99_us": 0.583,
+        "process_peak_commit_bytes": 4374528.0,
+        "process_private_commit_bytes": 4075520.0,
+        "process_working_set_bytes": 12541952.0
+      },
+      "name": "fiber_local_spawn",
+      "note": "",
+      "params": {},
+      "suite": "scheduling"
+    },
+    {
+      "metrics": {
+        "max_us": 40.416,
+        "mean_us": 1.2931506,
+        "ops_per_s": 773305.1355348711,
+        "p50_us": 0.709,
+        "p90_us": 2.833,
+        "p95_us": 4.167,
+        "p99_us": 11.583,
+        "process_peak_commit_bytes": 21970944.0,
+        "process_private_commit_bytes": 21970944.0,
+        "process_working_set_bytes": 13410304.0
+      },
+      "name": "a11_fiber_create_join",
+      "note": "",
+      "params": {},
+      "suite": "scheduling"
+    },
+    {
+      "metrics": {
+        "max_us": 0.084,
+        "mean_us": 0.01887725,
+        "ops_per_s": 52973817.690606415,
+        "p50_us": 0.0,
+        "p90_us": 0.042,
+        "p95_us": 0.042,
+        "p99_us": 0.042,
+        "process_peak_commit_bytes": 21975040.0,
+        "process_private_commit_bytes": 21975040.0,
+        "process_working_set_bytes": 13418496.0
+      },
+      "name": "uncontended_mutex",
+      "note": "",
+      "params": {},
+      "suite": "scheduling"
+    },
+    {
+      "metrics": {
+        "max_us": 59.625,
+        "mean_us": 14.89966835,
+        "ops_per_s": 67115.58784461132,
+        "p50_us": 13.667,
+        "p90_us": 20.833,
+        "p95_us": 28.875,
+        "p99_us": 29.25,
+        "process_peak_commit_bytes": 21983232.0,
+        "process_private_commit_bytes": 21983232.0,
+        "process_working_set_bytes": 13426688.0
+      },
+      "name": "pool_post_round_trip",
+      "note": "",
+      "params": {},
+      "suite": "scheduling"
+    },
+    {
+      "metrics": {
+        "cores_busy": 2.8144295661559253,
+        "cpu_us_per_op": 1252.003205128205,
+        "elapsed_s": 0.138793667,
+        "items_per_s": 575472.9428684956,
+        "ns_per_op": 444851.4967948718,
+        "ops_per_s": 2247.941183080061,
+        "process_peak_commit_bytes": 21983232.0,
+        "process_private_commit_bytes": 21983232.0,
+        "process_working_set_bytes": 13430784.0
+      },
+      "name": "pool_post_pipelined",
+      "note": "",
+      "params": {
+        "batch": "256"
+      },
+      "suite": "scheduling"
+    },
+    {
+      "metrics": {
+        "max_us": 101.709,
+        "mean_us": 0.1185252,
+        "ops_per_s": 8437024.362751551,
+        "p50_us": 0.042,
+        "p90_us": 0.042,
+        "p95_us": 0.083,
+        "p99_us": 1.417,
+        "process_peak_commit_bytes": 23203840.0,
+        "process_private_commit_bytes": 23203840.0,
+        "process_working_set_bytes": 14512128.0
+      },
+      "name": "post_at_earliest",
+      "note": "",
+      "params": {},
+      "suite": "scheduling"
+    },
+    {
+      "metrics": {
+        "max_us": 101.125,
+        "mean_us": 6.3189243,
+        "ops_per_s": 158254.78396694828,
+        "p50_us": 4.834,
+        "p90_us": 10.459,
+        "p95_us": 18.958,
+        "p99_us": 23.459,
+        "process_peak_commit_bytes": 23212032.0,
+        "process_private_commit_bytes": 23212032.0,
+        "process_working_set_bytes": 14553088.0
+      },
+      "name": "submit_round_trip",
+      "note": "",
+      "params": {},
+      "suite": "scheduling"
+    },
+    {
+      "metrics": {
+        "max_us": 86.708,
+        "mean_us": 21.7954032,
+        "ops_per_s": 45881.234259524965,
+        "p50_us": 21.708,
+        "p90_us": 26.334,
+        "p95_us": 27.083,
+        "p99_us": 33.333,
+        "process_peak_commit_bytes": 23248896.0,
+        "process_private_commit_bytes": 23248896.0,
+        "process_working_set_bytes": 14700544.0
+      },
+      "name": "submit_round_trip",
+      "note": "",
+      "params": {
+        "from": "fiber"
+      },
+      "suite": "scheduling"
+    },
+    {
+      "metrics": {
+        "cores_busy": 3.4568310933067847,
+        "cpu_us_per_op": 4206.7307692307695,
+        "elapsed_s": 0.09492075,
+        "items_per_s": 13147.810146885691,
+        "ns_per_op": 1216932.6923076923,
+        "ops_per_s": 821.7381341803557,
+        "process_peak_commit_bytes": 23248896.0,
+        "process_private_commit_bytes": 23248896.0,
+        "process_working_set_bytes": 14700544.0
+      },
+      "name": "parallel_cpu",
+      "note": "",
+      "params": {
+        "fibers": "16"
+      },
+      "suite": "scheduling"
+    },
+    {
+      "metrics": {
+        "cores_busy": 2.9730227911927174,
+        "cpu_us_per_op": 732.421875,
+        "cpu_window_ns": 126134250.0,
+        "ops_per_s": 4059.7088980977146,
+        "process_peak_commit_bytes": 45932544.0,
+        "process_private_commit_bytes": 45932544.0,
+        "process_working_set_bytes": 40460288.0
+      },
+      "name": "native_echo",
+      "note": "one native service, one connection per client; cpu covers both ends because they share this process",
+      "params": {
+        "clients": "1"
+      },
+      "suite": "server"
+    },
+    {
+      "metrics": {
+        "cores_busy": 4.22645132337404,
+        "cpu_us_per_op": 366.2109375,
+        "cpu_window_ns": 44363459.0,
+        "ops_per_s": 11546.647497427657,
+        "process_peak_commit_bytes": 86753280.0,
+        "process_private_commit_bytes": 71462912.0,
+        "process_working_set_bytes": 49164288.0
+      },
+      "name": "native_echo",
+      "note": "one native service, one connection per client; cpu covers both ends because they share this process",
+      "params": {
+        "clients": "4"
+      },
+      "suite": "server"
+    },
+    {
+      "metrics": {
+        "cores_busy": 3.444332694983674,
+        "cpu_us_per_op": 244.140625,
+        "cpu_window_ns": 36291500.0,
+        "ops_per_s": 14114.403859407304,
+        "process_peak_commit_bytes": 184635392.0,
+        "process_private_commit_bytes": 88555520.0,
+        "process_working_set_bytes": 52994048.0
+      },
+      "name": "native_echo",
+      "note": "one native service, one connection per client; cpu covers both ends because they share this process",
+      "params": {
+        "clients": "16"
+      },
+      "suite": "server"
+    },
+    {
+      "metrics": {
+        "cores_busy": 0.8284683902061198,
+        "cpu_us_per_op": 61.03515625,
+        "cpu_window_ns": 37720208.0,
+        "ops_per_s": 13583.784357423325,
+        "process_peak_commit_bytes": 533565440.0,
+        "process_private_commit_bytes": 115474432.0,
+        "process_working_set_bytes": 57856000.0
+      },
+      "name": "native_echo",
+      "note": "one native service, one connection per client; cpu covers both ends because they share this process",
+      "params": {
+        "clients": "64"
+      },
+      "suite": "server"
+    },
+    {
+      "metrics": {
+        "cores_busy": 3.71244568105793,
+        "cpu_us_per_op": 289.9169921875,
+        "cpu_window_ns": 159935000.0,
+        "ops_per_s": 12807.564467763772,
+        "process_peak_commit_bytes": 2043199488.0,
+        "process_private_commit_bytes": 383205376.0,
+        "process_working_set_bytes": 123764736.0
+      },
+      "name": "native_echo",
+      "note": "one native service, one connection per client; cpu covers both ends because they share this process",
+      "params": {
+        "clients": "256"
+      },
+      "suite": "server"
+    },
+    {
+      "metrics": {
+        "cores_busy": 3.8609418833252445,
+        "cpu_us_per_op": 354.766845703125,
+        "cpu_window_ns": 752730833.0,
+        "ops_per_s": 10883.581317257065,
+        "process_peak_commit_bytes": 7983665152.0,
+        "process_private_commit_bytes": 686772224.0,
+        "process_working_set_bytes": 329871360.0
+      },
+      "name": "native_echo",
+      "note": "one native service, one connection per client; cpu covers both ends because they share this process",
+      "params": {
+        "clients": "1024"
+      },
+      "suite": "server"
+    }
+  ]
+}

@@ -1,0 +1,611 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="468" failures="0" disabled="0" errors="0" time="3.1" timestamp="2026-12-19T03:55:22.941" name="AllTests">
+  <testsuite name="ExclusiveConsumptionTest" tests="1" failures="0" disabled="0" skipped="0" errors="0" time="0.035" timestamp="2026-12-19T03:55:22.941">
+    <testcase name="OriginalLogsSurviveReadingButCannotBeReplayed" file="cpp\tests\activity_contract_test.cc" line="30" status="run" result="completed" time="0.035" timestamp="2026-12-19T03:55:22.941" classname="ExclusiveConsumptionTest" />
+  </testsuite>
+  <testsuite name="StatusValueTest" tests="3" failures="0" disabled="0" skipped="0" errors="0" time="0.012" timestamp="2026-12-19T03:55:22.977">
+    <testcase name="TypedDataKeepsAllPayloadsAndExplicitOkIsNotControl" file="cpp\tests\activity_contract_test.cc" line="69" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:22.977" classname="StatusValueTest" />
+    <testcase name="ConflictingDetailsAndMalformedPayloadsAreRejected" file="cpp\tests\activity_contract_test.cc" line="86" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:22.977" classname="StatusValueTest" />
+    <testcase name="OutboundPayloadBudgetsMatchTheDecoder" file="cpp\tests\activity_contract_test.cc" line="96" status="run" result="completed" time="0.012" timestamp="2026-12-19T03:55:22.977" classname="StatusValueTest" />
+  </testsuite>
+  <testsuite name="ActionInputPresenceTest" tests="2" failures="0" disabled="0" skipped="0" errors="0" time="0." timestamp="2026-12-19T03:55:22.989">
+    <testcase name="LocalPresenceFreezesBeforeHandlerMaterialization" file="cpp\tests\activity_contract_test.cc" line="131" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:22.989" classname="ActionInputPresenceTest" />
+    <testcase name="RemoteMessagePreservesOmittedAndWaitingBindings" file="cpp\tests\activity_contract_test.cc" line="165" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:22.990" classname="ActionInputPresenceTest" />
+  </testsuite>
+  <testsuite name="ByteChunkingTest" tests="10" failures="0" disabled="0" skipped="0" errors="0" time="0." timestamp="2026-12-19T03:55:22.990">
+    <testcase name="CompletePacketRoundTrips" file="cpp\tests\byte_chunking_test.cc" line="32" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:22.990" classname="ByteChunkingTest" />
+    <testcase name="OwningSplitAndParseMatchTheBorrowingOnes" file="cpp\tests\byte_chunking_test.cc" line="61" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:22.990" classname="ByteChunkingTest" />
+    <testcase name="ReassemblesOutOfOrderAndReleasesState" file="cpp\tests\byte_chunking_test.cc" line="86" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:22.990" classname="ByteChunkingTest" />
+    <testcase name="InterleavedMessagesRemainIndependent" file="cpp\tests\byte_chunking_test.cc" line="112" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:22.990" classname="ByteChunkingTest" />
+    <testcase name="RejectsDuplicateAndDiscardsPendingMessage" file="cpp\tests\byte_chunking_test.cc" line="140" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:22.990" classname="ByteChunkingTest" />
+    <testcase name="RejectsOversizedMessageAndEmptyChunk" file="cpp\tests\byte_chunking_test.cc" line="157" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:22.990" classname="ByteChunkingTest" />
+    <testcase name="MalformedPacketDiscardsEarlierFragments" file="cpp\tests\byte_chunking_test.cc" line="176" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:22.990" classname="ByteChunkingTest" />
+    <testcase name="ValidatesLimitsWithoutOverflow" file="cpp\tests\byte_chunking_test.cc" line="200" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:22.990" classname="ByteChunkingTest" />
+    <testcase name="BoundsPendingMessagesAndRejectsMalformedPackets" file="cpp\tests\byte_chunking_test.cc" line="209" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:22.990" classname="ByteChunkingTest" />
+    <testcase name="ReusedReceiveCapacityIsDetachedBeforeRetention" file="cpp\tests\byte_chunking_test.cc" line="231" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:22.990" classname="ByteChunkingTest" />
+  </testsuite>
+  <testsuite name="DataJsonTest" tests="4" failures="0" disabled="0" skipped="0" errors="0" time="0." timestamp="2026-12-19T03:55:22.990">
+    <testcase name="StrictConfigurationRejectsDecodedDuplicateKeys" file="cpp\tests\data_json_test.cc" line="28" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:22.990" classname="DataJsonTest" />
+    <testcase name="StrictConfigurationBoundsNestingWithoutRestrictingScalars" file="cpp\tests\data_json_test.cc" line="41" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:22.990" classname="DataJsonTest" />
+    <testcase name="RoundTripsPythonSseRepresentation" file="cpp\tests\data_json_test.cc" line="53" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:22.990" classname="DataJsonTest" />
+    <testcase name="AcceptsPythonOmittedDefaults" file="cpp\tests\data_json_test.cc" line="91" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:22.991" classname="DataJsonTest" />
+  </testsuite>
+  <testsuite name="DataTypesTest" tests="5" failures="0" disabled="0" skipped="0" errors="0" time="0." timestamp="2026-12-19T03:55:22.991">
+    <testcase name="WireMessageRoundTrips" file="cpp\tests\data_types_test.cc" line="24" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:22.991" classname="DataTypesTest" />
+    <testcase name="DecoderRejectsTrailingData" file="cpp\tests\data_types_test.cc" line="45" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:22.991" classname="DataTypesTest" />
+    <testcase name="NodeReferenceChecksBounds" file="cpp\tests\data_types_test.cc" line="53" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:22.991" classname="DataTypesTest" />
+    <testcase name="StorageQualifiedNodeReferencesRoundTrip" file="cpp\tests\data_types_test.cc" line="62" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:22.991" classname="DataTypesTest" />
+    <testcase name="NodeReferenceCredentialsRemainTypedAndOptional" file="cpp\tests\data_types_test.cc" line="86" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:22.991" classname="DataTypesTest" />
+  </testsuite>
+  <testsuite name="JsonCodecTest" tests="6" failures="0" disabled="0" skipped="0" errors="0" time="0." timestamp="2026-12-19T03:55:22.991">
+    <testcase name="AcceptsTextAndRejectsWhatIsNotUtf8" file="cpp\tests\json_codec_test.cc" line="32" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:22.991" classname="JsonCodecTest" />
+    <testcase name="FindsABadStringWhereverItIsNested" file="cpp\tests\json_codec_test.cc" line="44" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:22.991" classname="JsonCodecTest" />
+    <testcase name="DumpRefusesABadStringAndSaysWhatToDoInstead" file="cpp\tests\json_codec_test.cc" line="56" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:22.991" classname="JsonCodecTest" />
+    <testcase name="DumpStillWorksOnEverythingElse" file="cpp\tests\json_codec_test.cc" line="70" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:22.991" classname="JsonCodecTest" />
+    <testcase name="MalformedTextReturnsStatusWithParserDiagnostics" file="cpp\tests\json_codec_test.cc" line="85" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:22.991" classname="JsonCodecTest" />
+    <testcase name="HostJsonRetainsNestedFieldOrder" file="cpp\tests\json_codec_test.cc" line="97" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:22.991" classname="JsonCodecTest" />
+  </testsuite>
+  <testsuite name="MsgpackDecodeTest" tests="17" failures="0" disabled="0" skipped="0" errors="0" time="0.085" timestamp="2026-12-19T03:55:22.991">
+    <testcase name="StringsMatchAcrossEverySizeClass" file="cpp\tests\msgpack_decode_test.cc" line="83" status="run" result="completed" time="0.002" timestamp="2026-12-19T03:55:22.991" classname="MsgpackDecodeTest" />
+    <testcase name="BinaryMatchesAcrossEverySizeClass" file="cpp\tests\msgpack_decode_test.cc" line="93" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:22.993" classname="MsgpackDecodeTest" />
+    <testcase name="A64KiBStringAndBinaryDecodeToTheSameValue" file="cpp\tests\msgpack_decode_test.cc" line="103" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:22.995" classname="MsgpackDecodeTest" />
+    <testcase name="UnsignedIntegersMatchAcrossEverySizeClass" file="cpp\tests\msgpack_decode_test.cc" line="113" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:22.997" classname="MsgpackDecodeTest" />
+    <testcase name="SignedIntegersMatchAcrossEverySizeClass" file="cpp\tests\msgpack_decode_test.cc" line="132" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:22.997" classname="MsgpackDecodeTest" />
+    <testcase name="FloatsMatchBothWidths" file="cpp\tests\msgpack_decode_test.cc" line="149" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:22.997" classname="MsgpackDecodeTest" />
+    <testcase name="NilAndBooleansMatch" file="cpp\tests\msgpack_decode_test.cc" line="160" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:22.997" classname="MsgpackDecodeTest" />
+    <testcase name="ArraysAndMapsMatchAcrossEverySizeClass" file="cpp\tests\msgpack_decode_test.cc" line="166" status="run" result="completed" time="0.077" timestamp="2026-12-19T03:55:22.997" classname="MsgpackDecodeTest" />
+    <testcase name="NestedContainersMatch" file="cpp\tests\msgpack_decode_test.cc" line="185" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.075" classname="MsgpackDecodeTest" />
+    <testcase name="ExtensionsCarryTheirSubtype" file="cpp\tests\msgpack_decode_test.cc" line="193" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.075" classname="MsgpackDecodeTest" />
+    <testcase name="ForcedSizeClassesDecodeTheSameWay" file="cpp\tests\msgpack_decode_test.cc" line="227" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.076" classname="MsgpackDecodeTest" />
+    <testcase name="ARepeatedKeyKeepsTheLastValue" file="cpp\tests\msgpack_decode_test.cc" line="250" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.076" classname="MsgpackDecodeTest" />
+    <testcase name="TruncatedInputIsRejected" file="cpp\tests\msgpack_decode_test.cc" line="258" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.076" classname="MsgpackDecodeTest" />
+    <testcase name="TrailingBytesAreRejected" file="cpp\tests\msgpack_decode_test.cc" line="268" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.076" classname="MsgpackDecodeTest" />
+    <testcase name="UnsupportedAndMistypedMarkersAreRejected" file="cpp\tests\msgpack_decode_test.cc" line="275" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.076" classname="MsgpackDecodeTest" />
+    <testcase name="NestingPastTheCapIsRejected" file="cpp\tests\msgpack_decode_test.cc" line="285" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.076" classname="MsgpackDecodeTest" />
+    <testcase name="TheEncoderRoundTripsThroughTheDecoder" file="cpp\tests\msgpack_decode_test.cc" line="294" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.077" classname="MsgpackDecodeTest" />
+  </testsuite>
+  <testsuite name="MsgpackWriterEncodingTest" tests="13" failures="0" disabled="0" skipped="0" errors="0" time="0." timestamp="2026-12-19T03:55:23.077">
+    <testcase name="UnsignedIntegersMatchAcrossEverySizeClass" file="cpp\tests\msgpack_writer_encoding_test.cc" line="55" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.077" classname="MsgpackWriterEncodingTest" />
+    <testcase name="SignedIntegersMatchAcrossEverySizeClass" file="cpp\tests\msgpack_writer_encoding_test.cc" line="70" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.077" classname="MsgpackWriterEncodingTest" />
+    <testcase name="StringsMatchAcrossEverySizeClass" file="cpp\tests\msgpack_writer_encoding_test.cc" line="95" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.077" classname="MsgpackWriterEncodingTest" />
+    <testcase name="BinaryMatchesAcrossEverySizeClass" file="cpp\tests\msgpack_writer_encoding_test.cc" line="107" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.077" classname="MsgpackWriterEncodingTest" />
+    <testcase name="ShortPayloadsUseTheirActualHeaderSize" file="cpp\tests\msgpack_writer_encoding_test.cc" line="118" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.077" classname="MsgpackWriterEncodingTest" />
+    <testcase name="NilAndBooleansMatch" file="cpp\tests\msgpack_writer_encoding_test.cc" line="137" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.077" classname="MsgpackWriterEncodingTest" />
+    <testcase name="ArrayOfBinaryRecordsMatches" file="cpp\tests\msgpack_writer_encoding_test.cc" line="151" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.077" classname="MsgpackWriterEncodingTest" />
+    <testcase name="MapOfBinaryValuesMatches" file="cpp\tests\msgpack_writer_encoding_test.cc" line="168" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.077" classname="MsgpackWriterEncodingTest" />
+    <testcase name="PackRecordMatchesEncodingThenEmbedding" file="cpp\tests\msgpack_writer_encoding_test.cc" line="190" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.077" classname="MsgpackWriterEncodingTest" />
+    <testcase name="PackRecordPropagatesFailure" file="cpp\tests\msgpack_writer_encoding_test.cc" line="211" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.077" classname="MsgpackWriterEncodingTest" />
+    <testcase name="RejectsUnrepresentableCollectionLength" file="cpp\tests\msgpack_writer_encoding_test.cc" line="221" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.077" classname="MsgpackWriterEncodingTest" />
+    <testcase name="BorrowedBufferAppendsRatherThanReplaces" file="cpp\tests\msgpack_writer_encoding_test.cc" line="234" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.077" classname="MsgpackWriterEncodingTest" />
+    <testcase name="FieldsMayBorrowTheGrowingOutput" file="cpp\tests\msgpack_writer_encoding_test.cc" line="241" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.077" classname="MsgpackWriterEncodingTest" />
+  </testsuite>
+  <testsuite name="StringCodecTest" tests="8" failures="0" disabled="0" skipped="0" errors="0" time="0." timestamp="2026-12-19T03:55:23.077">
+    <testcase name="RegistrationOwnsNamesPassedAsViews" file="cpp\tests\string_codec_test.cc" line="54" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.077" classname="StringCodecTest" />
+    <testcase name="AStringIsBytesByDefaultAndCarriesNoTag" file="cpp\tests\string_codec_test.cc" line="83" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.077" classname="StringCodecTest" />
+    <testcase name="TextPlainIsAvailableByAskingForIt" file="cpp\tests\string_codec_test.cc" line="96" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.077" classname="StringCodecTest" />
+    <testcase name="BothRoundTrip" file="cpp\tests\string_codec_test.cc" line="108" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.077" classname="StringCodecTest" />
+    <testcase name="ArbitraryBytesSurviveTheDefaultRepresentation" file="cpp\tests\string_codec_test.cc" line="123" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.077" classname="StringCodecTest" />
+    <testcase name="TextPlainRefusesBytesThatArePeersCannotDecode" file="cpp\tests\string_codec_test.cc" line="138" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.077" classname="StringCodecTest" />
+    <testcase name="ValidMultiByteTextIsAccepted" file="cpp\tests\string_codec_test.cc" line="160" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.077" classname="StringCodecTest" />
+    <testcase name="TheJsonRepresentationIsStillThereWhenAskedFor" file="cpp\tests\string_codec_test.cc" line="181" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.077" classname="StringCodecTest" />
+  </testsuite>
+  <testsuite name="NewShortIdTest" tests="4" failures="0" disabled="0" skipped="0" errors="0" time="0.722" timestamp="2026-12-19T03:55:23.077">
+    <testcase name="IsTwelveHexDigitsByDefault" file="cpp\tests\uuid_test.cc" line="38" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.077" classname="NewShortIdTest" />
+    <testcase name="IsAValidName" file="cpp\tests\uuid_test.cc" line="44" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.077" classname="NewShortIdTest" />
+    <testcase name="ClampsTheRequestedWidth" file="cpp\tests\uuid_test.cc" line="57" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.077" classname="NewShortIdTest" />
+    <testcase name="DoesNotRepeatItselfInBulk" file="cpp\tests\uuid_test.cc" line="62" status="run" result="completed" time="0.722" timestamp="2026-12-19T03:55:23.077" classname="NewShortIdTest" />
+  </testsuite>
+  <testsuite name="NewUuidTest" tests="1" failures="0" disabled="0" skipped="0" errors="0" time="0." timestamp="2026-12-19T03:55:23.800">
+    <testcase name="StaysAFullUuid" file="cpp\tests\uuid_test.cc" line="73" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.800" classname="NewUuidTest" />
+  </testsuite>
+  <testsuite name="FutureTest" tests="11" failures="0" disabled="0" skipped="0" errors="0" time="0.152" timestamp="2026-12-19T03:55:23.800">
+    <testcase name="CompletesAcrossFiberAndExternalThread" file="cpp\tests\future_test.cc" line="37" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.800" classname="FutureTest" />
+    <testcase name="ReadyCasesComposeAndSurviveCompletionRaces" file="cpp\tests\future_test.cc" line="45" status="run" result="completed" time="0.045" timestamp="2026-12-19T03:55:23.800" classname="FutureTest" />
+    <testcase name="PropagatesStatus" file="cpp\tests\future_test.cc" line="70" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.845" classname="FutureTest" />
+    <testcase name="StatusValuesRemainDistinctFromProducerAndWaitFailures" file="cpp\tests\future_test.cc" line="77" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.845" classname="FutureTest" />
+    <testcase name="StatusWaitCancellationLeavesTheProducerAvailable" file="cpp\tests\future_test.cc" line="110" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.845" classname="FutureTest" />
+    <testcase name="RunAllJoinsOwnedWorkAfterTheWaitingFiberIsCancelled" file="cpp\tests\future_test.cc" line="137" status="run" result="completed" time="0.051" timestamp="2026-12-19T03:55:23.845" classname="FutureTest" />
+    <testcase name="PendingWaitersWakeOnCompletionAndAbandonment" file="cpp\tests\future_test.cc" line="187" status="run" result="completed" time="0.023" timestamp="2026-12-19T03:55:23.897" classname="FutureTest" />
+    <testcase name="CancellingFiberWaitDoesNotCompleteProducer" file="cpp\tests\future_test.cc" line="227" status="run" result="completed" time="0.012" timestamp="2026-12-19T03:55:23.920" classname="FutureTest" />
+    <testcase name="CancelSafelyOwnsRootFiberUntilCompletion" file="cpp\tests\future_test.cc" line="248" status="run" result="completed" time="0.014" timestamp="2026-12-19T03:55:23.933" classname="FutureTest" />
+    <testcase name="CallableCapturesAreReleasedBeforeCompletionObservation" file="cpp\tests\future_test.cc" line="269" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.948" classname="FutureTest" />
+    <testcase name="ConcurrentMigratingFiberStacksHaveIndependentLifetime" file="cpp\tests\future_test.cc" line="297" status="run" result="completed" time="0.003" timestamp="2026-12-19T03:55:23.948" classname="FutureTest" />
+  </testsuite>
+  <testsuite name="Http1CodecTest" tests="19" failures="0" disabled="0" skipped="0" errors="0" time="0.004" timestamp="2026-12-19T03:55:23.952">
+    <testcase name="FindsHeaderBlockEndWithCrlf" file="cpp\tests\http1_codec_test.cc" line="27" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.952" classname="Http1CodecTest" />
+    <testcase name="ParsesRequestHead" file="cpp\tests\http1_codec_test.cc" line="33" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.952" classname="Http1CodecTest" />
+    <testcase name="ParsesResponseHead" file="cpp\tests\http1_codec_test.cc" line="49" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.952" classname="Http1CodecTest" />
+    <testcase name="ParsesSwitchingProtocolsResponse" file="cpp\tests\http1_codec_test.cc" line="60" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.952" classname="Http1CodecTest" />
+    <testcase name="RejectsMalformedRequestLine" file="cpp\tests\http1_codec_test.cc" line="71" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.952" classname="Http1CodecTest" />
+    <testcase name="PlansBodyFraming" file="cpp\tests\http1_codec_test.cc" line="77" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.952" classname="Http1CodecTest" />
+    <testcase name="PlansResponseBodyWithoutBodyStatuses" file="cpp\tests\http1_codec_test.cc" line="92" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.952" classname="Http1CodecTest" />
+    <testcase name="EncodesChunks" file="cpp\tests\http1_codec_test.cc" line="106" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.952" classname="Http1CodecTest" />
+    <testcase name="DecodesChunkedBodyWhole" file="cpp\tests\http1_codec_test.cc" line="114" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.952" classname="Http1CodecTest" />
+    <testcase name="DecodesChunkedBodyBytewise" file="cpp\tests\http1_codec_test.cc" line="125" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.952" classname="Http1CodecTest" />
+    <testcase name="DecodesChunkedWithExtensionsAndTrailers" file="cpp\tests\http1_codec_test.cc" line="138" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.952" classname="Http1CodecTest" />
+    <testcase name="DecodesTrailerSectionSplitAcrossFeeds" file="cpp\tests\http1_codec_test.cc" line="155" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.952" classname="Http1CodecTest" />
+    <testcase name="EncodesALastChunkWithTrailers" file="cpp\tests\http1_codec_test.cc" line="170" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.952" classname="Http1CodecTest" />
+    <testcase name="RejectsBadChunkSize" file="cpp\tests\http1_codec_test.cc" line="176" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.952" classname="Http1CodecTest" />
+    <testcase name="BoundsChunkLinesAndTrailers" file="cpp\tests\http1_codec_test.cc" line="183" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.952" classname="Http1CodecTest" />
+    <testcase name="RejectsDecodedBodyBeforeExceedingLimit" file="cpp\tests\http1_codec_test.cc" line="199" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.953" classname="Http1CodecTest" />
+    <testcase name="SerializesRequestAndResponse" file="cpp\tests\http1_codec_test.cc" line="208" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.953" classname="Http1CodecTest" />
+    <testcase name="ComputesWebSocketAccept" file="cpp\tests\http1_codec_test.cc" line="219" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:23.953" classname="Http1CodecTest" />
+    <testcase name="GeneratesDistinctWebSocketKeys" file="cpp\tests\http1_codec_test.cc" line="225" status="run" result="completed" time="0.002" timestamp="2026-12-19T03:55:23.954" classname="Http1CodecTest" />
+  </testsuite>
+  <testsuite name="Http1ConnectionTest" tests="10" failures="0" disabled="0" skipped="0" errors="0" time="0.021" timestamp="2026-12-19T03:55:23.957">
+    <testcase name="BufferedRequestResponseRoundTrip" file="cpp\tests\http1_connection_test.cc" line="50" status="run" result="completed" time="0.008" timestamp="2026-12-19T03:55:23.957" classname="Http1ConnectionTest" />
+    <testcase name="ChunkedStreamingResponse" file="cpp\tests\http1_connection_test.cc" line="80" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:23.965" classname="Http1ConnectionTest" />
+    <testcase name="StreamsAChunkedRequestBody" file="cpp\tests\http1_connection_test.cc" line="136" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:23.966" classname="Http1ConnectionTest" />
+    <testcase name="RejectsContentLengthOnAStreamedRequestBody" file="cpp\tests\http1_connection_test.cc" line="178" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.967" classname="Http1ConnectionTest" />
+    <testcase name="DeliversChunkedTrailers" file="cpp\tests\http1_connection_test.cc" line="200" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:23.968" classname="Http1ConnectionTest" />
+    <testcase name="RejectsMultipleConcurrentRequests" file="cpp\tests\http1_connection_test.cc" line="245" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.969" classname="Http1ConnectionTest" />
+    <testcase name="NegotiatesHttp1OverTlsViaAlpn" file="cpp\tests\http1_connection_test.cc" line="271" status="run" result="completed" time="0.004" timestamp="2026-12-19T03:55:23.970" classname="Http1ConnectionTest" />
+    <testcase name="CleartextHttp1OnlyServerServesExplicitHttp1Client" file="cpp\tests\http1_connection_test.cc" line="314" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.974" classname="Http1ConnectionTest" />
+    <testcase name="StreamsAnAcceptedRequestBodyToTheHandler" file="cpp\tests\http1_connection_test.cc" line="346" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:23.975" classname="Http1ConnectionTest" />
+    <testcase name="StreamsAnAcceptedRequestBodyOverHttp2" file="cpp\tests\http1_connection_test.cc" line="426" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:23.976" classname="Http1ConnectionTest" />
+  </testsuite>
+  <testsuite name="Http2Test" tests="10" failures="0" disabled="0" skipped="0" errors="0" time="0.012" timestamp="2026-12-19T03:55:23.978">
+    <testcase name="MultiplexesBufferedAndStreamingResponses" file="cpp\tests\http2_test.cc" line="41" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:23.978" classname="Http2Test" />
+    <testcase name="DeliversTrailersAfterTheBody" file="cpp\tests\http2_test.cc" line="97" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.979" classname="Http2Test" />
+    <testcase name="ReportsAnEmptyTrailerSectionWhenThePeerSendsNone" file="cpp\tests\http2_test.cc" line="156" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.980" classname="Http2Test" />
+    <testcase name="StreamsARequestBodyWrittenAfterTheHeaders" file="cpp\tests\http2_test.cc" line="180" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:23.981" classname="Http2Test" />
+    <testcase name="DeliversAPushedResponseOnTheAssociatedStream" file="cpp\tests\http2_test.cc" line="247" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:23.982" classname="Http2Test" />
+    <testcase name="DeliversNoPushWhenTheClientDidNotEnableIt" file="cpp\tests\http2_test.cc" line="305" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.983" classname="Http2Test" />
+    <testcase name="CancellingAPushedResponseRefusesIt" file="cpp\tests\http2_test.cc" line="335" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:23.984" classname="Http2Test" />
+    <testcase name="PropagatesHandlerStatusAsHttpResponse" file="cpp\tests\http2_test.cc" line="373" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:23.985" classname="Http2Test" />
+    <testcase name="ExtendedConnectCarriesDuplexData" file="cpp\tests\http2_test.cc" line="393" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:23.986" classname="Http2Test" />
+    <testcase name="NegotiatesTlsWithH2AlpnAndVerifiesPeer" file="cpp\tests\http2_test.cc" line="458" status="run" result="completed" time="0.002" timestamp="2026-12-19T03:55:23.987" classname="Http2Test" />
+  </testsuite>
+  <testsuite name="Http2ConcurrencyTest" tests="2" failures="0" disabled="0" skipped="0" errors="0" time="0.079" timestamp="2026-12-19T03:55:23.990">
+    <testcase name="ManyConcurrentRequestsOnOneConnection" file="cpp\tests\http2_concurrency_test.cc" line="36" status="run" result="completed" time="0.04" timestamp="2026-12-19T03:55:23.990" classname="Http2ConcurrencyTest" />
+    <testcase name="ConcurrentRequestsAlongsideALongLivedResponseStream" file="cpp\tests\http2_concurrency_test.cc" line="98" status="run" result="completed" time="0.039" timestamp="2026-12-19T03:55:24.031" classname="Http2ConcurrencyTest" />
+  </testsuite>
+  <testsuite name="HttpConnectCleanupTest" tests="6" failures="0" disabled="0" skipped="0" errors="0" time="0.13" timestamp="2026-12-19T03:55:24.070">
+    <testcase name="RepeatedRefusalsCloseEveryTcpHandle" file="cpp\tests\http_connect_cleanup_test.cc" line="114" status="run" result="completed" time="0.004" timestamp="2026-12-19T03:55:24.070" classname="HttpConnectCleanupTest" />
+    <testcase name="SuccessfulResultDoesNotCycleThroughConnectCallback" file="cpp\tests\http_connect_cleanup_test.cc" line="129" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.075" classname="HttpConnectCleanupTest" />
+    <testcase name="CancelBeforeResolutionDoesNotLeaveAConnection" file="cpp\tests\http_connect_cleanup_test.cc" line="152" status="run" result="completed" time="0.002" timestamp="2026-12-19T03:55:24.076" classname="HttpConnectCleanupTest" />
+    <testcase name="ConcurrentRefusalsAndCancellationReleaseHandles" file="cpp\tests\http_connect_cleanup_test.cc" line="166" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:24.078" classname="HttpConnectCleanupTest" />
+    <testcase name="CancelStalledTlsHandshakeClosesConnectedHandle" file="cpp\tests\http_connect_cleanup_test.cc" line="185" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.079" classname="HttpConnectCleanupTest" />
+    <testcase name="DeadlineClosesStalledTlsHandshake" file="cpp\tests\http_connect_cleanup_test.cc" line="205" status="run" result="completed" time="0.12" timestamp="2026-12-19T03:55:24.079" classname="HttpConnectCleanupTest" />
+  </testsuite>
+  <testsuite name="HttpUrlTest" tests="9" failures="0" disabled="0" skipped="0" errors="0" time="0." timestamp="2026-12-19T03:55:24.200">
+    <testcase name="ParsesSchemeHostPortAndTarget" file="cpp\tests\http_url_test.cc" line="24" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.200" classname="HttpUrlTest" />
+    <testcase name="AppliesTheSchemeDefaultPortAndOmitsItFromTheAuthority" file="cpp\tests\http_url_test.cc" line="38" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.201" classname="HttpUrlTest" />
+    <testcase name="GivesAPathlessUrlTheRoot" file="cpp\tests\http_url_test.cc" line="52" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.201" classname="HttpUrlTest" />
+    <testcase name="HandlesIpV6LiteralsWithAndWithoutAPort" file="cpp\tests\http_url_test.cc" line="64" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.201" classname="HttpUrlTest" />
+    <testcase name="LowercasesTheScheme" file="cpp\tests\http_url_test.cc" line="79" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.201" classname="HttpUrlTest" />
+    <testcase name="RejectsUrlsItCannotDial" file="cpp\tests\http_url_test.cc" line="89" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.201" classname="HttpUrlTest" />
+    <testcase name="RoundTripsThroughToString" file="cpp\tests\http_url_test.cc" line="99" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.201" classname="HttpUrlTest" />
+    <testcase name="ResolvesTheRedirectFormsThatOccurInPractice" file="cpp\tests\http_url_test.cc" line="109" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.201" classname="HttpUrlTest" />
+    <testcase name="ResolvedReferencesCarryTheirOwnQueryAndDropFragments" file="cpp\tests\http_url_test.cc" line="139" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.201" classname="HttpUrlTest" />
+  </testsuite>
+  <testsuite name="HttpFetchTest" tests="12" failures="0" disabled="0" skipped="0" errors="0" time="0.058" timestamp="2026-12-19T03:55:24.201">
+    <testcase name="FetchesABufferedBody" file="cpp\tests\http_fetch_test.cc" line="125" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:24.201" classname="HttpFetchTest" />
+    <testcase name="MapsAnErrorResponseOntoAStatus" file="cpp\tests\http_fetch_test.cc" line="135" status="run" result="completed" time="0.002" timestamp="2026-12-19T03:55:24.203" classname="HttpFetchTest" />
+    <testcase name="FollowsARedirectChain" file="cpp\tests\http_fetch_test.cc" line="150" status="run" result="completed" time="0.002" timestamp="2026-12-19T03:55:24.205" classname="HttpFetchTest" />
+    <testcase name="StopsAfterMaxRedirects" file="cpp\tests\http_fetch_test.cc" line="161" status="run" result="completed" time="0.002" timestamp="2026-12-19T03:55:24.208" classname="HttpFetchTest" />
+    <testcase name="ZeroMaxRedirectsReturnsTheRedirectItself" file="cpp\tests\http_fetch_test.cc" line="174" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:24.211" classname="HttpFetchTest" />
+    <testcase name="ARedirectWithoutALocationIsTheResponse" file="cpp\tests\http_fetch_test.cc" line="186" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:24.212" classname="HttpFetchTest" />
+    <testcase name="RewritesTheMethodOn303ButNotOn307" file="cpp\tests\http_fetch_test.cc" line="196" status="run" result="completed" time="0.002" timestamp="2026-12-19T03:55:24.213" classname="HttpFetchTest" />
+    <testcase name="StreamsToASinkAndReportsProgress" file="cpp\tests\http_fetch_test.cc" line="215" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:24.216" classname="HttpFetchTest" />
+    <testcase name="ASinkFailureFailsTheFetch" file="cpp\tests\http_fetch_test.cc" line="243" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:24.217" classname="HttpFetchTest" />
+    <testcase name="EnforcesTheBufferedBodyLimit" file="cpp\tests\http_fetch_test.cc" line="256" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:24.219" classname="HttpFetchTest" />
+    <testcase name="ABodyLargerThanTheBufferStreamsInsteadOfFailing" file="cpp\tests\http_fetch_test.cc" line="267" status="run" result="completed" time="0.039" timestamp="2026-12-19T03:55:24.220" classname="HttpFetchTest" />
+    <testcase name="RejectsUrlsAndOptionsItCannotUse" file="cpp\tests\http_fetch_test.cc" line="304" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.259" classname="HttpFetchTest" />
+  </testsuite>
+  <testsuite name="HttpConnectionPoolTest" tests="7" failures="0" disabled="0" skipped="0" errors="0" time="0.018" timestamp="2026-12-19T03:55:24.259">
+    <testcase name="SharesOneConnectionBetweenLiveLeases" file="cpp\tests\http_connection_pool_test.cc" line="84" status="run" result="completed" time="0.003" timestamp="2026-12-19T03:55:24.259" classname="HttpConnectionPoolTest" />
+    <testcase name="ClosesTheConnectionWhenTheLastLeaseGoes" file="cpp\tests\http_connection_pool_test.cc" line="111" status="run" result="completed" time="0.003" timestamp="2026-12-19T03:55:24.263" classname="HttpConnectionPoolTest" />
+    <testcase name="ConcurrentAcquiresOfAColdOriginDialOnce" file="cpp\tests\http_connection_pool_test.cc" line="137" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:24.266" classname="HttpConnectionPoolTest" />
+    <testcase name="KeepsOriginsAndTrustSettingsApart" file="cpp\tests\http_connection_pool_test.cc" line="161" status="run" result="completed" time="0.005" timestamp="2026-12-19T03:55:24.268" classname="HttpConnectionPoolTest" />
+    <testcase name="DoesNotPoolHttp1Connections" file="cpp\tests\http_connection_pool_test.cc" line="184" status="run" result="completed" time="0.002" timestamp="2026-12-19T03:55:24.274" classname="HttpConnectionPoolTest" />
+    <testcase name="ReportsADialFailureToEveryWaiter" file="cpp\tests\http_connection_pool_test.cc" line="205" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.277" classname="HttpConnectionPoolTest" />
+    <testcase name="RejectsAnOriginWithoutAHostOrPort" file="cpp\tests\http_connection_pool_test.cc" line="223" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.278" classname="HttpConnectionPoolTest" />
+  </testsuite>
+  <testsuite name="HttpDownloadTest" tests="14" failures="0" disabled="0" skipped="1" errors="0" time="0.102" timestamp="2026-12-19T03:55:24.278">
+    <testcase name="DownloadsVerifiesAndCreatesParentDirectories" file="cpp\tests\http_download_test.cc" line="119" status="run" result="completed" time="0.014" timestamp="2026-12-19T03:55:24.278" classname="HttpDownloadTest" />
+    <testcase name="PoolCancellationWakesIdleResponseAndRemovesTemporary" file="cpp\tests\http_download_test.cc" line="142" status="run" result="completed" time="0.007" timestamp="2026-12-19T03:55:24.292" classname="HttpDownloadTest" />
+    <testcase name="ConcurrentDownloadsUseIndependentTemporaries" file="cpp\tests\http_download_test.cc" line="178" status="run" result="completed" time="0.011" timestamp="2026-12-19T03:55:24.299" classname="HttpDownloadTest" />
+    <testcase name="UnicodeDestinationSupportsPublicationAndHashing" file="cpp\tests\http_download_test.cc" line="202" status="run" result="completed" time="0.01" timestamp="2026-12-19T03:55:24.310" classname="HttpDownloadTest" />
+    <testcase name="AVerifiedCacheHitDoesNotReachTheNetwork" file="cpp\tests\http_download_test.cc" line="215" status="run" result="completed" time="0.01" timestamp="2026-12-19T03:55:24.321" classname="HttpDownloadTest" />
+    <testcase name="AnExistingFileWithTheWrongDigestIsRefetched" file="cpp\tests\http_download_test.cc" line="233" status="run" result="completed" time="0.025" timestamp="2026-12-19T03:55:24.332" classname="HttpDownloadTest" />
+    <testcase name="WithoutADigestAnyExistingFileIsACacheHit" file="cpp\tests\http_download_test.cc" line="257" status="run" result="completed" time="0.006" timestamp="2026-12-19T03:55:24.357" classname="HttpDownloadTest" />
+    <testcase name="ADigestMismatchFailsAndLeavesNothingBehind" file="cpp\tests\http_download_test.cc" line="275" status="run" result="completed" time="0.002" timestamp="2026-12-19T03:55:24.363" classname="HttpDownloadTest" />
+    <testcase name="UnavailableCacheMetadataReturnsStatus" file="cpp\tests\http_download_test.cc" line="294" status="run" result="skipped" time="0.002" timestamp="2026-12-19T03:55:24.366" classname="HttpDownloadTest">
+      <skipped message="cpp\tests\http_download_test.cc:307&#x0A;Host can inspect directories without search permission&#x0A;"><![CDATA[cpp\tests\http_download_test.cc:307
+Host can inspect directories without search permission
+]]></skipped>
+    </testcase>
+    <testcase name="AFailedRequestLeavesNoTemporary" file="cpp\tests\http_download_test.cc" line="316" status="run" result="completed" time="0.002" timestamp="2026-12-19T03:55:24.369" classname="HttpDownloadTest" />
+    <testcase name="ReportsProgressWithTheContentLengthAsTheTotal" file="cpp\tests\http_download_test.cc" line="331" status="run" result="completed" time="0.002" timestamp="2026-12-19T03:55:24.371" classname="HttpDownloadTest" />
+    <testcase name="RequiresADestination" file="cpp\tests\http_download_test.cc" line="349" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.374" classname="HttpDownloadTest" />
+    <testcase name="FileSha1ReadsAFileAndReportsAMissingOne" file="cpp\tests\http_download_test.cc" line="356" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:24.374" classname="HttpDownloadTest" />
+    <testcase name="FileSha1HandlesAnEmptyFileAndOneLargerThanItsBuffer" file="cpp\tests\http_download_test.cc" line="371" status="run" result="completed" time="0.005" timestamp="2026-12-19T03:55:24.375" classname="HttpDownloadTest" />
+  </testsuite>
+  <testsuite name="HttpSseWireStreamTest" tests="11" failures="0" disabled="0" skipped="0" errors="0" time="0.044" timestamp="2026-12-19T03:55:24.381">
+    <testcase name="FragmentedRecordsPreserveCrlfFieldsAndFinalData" file="cpp\tests\http_sse_wire_stream_test.cc" line="78" status="run" result="completed" time="0.005" timestamp="2026-12-19T03:55:24.381" classname="HttpSseWireStreamTest" />
+    <testcase name="AnswersCorsPreflight" file="cpp\tests\http_sse_wire_stream_test.cc" line="142" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:24.387" classname="HttpSseWireStreamTest" />
+    <testcase name="AdmitsBrowsersWithoutBeingConfigured" file="cpp\tests\http_sse_wire_stream_test.cc" line="179" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.388" classname="HttpSseWireStreamTest" />
+    <testcase name="ACorsPolicyCanBeNarrowedOrTurnedOff" file="cpp\tests\http_sse_wire_stream_test.cc" line="190" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.388" classname="HttpSseWireStreamTest" />
+    <testcase name="ExchangesWireMessagesOverHttp2Sse" file="cpp\tests\http_sse_wire_stream_test.cc" line="263" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:24.388" classname="HttpSseWireStreamTest" />
+    <testcase name="PullAdaptersFinishCleanlyAfterConcurrentHalfClose" file="cpp\tests\http_sse_wire_stream_test.cc" line="355" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:24.390" classname="HttpSseWireStreamTest" />
+    <testcase name="ExchangesTerminalMessagesOverTls" file="cpp\tests\http_sse_wire_stream_test.cc" line="415" status="run" result="completed" time="0.003" timestamp="2026-12-19T03:55:24.392" classname="HttpSseWireStreamTest" />
+    <testcase name="StreamsOutboundOverHttp11" file="cpp\tests\http_sse_wire_stream_test.cc" line="555" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:24.395" classname="HttpSseWireStreamTest" />
+    <testcase name="SustainsAPipelinedEchoWithConcurrentPosts" file="cpp\tests\http_sse_wire_stream_test.cc" line="607" status="run" result="completed" time="0.024" timestamp="2026-12-19T03:55:24.397" classname="HttpSseWireStreamTest" />
+    <testcase name="AdvertisesBothOutboundModesOnConnect" file="cpp\tests\http_sse_wire_stream_test.cc" line="701" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:24.422" classname="HttpSseWireStreamTest" />
+    <testcase name="FallsBackToPostsWhenTheServerIsSilentOnModes" file="cpp\tests\http_sse_wire_stream_test.cc" line="731" status="run" result="completed" time="0.002" timestamp="2026-12-19T03:55:24.423" classname="HttpSseWireStreamTest" />
+  </testsuite>
+  <testsuite name="ServerHeadersTest" tests="3" failures="0" disabled="0" skipped="0" errors="0" time="0." timestamp="2026-12-19T03:55:24.425">
+    <testcase name="StatesHowEachKindOfReplyMayBeCached" file="cpp\tests\http_sse_wire_stream_test.cc" line="213" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.425" classname="ServerHeadersTest" />
+    <testcase name="NeverOverridesWhatARouteAlreadySaid" file="cpp\tests\http_sse_wire_stream_test.cc" line="233" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.425" classname="ServerHeadersTest" />
+    <testcase name="RefusesAValueThatWouldSplitTheHeaderBlock" file="cpp\tests\http_sse_wire_stream_test.cc" line="253" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.425" classname="ServerHeadersTest" />
+  </testsuite>
+  <testsuite name="ChunkStoreReaderTest" tests="19" failures="0" disabled="0" skipped="0" errors="0" time="0.122" timestamp="2026-12-19T03:55:24.425">
+    <testcase name="ConsumedPendingFetchReleasesPayloadWhileReaderLives" file="cpp\tests\chunk_store_reader_test.cc" line="71" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.425" classname="ChunkStoreReaderTest" />
+    <testcase name="StopsAfterOrderedFinalFragment" file="cpp\tests\chunk_store_reader_test.cc" line="101" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.425" classname="ChunkStoreReaderTest" />
+    <testcase name="LogicalReadCompletesBufferedChunksInline" file="cpp\tests\chunk_store_reader_test.cc" line="125" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.425" classname="ChunkStoreReaderTest" />
+    <testcase name="ConcurrentLogicalReadsDoNotLoseValues" file="cpp\tests\chunk_store_reader_test.cc" line="170" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.426" classname="ChunkStoreReaderTest" />
+    <testcase name="PendingSimpleReadersShareStacklessStorePumps" file="cpp\tests\chunk_store_reader_test.cc" line="200" status="run" result="completed" time="0.023" timestamp="2026-12-19T03:55:24.427" classname="ChunkStoreReaderTest" />
+    <testcase name="CancelPendingSimpleReadReleasesItsSourceWait" file="cpp\tests\chunk_store_reader_test.cc" line="230" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.450" classname="ChunkStoreReaderTest" />
+    <testcase name="PendingBatchWaitsForEarlierSimpleRead" file="cpp\tests\chunk_store_reader_test.cc" line="243" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.450" classname="ChunkStoreReaderTest" />
+    <testcase name="LogicalBatchesPreserveObjectsAndBoundReservations" file="cpp\tests\chunk_store_reader_test.cc" line="284" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.451" classname="ChunkStoreReaderTest" />
+    <testcase name="CancellationWakesAnEmptyLogicalBatch" file="cpp\tests\chunk_store_reader_test.cc" line="325" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.452" classname="ChunkStoreReaderTest" />
+    <testcase name="CancellationWakesAnEmptyLogicalRead" file="cpp\tests\chunk_store_reader_test.cc" line="334" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.452" classname="ChunkStoreReaderTest" />
+    <testcase name="PopReplacesStoredPayloadWithTombstone" file="cpp\tests\chunk_store_reader_test.cc" line="343" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.452" classname="ChunkStoreReaderTest" />
+    <testcase name="CancelInterruptsPendingStoreRead" file="cpp\tests\chunk_store_reader_test.cc" line="363" status="run" result="completed" time="0.008" timestamp="2026-12-19T03:55:24.452" classname="ChunkStoreReaderTest" />
+    <testcase name="DoneWaitsWhenObservedBeforeCompletion" file="cpp\tests\chunk_store_reader_test.cc" line="375" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.461" classname="ChunkStoreReaderTest" />
+    <testcase name="CancellingOneNextFutureDoesNotPoisonReader" file="cpp\tests\chunk_store_reader_test.cc" line="386" status="run" result="completed" time="0.002" timestamp="2026-12-19T03:55:24.461" classname="ChunkStoreReaderTest" />
+    <testcase name="ConcurrentRequestsUsePrefetchedResultsInOrder" file="cpp\tests\chunk_store_reader_test.cc" line="409" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.463" classname="ChunkStoreReaderTest" />
+    <testcase name="StickyMimetypeExpandsOrderedChunkMetadata" file="cpp\tests\chunk_store_reader_test.cc" line="433" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.464" classname="ChunkStoreReaderTest" />
+    <testcase name="UnorderedReaderDoesNotExpandStickyMimetype" file="cpp\tests\chunk_store_reader_test.cc" line="497" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.464" classname="ChunkStoreReaderTest" />
+    <testcase name="ManyReadersShareStacklessPump" file="cpp\tests\chunk_store_reader_test.cc" line="527" status="run" result="completed" time="0.008" timestamp="2026-12-19T03:55:24.464" classname="ChunkStoreReaderTest" />
+    <testcase name="BufferedFragmentReachesALaterReader" file="cpp\tests\chunk_store_reader_test.cc" line="546" status="run" result="completed" time="0.075" timestamp="2026-12-19T03:55:24.472" classname="ChunkStoreReaderTest" />
+  </testsuite>
+  <testsuite name="ChunkStoreReaderWedgeTest" tests="4" failures="0" disabled="0" skipped="0" errors="0" time="0.067" timestamp="2026-12-19T03:55:24.548">
+    <testcase name="ReadParkedBeforeTheWriteIsWokenByIt" file="cpp\tests\chunk_store_reader_wedge_test.cc" line="88" status="run" result="completed" time="0.024" timestamp="2026-12-19T03:55:24.548" classname="ChunkStoreReaderWedgeTest" />
+    <testcase name="ConcurrentNodesEachWakeTheirOwnReader" file="cpp\tests\chunk_store_reader_wedge_test.cc" line="121" status="run" result="completed" time="0.013" timestamp="2026-12-19T03:55:24.573" classname="ChunkStoreReaderWedgeTest" />
+    <testcase name="ConcurrentNodesWrittenThroughTheirWriter" file="cpp\tests\chunk_store_reader_wedge_test.cc" line="172" status="run" result="completed" time="0.018" timestamp="2026-12-19T03:55:24.586" classname="ChunkStoreReaderWedgeTest" />
+    <testcase name="ConcurrentStreamBoundNodesWakeTheirReaders" file="cpp\tests\chunk_store_reader_wedge_test.cc" line="229" status="run" result="completed" time="0.01" timestamp="2026-12-19T03:55:24.604" classname="ChunkStoreReaderWedgeTest" />
+  </testsuite>
+  <testsuite name="FiberReapingTest" tests="4" failures="0" disabled="0" skipped="0" errors="0" time="0.015" timestamp="2026-12-19T03:55:24.615">
+    <testcase name="CancellingAFinishedTaskIsSafe" file="cpp\tests\fiber_reaping_test.cc" line="54" status="run" result="completed" time="0.003" timestamp="2026-12-19T03:55:24.615" classname="FiberReapingTest" />
+    <testcase name="CancellingWithoutAwaitingIsSafe" file="cpp\tests\fiber_reaping_test.cc" line="69" status="run" result="completed" time="0.003" timestamp="2026-12-19T03:55:24.619" classname="FiberReapingTest" />
+    <testcase name="ManyTasksCancelledConcurrentlyAreAllReaped" file="cpp\tests\fiber_reaping_test.cc" line="78" status="run" result="completed" time="0.008" timestamp="2026-12-19T03:55:24.622" classname="FiberReapingTest" />
+    <testcase name="CancellingBeforeTheWorkRunsStillCancels" file="cpp\tests\fiber_reaping_test.cc" line="108" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.630" classname="FiberReapingTest" />
+  </testsuite>
+  <testsuite name="RemoteCallWedgeTest" tests="2" failures="0" disabled="0" skipped="0" errors="0" time="0.122" timestamp="2026-12-19T03:55:24.631">
+    <testcase name="OneCallOverAnInProcessPairCompletes" file="cpp\tests\remote_call_wedge_test.cc" line="240" status="run" result="completed" time="0.002" timestamp="2026-12-19T03:55:24.631" classname="RemoteCallWedgeTest" />
+    <testcase name="ConcurrentCallsAcrossConnectionsAllComplete" file="cpp\tests\remote_call_wedge_test.cc" line="255" status="run" result="completed" time="0.119" timestamp="2026-12-19T03:55:24.633" classname="RemoteCallWedgeTest" />
+  </testsuite>
+  <testsuite name="ChunkStoreWriterTest" tests="19" failures="0" disabled="0" skipped="0" errors="0" time="0.01" timestamp="2026-12-19T03:55:24.753">
+    <testcase name="BatchesAndClosesStore" file="cpp\tests\chunk_store_writer_test.cc" line="271" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.753" classname="ChunkStoreWriterTest" />
+    <testcase name="AdmissionWaitsOnlyWhenBufferIsFull" file="cpp\tests\chunk_store_writer_test.cc" line="286" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.753" classname="ChunkStoreWriterTest" />
+    <testcase name="OffsetAssignsExplicitSequences" file="cpp\tests\chunk_store_writer_test.cc" line="304" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.753" classname="ChunkStoreWriterTest" />
+    <testcase name="StickyMimetypeCompressesOnlyContiguousWrites" file="cpp\tests\chunk_store_writer_test.cc" line="315" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.753" classname="ChunkStoreWriterTest" />
+    <testcase name="AbortFailsQueuedWritesAndClosesProducer" file="cpp\tests\chunk_store_writer_test.cc" line="372" status="run" result="completed" time="0.003" timestamp="2026-12-19T03:55:24.753" classname="ChunkStoreWriterTest" />
+    <testcase name="FailedGracefulCloseCanBeRetriedAsAbort" file="cpp\tests\chunk_store_writer_test.cc" line="385" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.757" classname="ChunkStoreWriterTest" />
+    <testcase name="AsynchronousCloseNotifiesEveryDrainWaiter" file="cpp\tests\chunk_store_writer_test.cc" line="403" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.757" classname="ChunkStoreWriterTest" />
+    <testcase name="AsynchronousCloseFailureNotifiesDrainWaiters" file="cpp\tests\chunk_store_writer_test.cc" line="427" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.757" classname="ChunkStoreWriterTest" />
+    <testcase name="AsynchronousAbortPreservesTerminalStatusForDrains" file="cpp\tests\chunk_store_writer_test.cc" line="446" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.757" classname="ChunkStoreWriterTest" />
+    <testcase name="TeesOnlyStoreConfirmedFragments" file="cpp\tests\chunk_store_writer_test.cc" line="465" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:24.757" classname="ChunkStoreWriterTest" />
+    <testcase name="SlowByteTeeBoundsPendingWorkAndPreservesOrder" file="cpp\tests\chunk_store_writer_test.cc" line="557" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.758" classname="ChunkStoreWriterTest" />
+    <testcase name="CancellationWakesAdmissionsBehindSlowByteTee" file="cpp\tests\chunk_store_writer_test.cc" line="561" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.758" classname="ChunkStoreWriterTest" />
+    <testcase name="CancellingOperationWaitersPreservesNormalEof" file="cpp\tests\chunk_store_writer_test.cc" line="565" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.758" classname="ChunkStoreWriterTest" />
+    <testcase name="LocalTeePreservesObjectWithoutEncoding" file="cpp\tests\chunk_store_writer_test.cc" line="629" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.759" classname="ChunkStoreWriterTest" />
+    <testcase name="MixedTeesEncodeOnlyByteDestination" file="cpp\tests\chunk_store_writer_test.cc" line="676" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.759" classname="ChunkStoreWriterTest" />
+    <testcase name="ByteTeeEncodingFailurePreservesStoredObject" file="cpp\tests\chunk_store_writer_test.cc" line="716" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.759" classname="ChunkStoreWriterTest" />
+    <testcase name="DrainTeesAClosureMarkerAfterTheData" file="cpp\tests\chunk_store_writer_test.cc" line="738" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.759" classname="ChunkStoreWriterTest" />
+    <testcase name="ClosureMarkerFailureStillClosesTheStore" file="cpp\tests\chunk_store_writer_test.cc" line="791" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.760" classname="ChunkStoreWriterTest" />
+    <testcase name="ManyWritersShareStacklessPump" file="cpp\tests\chunk_store_writer_test.cc" line="810" status="run" result="completed" time="0.003" timestamp="2026-12-19T03:55:24.760" classname="ChunkStoreWriterTest" />
+  </testsuite>
+  <testsuite name="AsyncNodeFinalization" tests="3" failures="0" disabled="0" skipped="0" errors="0" time="0." timestamp="2026-12-19T03:55:24.763">
+    <testcase name="IntentionalAbortDoesNotWarnOnLateFinalization" file="cpp\tests\async_node_test.cc" line="55" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.763" classname="AsyncNodeFinalization" />
+    <testcase name="WriterCancellationDoesNotWarnOnLateFinalization" file="cpp\tests\async_node_test.cc" line="69" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.764" classname="AsyncNodeFinalization" />
+    <testcase name="UnexpectedAbortStillWarnsAndPreservesStatus" file="cpp\tests\async_node_test.cc" line="79" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.764" classname="AsyncNodeFinalization" />
+  </testsuite>
+  <testsuite name="ChunkObjectTest" tests="8" failures="0" disabled="0" skipped="0" errors="0" time="0.001" timestamp="2026-12-19T03:55:24.764">
+    <testcase name="AValueWrittenAndReadLocallyIsNeverEncoded" file="cpp\tests\async_node_test.cc" line="143" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.764" classname="ChunkObjectTest" />
+    <testcase name="EveryReaderGetsItsOwnCopy" file="cpp\tests\async_node_test.cc" line="160" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.765" classname="ChunkObjectTest" />
+    <testcase name="AskingForTheChunkProducesTheBytes" file="cpp\tests\async_node_test.cc" line="182" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.765" classname="ChunkObjectTest" />
+    <testcase name="AReaderWantingAnotherTypeFallsBackToTheBytes" file="cpp\tests\async_node_test.cc" line="201" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.765" classname="ChunkObjectTest" />
+    <testcase name="AnObjectCarryingChunkIsNotEmptyAndNotNull" file="cpp\tests\async_node_test.cc" line="218" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.766" classname="ChunkObjectTest" />
+    <testcase name="MaterializeIsIdempotentAndReleasesTheValue" file="cpp\tests\async_node_test.cc" line="230" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.766" classname="ChunkObjectTest" />
+    <testcase name="ATagMismatchDoesNotCast" file="cpp\tests\async_node_test.cc" line="243" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.766" classname="ChunkObjectTest" />
+    <testcase name="MatchingTagDoesNotCastAnotherObjectClass" file="cpp\tests\async_node_test.cc" line="270" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.766" classname="ChunkObjectTest" />
+  </testsuite>
+  <testsuite name="AsyncNodeTest" tests="9" failures="0" disabled="0" skipped="0" errors="0" time="0.001" timestamp="2026-12-19T03:55:24.766">
+    <testcase name="SerializesAndStreamsObjects" file="cpp\tests\async_node_test.cc" line="280" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.766" classname="AsyncNodeTest" />
+    <testcase name="RawAndLogicalReadsHaveIndependentPositions" file="cpp\tests\async_node_test.cc" line="293" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.766" classname="AsyncNodeTest" />
+    <testcase name="FinalizeWritesTheLastValueAndCloses" file="cpp\tests\async_node_test.cc" line="311" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.766" classname="AsyncNodeTest" />
+    <testcase name="FinalizeWithoutWaitingStillEndsTheStream" file="cpp\tests\async_node_test.cc" line="324" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.767" classname="AsyncNodeTest" />
+    <testcase name="FinalizeCanLeaveTheWriterOpen" file="cpp\tests\async_node_test.cc" line="338" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.767" classname="AsyncNodeTest" />
+    <testcase name="CloseEndsAStreamWithNoFinality" file="cpp\tests\async_node_test.cc" line="351" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.767" classname="AsyncNodeTest" />
+    <testcase name="CompletionObservationPreservesUnreadData" file="cpp\tests\async_node_test.cc" line="360" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.767" classname="AsyncNodeTest" />
+    <testcase name="CancelledObservationLeavesWriterOpen" file="cpp\tests\async_node_test.cc" line="374" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.767" classname="AsyncNodeTest" />
+    <testcase name="NodeMapCachesAndDiscardsIdentity" file="cpp\tests\async_node_test.cc" line="385" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.768" classname="AsyncNodeTest" />
+  </testsuite>
+  <testsuite name="NodeMap" tests="1" failures="0" disabled="0" skipped="0" errors="0" time="0." timestamp="2026-12-19T03:55:24.768">
+    <testcase name="ImportsWholeNodeReferencesWithoutCopyingTheirStreams" file="cpp\tests\async_node_test.cc" line="395" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.768" classname="NodeMap" />
+  </testsuite>
+  <testsuite name="AsyncNodeReferences" tests="8" failures="0" disabled="0" skipped="0" errors="0" time="0.011" timestamp="2026-12-19T03:55:24.768">
+    <testcase name="ReadsFragmentWindowsInSourceOrder" file="cpp\tests\async_node_test.cc" line="416" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.768" classname="AsyncNodeReferences" />
+    <testcase name="DisabledFollowingLeavesRawReferenceReadable" file="cpp\tests\async_node_test.cc" line="444" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.768" classname="AsyncNodeReferences" />
+    <testcase name="LeafLimitDoesNotCountReferenceFragments" file="cpp\tests\async_node_test.cc" line="464" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.768" classname="AsyncNodeReferences" />
+    <testcase name="MissingTargetAndCycleHaveDistinctStatuses" file="cpp\tests\async_node_test.cc" line="480" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.769" classname="AsyncNodeReferences" />
+    <testcase name="TimedOutDescendantResumesAtItsPosition" file="cpp\tests\async_node_test.cc" line="496" status="run" result="completed" time="0.009" timestamp="2026-12-19T03:55:24.769" classname="AsyncNodeReferences" />
+    <testcase name="PendingRootReadAcceptsLaterReferenceAndEmptyFragments" file="cpp\tests\async_node_test.cc" line="514" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.778" classname="AsyncNodeReferences" />
+    <testcase name="EmptyWindowNeedsNoTargetResolution" file="cpp\tests\async_node_test.cc" line="540" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.779" classname="AsyncNodeReferences" />
+    <testcase name="HostMayOpenUncachedDurableTargets" file="cpp\tests\async_node_test.cc" line="553" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.779" classname="AsyncNodeReferences" />
+  </testsuite>
+  <testsuite name="NodeMapRetirement" tests="4" failures="0" disabled="0" skipped="0" errors="0" time="0." timestamp="2026-12-19T03:55:24.779">
+    <testcase name="FinalityKeepsMirrorUntilWriteClosure" file="cpp\tests\async_node_test.cc" line="567" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.779" classname="NodeMapRetirement" />
+    <testcase name="DelayedCleanupPreservesReplacement" file="cpp\tests\async_node_test.cc" line="584" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.779" classname="NodeMapRetirement" />
+    <testcase name="CancellationAndDeadlinePreserveOpenBindings" file="cpp\tests\async_node_test.cc" line="596" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.779" classname="NodeMapRetirement" />
+    <testcase name="AbortedClosureReleasesBindingAndMapHasNoCycle" file="cpp\tests\async_node_test.cc" line="612" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.779" classname="NodeMapRetirement" />
+  </testsuite>
+  <testsuite name="ActionLimiterTest" tests="1" failures="0" disabled="0" skipped="0" errors="0" time="0." timestamp="2026-12-19T03:55:24.779">
+    <testcase name="TryAcquireReportsImmediateCapacity" file="cpp\tests\action_test.cc" line="100" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.779" classname="ActionLimiterTest" />
+  </testsuite>
+  <testsuite name="ActionTest" tests="19" failures="0" disabled="0" skipped="0" errors="0" time="0.023" timestamp="2026-12-19T03:55:24.779">
+    <testcase name="NestedActionsDoNotForwardAuthorizationReferences" file="cpp\tests\action_test.cc" line="109" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.779" classname="ActionTest" />
+    <testcase name="StandaloneNestedActionsShareTheRootLimiter" file="cpp\tests\action_test.cc" line="123" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.779" classname="ActionTest" />
+    <testcase name="PortIdsUseDefaultsUntilExplicitlyRemapped" file="cpp\tests\action_test.cc" line="151" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.780" classname="ActionTest" />
+    <testcase name="FailedCallCanRetry" file="cpp\tests\action_test.cc" line="176" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.780" classname="ActionTest" />
+    <testcase name="UncontendedSessionHandlerStartsWithoutAFiber" file="cpp\tests\action_test.cc" line="185" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.780" classname="ActionTest" />
+    <testcase name="SaturatedSessionLimiterRetainsTheFiberPath" file="cpp\tests\action_test.cc" line="207" status="run" result="completed" time="0.017" timestamp="2026-12-19T03:55:24.780" classname="ActionTest" />
+    <testcase name="CancellationReleasesFastPathLimiterCapacity" file="cpp\tests\action_test.cc" line="244" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.797" classname="ActionTest" />
+    <testcase name="InputAutofillRetainsTheFiberPath" file="cpp\tests\action_test.cc" line="277" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.797" classname="ActionTest" />
+    <testcase name="LocalRunStreamsDataAndPublishesStatus" file="cpp\tests\action_test.cc" line="296" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.797" classname="ActionTest" />
+    <testcase name="RejectsAPortNameUsedInBothDirections" file="cpp\tests\action_test.cc" line="323" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.798" classname="ActionTest" />
+    <testcase name="HandlerFailureAbortsUnfinishedOutput" file="cpp\tests\action_test.cc" line="346" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.798" classname="ActionTest" />
+    <testcase name="AuthorizationEnvelopeAndActionHelpersAreNative" file="cpp\tests\action_test.cc" line="366" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.798" classname="ActionTest" />
+    <testcase name="CancellingAnUnacknowledgedCallCompletesDispatchWaiters" file="cpp\tests\action_test.cc" line="444" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.799" classname="ActionTest" />
+    <testcase name="CancellingAnAcceptedCallPreservesItsDispatchResult" file="cpp\tests\action_test.cc" line="460" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.799" classname="ActionTest" />
+    <testcase name="RemoteCallHasSymmetricInputOutputAndStatus" file="cpp\tests\action_test.cc" line="498" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.799" classname="ActionTest" />
+    <testcase name="RemoteReferenceReplaysEarlierAndLaterFragments" file="cpp\tests\action_test.cc" line="533" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.800" classname="ActionTest" />
+    <testcase name="MirrorReuseChecksEachReferenceWithTheHostResolver" file="cpp\tests\action_test.cc" line="595" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.801" classname="ActionTest" />
+    <testcase name="RemoteReferenceWindowsReuseOneMirror" file="cpp\tests\action_test.cc" line="631" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.801" classname="ActionTest" />
+    <testcase name="RemoteNestedReferencesStartDescendantMirrors" file="cpp\tests\action_test.cc" line="697" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.802" classname="ActionTest" />
+  </testsuite>
+  <testsuite name="Action" tests="1" failures="0" disabled="0" skipped="0" errors="0" time="0." timestamp="2026-12-19T03:55:24.803">
+    <testcase name="CancellingAnUnstartedChildReleasesItsParentRegistration" file="cpp\tests\action_test.cc" line="752" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.803" classname="Action" />
+  </testsuite>
+  <testsuite name="ActionStreamsTest" tests="4" failures="0" disabled="0" skipped="0" errors="0" time="0.017" timestamp="2026-12-19T03:55:24.803">
+    <testcase name="ReferencesCrossUnawareActionsAndPrivateNodeMaps" file="cpp\tests\action_test.cc" line="766" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.803" classname="ActionStreamsTest" />
+    <testcase name="RemoteReferencesExposeReadableProducerNodes" file="cpp\tests\action_test.cc" line="827" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.804" classname="ActionStreamsTest" />
+    <testcase name="ReferencesAndPayloadCrossTwoSessionHops" file="cpp\tests\action_test.cc" line="883" status="run" result="completed" time="0.015" timestamp="2026-12-19T03:55:24.805" classname="ActionStreamsTest" />
+    <testcase name="ReferenceCodecValidatesUntrustedFields" file="cpp\tests\action_test.cc" line="986" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.820" classname="ActionStreamsTest" />
+  </testsuite>
+  <testsuite name="ActionLogTest" tests="20" failures="0" disabled="0" skipped="0" errors="0" time="0.01" timestamp="2026-12-19T03:55:24.820">
+    <testcase name="TheLogPortCannotBeDeclaredInASchema" file="cpp\tests\action_log_test.cc" line="134" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.820" classname="ActionLogTest" />
+    <testcase name="TheLogPortIsInNoSchemaAndNoActionMessage" file="cpp\tests\action_log_test.cc" line="145" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.820" classname="ActionLogTest" />
+    <testcase name="OnlyARunningActionMayLog" file="cpp\tests\action_log_test.cc" line="155" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.820" classname="ActionLogTest" />
+    <testcase name="AStringIsTextWhereAPutOfOneIsBytes" file="cpp\tests\action_log_test.cc" line="168" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.820" classname="ActionLogTest" />
+    <testcase name="EveryStringLikeSpellingIsText" file="cpp\tests\action_log_test.cc" line="189" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.820" classname="ActionLogTest" />
+    <testcase name="AnExplicitMimetypeWins" file="cpp\tests\action_log_test.cc" line="215" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.821" classname="ActionLogTest" />
+    <testcase name="LogfFormatsLikeStrFormat" file="cpp\tests\action_log_test.cc" line="228" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.821" classname="ActionLogTest" />
+    <testcase name="EveryLogCarriesATimestamp" file="cpp\tests\action_log_test.cc" line="250" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.821" classname="ActionLogTest" />
+    <testcase name="AnExplicitLevelBeatsOneInTheMetadataMap" file="cpp\tests\action_log_test.cc" line="263" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.821" classname="ActionLogTest" />
+    <testcase name="AnUnknownLevelIsRefusedBeforeAnythingIsWritten" file="cpp\tests\action_log_test.cc" line="278" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.821" classname="ActionLogTest" />
+    <testcase name="AStatusChunkIsRefused" file="cpp\tests\action_log_test.cc" line="291" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.821" classname="ActionLogTest" />
+    <testcase name="AnUnclaimedLocalLogMaterialisesNoNode" file="cpp\tests\action_log_test.cc" line="311" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.822" classname="ActionLogTest" />
+    <testcase name="AClaimedLogPortCarriesTheChunksAndClosesItself" file="cpp\tests\action_log_test.cc" line="331" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.822" classname="ActionLogTest" />
+    <testcase name="AnUnclaimedNestedLogFlowsThroughItsParent" file="cpp\tests\action_log_test.cc" line="381" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.822" classname="ActionLogTest" />
+    <testcase name="AChattyActionNobodyDrainsStillFinishes" file="cpp\tests\action_log_test.cc" line="428" status="run" result="completed" time="0.006" timestamp="2026-12-19T03:55:24.823" classname="ActionLogTest" />
+    <testcase name="ALogAfterTheActionFinishedIsReportedAndNotAnError" file="cpp\tests\action_log_test.cc" line="445" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.829" classname="ActionLogTest" />
+    <testcase name="AFailingActionStillReportsItsLogs" file="cpp\tests\action_log_test.cc" line="460" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.829" classname="ActionLogTest" />
+    <testcase name="LevelNamesRoundTripAndAcceptTheCommonAliases" file="cpp\tests\action_log_test.cc" line="478" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.829" classname="ActionLogTest" />
+    <testcase name="ADispatchedActionsLogsReachTheCaller" file="cpp\tests\action_log_test.cc" line="494" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.829" classname="ActionLogTest" />
+    <testcase name="ADispatchedActionThatNeverLogsStillEndsItsLogStream" file="cpp\tests\action_log_test.cc" line="548" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.830" classname="ActionLogTest" />
+  </testsuite>
+  <testsuite name="DescribeSchemaTest" tests="5" failures="0" disabled="0" skipped="0" errors="0" time="0." timestamp="2026-12-19T03:55:24.831">
+    <testcase name="WritesEveryPortField" file="cpp\tests\actions_describe_test.cc" line="98" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.831" classname="DescribeSchemaTest" />
+    <testcase name="OmitsWhatIsDefaulted" file="cpp\tests\actions_describe_test.cc" line="120" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.831" classname="DescribeSchemaTest" />
+    <testcase name="HidesAutofilledInputsFromCallers" file="cpp\tests\actions_describe_test.cc" line="138" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.831" classname="DescribeSchemaTest" />
+    <testcase name="PreservesBooleanAndUnionJsonSchemas" file="cpp\tests\actions_describe_test.cc" line="192" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.831" classname="DescribeSchemaTest" />
+    <testcase name="NeverWritesAUserFacingFlag" file="cpp\tests\actions_describe_test.cc" line="216" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.831" classname="DescribeSchemaTest" />
+  </testsuite>
+  <testsuite name="SchemaFromDescriptionTest" tests="2" failures="0" disabled="0" skipped="0" errors="0" time="0." timestamp="2026-12-19T03:55:24.831">
+    <testcase name="RoundTripsWhatCanTravel" file="cpp\tests\actions_describe_test.cc" line="150" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.831" classname="SchemaFromDescriptionTest" />
+    <testcase name="DropsAnOlderClientsUserFacingFlag" file="cpp\tests\actions_describe_test.cc" line="179" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.831" classname="SchemaFromDescriptionTest" />
+  </testsuite>
+  <testsuite name="ParseDescribeRequestTest" tests="4" failures="0" disabled="0" skipped="0" errors="0" time="0." timestamp="2026-12-19T03:55:24.831">
+    <testcase name="AbsentIsTheDefaultRequest" file="cpp\tests\actions_describe_test.cc" line="228" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.831" classname="ParseDescribeRequestTest" />
+    <testcase name="ReadsAnObjectAndABareArray" file="cpp\tests\actions_describe_test.cc" line="239" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.831" classname="ParseDescribeRequestTest" />
+    <testcase name="RejectsAPatternThatIsNotOne" file="cpp\tests\actions_describe_test.cc" line="256" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.832" classname="ParseDescribeRequestTest" />
+    <testcase name="RejectsUnsupportedRe2Syntax" file="cpp\tests\actions_describe_test.cc" line="272" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.832" classname="ParseDescribeRequestTest" />
+  </testsuite>
+  <testsuite name="DescribeRequestTest" tests="3" failures="0" disabled="0" skipped="0" errors="0" time="0.002" timestamp="2026-12-19T03:55:24.832">
+    <testcase name="Re2PatternsKeepFullMatchSemantics" file="cpp\tests\actions_describe_test.cc" line="262" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:24.832" classname="DescribeRequestTest" />
+    <testcase name="NestedRepetitionHandlesALongNonmatch" file="cpp\tests\actions_describe_test.cc" line="282" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.834" classname="DescribeRequestTest" />
+    <testcase name="HidesReservedNamesUnlessAsked" file="cpp\tests\actions_describe_test.cc" line="305" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.835" classname="DescribeRequestTest" />
+  </testsuite>
+  <testsuite name="ParseDescribeQueryTest" tests="2" failures="0" disabled="0" skipped="0" errors="0" time="0." timestamp="2026-12-19T03:55:24.835">
+    <testcase name="ReadsTheQueryString" file="cpp\tests\actions_describe_test.cc" line="288" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.835" classname="ParseDescribeQueryTest" />
+    <testcase name="EmptyIsTheDefaultRequest" file="cpp\tests\actions_describe_test.cc" line="299" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.835" classname="ParseDescribeQueryTest" />
+  </testsuite>
+  <testsuite name="DescribeRegistryTest" tests="3" failures="0" disabled="0" skipped="0" errors="0" time="0." timestamp="2026-12-19T03:55:24.835">
+    <testcase name="DescribesWhatIsRegistered" file="cpp\tests\actions_describe_test.cc" line="320" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.835" classname="DescribeRegistryTest" />
+    <testcase name="RunnableOnlyDropsPeerActions" file="cpp\tests\actions_describe_test.cc" line="338" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.835" classname="DescribeRegistryTest" />
+    <testcase name="FiltersByPattern" file="cpp\tests\actions_describe_test.cc" line="352" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.835" classname="DescribeRegistryTest" />
+  </testsuite>
+  <testsuite name="DescribedActionsTest" tests="1" failures="0" disabled="0" skipped="0" errors="0" time="0." timestamp="2026-12-19T03:55:24.835">
+    <testcase name="AcceptsAnEnvelopeOrABareArray" file="cpp\tests\actions_describe_test.cc" line="367" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.835" classname="DescribedActionsTest" />
+  </testsuite>
+  <testsuite name="BuiltinActionsTest" tests="10" failures="0" disabled="0" skipped="0" errors="0" time="0.002" timestamp="2026-12-19T03:55:24.835">
+    <testcase name="ABareRegistryAnswersForThem" file="cpp\tests\actions_describe_test.cc" line="393" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.835" classname="BuiltinActionsTest" />
+    <testcase name="AreListedAndSurviveACopy" file="cpp\tests\actions_describe_test.cc" line="403" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.835" classname="BuiltinActionsTest" />
+    <testcase name="CannotBeShadowedOrRemoved" file="cpp\tests\actions_describe_test.cc" line="416" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.835" classname="BuiltinActionsTest" />
+    <testcase name="AreHiddenFromAListingByDefault" file="cpp\tests\actions_describe_test.cc" line="433" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.835" classname="BuiltinActionsTest" />
+    <testcase name="ListActionsDescribesTheRegistry" file="cpp\tests\actions_describe_test.cc" line="511" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.836" classname="BuiltinActionsTest" />
+    <testcase name="GetSchemaDescribesOneAction" file="cpp\tests\actions_describe_test.cc" line="526" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.836" classname="BuiltinActionsTest" />
+    <testcase name="GetSchemaIsNotFoundForAnUnknownName" file="cpp\tests\actions_describe_test.cc" line="545" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.837" classname="BuiltinActionsTest" />
+    <testcase name="GetSchemaIsInvalidArgumentForNoName" file="cpp\tests\actions_describe_test.cc" line="553" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.837" classname="BuiltinActionsTest" />
+    <testcase name="PingEchoes" file="cpp\tests\actions_describe_test.cc" line="561" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.837" classname="BuiltinActionsTest" />
+    <testcase name="ListActionsHonoursItsRequest" file="cpp\tests\actions_describe_test.cc" line="569" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.837" classname="BuiltinActionsTest" />
+  </testsuite>
+  <testsuite name="ExceptionBoundaryTest" tests="3" failures="0" disabled="0" skipped="0" errors="0" time="0." timestamp="2026-12-19T03:55:24.838">
+    <testcase name="AThrowingOnMessageAbortsTheStreamNotTheProcess" file="cpp\tests\exception_boundary_test.cc" line="58" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.838" classname="ExceptionBoundaryTest" />
+    <testcase name="AThrowingCodecBecomesAnErrorStatus" file="cpp\tests\exception_boundary_test.cc" line="97" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.838" classname="ExceptionBoundaryTest" />
+    <testcase name="AThrowingActionHandlerFailsTheAction" file="cpp\tests\exception_boundary_test.cc" line="137" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.839" classname="ExceptionBoundaryTest" />
+  </testsuite>
+  <testsuite name="ServiceTest" tests="13" failures="0" disabled="0" skipped="0" errors="0" time="0.286" timestamp="2026-12-19T03:55:24.839">
+    <testcase name="CreatesAnEmptyRegistryWhenGivenNone" file="cpp\tests\service_test.cc" line="73" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.839" classname="ServiceTest" />
+    <testcase name="ServesAStreamThatCameFromNowhereInParticular" file="cpp\tests\service_test.cc" line="81" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.839" classname="ServiceTest" />
+    <testcase name="TheConnectionHookRunsBeforeTheSessionStartsPumping" file="cpp\tests\service_test.cc" line="98" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.839" classname="ServiceTest" />
+    <testcase name="ARejectingHookRefusesTheConnectionAndLeavesNothingBehind" file="cpp\tests\service_test.cc" line="125" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.839" classname="ServiceTest" />
+    <testcase name="StopAcceptingRefusesNewConnections" file="cpp\tests\service_test.cc" line="142" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.839" classname="ServiceTest" />
+    <testcase name="DrainReturnsImmediatelyWithNothingInFlight" file="cpp\tests\service_test.cc" line="154" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:24.839" classname="ServiceTest" />
+    <testcase name="DrainReportsWhatItCouldNotWaitOut" file="cpp\tests\service_test.cc" line="161" status="run" result="completed" time="0.278" timestamp="2026-12-19T03:55:24.839" classname="ServiceTest" />
+    <testcase name="AbortEndsEverySession" file="cpp\tests\service_test.cc" line="177" status="run" result="completed" time="0.005" timestamp="2026-12-19T03:55:25.118" classname="ServiceTest" />
+    <testcase name="EachConnectionGetsItsOwnRegistryCopyWhenAsked" file="cpp\tests\service_test.cc" line="193" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:25.123" classname="ServiceTest" />
+    <testcase name="ReplacingTheRegistryDoesNotDisturbLiveSessions" file="cpp\tests\service_test.cc" line="220" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.125" classname="ServiceTest" />
+    <testcase name="RejectsANullStreamAndAnUnknownSession" file="cpp\tests\service_test.cc" line="238" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.125" classname="ServiceTest" />
+    <testcase name="DestructionWithALiveSessionDoesNotBlock" file="cpp\tests\service_test.cc" line="249" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.125" classname="ServiceTest" />
+    <testcase name="AcceptIntoNoOpsOnceItsServiceIsGone" file="cpp\tests\service_test.cc" line="263" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.126" classname="ServiceTest" />
+  </testsuite>
+  <testsuite name="SessionTest" tests="19" failures="0" disabled="0" skipped="0" errors="0" time="0.122" timestamp="2026-12-19T03:55:25.126">
+    <testcase name="DoneWaitsForActionCompletionAfterHalfClose" file="cpp\tests\session_test.cc" line="145" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.126" classname="SessionTest" />
+    <testcase name="AbortRetiresCancelledCallsWithoutWaitingForPeerCompletion" file="cpp\tests\session_test.cc" line="171" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.126" classname="SessionTest" />
+    <testcase name="StreamRetentionExpiryCancelsRetainedCallsAndLocalActions" file="cpp\tests\session_test.cc" line="206" status="run" result="completed" time="0.104" timestamp="2026-12-19T03:55:25.127" classname="SessionTest" />
+    <testcase name="CloseMarkerRacingLocalAbortKeepsUnrelatedNodesUsable" file="cpp\tests\session_test.cc" line="241" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:25.232" classname="SessionTest" />
+    <testcase name="CloseMarkerPreservesStorageClosureFailure" file="cpp\tests\session_test.cc" line="302" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.233" classname="SessionTest" />
+    <testcase name="CloseMarkerClosesAnAlreadyFinalMirror" file="cpp\tests\session_test.cc" line="325" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.233" classname="SessionTest" />
+    <testcase name="CompletedCallRetiresOptedInPortsAfterStorageClosure" file="cpp\tests\session_test.cc" line="352" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.233" classname="SessionTest" />
+    <testcase name="DispatchRejectionClosesMappedOutputsAndCompletionStorage" file="cpp\tests\session_test.cc" line="424" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:25.234" classname="SessionTest" />
+    <testcase name="FinishedStreamsReleaseTheirSessionCallbackState" file="cpp\tests\session_test.cc" line="465" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:25.236" classname="SessionTest" />
+    <testcase name="DispatchesFragmentsIntoItsNodeMap" file="cpp\tests\session_test.cc" line="515" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.237" classname="SessionTest" />
+    <testcase name="FiberDispatchesOneFragmentWithoutNestedFibers" file="cpp\tests\session_test.cc" line="531" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.237" classname="SessionTest" />
+    <testcase name="FiberDispatchesActionMessageWithoutNestedFibers" file="cpp\tests\session_test.cc" line="558" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.237" classname="SessionTest" />
+    <testcase name="LocalObjectAdmissionDoesNotRequireSerialization" file="cpp\tests\session_test.cc" line="589" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.238" classname="SessionTest" />
+    <testcase name="DispatchReceiptMayFollowCompletionWithoutLosingTheStream" file="cpp\tests\session_test.cc" line="616" status="run" result="completed" time="0.002" timestamp="2026-12-19T03:55:25.239" classname="SessionTest" />
+    <testcase name="UnownedDispatchReceiptsStillValidateTheirPayload" file="cpp\tests\session_test.cc" line="690" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.241" classname="SessionTest" />
+    <testcase name="RetiredActionCompletionIsExplicitValidatedAndBounded" file="cpp\tests\session_test.cc" line="709" status="run" result="completed" time="0.005" timestamp="2026-12-19T03:55:25.241" classname="SessionTest" />
+    <testcase name="RetiredPeerCancellationDoesNotAbortReplacementTransport" file="cpp\tests\session_test.cc" line="773" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:25.246" classname="SessionTest" />
+    <testcase name="ReceiveAdapterReturnsStreamIdAndSessionHalfClose" file="cpp\tests\session_test.cc" line="843" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.248" classname="SessionTest" />
+    <testcase name="AbortStatusPrecedesDoneCallback" file="cpp\tests\session_test.cc" line="866" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.248" classname="SessionTest" />
+  </testsuite>
+  <testsuite name="InProcessWireStreamTest" tests="12" failures="0" disabled="0" skipped="0" errors="0" time="0.066" timestamp="2026-12-19T03:55:25.248">
+    <testcase name="ObjectAdmissionWeightCannotOverflow" file="cpp\tests\in_process_wire_stream_test.cc" line="46" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.248" classname="InProcessWireStreamTest" />
+    <testcase name="DoneWaitsForTheTerminalMessageCallback" file="cpp\tests\in_process_wire_stream_test.cc" line="58" status="run" result="completed" time="0.04" timestamp="2026-12-19T03:55:25.248" classname="InProcessWireStreamTest" />
+    <testcase name="QueuedObjectAdmissionMeasuresEachValueOnce" file="cpp\tests\in_process_wire_stream_test.cc" line="161" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:25.289" classname="InProcessWireStreamTest" />
+    <testcase name="DrainingRestoresOutgoingObjectByteAdmission" file="cpp\tests\in_process_wire_stream_test.cc" line="180" status="run" result="completed" time="0.002" timestamp="2026-12-19T03:55:25.291" classname="InProcessWireStreamTest" />
+    <testcase name="LocalObjectsNeedNoCodecAndRetainIdentity" file="cpp\tests\in_process_wire_stream_test.cc" line="250" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.294" classname="InProcessWireStreamTest" />
+    <testcase name="LargeLocalObjectUsesItsOwnedStorageForAdmission" file="cpp\tests\in_process_wire_stream_test.cc" line="288" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.294" classname="InProcessWireStreamTest" />
+    <testcase name="JsonAdmissionIncludesNestedStringsAndBinaryStorage" file="cpp\tests\in_process_wire_stream_test.cc" line="305" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.294" classname="InProcessWireStreamTest" />
+    <testcase name="SlowObjectConsumerBoundsOutgoingAdmissionAndAbortReleasesValues" file="cpp\tests\in_process_wire_stream_test.cc" line="327" status="run" result="completed" time="0.006" timestamp="2026-12-19T03:55:25.294" classname="InProcessWireStreamTest" />
+    <testcase name="DeliversMessagesAndOrderedHalfClose" file="cpp\tests\in_process_wire_stream_test.cc" line="382" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.301" classname="InProcessWireStreamTest" />
+    <testcase name="PreservesSendOrderThroughBackpressure" file="cpp\tests\in_process_wire_stream_test.cc" line="443" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:25.301" classname="InProcessWireStreamTest" />
+    <testcase name="PreservesEachSendersOrderUnderConcurrency" file="cpp\tests\in_process_wire_stream_test.cc" line="506" status="run" result="completed" time="0.005" timestamp="2026-12-19T03:55:25.303" classname="InProcessWireStreamTest" />
+    <testcase name="CommunicatesAbortStatus" file="cpp\tests\in_process_wire_stream_test.cc" line="587" status="run" result="completed" time="0.006" timestamp="2026-12-19T03:55:25.308" classname="InProcessWireStreamTest" />
+  </testsuite>
+  <testsuite name="WireStreamWithRecvTest" tests="3" failures="0" disabled="0" skipped="0" errors="0" time="0.021" timestamp="2026-12-19T03:55:25.314">
+    <testcase name="PullsDataAndRemoteHalfCloseExactlyOnce" file="cpp\tests\wire_stream_with_recv_test.cc" line="32" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.314" classname="WireStreamWithRecvTest" />
+    <testcase name="TimeoutIsLocalAndAbortBeatsBufferedData" file="cpp\tests\wire_stream_with_recv_test.cc" line="65" status="run" result="completed" time="0.021" timestamp="2026-12-19T03:55:25.315" classname="WireStreamWithRecvTest" />
+    <testcase name="CancelledReceiveDoesNotConsumeNextMessage" file="cpp\tests\wire_stream_with_recv_test.cc" line="98" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.336" classname="WireStreamWithRecvTest" />
+  </testsuite>
+  <testsuite name="WebSocketWireStreamTest" tests="9" failures="0" disabled="0" skipped="0" errors="0" time="0.512" timestamp="2026-12-19T03:55:25.336">
+    <testcase name="SlowConsumerRetainsBurstWithinSmallReceiveBudget" file="cpp\tests\websocket_wire_stream_test.cc" line="149" status="run" result="completed" time="0.109" timestamp="2026-12-19T03:55:25.336" classname="WebSocketWireStreamTest" />
+    <testcase name="AbortReleasesAReaderWaitingForReceiveCapacity" file="cpp\tests\websocket_wire_stream_test.cc" line="153" status="run" result="completed" time="0.11" timestamp="2026-12-19T03:55:25.446" classname="WebSocketWireStreamTest" />
+    <testcase name="SlowConsumerRetainsBurstWithinByteBudget" file="cpp\tests\websocket_wire_stream_test.cc" line="157" status="run" result="completed" time="0.113" timestamp="2026-12-19T03:55:25.557" classname="WebSocketWireStreamTest" />
+    <testcase name="ClientAndServerExchangeBinaryWireProtocol" file="cpp\tests\websocket_wire_stream_test.cc" line="161" status="run" result="completed" time="0.01" timestamp="2026-12-19T03:55:25.670" classname="WebSocketWireStreamTest" />
+    <testcase name="ADeferredReaderStillGetsTheFirstMessage" file="cpp\tests\websocket_wire_stream_test.cc" line="248" status="run" result="completed" time="0.135" timestamp="2026-12-19T03:55:25.680" classname="WebSocketWireStreamTest" />
+    <testcase name="AbortAfterHalfCloseFinishesTheStream" file="cpp\tests\websocket_wire_stream_test.cc" line="327" status="run" result="completed" time="0.006" timestamp="2026-12-19T03:55:25.816" classname="WebSocketWireStreamTest" />
+    <testcase name="ClientAndServerExchangeOverHttp1" file="cpp\tests\websocket_wire_stream_test.cc" line="388" status="run" result="completed" time="0.004" timestamp="2026-12-19T03:55:25.822" classname="WebSocketWireStreamTest" />
+    <testcase name="PreservesEachSendersOrderUnderConcurrency" file="cpp\tests\websocket_wire_stream_test.cc" line="457" status="run" result="completed" time="0.005" timestamp="2026-12-19T03:55:25.827" classname="WebSocketWireStreamTest" />
+    <testcase name="ReassemblesMultipleLargeChunkedMessagesInOrder" file="cpp\tests\websocket_wire_stream_test.cc" line="550" status="run" result="completed" time="0.016" timestamp="2026-12-19T03:55:25.832" classname="WebSocketWireStreamTest" />
+  </testsuite>
+  <testsuite name="ChannelWireStreamFlush" tests="3" failures="0" disabled="0" skipped="0" errors="0" time="0." timestamp="2026-12-19T03:55:25.848">
+    <testcase name="WaitsForLocalBufferZeroWithoutHalfClosing" file="cpp\tests\websocket_wire_stream_test.cc" line="776" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.848" classname="ChannelWireStreamFlush" />
+    <testcase name="CancelledWaiterKeepsEndpointAndCloseWakesOtherWaiter" file="cpp\tests\websocket_wire_stream_test.cc" line="807" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.849" classname="ChannelWireStreamFlush" />
+    <testcase name="LocalAbortClosesAHeldTransportAndWakesFlush" file="cpp\tests\websocket_wire_stream_test.cc" line="839" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.849" classname="ChannelWireStreamFlush" />
+  </testsuite>
+  <testsuite name="LocalChunkStoreTest" tests="13" failures="0" disabled="0" skipped="0" errors="0" time="0.148" timestamp="2026-12-19T03:55:25.849">
+    <testcase name="PreservesSequenceAndArrivalOrder" file="cpp\tests\local_chunk_store_test.cc" line="43" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.849" classname="LocalChunkStoreTest" />
+    <testcase name="ArrivalOrderSpansBatches" file="cpp\tests\local_chunk_store_test.cc" line="69" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.849" classname="LocalChunkStoreTest" />
+    <testcase name="CloseWakesBlockedRead" file="cpp\tests\local_chunk_store_test.cc" line="92" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.850" classname="LocalChunkStoreTest" />
+    <testcase name="NextWakesAfterWriteAndClose" file="cpp\tests\local_chunk_store_test.cc" line="102" status="run" result="completed" time="0.021" timestamp="2026-12-19T03:55:25.850" classname="LocalChunkStoreTest" />
+    <testcase name="NextWakesAfterEarlierWaitTimesOut" file="cpp\tests\local_chunk_store_test.cc" line="124" status="run" result="completed" time="0.008" timestamp="2026-12-19T03:55:25.871" classname="LocalChunkStoreTest" />
+    <testcase name="CancellationWakesBlockedReadAndStoreRemainsUsable" file="cpp\tests\local_chunk_store_test.cc" line="139" status="run" result="completed" time="0.012" timestamp="2026-12-19T03:55:25.880" classname="LocalChunkStoreTest" />
+    <testcase name="ClearLeavesTombstone" file="cpp\tests\local_chunk_store_test.cc" line="154" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.893" classname="LocalChunkStoreTest" />
+    <testcase name="ClearTransfersObjectOwnershipOutOfTheStore" file="cpp\tests\local_chunk_store_test.cc" line="167" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.893" classname="LocalChunkStoreTest" />
+    <testcase name="ClearReleasesLargeBytePayloadCapacity" file="cpp\tests\local_chunk_store_test.cc" line="198" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:25.894" classname="LocalChunkStoreTest" />
+    <testcase name="ClearedHistoryPreservesMetadataAndBothOrders" file="cpp\tests\local_chunk_store_test.cc" line="231" status="run" result="completed" time="0.038" timestamp="2026-12-19T03:55:25.895" classname="LocalChunkStoreTest" />
+    <testcase name="ClearedSlotsStillConstrainSequenceAssignment" file="cpp\tests\local_chunk_store_test.cc" line="285" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.934" classname="LocalChunkStoreTest" />
+    <testcase name="LongConsumedStreamRetainsHistoricalReadsAndWakeups" file="cpp\tests\local_chunk_store_test.cc" line="301" status="run" result="completed" time="0.063" timestamp="2026-12-19T03:55:25.934" classname="LocalChunkStoreTest" />
+    <testcase name="ClearedRangesPreserveReferencesAndSequenceBoundary" file="cpp\tests\local_chunk_store_test.cc" line="332" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.998" classname="LocalChunkStoreTest" />
+  </testsuite>
+  <testsuite name="TraceContextTest" tests="7" failures="0" disabled="0" skipped="0" errors="0" time="0." timestamp="2026-12-19T03:55:25.998">
+    <testcase name="AbsentHeadersYieldNoContext" file="cpp\tests\obs_trace_context_test.cc" line="36" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.998" classname="TraceContextTest" />
+    <testcase name="ParsesValidTraceparent" file="cpp\tests\obs_trace_context_test.cc" line="42" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.998" classname="TraceContextTest" />
+    <testcase name="RejectsMalformedTraceparent" file="cpp\tests\obs_trace_context_test.cc" line="54" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.998" classname="TraceContextTest" />
+    <testcase name="RejectsTracestateWithoutTraceparent" file="cpp\tests\obs_trace_context_test.cc" line="70" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.998" classname="TraceContextTest" />
+    <testcase name="RejectsBaggageWithoutTraceparent" file="cpp\tests\obs_trace_context_test.cc" line="76" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.998" classname="TraceContextTest" />
+    <testcase name="ParsesTracestateAndBaggage" file="cpp\tests\obs_trace_context_test.cc" line="82" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.998" classname="TraceContextTest" />
+    <testcase name="InjectRoundTrips" file="cpp\tests\obs_trace_context_test.cc" line="99" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.998" classname="TraceContextTest" />
+  </testsuite>
+  <testsuite name="TracerUnconfiguredTest" tests="1" failures="0" disabled="0" skipped="0" errors="0" time="0." timestamp="2026-12-19T03:55:25.998">
+    <testcase name="ReturnsInactiveSpans" file="cpp\tests\obs_tracer_test.cc" line="61" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.998" classname="TracerUnconfiguredTest" />
+  </testsuite>
+  <testsuite name="TracerTest" tests="5" failures="0" disabled="0" skipped="0" errors="0" time="0." timestamp="2026-12-19T03:55:25.998">
+    <testcase name="ServerSpanContinuesRemoteTrace" file="cpp\tests\obs_tracer_test.cc" line="71" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.998" classname="TracerTest" />
+    <testcase name="ChildSpanSharesTraceAndParents" file="cpp\tests\obs_tracer_test.cc" line="91" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.998" classname="TracerTest" />
+    <testcase name="ErrorStatusIsRecorded" file="cpp\tests\obs_tracer_test.cc" line="110" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.999" classname="TracerTest" />
+    <testcase name="PropagatesBaggageToHeaders" file="cpp\tests\obs_tracer_test.cc" line="122" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.999" classname="TracerTest" />
+    <testcase name="RootSpanPinsPreassignedTraceId" file="cpp\tests\obs_tracer_test.cc" line="180" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.999" classname="TracerTest" />
+  </testsuite>
+  <testsuite name="TracerBaggagePromotionTest" tests="1" failures="0" disabled="0" skipped="0" errors="0" time="0." timestamp="2026-12-19T03:55:25.999">
+    <testcase name="ConfiguredBaggageKeysBecomeAttributes" file="cpp\tests\obs_tracer_test.cc" line="139" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.999" classname="TracerBaggagePromotionTest" />
+  </testsuite>
+  <testsuite name="ActionSpanTest" tests="8" failures="0" disabled="0" skipped="0" errors="0" time="0.001" timestamp="2026-12-19T03:55:25.999">
+    <testcase name="RunWithTraceparentEmitsServerSpan" file="cpp\tests\obs_action_span_test.cc" line="97" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.999" classname="ActionSpanTest" />
+    <testcase name="RunWithoutTraceparentEmitsNoTelemetry" file="cpp\tests\obs_action_span_test.cc" line="114" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.999" classname="ActionSpanTest" />
+    <testcase name="InconsistentTraceContextFailsTheAction" file="cpp\tests\obs_action_span_test.cc" line="123" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.999" classname="ActionSpanTest" />
+    <testcase name="FailingHandlerRecordsErrorStatus" file="cpp\tests\obs_action_span_test.cc" line="131" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:25.999" classname="ActionSpanTest" />
+    <testcase name="ExposesOwnTraceAndSpanIds" file="cpp\tests\obs_action_span_test.cc" line="155" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:26.000" classname="ActionSpanTest" />
+    <testcase name="UserSetSpanStatusIsNotOverridden" file="cpp\tests\obs_action_span_test.cc" line="184" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:26.000" classname="ActionSpanTest" />
+    <testcase name="UntracedActionHasEmptyIds" file="cpp\tests\obs_action_span_test.cc" line="205" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:26.000" classname="ActionSpanTest" />
+    <testcase name="NestedActionGetsChildSpanInSameTrace" file="cpp\tests\obs_action_span_test.cc" line="219" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:26.000" classname="ActionSpanTest" />
+  </testsuite>
+  <testsuite name="SessionStreamSpanTest" tests="2" failures="0" disabled="0" skipped="0" errors="0" time="0.008" timestamp="2026-12-19T03:55:26.000">
+    <testcase name="SessionSpanUsesSessionIdAsTrace" file="cpp\tests\obs_session_stream_test.cc" line="80" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:26.000" classname="SessionStreamSpanTest" />
+    <testcase name="StreamSpansSharePreassignedTraceAndRecordSends" file="cpp\tests\obs_session_stream_test.cc" line="94" status="run" result="completed" time="0.008" timestamp="2026-12-19T03:55:26.001" classname="SessionStreamSpanTest" />
+  </testsuite>
+  <testsuite name="SignallingTest" tests="2" failures="0" disabled="0" skipped="0" errors="0" time="0." timestamp="2026-12-19T03:55:26.009">
+    <testcase name="RoutesMessagesInOrderByIdentity" file="cpp\tests\signalling_test.cc" line="31" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:26.009" classname="SignallingTest" />
+    <testcase name="JsonRoundTripsStructuredErrors" file="cpp\tests\signalling_test.cc" line="73" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:26.010" classname="SignallingTest" />
+  </testsuite>
+  <testsuite name="WebRtcWireStreamTest" tests="2" failures="0" disabled="0" skipped="0" errors="0" time="0.018" timestamp="2026-12-19T03:55:26.010">
+    <testcase name="EstablishesAndFragmentsLargeWireMessages" file="cpp\tests\webrtc_wire_stream_test.cc" line="63" status="run" result="completed" time="0.013" timestamp="2026-12-19T03:55:26.010" classname="WebRtcWireStreamTest" />
+    <testcase name="EstablishesThroughWebSocketSignallingBridge" file="cpp\tests\webrtc_wire_stream_test.cc" line="146" status="run" result="completed" time="0.005" timestamp="2026-12-19T03:55:26.023" classname="WebRtcWireStreamTest" />
+  </testsuite>
+  <testsuite name="MultiplexedBinaryChannelTest" tests="5" failures="0" disabled="0" skipped="0" errors="0" time="0." timestamp="2026-12-19T03:55:26.029">
+    <testcase name="FramesThePayloadWithASequenceSuffix" file="cpp\tests\multiplexed_binary_channel_test.cc" line="120" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:26.029" classname="MultiplexedBinaryChannelTest" />
+    <testcase name="DeliversInSendOrderAcrossMembers" file="cpp\tests\multiplexed_binary_channel_test.cc" line="140" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:26.029" classname="MultiplexedBinaryChannelTest" />
+    <testcase name="CarriesAnEmptyPayload" file="cpp\tests\multiplexed_binary_channel_test.cc" line="165" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:26.029" classname="MultiplexedBinaryChannelTest" />
+    <testcase name="FailsOnAFrameWithoutItsSequence" file="cpp\tests\multiplexed_binary_channel_test.cc" line="188" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:26.029" classname="MultiplexedBinaryChannelTest" />
+    <testcase name="ReroutesPacketsFromAFailedMember" file="cpp\tests\multiplexed_binary_channel_test.cc" line="210" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:26.029" classname="MultiplexedBinaryChannelTest" />
+  </testsuite>
+  <testsuite name="PathMtuTest" tests="13" failures="0" disabled="0" skipped="0" errors="0" time="0." timestamp="2026-12-19T03:55:26.029">
+    <testcase name="ConvergesJustBelowThePathLimit" file="cpp\tests\path_mtu_test.cc" line="174" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:26.029" classname="PathMtuTest" />
+    <testcase name="LeavesTheAssociationAtTheBaseWhenNothingLargerFits" file="cpp\tests\path_mtu_test.cc" line="189" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:26.029" classname="PathMtuTest" />
+    <testcase name="ProbesPayloadsNetOfHeaderOverhead" file="cpp\tests\path_mtu_test.cc" line="198" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:26.029" classname="PathMtuTest" />
+    <testcase name="DoesNotHoldApplicationTrafficWhileProbing" file="cpp\tests\path_mtu_test.cc" line="212" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:26.029" classname="PathMtuTest" />
+    <testcase name="APeerThatAnswersNothingGivesUpWithoutTouchingTheStream" file="cpp\tests\path_mtu_test.cc" line="224" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:26.029" classname="PathMtuTest" />
+    <testcase name="ATransportThatIsNotReadyYetIsNotEvidenceAboutThePath" file="cpp\tests\path_mtu_test.cc" line="236" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:26.029" classname="PathMtuTest" />
+    <testcase name="ASecondSearchFindsAPathThatGrew" file="cpp\tests\path_mtu_test.cc" line="248" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:26.029" classname="PathMtuTest" />
+    <testcase name="ASecondSearchFindsAPathThatShrank" file="cpp\tests\path_mtu_test.cc" line="267" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:26.029" classname="PathMtuTest" />
+    <testcase name="BlackHoleReportsBelowTheThresholdAreOrdinaryLoss" file="cpp\tests\path_mtu_test.cc" line="284" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:26.029" classname="PathMtuTest" />
+    <testcase name="StoppingLeavesTheAssociationAtAConfirmedSize" file="cpp\tests\path_mtu_test.cc" line="303" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:26.029" classname="PathMtuTest" />
+    <testcase name="RejectsASizeThatOnlySurvivesOneProbeAtATime" file="cpp\tests\path_mtu_test.cc" line="319" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:26.029" classname="PathMtuTest" />
+    <testcase name="ABlackHoleAfterConfirmationFallsBackToTheBase" file="cpp\tests\path_mtu_test.cc" line="333" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:26.029" classname="PathMtuTest" />
+    <testcase name="RejectsIncoherentOptions" file="cpp\tests\path_mtu_test.cc" line="349" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:26.029" classname="PathMtuTest" />
+  </testsuite>
+  <testsuite name="WebSocketSignallingTest" tests="1" failures="0" disabled="0" skipped="0" errors="0" time="0.001" timestamp="2026-12-19T03:55:26.029">
+    <testcase name="BridgesNetworkClientToProgrammaticService" file="cpp\tests\websocket_signalling_test.cc" line="29" status="run" result="completed" time="0.001" timestamp="2026-12-19T03:55:26.029" classname="WebSocketSignallingTest" />
+  </testsuite>
+  <testsuite name="Delivery/HttpSseOutboundDeliveryTest" tests="2" failures="0" disabled="0" skipped="0" errors="0" time="0.011" timestamp="2026-12-19T03:55:26.031">
+    <testcase name="DeliversEveryMessageBeforeTheHalfClose/ConcurrentPosts" value_param="4-byte object &lt;00-00 00-00&gt;" file="cpp\tests\http_sse_wire_stream_test.cc" line="472" status="run" result="completed" time="0.008" timestamp="2026-12-19T03:55:26.031" classname="Delivery/HttpSseOutboundDeliveryTest" />
+    <testcase name="DeliversEveryMessageBeforeTheHalfClose/StreamedBody" value_param="4-byte object &lt;01-00 00-00&gt;" file="cpp\tests\http_sse_wire_stream_test.cc" line="472" status="run" result="completed" time="0.002" timestamp="2026-12-19T03:55:26.039" classname="Delivery/HttpSseOutboundDeliveryTest" />
+  </testsuite>
+</testsuites>

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="4" failures="0" disabled="0" errors="0" time="0.033" timestamp="2026-12-19T03:55:27.402" name="AllTests">
+  <testsuite name="FlowModuleCodec" tests="3" failures="0" disabled="0" skipped="0" errors="0" time="0.016" timestamp="2026-12-19T03:55:27.402">
+    <testcase name="RoundTripRebuildsCacheAndKeepsLogicalIdentity" file="cpp\tests\flow_module_codec_test.cc" line="24" status="run" result="completed" time="0.004" timestamp="2026-12-19T03:55:27.402" classname="FlowModuleCodec" />
+    <testcase name="ResolverAndUnboundAliasesCannotCrossBoundary" file="cpp\tests\flow_module_codec_test.cc" line="64" status="run" result="completed" time="0." timestamp="2026-12-19T03:55:27.407" classname="FlowModuleCodec" />
+    <testcase name="MalformedOversizedAndNonUtf8InputsAreRejected" file="cpp\tests\flow_module_codec_test.cc" line="83" status="run" result="completed" time="0.012" timestamp="2026-12-19T03:55:27.407" classname="FlowModuleCodec" />
+  </testsuite>
+  <testsuite name="FlowModuleLsp" tests="1" failures="0" disabled="0" skipped="0" errors="0" time="0.016" timestamp="2026-12-19T03:55:27.419">
+    <testcase name="RejectedUpdateKeepsAdmittedInputsAndOmissionClearsModules" file="cpp\tests\flow_module_lsp_test.cc" line="37" status="run" result="completed" time="0.016" timestamp="2026-12-19T03:55:27.419" classname="FlowModuleLsp" />
+  </testsuite>
+</testsuites>

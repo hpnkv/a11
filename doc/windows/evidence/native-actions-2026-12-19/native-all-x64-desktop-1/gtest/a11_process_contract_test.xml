@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="10" failures="0" disabled="0" errors="0" time="0.493" timestamp="2026-12-19T04:52:46.659" name="AllTests">
+  <testsuite name="ProcessContractTest" tests="10" failures="0" disabled="0" skipped="0" errors="0" time="0.492" timestamp="2026-12-19T04:52:46.660">
+    <testcase name="BinaryDuplexSeparatesErrorsAndWaitIsIdempotent" file="cpp\tests\process_contract_test.cc" line="65" status="run" result="completed" time="0.091" timestamp="2026-12-19T04:52:46.660" classname="ProcessContractTest" />
+    <testcase name="ArgumentsPreserveUnicodeQuotesEmptyAndTrailingSlashes" file="cpp\tests\process_contract_test.cc" line="97" status="run" result="completed" time="0.04" timestamp="2026-12-19T04:52:46.754" classname="ProcessContractTest" />
+    <testcase name="ExplicitEnvironmentIsUnicodeAndOverridesInheritedValues" file="cpp\tests\process_contract_test.cc" line="119" status="run" result="completed" time="0.035" timestamp="2026-12-19T04:52:46.795" classname="ProcessContractTest" />
+    <testcase name="NativeCommandInterpreterReceivesItsSwitches" file="cpp\tests\process_contract_test.cc" line="133" status="run" result="completed" time="0.042" timestamp="2026-12-19T04:52:46.831" classname="ProcessContractTest" />
+    <testcase name="RelocatedUnicodeProgramUsesChildPathAndWorkingDirectory" file="cpp\tests\process_contract_test.cc" line="150" status="run" result="completed" time="0.067" timestamp="2026-12-19T04:52:46.873" classname="ProcessContractTest" />
+    <testcase name="EofDoesNotMeanExitAndPendingWaitDoesNotBlockWorker" file="cpp\tests\process_contract_test.cc" line="176" status="run" result="completed" time="0.081" timestamp="2026-12-19T04:52:46.941" classname="ProcessContractTest" />
+    <testcase name="SaturatedOutputAndErrorsRemainLossless" file="cpp\tests\process_contract_test.cc" line="198" status="run" result="completed" time="0.053" timestamp="2026-12-19T04:52:47.023" classname="ProcessContractTest" />
+    <testcase name="DestructionCancelsBackpressuredWriteAndCleansChild" file="cpp\tests\process_contract_test.cc" line="212" status="run" result="completed" time="0.028" timestamp="2026-12-19T04:52:47.077" classname="ProcessContractTest" />
+    <testcase name="NormalParentExitCleansRemainingTree" file="cpp\tests\process_contract_test.cc" line="237" status="run" result="completed" time="0.039" timestamp="2026-12-19T04:52:47.105" classname="ProcessContractTest" />
+    <testcase name="InvalidLaunchDataFailsBeforeStarting" file="cpp\tests\process_contract_test.cc" line="269" status="run" result="completed" time="0.007" timestamp="2026-12-19T04:52:47.145" classname="ProcessContractTest" />
+  </testsuite>
+</testsuites>

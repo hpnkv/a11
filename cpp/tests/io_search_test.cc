@@ -32,9 +32,12 @@
 #endif
 
 #include "a11/internal/regex.h"
+#include "a11/io/arena.h"
 #include "a11/io/buffer.h"
+#include "a11/io/buffer_builder.h"
 #include "a11/io/file.h"
 #include "a11/io/navigation.h"
+#include "a11/io/read_all.h"
 #include "a11/search/tree.h"
 #include "thread/introspect.h"
 #include "thread/select.h"
@@ -894,6 +897,12 @@ TEST(IoBytes, ProtectedPageTails) {
       }
       EXPECT_EQ(io::FindBytePair(bytes, 'a', 'b', distance), reference);
     }
+    EXPECT_EQ(io::CountUtf8Codepoints(bytes),
+              io::CountUtf8Codepoints(bytes, io::ByteBackend::kScalar));
+    EXPECT_EQ(io::IsAsciiNoTabs(bytes),
+              io::IsAsciiNoTabs(bytes, io::ByteBackend::kScalar));
+    EXPECT_EQ(io::CommonPrefixLength(bytes, bytes), length);
+    EXPECT_EQ(io::CommonSuffixLength(bytes, bytes), length);
   }
 }
 
@@ -1064,6 +1073,202 @@ TEST(SearchFiles, ExplicitHiddenFileAndZeroLimit) {
   auto empty = search::SearchFiles(temp.path.string(), *query, {}, options);
   EXPECT_EQ(empty.stop, search::StopReason::kResultLimit);
   EXPECT_EQ(empty.discovered, 0);
+}
+
+TEST(IoBufferBuilder, PreallocatePostallocateZeroCopyAndReadAllBuffer) {
+  std::string expected;
+  expected.reserve(200000);
+  for (size_t i = 0; i < 200000; ++i) {
+    expected.push_back(static_cast<char>('a' + (i % 26)));
+  }
+
+  io::BufferBuilder builder({.slab_bytes = 16 * 1024});
+  size_t pos = 0;
+  size_t step = 333;
+  while (pos < expected.size()) {
+    const size_t take = std::min(step, expected.size() - pos);
+    auto span = builder.Preallocate(take, take * 2);
+    ASSERT_TRUE(span.ok()) << span.status();
+    ASSERT_GE(span->size(), take);
+    std::memcpy(span->data(), expected.data() + pos, take);
+    ASSERT_TRUE(builder.Postallocate(take).ok());
+    pos += take;
+    step = (step * 7 + 13) % 8192 + 1;
+  }
+  EXPECT_TRUE(absl::IsOutOfRange(builder.Postallocate(1)));
+  const io::Buffer built = builder.Finish();
+  EXPECT_TRUE(builder.empty());
+  EXPECT_EQ(built.size(), expected.size());
+  EXPECT_EQ(std::string(built), expected);
+
+  // BufferSliceOrCopy returns zero-copy pointer into single Cord chunk, and
+  // falls back to scratch only when crossing a chunk boundary.
+  std::string scratch;
+  auto view = io::SegmentedViewFromBuffer(built);
+  ASSERT_TRUE(view.ok());
+  EXPECT_EQ(view->size(), expected.size());
+  ASSERT_GT(view->segments().size(), 1U);
+  const size_t first_chunk_len = view->segments().front().size();
+  auto in_chunk = io::BufferSliceOrCopy(built, 10, 100, &scratch);
+  ASSERT_TRUE(in_chunk.ok());
+  EXPECT_EQ(*in_chunk, expected.substr(10, 100));
+  EXPECT_TRUE(scratch.empty());  // zero-copy!
+  auto across =
+      io::BufferSliceOrCopy(built, first_chunk_len - 12, 30, &scratch);
+  ASSERT_TRUE(across.ok());
+  EXPECT_EQ(*across, expected.substr(first_chunk_len - 12, 30));
+  EXPECT_EQ(scratch.size(), 30U);
+
+  // ReadAllBuffer streaming matches ReadAll with byte limits enforced.
+  size_t cursor = 0;
+  auto streamed = io::ReadAllBuffer(
+      [&](std::span<char> dst) -> absl::StatusOr<size_t> {
+        const size_t n = std::min<size_t>(
+            {dst.size(), expected.size() - cursor, size_t{4099}});
+        if (n > 0) {
+          std::memcpy(dst.data(), expected.data() + cursor, n);
+          cursor += n;
+        }
+        return n;
+      },
+      {.max_bytes = expected.size(), .block_bytes = 16 * 1024});
+  ASSERT_TRUE(streamed.ok()) << streamed.status();
+  EXPECT_EQ(std::string(*streamed), expected);
+
+  cursor = 0;
+  auto too_large = io::ReadAllBuffer(
+      [&](std::span<char> dst) -> absl::StatusOr<size_t> {
+        const size_t n = std::min<size_t>(dst.size(), expected.size() - cursor);
+        if (n > 0) {
+          std::memcpy(dst.data(), expected.data() + cursor, n);
+          cursor += n;
+        }
+        return n;
+      },
+      {.max_bytes = 1000, .block_bytes = 4096});
+  EXPECT_TRUE(absl::IsResourceExhausted(too_large.status()));
+}
+
+TEST(IoBufferExternal, ZeroCopyOwnershipRetainsBackingUntilCordDestroyed) {
+  auto released = std::make_shared<std::atomic<bool>>(false);
+
+  struct Tracker {
+    std::shared_ptr<std::atomic<bool>> flag;
+    std::unique_ptr<char[]> mem;
+
+    Tracker(std::shared_ptr<std::atomic<bool>> f, std::unique_ptr<char[]> m)
+        : flag(std::move(f)), mem(std::move(m)) {}
+
+    Tracker(Tracker&&) noexcept = default;
+
+    ~Tracker() {
+      if (flag) {
+        flag->store(true);
+      }
+    }
+  };
+
+  auto mem = std::make_unique_for_overwrite<char[]>(128);
+  std::memset(mem.get(), 'Z', 128);
+  const char* raw_ptr = mem.get();
+  {
+    io::Buffer buf = io::BufferFromExternal(io::Bytes(raw_ptr, 128),
+                                            Tracker{released, std::move(mem)});
+    ASSERT_EQ(buf.size(), 128U);
+    auto flat = buf.TryFlat();
+    ASSERT_TRUE(flat.has_value());
+    EXPECT_EQ(flat->data(), raw_ptr);  // zero-copy!
+    EXPECT_FALSE(released->load());
+  }
+  EXPECT_TRUE(released->load());
+}
+
+TEST(IoBytesSimd, DifferentialUtf8AsciiPrefixSuffixAndLongLine) {
+  std::mt19937 rng(2026);
+  std::string utf8_mix;
+  for (int i = 0; i < 4000; ++i) {
+    utf8_mix += "abc";
+    utf8_mix += "\xD0\x9F\xD1\x80";  // 2 Cyrillic 2-byte chars
+    utf8_mix += "\xE2\x82\xAC";      // 3-byte Euro
+    utf8_mix += "\xF0\x9F\x9A\x80";  // 4-byte Rocket
+  }
+  for (size_t skip = 0; skip < 33; ++skip) {
+    for (size_t len :
+         {size_t{0}, size_t{1}, size_t{15}, size_t{16}, size_t{31}, size_t{63},
+          size_t{64}, size_t{127}, size_t{128}, size_t{513}, size_t{2048}}) {
+      const io::Bytes view(utf8_mix.data() + skip, len);
+      EXPECT_EQ(io::CountUtf8Codepoints(view, io::ByteBackend::kAuto),
+                io::CountUtf8Codepoints(view, io::ByteBackend::kScalar));
+      EXPECT_EQ(io::IsAsciiNoTabs(view, io::ByteBackend::kAuto),
+                io::IsAsciiNoTabs(view, io::ByteBackend::kScalar));
+    }
+  }
+  std::string ascii(4096, 'x');
+  EXPECT_TRUE(io::IsAsciiNoTabs(ascii, io::ByteBackend::kAuto));
+  EXPECT_TRUE(io::IsAsciiNoTabs(ascii, io::ByteBackend::kScalar));
+  for (size_t pos :
+       {size_t{0}, size_t{7}, size_t{15}, size_t{64}, size_t{4095}}) {
+    ascii[pos] = '\t';
+    EXPECT_FALSE(io::IsAsciiNoTabs(ascii, io::ByteBackend::kAuto));
+    EXPECT_FALSE(io::IsAsciiNoTabs(ascii, io::ByteBackend::kScalar));
+    ascii[pos] = static_cast<char>(0x80);
+    EXPECT_FALSE(io::IsAsciiNoTabs(ascii, io::ByteBackend::kAuto));
+    EXPECT_FALSE(io::IsAsciiNoTabs(ascii, io::ByteBackend::kScalar));
+    ascii[pos] = 'x';
+  }
+  std::string a(2048, 'k');
+  std::string b = a;
+  for (size_t mismatch :
+       {size_t{0}, size_t{1}, size_t{15}, size_t{16}, size_t{63}, size_t{64},
+        size_t{127}, size_t{128}, size_t{1023}, size_t{2047}}) {
+    b[mismatch] = 'm';
+    EXPECT_EQ(io::CommonPrefixLength(a, b, io::ByteBackend::kAuto), mismatch);
+    EXPECT_EQ(io::CommonPrefixLength(a, b, io::ByteBackend::kScalar), mismatch);
+    EXPECT_EQ(io::CommonSuffixLength(a, b, io::ByteBackend::kAuto),
+              a.size() - 1 - mismatch);
+    EXPECT_EQ(io::CommonSuffixLength(a, b, io::ByteBackend::kScalar),
+              a.size() - 1 - mismatch);
+    b[mismatch] = 'k';
+  }
+  io::Buffer chunked;
+  chunked.Append(std::string(500, 'a'));
+  chunked.Append(std::string(600, 'b'));
+  EXPECT_TRUE(io::HasLineLongerThan(chunked, 1000));
+  EXPECT_FALSE(io::HasLineLongerThan(chunked, 1100));
+  chunked.Append("\n");
+  chunked.Append(std::string(200, 'c'));
+  EXPECT_TRUE(io::HasLineLongerThan(chunked, 1000));
+  EXPECT_FALSE(io::HasLineLongerThan(chunked, 1100));
+}
+
+TEST(IoMonotonicArena, AlignmentGrowthBudgetAndReset) {
+  io::MonotonicArena arena({.initial_slab_bytes = 512,
+                            .max_slab_bytes = 4096,
+                            .max_total_bytes = 8192});
+
+  struct alignas(32) AlignedRecord {
+    std::uint64_t a;
+    std::uint64_t b;
+  };
+
+  for (int i = 0; i < 40; ++i) {
+    auto rec = arena.Create<AlignedRecord>(AlignedRecord{
+        static_cast<std::uint64_t>(i), static_cast<std::uint64_t>(i * 2)});
+    ASSERT_TRUE(rec.ok()) << rec.status();
+    EXPECT_EQ(reinterpret_cast<std::uintptr_t>(*rec) % 32U, 0U);
+    EXPECT_EQ((*rec)->b, static_cast<std::uint64_t>(i * 2));
+  }
+  auto arr = arena.AllocateArray<std::uint32_t>(100);
+  ASSERT_TRUE(arr.ok());
+  EXPECT_EQ(arr->size(), 100U);
+  EXPECT_GT(arena.used_bytes(), 0U);
+  EXPECT_TRUE(absl::IsResourceExhausted(arena.Allocate(16384).status()));
+  arena.Reset();
+  EXPECT_EQ(arena.used_bytes(), 0U);
+  EXPECT_EQ(arena.slab_count(), 1U);
+  arena.Release();
+  EXPECT_EQ(arena.allocated_bytes(), 0U);
+  EXPECT_EQ(arena.slab_count(), 0U);
 }
 }  // namespace
 }  // namespace a11

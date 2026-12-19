@@ -31,9 +31,11 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <absl/base/nullability.h>
@@ -136,6 +138,74 @@ Offset CountByte(const SegmentedView& bytes, char byte);
 /// the caller's buffer or its other slices. Rejects a range beyond the buffer.
 absl::StatusOr<Buffer> DetachedSlice(const Buffer& buffer, size_t offset,
                                      size_t length);
+
+/// Zero-copy external buffer ownership helpers backed by
+/// absl::MakeCordFromExternal. Empty ranges return an empty Buffer without
+/// retaining the owner allocation.
+template <class Owner>
+Buffer BufferFromExternal(Bytes bytes, Owner&& owner) {
+  if (bytes.empty()) {
+    return Buffer{};
+  }
+  return absl::MakeCordFromExternal(
+      bytes, [retained = std::forward<Owner>(owner)](Bytes) {});
+}
+
+/// Transfers ownership of a heap char[] allocation directly into an immutable
+/// Buffer with zero byte copies.
+inline Buffer BufferFromOwned(std::unique_ptr<char[]> storage, size_t size) {
+  if (!storage || size == 0) {
+    return Buffer{};
+  }
+  const Bytes view(storage.get(), size);
+  return BufferFromExternal(view, std::move(storage));
+}
+
+/// Transfers ownership of a std::vector<char> directly into an immutable Buffer
+/// with zero byte copies.
+inline Buffer BufferFromOwned(std::vector<char> storage) {
+  if (storage.empty()) {
+    return Buffer{};
+  }
+  auto owned = std::make_shared<std::vector<char>>(std::move(storage));
+  const Bytes view(owned->data(), owned->size());
+  return BufferFromExternal(view, std::move(owned));
+}
+
+/// Builds a SegmentedView borrowing all chunks of `buffer` without copying
+/// payload bytes. `buffer` must outlive the returned view.
+absl::StatusOr<SegmentedView> SegmentedViewFromBuffer(const Buffer& buffer);
+
+/// Returns a borrowed Bytes slice directly into `buffer` when [offset,
+/// offset + length) lies inside a single chunk, or copies only that slice into
+/// `*scratch` when it crosses a chunk boundary. Rejects out-of-range slices.
+absl::StatusOr<Bytes> BufferSliceOrCopy(const Buffer& buffer, size_t offset,
+                                        size_t length,
+                                        std::string* absl_nonnull scratch);
+
+/// Counts UTF-8 codepoints (non-continuation bytes: (b & 0xC0) != 0x80) using
+/// Highway dynamic-dispatch SIMD or optimised 64-bit SWAR scalar fallback.
+size_t CountUtf8Codepoints(Bytes bytes,
+                           ByteBackend backend = ByteBackend::kAuto);
+
+/// Tests whether every byte is ASCII (< 0x80) and not a horizontal tab ('\t').
+bool IsAsciiNoTabs(Bytes bytes, ByteBackend backend = ByteBackend::kAuto);
+
+/// Returns the number of matching leading bytes shared by `a` and `b`.
+size_t CommonPrefixLength(Bytes a, Bytes b,
+                          ByteBackend backend = ByteBackend::kAuto);
+
+/// Returns the number of matching trailing bytes shared by `a` and `b`.
+size_t CommonSuffixLength(Bytes a, Bytes b,
+                          ByteBackend backend = ByteBackend::kAuto);
+
+/// Returns true if any LF-delimited line in `bytes` exceeds `max_line_bytes`.
+bool HasLineLongerThan(Bytes bytes, size_t max_line_bytes,
+                       ByteBackend backend = ByteBackend::kAuto);
+
+/// Chunk-aware overload scanning `buffer` without coalescing/flattening.
+bool HasLineLongerThan(const Buffer& buffer, size_t max_line_bytes,
+                       ByteBackend backend = ByteBackend::kAuto);
 
 }  // namespace a11::io
 #endif  // A11_IO_BUFFER_H_

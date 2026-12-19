@@ -17,6 +17,7 @@
 #include "a11/io/buffer.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <limits>
 
@@ -128,6 +129,10 @@ size_t CountByteHighway(Bytes bytes, char byte);
 size_t FindBytePairHighway(Bytes bytes, char first, char second,
                            size_t distance);
 size_t FindAnyByteHighway(Bytes bytes, Bytes needles);
+size_t CountUtf8CodepointsHighway(Bytes bytes);
+bool IsAsciiNoTabsHighway(Bytes bytes);
+size_t CommonPrefixLengthHighway(Bytes a, Bytes b);
+size_t CommonSuffixLengthHighway(Bytes a, Bytes b);
 #endif
 std::string_view ByteAcceleration() {
 #if defined(A11_IO_HIGHWAY)
@@ -237,5 +242,187 @@ absl::StatusOr<Buffer> DetachedSlice(const Buffer& buffer, size_t offset,
   std::string copy;
   absl::CopyCordToString(part, &copy);
   return Buffer(std::move(copy));
+}
+
+absl::StatusOr<SegmentedView> SegmentedViewFromBuffer(const Buffer& buffer) {
+  std::vector<Bytes> segments;
+  for (Bytes chunk : buffer.Chunks()) {
+    segments.push_back(chunk);
+  }
+  return SegmentedView::Create(segments);
+}
+
+absl::StatusOr<Bytes> BufferSliceOrCopy(const Buffer& buffer, size_t offset,
+                                        size_t length,
+                                        std::string* absl_nonnull scratch) {
+  if (offset > buffer.size() || length > buffer.size() - offset) {
+    return absl::OutOfRangeError("Buffer slice beyond end");
+  }
+  if (length == 0) {
+    return Bytes{};
+  }
+  if (const auto flat = buffer.TryFlat(); flat.has_value()) {
+    return flat->substr(offset, length);
+  }
+  const Buffer sub = buffer.Subcord(offset, length);
+  if (const auto flat = sub.TryFlat(); flat.has_value()) {
+    // Subcord shares backing chunks of `buffer`; since `buffer` stays alive
+    // and immutable, the chunk pointer remains valid after `sub` destructs.
+    return *flat;
+  }
+  scratch->clear();
+  scratch->reserve(length);
+  for (Bytes chunk : sub.Chunks()) {
+    scratch->append(chunk);
+  }
+  return Bytes(*scratch);
+}
+
+size_t CountUtf8Codepoints(Bytes bytes, [[maybe_unused]] ByteBackend backend) {
+#if defined(A11_IO_HIGHWAY)
+  if (backend == ByteBackend::kAuto && bytes.size() >= 64) {
+    return CountUtf8CodepointsHighway(bytes);
+  }
+#endif
+  // Optimised 64-bit SWAR scalar fallback: count bytes where (b & 0xC0) != 0x80.
+  const auto* ptr = reinterpret_cast<const std::uint8_t*>(bytes.data());
+  const size_t n = bytes.size();
+  size_t i = 0;
+  size_t count = 0;
+  for (; i + 8 <= n; i += 8) {
+    std::uint64_t w = 0;
+    std::memcpy(&w, ptr + i, sizeof(w));
+    const std::uint64_t cont = w & ~(w << 1) & 0x8080808080808080ULL;
+    count += 8U - static_cast<size_t>(std::popcount(cont));
+  }
+  for (; i < n; ++i) {
+    if ((ptr[i] & 0xC0U) != 0x80U) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+bool IsAsciiNoTabs(Bytes bytes, [[maybe_unused]] ByteBackend backend) {
+#if defined(A11_IO_HIGHWAY)
+  if (backend == ByteBackend::kAuto && bytes.size() >= 64) {
+    return IsAsciiNoTabsHighway(bytes);
+  }
+#endif
+  // Optimised 64-bit SWAR scalar fallback.
+  const auto* ptr = reinterpret_cast<const std::uint8_t*>(bytes.data());
+  const size_t n = bytes.size();
+  size_t i = 0;
+  for (; i + 8 <= n; i += 8) {
+    std::uint64_t w = 0;
+    std::memcpy(&w, ptr + i, sizeof(w));
+    if ((w & 0x8080808080808080ULL) != 0) {
+      return false;
+    }
+    const std::uint64_t x = w ^ 0x0909090909090909ULL;
+    if (((x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL) != 0) {
+      return false;
+    }
+  }
+  for (; i < n; ++i) {
+    if (ptr[i] >= 0x80U || ptr[i] == '\t') {
+      return false;
+    }
+  }
+  return true;
+}
+
+size_t CommonPrefixLength(Bytes a, Bytes b,
+                          [[maybe_unused]] ByteBackend backend) {
+  const size_t limit = std::min(a.size(), b.size());
+#if defined(A11_IO_HIGHWAY)
+  if (backend == ByteBackend::kAuto && limit >= 64) {
+    return CommonPrefixLengthHighway(a.substr(0, limit), b.substr(0, limit));
+  }
+#endif
+  size_t i = 0;
+  for (; i + 8 <= limit; i += 8) {
+    std::uint64_t wa = 0;
+    std::uint64_t wb = 0;
+    std::memcpy(&wa, a.data() + i, sizeof(wa));
+    std::memcpy(&wb, b.data() + i, sizeof(wb));
+    if (wa != wb) {
+      break;
+    }
+  }
+  while (i < limit && a[i] == b[i]) {
+    ++i;
+  }
+  return i;
+}
+
+size_t CommonSuffixLength(Bytes a, Bytes b,
+                          [[maybe_unused]] ByteBackend backend) {
+  const size_t limit = std::min(a.size(), b.size());
+#if defined(A11_IO_HIGHWAY)
+  if (backend == ByteBackend::kAuto && limit >= 64) {
+    return CommonSuffixLengthHighway(a.substr(a.size() - limit),
+                                     b.substr(b.size() - limit));
+  }
+#endif
+  size_t matched = 0;
+  while (matched + 8 <= limit) {
+    std::uint64_t wa = 0;
+    std::uint64_t wb = 0;
+    std::memcpy(&wa, a.data() + a.size() - matched - 8, sizeof(wa));
+    std::memcpy(&wb, b.data() + b.size() - matched - 8, sizeof(wb));
+    if (wa != wb) {
+      break;
+    }
+    matched += 8;
+  }
+  while (matched < limit &&
+         a[a.size() - 1 - matched] == b[b.size() - 1 - matched]) {
+    ++matched;
+  }
+  return matched;
+}
+
+bool HasLineLongerThan(Bytes bytes, size_t max_line_bytes,
+                       [[maybe_unused]] ByteBackend backend) {
+  size_t line_start = 0;
+  while (line_start < bytes.size()) {
+    const size_t nl = FindByte(bytes.substr(line_start), '\n');
+    const size_t line_len =
+        nl == Bytes::npos ? (bytes.size() - line_start) : nl;
+    if (line_len > max_line_bytes) {
+      return true;
+    }
+    if (nl == Bytes::npos) {
+      break;
+    }
+    line_start += nl + 1;
+  }
+  return false;
+}
+
+bool HasLineLongerThan(const Buffer& buffer, size_t max_line_bytes,
+                       [[maybe_unused]] ByteBackend backend) {
+  size_t carry = 0;
+  for (Bytes chunk : buffer.Chunks()) {
+    size_t pos = 0;
+    while (pos < chunk.size()) {
+      const size_t nl = FindByte(chunk.substr(pos), '\n');
+      if (nl == Bytes::npos) {
+        const size_t rem = chunk.size() - pos;
+        if (rem > max_line_bytes - carry) {
+          return true;
+        }
+        carry += rem;
+        break;
+      }
+      if (nl > max_line_bytes - carry) {
+        return true;
+      }
+      carry = 0;
+      pos += nl + 1;
+    }
+  }
+  return false;
 }
 }  // namespace a11::io

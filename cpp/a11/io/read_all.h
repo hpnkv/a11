@@ -30,6 +30,7 @@
 #include <absl/status/statusor.h>
 
 #include "a11/exception_guard.h"
+#include "a11/io/buffer_builder.h"
 
 namespace a11::io {
 struct ReadAllOptions {
@@ -96,6 +97,52 @@ absl::StatusOr<std::string> ReadAll(Reader&& read,
     output.resize(begin + count);
     if (count == 0) {
       return output;
+    }
+  }
+}
+
+/// Chunked zero-coalesce counterpart to ReadAll() returning an immutable
+/// Buffer. Reads directly into uninitialized slabs via BufferBuilder, avoiding
+/// std::string's 2x geometric realloc+copy spikes and zero-initialization.
+template <class Reader>
+absl::StatusOr<Buffer> ReadAllBuffer(Reader&& read,
+                                     ReadAllOptions options = {}) {
+  if (options.block_bytes == 0 || options.block_bytes > 16 * 1024 * 1024) {
+    return absl::InvalidArgumentError("Read block must be 1..16 MiB");
+  }
+  const size_t slab_hint =
+      options.expected_bytes > 0
+          ? std::clamp(options.expected_bytes, BufferBuilder::kMinSlabBytes,
+                       std::min<size_t>(options.block_bytes, 1024 * 1024))
+          : std::clamp(options.block_bytes, BufferBuilder::kMinSlabBytes,
+                       BufferBuilder::kMaxSlabBytes);
+  BufferBuilder builder({.slab_bytes = slab_hint});
+  auto invoke = [&](std::span<char> destination) -> absl::StatusOr<size_t> {
+    absl::StatusOr<size_t> result;
+    ABSL_RETURN_IF_ERROR(exception_guard::Attempt(
+        [&] { result = read(destination); }, "byte reader"));
+    if (result.ok() && *result > destination.size()) {
+      return absl::DataLossError("Reader exceeded writable span");
+    }
+    return result;
+  };
+  while (true) {
+    if (builder.size() == options.max_bytes) {
+      char next = 0;
+      ABSL_ASSIGN_OR_RETURN(const auto count,
+                            invoke(std::span<char>(&next, 1)));
+      if (count == 0) {
+        return builder.Finish();
+      }
+      return absl::ResourceExhaustedError("Input exceeds byte limit");
+    }
+    const size_t remaining = options.max_bytes - builder.size();
+    const size_t request = std::min(options.block_bytes, remaining);
+    ABSL_ASSIGN_OR_RETURN(auto span, builder.Preallocate(request, request));
+    ABSL_ASSIGN_OR_RETURN(const auto count, invoke(span));
+    ABSL_RETURN_IF_ERROR(builder.Postallocate(count));
+    if (count == 0) {
+      return builder.Finish();
     }
   }
 }

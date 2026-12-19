@@ -129,6 +129,103 @@ size_t AnyImpl(Bytes bytes, Bytes needles) {
   const auto tail = bytes.substr(i).find_first_of(needles);
   return tail == Bytes::npos ? tail : i + tail;
 }
+
+size_t CountUtf8CodepointsImpl(Bytes bytes) {
+  namespace hn = hwy::HWY_NAMESPACE;
+  const hn::ScalableTag<std::uint8_t> d;
+  const size_t lanes = hn::Lanes(d);
+  const auto mask = hn::Set(d, static_cast<std::uint8_t>(0xC0U));
+  const auto cont = hn::Set(d, static_cast<std::uint8_t>(0x80U));
+  const auto* data = reinterpret_cast<const std::uint8_t*>(bytes.data());
+  size_t i = 0;
+  size_t count = 0;
+  if (bytes.size() >= lanes) {
+    for (; i <= bytes.size() - lanes; i += lanes) {
+      const auto v = hn::LoadU(d, data + i);
+      const auto is_lead = hn::Ne(hn::And(v, mask), cont);
+      count += hn::CountTrue(d, is_lead);
+    }
+  }
+  for (; i < bytes.size(); ++i) {
+    if ((data[i] & 0xC0U) != 0x80U) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+bool IsAsciiNoTabsImpl(Bytes bytes) {
+  namespace hn = hwy::HWY_NAMESPACE;
+  const hn::ScalableTag<std::uint8_t> d;
+  const size_t lanes = hn::Lanes(d);
+  const auto tab = hn::Set(d, static_cast<std::uint8_t>('\t'));
+  const auto high = hn::Set(d, static_cast<std::uint8_t>(0x80U));
+  const auto zero = hn::Zero(d);
+  const auto* data = reinterpret_cast<const std::uint8_t*>(bytes.data());
+  size_t i = 0;
+  if (bytes.size() >= lanes) {
+    for (; i <= bytes.size() - lanes; i += lanes) {
+      const auto v = hn::LoadU(d, data + i);
+      const auto bad = hn::Or(hn::Eq(v, tab), hn::Ne(hn::And(v, high), zero));
+      if (!hn::AllFalse(d, bad)) {
+        return false;
+      }
+    }
+  }
+  for (; i < bytes.size(); ++i) {
+    if (data[i] >= 0x80U || data[i] == '\t') {
+      return false;
+    }
+  }
+  return true;
+}
+
+size_t CommonPrefixLengthImpl(Bytes a, Bytes b) {
+  namespace hn = hwy::HWY_NAMESPACE;
+  const hn::ScalableTag<std::uint8_t> d;
+  const size_t lanes = hn::Lanes(d);
+  const size_t limit = std::min(a.size(), b.size());
+  const auto* pa = reinterpret_cast<const std::uint8_t*>(a.data());
+  const auto* pb = reinterpret_cast<const std::uint8_t*>(b.data());
+  size_t i = 0;
+  if (limit >= lanes) {
+    for (; i <= limit - lanes; i += lanes) {
+      const auto diff = hn::Ne(hn::LoadU(d, pa + i), hn::LoadU(d, pb + i));
+      const auto first = hn::FindFirstTrue(d, diff);
+      if (first >= 0) {
+        return i + static_cast<size_t>(first);
+      }
+    }
+  }
+  while (i < limit && pa[i] == pb[i]) {
+    ++i;
+  }
+  return i;
+}
+
+size_t CommonSuffixLengthImpl(Bytes a, Bytes b) {
+  namespace hn = hwy::HWY_NAMESPACE;
+  const hn::ScalableTag<std::uint8_t> d;
+  const size_t lanes = hn::Lanes(d);
+  const size_t limit = std::min(a.size(), b.size());
+  const auto* pa = reinterpret_cast<const std::uint8_t*>(a.data() + a.size());
+  const auto* pb = reinterpret_cast<const std::uint8_t*>(b.data() + b.size());
+  size_t matched = 0;
+  while (matched + lanes <= limit) {
+    const auto diff = hn::Ne(hn::LoadU(d, pa - matched - lanes),
+                             hn::LoadU(d, pb - matched - lanes));
+    const auto last = hn::FindLastTrue(d, diff);
+    if (last >= 0) {
+      return matched + (lanes - 1 - static_cast<size_t>(last));
+    }
+    matched += lanes;
+  }
+  while (matched < limit && pa[-1 - static_cast<std::ptrdiff_t>(matched)] ==
+                                pb[-1 - static_cast<std::ptrdiff_t>(matched)]) {
+    ++matched;
+  }
+  return matched;
+}
 }  // namespace HWY_NAMESPACE
 }  // namespace a11::io
 
@@ -140,6 +237,10 @@ HWY_EXPORT(CountImpl);
 HWY_EXPORT(PairImpl);
 HWY_EXPORT(AnyImpl);
 HWY_EXPORT(MaskImpl);
+HWY_EXPORT(CountUtf8CodepointsImpl);
+HWY_EXPORT(IsAsciiNoTabsImpl);
+HWY_EXPORT(CommonPrefixLengthImpl);
+HWY_EXPORT(CommonSuffixLengthImpl);
 
 void XorMaskHighway(MutableBytes bytes, const std::array<char, 4>& key) {
   HWY_DYNAMIC_DISPATCH(MaskImpl)(bytes, key);
@@ -156,6 +257,22 @@ size_t FindAnyByteHighway(Bytes bytes, Bytes needles) {
 
 size_t CountByteHighway(Bytes bytes, char byte) {
   return HWY_DYNAMIC_DISPATCH(CountImpl)(bytes, byte);
+}
+
+size_t CountUtf8CodepointsHighway(Bytes bytes) {
+  return HWY_DYNAMIC_DISPATCH(CountUtf8CodepointsImpl)(bytes);
+}
+
+bool IsAsciiNoTabsHighway(Bytes bytes) {
+  return HWY_DYNAMIC_DISPATCH(IsAsciiNoTabsImpl)(bytes);
+}
+
+size_t CommonPrefixLengthHighway(Bytes a, Bytes b) {
+  return HWY_DYNAMIC_DISPATCH(CommonPrefixLengthImpl)(a, b);
+}
+
+size_t CommonSuffixLengthHighway(Bytes a, Bytes b) {
+  return HWY_DYNAMIC_DISPATCH(CommonSuffixLengthImpl)(a, b);
 }
 }  // namespace a11::io
 #endif

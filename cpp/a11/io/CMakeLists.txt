@@ -61,9 +61,11 @@ set(A11_IO_SOURCES
     PARENT_SCOPE)
 
 set(A11_IO_PUBLIC_HEADERS
+    a11/io/arena.h
     a11/io/atomic_file.h
     a11/io/batch.h
     a11/io/buffer.h
+    a11/io/buffer_builder.h
     a11/io/bytes.h
     a11/io/cache.h
     a11/io/file.h

@@ -148,6 +148,10 @@ def main() -> int:
         contracts / "examples/000-websocket-echo",
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
     )
+    # Run pytest from the isolated evidence directory (not the repository root)
+    # so subprocess tests invoking `python -c ...` resolve `a11` strictly from
+    # the relocated wheel on PYTHONPATH rather than the source tree.
+    os.chdir(output)
     code = pytest.main(
         [
             "--import-mode=importlib",

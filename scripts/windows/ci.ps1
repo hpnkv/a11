@@ -109,10 +109,13 @@ try {
         $env:PYTHONPATH = $relocated
         $installedEvidence = Join-Path $evidence 'installed-wheel'
         New-Item -ItemType Directory $installedEvidence | Out-Null
-        Invoke-Checked {
-            & $testPython -P "$PSScriptRoot\installed_wheel_probe.py" --package $relocated `
-                --source $source --output $installedEvidence --basetemp "$pytestBase\installed-wheel"
-        } 'Relocated installed wheel contracts'
+        Push-Location $installedEvidence
+        try {
+            Invoke-Checked {
+                & $testPython -P "$PSScriptRoot\installed_wheel_probe.py" --package $relocated `
+                    --source $source --output $installedEvidence --basetemp "$pytestBase\installed-wheel"
+            } 'Relocated installed wheel contracts'
+        } finally { Pop-Location }
         $env:PYTHONPATH = $source
         $release = "windows-$Architecture-release"
         Invoke-Checked { cmake --preset $release } 'SDK configuration'

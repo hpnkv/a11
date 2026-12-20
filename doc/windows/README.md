@@ -40,7 +40,10 @@ runners exercise ASR/VAD fixtures; real audio devices and external Redis/Ollama
 services require the separate host checks. Inspect skip reasons in each run.
 The release workflow also requires all eight CPython 3.11–3.14 Windows wheels
 and both relocated C++ SDK archives before its existing PyPI publication step.
-Workflow syntax has been checked locally; no hosted run or upload is claimed.
+Hosted GitHub Actions execution (`windows.yml`, `package=true`) passed on both
+`windows-11-arm` and `windows-2025` (see
+[hosted CI validation](hosted-ci-validation-2026-12-20.md)); actual tag-based
+PyPI upload remains gated on creating a release tag (`a11-v*`).
 
 In PowerShell, select a target and a dependency prefix before configuring:
 
@@ -134,6 +137,10 @@ The [release candidate validation](release-candidate-2026-12-19.md) records the
 WebRTC signalling gate, Windows `a11::io_shm`, complete ARM64/x64 Python suites,
 refreshed eight-wheel and two-SDK artifact hashes, relocated standard-account
 checks, and full ARM64/x64 Python benchmarks.
+The [hosted CI validation](hosted-ci-validation-2026-12-20.md) records the green
+hosted `windows.yml` (`package=true`) run on `windows-11-arm` and
+`windows-2025`, `twine check` across all eight hosted wheels, and clean
+standard-user relocated verification of both hosted CP314 wheels.
 The test runner uses normal application CPU, I/O and memory priority, records
 the actual process class and rejects a different class. Earlier runs used Task
 Scheduler's background default. Normal priority does not eliminate the observed

@@ -18,6 +18,7 @@
 # PortAudio. The executing half lives in A11_FLOW_RUNTIME_SOURCES and links
 # the node and action layers.
 set(A11_FLOW_LANG_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/casefold.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/catalogue.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/complete.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/contract.cc
@@ -27,6 +28,7 @@ set(A11_FLOW_LANG_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/escape.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/emit_json.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/format.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/fuzzy.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/generate.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/graph.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/highlight.cc
@@ -59,7 +61,6 @@ set(A11_FLOW_RUNTIME_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/action_declaration.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/interactive.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/interactive_actions.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/casefold.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime_calls.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/runtime_destination.cc

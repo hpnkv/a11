@@ -21,7 +21,9 @@
 #include <gtest/gtest.h>
 
 #include "a11/actions/registry.h"
+#include "a11/data/msgpack.h"
 #include "a11/data/status_value.h"
+#include "a11/json_codec.h"
 #include "a11/nodes/async_node.h"
 #include "a11/stores/local_chunk_store.h"
 
@@ -83,14 +85,74 @@ TEST(StatusValueTest, TypedDataKeepsAllPayloadsAndExplicitOkIsNotControl) {
   }
 }
 
+TEST(StatusValueTest, JsonAndTerminalRecordsShareDetailsWithoutDuplication) {
+  const auto application =
+      nlohmann::json::array({{{"reason", "invalid source"}}});
+  auto status =
+      MakeStatus(absl::StatusCode::kInvalidArgument, "source", application);
+  status.SetPayload("example/binary", absl::Cord(std::string("\0\xff", 2)));
+  status.SetPayload("example/empty", absl::Cord(""));
+  const auto encoded = StatusToJson(status);
+  ASSERT_TRUE(encoded.ok()) << encoded.status();
+  EXPECT_EQ(encoded->size(), 3);
+  ASSERT_EQ((*encoded)["details"].size(), 3);
+  EXPECT_EQ((*encoded)["details"][0], application[0]);
+  EXPECT_EQ((*encoded)["details"][1],
+            (nlohmann::json{{"type", kStatusPayloadDetailType},
+                            {"type_url", "example/binary"},
+                            {"value", "AP8="}}));
+  auto decoded = StatusFromJson(*encoded);
+  ASSERT_TRUE(decoded.ok()) << decoded.status();
+  EXPECT_EQ(*decoded, status);
+  auto packed = data::PackStatus(status);
+  ASSERT_TRUE(packed.ok()) << packed.status();
+  auto terminal = data::UnpackStatus(*packed);
+  ASSERT_TRUE(terminal.ok()) << terminal.status();
+  EXPECT_EQ(*terminal, status);
+  EXPECT_EQ(StatusDetails(*terminal), (*encoded)["details"]);
+  EXPECT_TRUE(
+      MakeStatus(absl::StatusCode::kOk, "", StatusDetails(status)).ok());
+}
+
 TEST(StatusValueTest, ConflictingDetailsAndMalformedPayloadsAreRejected) {
-  auto encoded = StatusToJson(absl::DataLossError("payload"));
-  ASSERT_TRUE(encoded.ok());
-  (*encoded)["payloads"] = {{std::string(kStatusDetailsPayloadUrl),
-                             "W3sicmVhc29uIjoiZGlmZmVyZW50In1d"}};
-  EXPECT_FALSE(StatusFromJson(*encoded).ok());
-  (*encoded)["payloads"] = {{"example/payload", "%%%"}};
-  EXPECT_FALSE(StatusFromJson(*encoded).ok());
+  const auto attachment = nlohmann::json{{"type", kStatusPayloadDetailType},
+                                         {"type_url", "example/binary"},
+                                         {"value", "AP8="}};
+  auto encoded = *StatusToJson(absl::DataLossError("payload"));
+  for (const auto& malformed :
+       {nlohmann::json{{"type", kStatusPayloadDetailType}},
+        nlohmann::json{{"type", kStatusPayloadDetailType},
+                       {"type_url", ""},
+                       {"value", ""}},
+        nlohmann::json{{"type", kStatusPayloadDetailType},
+                       {"type_url", "example/binary"},
+                       {"value", "%%%"}},
+        nlohmann::json{{"type", kStatusPayloadDetailType},
+                       {"type_url", "example/binary"},
+                       {"value", "AB=="}}}) {
+    encoded["details"] = nlohmann::json::array({malformed});
+    EXPECT_FALSE(StatusFromJson(encoded).ok());
+  }
+  encoded["details"] = nlohmann::json::array({attachment, attachment});
+  EXPECT_FALSE(StatusFromJson(encoded).ok());
+  encoded["details"] =
+      nlohmann::json::array({{{"reason", "source"}},
+                             {{"type", kStatusPayloadDetailType},
+                              {"type_url", kStatusDetailsPayloadUrl},
+                              {"value", "eA=="}}});
+  EXPECT_FALSE(StatusFromJson(encoded).ok());
+  encoded["details"] = nlohmann::json::array({attachment});
+  encoded["code"] = 0;
+  EXPECT_FALSE(StatusFromJson(encoded).ok());
+  encoded["code"] = 3;
+  auto packed = PackMsgpack(3, "test status");
+  ASSERT_TRUE(packed.ok());
+  auto message = PackMsgpack("bad", "test status");
+  auto details = PackMsgpack(nlohmann::json::array({attachment, attachment}),
+                             "test status");
+  ASSERT_TRUE(message.ok());
+  ASSERT_TRUE(details.ok());
+  EXPECT_FALSE(data::UnpackStatus(*packed + *message + *details).ok());
 }
 
 TEST(StatusValueTest, OutboundPayloadBudgetsMatchTheDecoder) {
@@ -103,6 +165,11 @@ TEST(StatusValueTest, OutboundPayloadBudgetsMatchTheDecoder) {
   EXPECT_EQ(*decoded, status);
   status.SetPayload("example/large", absl::Cord(std::string(786433, 'x')));
   EXPECT_TRUE(absl::IsResourceExhausted(StatusToJson(status).status()));
+  EXPECT_TRUE(absl::IsResourceExhausted(data::PackStatus(status).status()));
+  status.SetPayload(kStatusDetailsPayloadUrl,
+                    absl::Cord(R"([{"reason":"kept"}])"));
+  EXPECT_EQ(StatusDetails(status),
+            nlohmann::json::array({{{"reason", "kept"}}}));
 
   status = absl::DataLossError("payload");
   for (int index = 0; index < 64; ++index) {

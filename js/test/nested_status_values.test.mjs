@@ -10,8 +10,8 @@ test('nested status values retain exact MessagePack control receipts', () => {
   const status = {
     code: StatusCode.INVALID_ARGUMENT,
     message: 'Rejected source',
-    details: [{source: '/source.py', revision: 2n ** 64n - 1n}],
-    payloads: {'example.invalid/detail': 'AP8='},
+    details: [{source: '/source.py', revision: 2n ** 64n - 1n},
+      {type: 'a11.status.payload', type_url: 'example.invalid/detail', value: 'AP8='}],
   };
   const receipt = {sequence: 2n ** 64n - 1n, interest_revision: 0n, status};
   const encoded = packMsgpack(receipt);

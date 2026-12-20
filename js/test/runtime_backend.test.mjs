@@ -102,8 +102,6 @@ test('WASM codecs, Flow tooling, fragment log, and Flow execution run natively',
   assert.deepEqual(decodeStatus(packedStatus), {status: {
     code: StatusCode.PERMISSION_DENIED, message: 'denied',
     details: [{reason: 'test'}],
-    payloads: {'type.a11.dev/status-details+json':
-      Buffer.from(JSON.stringify([{reason: 'test'}])).toString('base64')},
   }});
   const closing = statusToChunk({code: StatusCode.PERMISSION_DENIED,
     message: 'denied'}, true);

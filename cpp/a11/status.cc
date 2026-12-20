@@ -17,6 +17,7 @@
 #include <string>
 #include <utility>
 
+#include <absl/container/flat_hash_set.h>
 #include <absl/status/status_macros.h>
 #include <absl/strings/cord.h>
 #include <absl/strings/escaping.h>
@@ -178,48 +179,31 @@ std::uint16_t StatusCodeToWebSocket(absl::StatusCode code) {
   return 4001;
 }
 
-absl::Status MakeStatus(absl::StatusCode code, std::string_view message,
-                        const nlohmann::json& details) {
-  absl::Status status(code, message);
-  if (details.is_array() && !details.empty()) {
-    // Details reach here from a peer or from an application, so a string in
-    // them may not be valid UTF-8 -- which is a bad payload rather than a bug,
-    // and becomes an error status.
-    absl::StatusOr<std::string> encoded = DumpJson(details, "status details");
-    if (!encoded.ok()) {
-      return absl::InternalError(absl::StrCat(
-          "Failed to encode status details: ", encoded.status().message()));
+namespace {
+
+bool IsPayloadDetail(const nlohmann::json& detail) {
+  const auto type = detail.find("type");
+  return type != detail.end() && type->is_string() &&
+         type->get_ref<const std::string&>() == kStatusPayloadDetailType;
+}
+
+absl::StatusOr<nlohmann::json> EncodeDetails(const absl::Status& status) {
+  auto details = nlohmann::json::array();
+  bool structured_details = false;
+  if (const auto stored = status.GetPayload(kStatusDetailsPayloadUrl)) {
+    auto parsed = ParseJson(std::string(*stored), "status details");
+    if (parsed.ok() && parsed->is_array()) {
+      details = *std::move(parsed);
+      structured_details = true;
     }
-    status.SetPayload(kStatusDetailsPayloadUrl, absl::Cord(*encoded));
   }
-  return status;
-}
-
-nlohmann::json StatusDetails(const absl::Status& status) {
-  const std::optional<absl::Cord> payload =
-      status.GetPayload(kStatusDetailsPayloadUrl);
-  if (!payload.has_value()) {
-    return nlohmann::json::array();
-  }
-  absl::Cord mutable_payload = *payload;
-  absl::StatusOr<nlohmann::json> details =
-      ParseJson(std::string(mutable_payload.Flatten()), "status details");
-  if (!details.ok() || !details->is_array()) {
-    return nlohmann::json::array();
-  }
-  return std::move(*details);
-}
-
-absl::StatusOr<nlohmann::json> StatusToJson(const absl::Status& status) {
-  // Apply the same payload budgets as the decoder before allocating base64.
-  nlohmann::json result{{"code", static_cast<int>(status.code())},
-                        {"message", std::string(status.message())},
-                        {"details", StatusDetails(status)}};
-  nlohmann::json payloads = nlohmann::json::object();
+  // Object keys sort the opaque attachments independently of Abseil's order.
+  auto payloads = nlohmann::json::object();
   size_t payload_bytes = 0;
   absl::Status validation;
   status.ForEachPayload([&](std::string_view url, const absl::Cord& payload) {
-    if (!validation.ok()) {
+    if (!validation.ok() ||
+        (structured_details && url == kStatusDetailsPayloadUrl)) {
       return;
     }
     if (url.empty() || !IsValidUtf8(url)) {
@@ -238,10 +222,107 @@ absl::StatusOr<nlohmann::json> StatusToJson(const absl::Status& status) {
     payloads[std::string(url)] = absl::Base64Escape(std::string(payload));
   });
   ABSL_RETURN_IF_ERROR(validation);
-  if (!payloads.empty()) {
-    result["payloads"] = std::move(payloads);
+  for (const auto& [url, value] : payloads.items()) {
+    details.push_back({{"type", kStatusPayloadDetailType},
+                       {"type_url", url},
+                       {"value", value}});
   }
-  return result;
+  return details;
+}
+
+absl::StatusOr<absl::Status> DecodeDetails(absl::StatusCode code,
+                                           std::string_view message,
+                                           const nlohmann::json& details) {
+  absl::Status status(code, message);
+  auto structured = nlohmann::json::array();
+  absl::flat_hash_set<std::string> urls;
+  size_t payload_bytes = 0;
+  for (const auto& detail : details) {
+    if (!detail.is_object()) {
+      absl::StatusOr<absl::Status> result;
+      result.AssignStatus(
+          absl::InvalidArgumentError("Each Status detail must be an object"));
+      return result;
+    }
+    if (!IsPayloadDetail(detail)) {
+      structured.push_back(detail);
+      continue;
+    }
+    const auto url = detail.find("type_url");
+    const auto value = detail.find("value");
+    if (detail.size() != 3 || url == detail.end() || !url->is_string() ||
+        value == detail.end() || !value->is_string() || status.ok()) {
+      absl::StatusOr<absl::Status> result;
+      result.AssignStatus(
+          absl::InvalidArgumentError("Invalid Status payload detail"));
+      return result;
+    }
+    const auto& key = url->get_ref<const std::string&>();
+    const auto& encoded = value->get_ref<const std::string&>();
+    std::string decoded;
+    if (key.empty() || key.size() > kMaximumStatusPayloadUrlBytes ||
+        !IsValidUtf8(key) || urls.size() >= kMaximumStatusPayloads ||
+        !urls.insert(key).second ||
+        encoded.size() > kMaximumStatusEncodedPayloadBytes ||
+        !absl::Base64Unescape(encoded, &decoded) ||
+        absl::Base64Escape(decoded) != encoded ||
+        decoded.size() > kMaximumStatusPayloadBytes - payload_bytes) {
+      absl::StatusOr<absl::Status> result;
+      result.AssignStatus(
+          absl::InvalidArgumentError("Invalid Status payload detail"));
+      return result;
+    }
+    payload_bytes += decoded.size();
+    status.SetPayload(key, absl::Cord(decoded));
+  }
+  if (!structured.empty()) {
+    if (urls.find(kStatusDetailsPayloadUrl) != urls.end()) {
+      absl::StatusOr<absl::Status> result;
+      result.AssignStatus(
+          absl::InvalidArgumentError("Conflicting Status details payload"));
+      return result;
+    }
+    auto encoded = DumpJson(structured, "status details");
+    if (!encoded.ok()) {
+      absl::StatusOr<absl::Status> result;
+      result.AssignStatus(encoded.status());
+      return result;
+    }
+    status.SetPayload(kStatusDetailsPayloadUrl, absl::Cord(*encoded));
+  }
+  return absl::StatusOr<absl::Status>(std::in_place, std::move(status));
+}
+
+}  // namespace
+
+absl::Status MakeStatus(absl::StatusCode code, std::string_view message,
+                        const nlohmann::json& details) {
+  if (code == absl::StatusCode::kOk || !details.is_array()) {
+    return {code, message};
+  }
+  auto decoded = DecodeDetails(code, message, details);
+  return decoded.ok() ? *std::move(decoded) : decoded.status();
+}
+
+nlohmann::json StatusDetails(const absl::Status& status) {
+  auto details = EncodeDetails(status);
+  if (details.ok()) {
+    return *std::move(details);
+  }
+  if (const auto stored = status.GetPayload(kStatusDetailsPayloadUrl)) {
+    auto parsed = ParseJson(std::string(*stored), "status details");
+    if (parsed.ok() && parsed->is_array()) {
+      return *std::move(parsed);
+    }
+  }
+  return nlohmann::json::array();
+}
+
+absl::StatusOr<nlohmann::json> StatusToJson(const absl::Status& status) {
+  ABSL_ASSIGN_OR_RETURN(auto details, EncodeDetails(status));
+  return nlohmann::json{{"code", static_cast<int>(status.code())},
+                        {"message", std::string(status.message())},
+                        {"details", std::move(details)}};
 }
 
 nlohmann::json StatusToJsonOrEmptyDetails(const absl::Status& status) {
@@ -249,84 +330,40 @@ nlohmann::json StatusToJsonOrEmptyDetails(const absl::Status& status) {
   if (encoded.ok()) {
     return std::move(*encoded);
   }
-  // Diagnostic fallback retains code and message when payloads exceed budgets.
   return nlohmann::json{{"code", static_cast<int>(status.code())},
                         {"message", std::string(status.message())},
                         {"details", nlohmann::json::array()}};
 }
 
 absl::StatusOr<absl::Status> StatusFromJson(const nlohmann::json& value) {
-  // Every read below is preceded by the check that makes it well-typed, so
-  // nlohmann has nothing to raise about: `find` before a subscript, and
-  // `is_number_integer`/`is_string`/`is_array` before a `get`.
+  const auto invalid = [](std::string_view message) {
+    absl::StatusOr<absl::Status> result;
+    result.AssignStatus(absl::InvalidArgumentError(message));
+    return result;
+  };
   if (!value.is_object() || value.find("code") == value.end() ||
       !value["code"].is_number_integer() ||
       value.find("message") == value.end() || !value["message"].is_string()) {
-    absl::StatusOr<absl::Status> result;
-    result.AssignStatus(
-        absl::InvalidArgumentError("JSON does not contain a valid Status"));
-    return result;
+    return invalid("JSON does not contain a valid Status");
+  }
+  if (value["code"].is_number_unsigned() &&
+      value["code"].get<std::uint64_t>() > 16) {
+    return invalid("Status code is not canonical");
   }
   const std::int64_t raw_code = value["code"].get<std::int64_t>();
   if (!IsCanonicalCode(raw_code)) {
-    absl::StatusOr<absl::Status> result;
-    result.AssignStatus(
-        absl::InvalidArgumentError("Status code is not canonical"));
-    return result;
+    return invalid("Status code is not canonical");
   }
-  nlohmann::json details = nlohmann::json::array();
-  if (value.find("details") != value.end()) {
-    details = value["details"];
-    if (!details.is_array()) {
-      absl::StatusOr<absl::Status> result;
-      result.AssignStatus(
-          absl::InvalidArgumentError("Status details must be an array"));
-      return result;
-    }
+  if (value.find("payloads") != value.end()) {
+    return invalid("Status attachments belong in details");
   }
-  auto status = MakeStatus(static_cast<absl::StatusCode>(raw_code),
-                           value["message"].get<std::string>(), details);
-  const auto payloads = value.find("payloads");
-  if (payloads != value.end()) {
-    if (!payloads->is_object() || payloads->size() > kMaximumStatusPayloads) {
-      absl::StatusOr<absl::Status> result;
-      result.AssignStatus(
-          absl::InvalidArgumentError("Invalid Status payloads"));
-      return result;
-    }
-    size_t bytes = 0;
-    for (auto item = payloads->begin(); item != payloads->end(); ++item) {
-      std::string decoded;
-      if (item.key().empty() ||
-          item.key().size() > kMaximumStatusPayloadUrlBytes ||
-          !item.value().is_string() ||
-          item.value().get_ref<const std::string&>().size() >
-              kMaximumStatusEncodedPayloadBytes ||
-          !absl::Base64Unescape(item.value().get_ref<const std::string&>(),
-                                &decoded)) {
-        absl::StatusOr<absl::Status> result;
-        result.AssignStatus(
-            absl::InvalidArgumentError("Invalid Status payload"));
-        return result;
-      }
-      bytes += decoded.size();
-      if (bytes > kMaximumStatusPayloadBytes || status.ok()) {
-        absl::StatusOr<absl::Status> result;
-        result.AssignStatus(absl::InvalidArgumentError(
-            "Invalid Status payload size or OK payload"));
-        return result;
-      }
-      status.SetPayload(item.key(), absl::Cord(decoded));
-      if (item.key() == kStatusDetailsPayloadUrl &&
-          StatusDetails(status) != details) {
-        absl::StatusOr<absl::Status> result;
-        result.AssignStatus(
-            absl::InvalidArgumentError("Conflicting Status details payload"));
-        return result;
-      }
-    }
+  const auto found = value.find("details");
+  if (found != value.end() && !found->is_array()) {
+    return invalid("Status details must be an array");
   }
-  return absl::StatusOr<absl::Status>(std::in_place, std::move(status));
+  return DecodeDetails(static_cast<absl::StatusCode>(raw_code),
+                       value["message"].get_ref<const std::string&>(),
+                       found == value.end() ? nlohmann::json::array() : *found);
 }
 
 }  // namespace a11

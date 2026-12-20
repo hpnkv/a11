@@ -83,7 +83,8 @@ std::uint16_t StatusCodeToWebSocket(absl::StatusCode code);
  *
  * @param code Canonical status code (use @c kOk for success).
  * @param message Human-readable message.
- * @param details Arbitrary structured detail payload.
+ * @param details Structured detail objects. Opaque attachments use
+ *     {type: "a11.status.payload", type_url: URL, value: BASE64}.
  * @return A status combining @p code, @p message and @p details.
  */
 absl::Status MakeStatus(absl::StatusCode code, std::string_view message,
@@ -91,14 +92,18 @@ absl::Status MakeStatus(absl::StatusCode code, std::string_view message,
 /**
  * @brief Extracts the structured-details payload from a status.
  * @param status Status to inspect.
- * @return The attached details JSON, or a null/empty value when none is set.
+ * @return Structured details and opaque attachment entries. If attachments
+ *     exceed the StatusToJson budgets, only the structured details are returned.
  */
 nlohmann::json StatusDetails(const absl::Status& status);
 
 /**
- * @brief Serializes a status and its opaque base64 payloads to JSON.
+ * @brief Serializes code, message and details, including opaque attachments.
  *
- * Payloads are bounded to 64 entries, 1024 UTF-8 bytes per type URL,
+ * Opaque attachments are detail objects of type a11.status.payload with
+ * type_url and canonical base64 value fields. A11 structured details are
+ * emitted directly, without a duplicate opaque entry. Attachments are bounded
+ * to 64 entries, 1024 UTF-8 bytes per type URL,
  * 1 MiB base64 per entry and 1 MiB decoded bytes in total. Exceeding a
  * budget returns ResourceExhausted; an invalid type URL returns InvalidArgument.
  * @param status Status to serialize.
@@ -110,7 +115,7 @@ absl::StatusOr<nlohmann::json> StatusToJson(const absl::Status& status);
  *
  * For diagnostics that embed a status in a larger document and have nothing
  * useful to do with an encoding failure. Falls back to the same fields with
- * empty details and no payloads when encoding exceeds a payload budget.
+ * empty details when encoding exceeds an attachment budget.
  * @param status Status to serialize.
  * @return The JSON representation.
  */
@@ -122,6 +127,10 @@ nlohmann::json StatusToJsonOrEmptyDetails(const absl::Status& status);
  *         not a valid Status document.
  */
 absl::StatusOr<absl::Status> StatusFromJson(const nlohmann::json& value);
+
+/** @brief Detail type carrying one opaque native Status attachment. */
+inline constexpr std::string_view kStatusPayloadDetailType =
+    "a11.status.payload";
 
 /** @brief Type URL identifying A11's status-details payload. */
 constexpr std::string_view kStatusDetailsPayloadUrl =

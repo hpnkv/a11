@@ -569,10 +569,11 @@ absl::StatusOr<std::string> GetBinary(const nlohmann::json& value,
 }
 
 absl::StatusOr<std::string> PackStatus(const absl::Status& status) {
+  ABSL_ASSIGN_OR_RETURN(auto encoded, StatusToJson(status));
   MsgpackWriter writer;
   ABSL_RETURN_IF_ERROR(writer.Pack(static_cast<int>(status.code())));
   ABSL_RETURN_IF_ERROR(writer.Pack(std::string(status.message())));
-  ABSL_RETURN_IF_ERROR(writer.Pack(StatusDetails(status)));
+  ABSL_RETURN_IF_ERROR(writer.Pack(encoded["details"]));
   return writer.TakeBytes();
 }
 
@@ -626,9 +627,9 @@ absl::StatusOr<absl::Status> UnpackStatus(std::string_view bytes) {
       return result;
     }
   }
-  return absl::StatusOr<absl::Status>(
-      std::in_place, MakeStatus(static_cast<absl::StatusCode>(raw_code),
-                                message->get<std::string>(), detail_array));
+  return StatusFromJson({{"code", raw_code},
+                         {"message", *message},
+                         {"details", std::move(detail_array)}});
 }
 
 }  // namespace a11::data

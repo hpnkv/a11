@@ -107,3 +107,31 @@ def test_a_status_error_body_survives_the_round_trip():
     }
     parsed = Status.model_validate(response.json())
     assert parsed.code == StatusCode.PERMISSION_DENIED
+
+
+def test_opaque_native_attachments_use_the_standard_details_field():
+    from a11.data.msgpack_utils import pack_status, unpack_status
+
+    details = [
+        {"reason": "source rejection"},
+        {
+            "type": "a11.status.payload",
+            "type_url": "example/binary",
+            "value": "AP8=",
+        },
+    ]
+    status = Status(
+        code=StatusCode.INVALID_ARGUMENT, message="source", details=details
+    )
+    assert jsonable_encoder(status) == {
+        "code": 3,
+        "message": "source",
+        "details": details,
+    }
+    assert Status.model_validate(jsonable_encoder(status)).details == details
+    assert unpack_status(pack_status(status)).details == details
+    status.message = "updated"
+    assert status.details == details
+    status.code = StatusCode.OK
+    assert status.is_ok()
+    assert status.details == []

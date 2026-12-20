@@ -23,26 +23,38 @@ export const StatusCode = Object.freeze({
 
 const payloadEncoder = new TextEncoder();
 const payloadDecoder = new TextDecoder('utf-8', {fatal: true});
-function validPayloads(value, code) {
+function validStatusDetails(value, code) {
   if (value === undefined) return true;
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const prototype = Object.getPrototypeOf(value);
-  if (prototype !== Object.prototype && prototype !== null) return false;
-  if (Object.getOwnPropertySymbols(value).length) return false;
-  const fields = Object.getOwnPropertyDescriptors(value);
-  const keys = Object.keys(fields);
-  if (keys.length > 64 || (code === StatusCode.OK && keys.length)) return false;
+  if (!Array.isArray(value)) return false;
+  const urls = new Set();
   let bytes = 0;
-  for (const key of keys) {
-    const field = fields[key];
-    if (!field || !('value' in field) || !field.enumerable ||
-        !key || key.length > 1024 || typeof field.value !== 'string') return false;
+  for (const detail of value) {
+    if (!detail || typeof detail !== 'object' || Array.isArray(detail)) return false;
+    const fields = Object.getOwnPropertyDescriptors(detail);
+    const type = fields.type;
+    if (type && !('value' in type)) return false;
+    if (type?.value !== 'a11.status.payload') continue;
+    const prototype = Object.getPrototypeOf(detail);
+    if ((prototype !== Object.prototype && prototype !== null) ||
+        Object.getOwnPropertySymbols(detail).length ||
+        Object.keys(fields).length !== 3 || code === StatusCode.OK) return false;
+    for (const name of ['type', 'type_url', 'value']) {
+      const field = fields[name];
+      if (!field || !('value' in field) || !field.enumerable ||
+          typeof field.value !== 'string') return false;
+    }
+    const key = fields.type_url.value;
+    const encoded = fields.value.value;
+    if (!key || key.length > 1024 || urls.size >= 64 || urls.has(key)) return false;
+    urls.add(key);
     const keyBytes = payloadEncoder.encode(key);
     if (keyBytes.length > 1024 || payloadDecoder.decode(keyBytes) !== key) return false;
-    const encoded = field.value;
     if (encoded.length > 1048576 || encoded.length % 4) return false;
     const padding = encoded.endsWith('==') ? 2 : encoded.endsWith('=') ? 1 : 0;
-    if (!/^[A-Za-z0-9+/]*$/.test(encoded.slice(0, encoded.length - padding))) return false;
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    if (!/^[A-Za-z0-9+/]*$/.test(encoded.slice(0, encoded.length - padding)) ||
+        (padding && (alphabet.indexOf(encoded[encoded.length - padding - 1]) &
+          (padding === 2 ? 15 : 3)))) return false;
     bytes += encoded.length / 4 * 3 - padding;
     if (bytes > 1048576) return false;
   }
@@ -58,10 +70,9 @@ export function normalizeStatus(value, fallback = 'Native operation failed') {
         (value.details === undefined ||
          (Array.isArray(value.details) && value.details.every(
            detail => detail !== null && typeof detail === 'object' &&
-             !Array.isArray(detail)))) && validPayloads(value.payloads, value.code)) {
+             !Array.isArray(detail)))) && value.payloads === undefined && validStatusDetails(value.details, value.code)) {
       return {code: value.code, message: value.message,
-        details: value.details ?? [],
-        ...(value.payloads === undefined ? {} : {payloads: {...value.payloads}})};
+        details: value.details ?? []};
     }
   } catch {}
   return {code: StatusCode.INTERNAL, message: fallback, details: []};

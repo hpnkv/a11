@@ -99,8 +99,6 @@ interface StatusBase {
   message: string;
   /** Structured, serializable application or validation context. */
   details?: object[];
-  /** Opaque Abseil type-URL payloads encoded as base64, shared with C++. */
-  payloads?: Record<string, string>;
 
   /** Local exception/diagnostic cause; omitted at serialized boundaries. */
   cause?: unknown;
@@ -122,31 +120,41 @@ export type Status = OkStatus | NonOkStatus;
 /** A direct value on success, or a structured status on failure. */
 export type StatusOr<Type> = NonOkStatus | Type;
 
-// This is shape/budget validation, not a second byte codec. Payload bytes stay
-// encoded until a language boundary actually needs them. Match C++ Status JSON.
-const statusPayloadEncoder = new TextEncoder();
-const statusPayloadDecoder = new TextDecoder('utf-8', {fatal: true});
-function validStatusPayloads(value: unknown, code: number):
-    value is Record<string, string> | undefined {
+// Opaque native attachments share the structured details contract.
+const payloadEncoder = new TextEncoder();
+const payloadDecoder = new TextDecoder('utf-8', {fatal: true});
+function validStatusDetails(value: unknown, code: number): boolean {
   if (value === undefined) return true;
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
-  const prototype = Object.getPrototypeOf(value);
-  if (prototype !== Object.prototype && prototype !== null) return false;
-  if (Object.getOwnPropertySymbols(value).length !== 0) return false;
-  const entries = Object.getOwnPropertyDescriptors(value);
-  const keys = Object.keys(entries);
-  if (keys.length > 64 || (code === StatusCode.OK && keys.length !== 0)) return false;
+  if (!Array.isArray(value)) return false;
+  const urls = new Set<string>();
   let bytes = 0;
-  for (const key of keys) {
-    const descriptor = entries[key];
-    if (!descriptor || !('value' in descriptor) || !descriptor.enumerable ||
-        !key || key.length > 1024 || typeof descriptor.value !== 'string') return false;
-    const keyBytes = statusPayloadEncoder.encode(key);
-    if (keyBytes.length > 1024 || statusPayloadDecoder.decode(keyBytes) !== key) return false;
-    const encoded = descriptor.value;
-    if (encoded.length > 1048576 || encoded.length % 4 !== 0) return false;
+  for (const detail of value) {
+    if (!detail || typeof detail !== 'object' || Array.isArray(detail)) return false;
+    const fields = Object.getOwnPropertyDescriptors(detail);
+    const type = fields.type;
+    if (type && !('value' in type)) return false;
+    if (type?.value !== 'a11.status.payload') continue;
+    const prototype = Object.getPrototypeOf(detail);
+    if ((prototype !== Object.prototype && prototype !== null) ||
+        Object.getOwnPropertySymbols(detail).length ||
+        Object.keys(fields).length !== 3 || code === StatusCode.OK) return false;
+    for (const name of ['type', 'type_url', 'value']) {
+      const field = fields[name];
+      if (!field || !('value' in field) || !field.enumerable ||
+          typeof field.value !== 'string') return false;
+    }
+    const key = fields.type_url.value;
+    const encoded = fields.value.value;
+    if (!key || key.length > 1024 || urls.size >= 64 || urls.has(key)) return false;
+    urls.add(key);
+    const keyBytes = payloadEncoder.encode(key);
+    if (keyBytes.length > 1024 || payloadDecoder.decode(keyBytes) !== key) return false;
+    if (encoded.length > 1048576 || encoded.length % 4) return false;
     const padding = encoded.endsWith('==') ? 2 : encoded.endsWith('=') ? 1 : 0;
-    if (!/^[A-Za-z0-9+/]*$/.test(encoded.slice(0, encoded.length - padding))) return false;
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    if (!/^[A-Za-z0-9+/]*$/.test(encoded.slice(0, encoded.length - padding)) ||
+        (padding && (alphabet.indexOf(encoded[encoded.length - padding - 1]) &
+          (padding === 2 ? 15 : 3)))) return false;
     bytes += encoded.length / 4 * 3 - padding;
     if (bytes > 1048576) return false;
   }
@@ -170,7 +178,6 @@ const isStatusAndIsOk = (val: unknown): [boolean, boolean] => {
           key !== "code" &&
           key !== "message" &&
           key !== "details" &&
-          key !== "payloads" &&
           key !== "cause",
       ) ||
       !Number.isInteger(candidate.code) ||
@@ -189,7 +196,8 @@ const isStatusAndIsOk = (val: unknown): [boolean, boolean] => {
     ) {
       return [false, true];
     }
-    if (!validStatusPayloads(candidate.payloads, candidate.code as number)) {
+    if (candidate.payloads !== undefined ||
+        !validStatusDetails(candidate.details, candidate.code as number)) {
       return [false, true];
     }
     return [true, candidate.code === StatusCode.OK];
@@ -295,9 +303,6 @@ export class StatusException extends Error {
     const cleanStatus: Status = { code: status.code, message: status.message };
     if (status.details !== undefined) {
       cleanStatus.details = status.details;
-    }
-    if (status.payloads !== undefined) {
-      cleanStatus.payloads = {...status.payloads};
     }
     if (status.cause !== undefined) {
       cleanStatus.cause = status.cause;
@@ -1018,50 +1023,43 @@ export function throwForError<T>(val: StatusOr<T>): asserts val is T;
 
 export function throwForError(val: Status) {
   if (isOk(val)) return;
-  try {
-    switch (val.code) {
-      case StatusCode.CANCELLED:
-        throw new CancelledException(val.message, val.details, val.cause);
-      case StatusCode.UNKNOWN:
-        throw new UnknownException(val.message, val.details, val.cause);
-      case StatusCode.INVALID_ARGUMENT:
-        throw new InvalidArgumentException(val.message, val.details, val.cause);
-      case StatusCode.DEADLINE_EXCEEDED:
-        throw new DeadlineExceededException(val.message, val.details, val.cause);
-      case StatusCode.NOT_FOUND:
-        throw new NotFoundException(val.message, val.details, val.cause);
-      case StatusCode.ALREADY_EXISTS:
-        throw new AlreadyExistsException(val.message, val.details, val.cause);
-      case StatusCode.PERMISSION_DENIED:
-        throw new PermissionDeniedException(val.message, val.details, val.cause);
-      case StatusCode.RESOURCE_EXHAUSTED:
-        throw new ResourceExhaustedException(val.message, val.details, val.cause);
-      case StatusCode.FAILED_PRECONDITION:
-        throw new FailedPreconditionException(
-          val.message,
-          val.details,
-          val.cause,
-        );
-      case StatusCode.ABORTED:
-        throw new AbortedException(val.message, val.details, val.cause);
-      case StatusCode.OUT_OF_RANGE:
-        throw new OutOfRangeException(val.message, val.details, val.cause);
-      case StatusCode.UNIMPLEMENTED:
-        throw new UnimplementedException(val.message, val.details, val.cause);
-      case StatusCode.INTERNAL:
-        throw new InternalException(val.message, val.details, val.cause);
-      case StatusCode.UNAVAILABLE:
-        throw new UnavailableException(val.message, val.details, val.cause);
-      case StatusCode.DATA_LOSS:
-        throw new DataLossException(val.message, val.details, val.cause);
-      case StatusCode.UNAUTHENTICATED:
-        throw new UnauthenticatedException(val.message, val.details, val.cause);
-    }
-  } catch (error) {
-    if (error instanceof StatusException && val.payloads !== undefined) {
-      error.status().payloads = {...val.payloads};
-    }
-    throw error;
+  switch (val.code) {
+    case StatusCode.CANCELLED:
+      throw new CancelledException(val.message, val.details, val.cause);
+    case StatusCode.UNKNOWN:
+      throw new UnknownException(val.message, val.details, val.cause);
+    case StatusCode.INVALID_ARGUMENT:
+      throw new InvalidArgumentException(val.message, val.details, val.cause);
+    case StatusCode.DEADLINE_EXCEEDED:
+      throw new DeadlineExceededException(val.message, val.details, val.cause);
+    case StatusCode.NOT_FOUND:
+      throw new NotFoundException(val.message, val.details, val.cause);
+    case StatusCode.ALREADY_EXISTS:
+      throw new AlreadyExistsException(val.message, val.details, val.cause);
+    case StatusCode.PERMISSION_DENIED:
+      throw new PermissionDeniedException(val.message, val.details, val.cause);
+    case StatusCode.RESOURCE_EXHAUSTED:
+      throw new ResourceExhaustedException(val.message, val.details, val.cause);
+    case StatusCode.FAILED_PRECONDITION:
+      throw new FailedPreconditionException(
+        val.message,
+        val.details,
+        val.cause,
+      );
+    case StatusCode.ABORTED:
+      throw new AbortedException(val.message, val.details, val.cause);
+    case StatusCode.OUT_OF_RANGE:
+      throw new OutOfRangeException(val.message, val.details, val.cause);
+    case StatusCode.UNIMPLEMENTED:
+      throw new UnimplementedException(val.message, val.details, val.cause);
+    case StatusCode.INTERNAL:
+      throw new InternalException(val.message, val.details, val.cause);
+    case StatusCode.UNAVAILABLE:
+      throw new UnavailableException(val.message, val.details, val.cause);
+    case StatusCode.DATA_LOSS:
+      throw new DataLossException(val.message, val.details, val.cause);
+    case StatusCode.UNAUTHENTICATED:
+      throw new UnauthenticatedException(val.message, val.details, val.cause);
   }
 }
 
@@ -1204,8 +1202,6 @@ export interface StatusJson {
   message: string;
   /** Structured language-neutral details. */
   details: object[];
-  /** Opaque Abseil type-URL payloads encoded as base64. */
-  payloads?: Record<string, string>;
 }
 
 /** Convert a Status to its language-neutral HTTP/signalling JSON object. */
@@ -1214,7 +1210,6 @@ export function statusToJson(status: Status): StatusJson {
     code: status.code,
     message: status.message,
     details: status.details ? [...status.details] : [],
-    ...(status.payloads === undefined ? {} : {payloads: {...status.payloads}}),
   };
 }
 
@@ -1242,14 +1237,14 @@ export function statusFromJson(value: unknown): StatusOr<Status> {
         "Status details must be an array of objects.",
       );
     }
-    if (!validStatusPayloads(candidate.payloads, candidate.code as number)) {
-      return invalidArgumentError("Status payloads are malformed or exceed their bounds.");
+    if (candidate.payloads !== undefined ||
+        !validStatusDetails(candidate.details, candidate.code as number)) {
+      return invalidArgumentError("Status details are malformed or exceed their bounds.");
     }
     return {
       code: candidate.code as StatusCode,
       message: candidate.message,
       details: details as object[],
-      ...(candidate.payloads === undefined ? {} : {payloads: {...candidate.payloads}}),
     };
   } catch (error) {
     return invalidArgumentError(

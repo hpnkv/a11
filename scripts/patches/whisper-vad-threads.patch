@@ -1,0 +1,15 @@
+diff --git a/src/whisper.cpp b/src/whisper.cpp
+--- a/src/whisper.cpp
++++ b/src/whisper.cpp
+@@ -6663,6 +6663,11 @@ static bool whisper_vad(
+ 
+     if (state->vad_context == nullptr) {
+         struct whisper_vad_context_params vad_ctx_params = whisper_vad_default_context_params();
++        // Silero VAD processes 512-sample chunks through a 0.88 MB graph; its
++        // default n_threads = 4 ignores params.n_threads and hits ggml_barrier
++        // spin-wait starvation/livelock across hundreds of chunks on ARM64
++        // Windows hosts. Run internal Silero VAD single-threaded.
++        vad_ctx_params.n_threads = 1;
+         struct whisper_vad_context * vctx = whisper_vad_init_from_file_with_params(params.vad_model_path, vad_ctx_params);
+         if (vctx == nullptr) {
+             WHISPER_LOG_ERROR("%s: failed to initialize VAD context\n", __func__);

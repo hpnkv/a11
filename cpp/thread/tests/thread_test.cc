@@ -403,7 +403,9 @@ TEST(ThreadFiberTest, ContextTransfersPreserveStackAndFinishCleanly) {
 
 #if defined(_WIN32)
 // Dynamic allocation prevents the compiler from shrinking an array whose two
-// endpoints alone are observed. Every recursive frame crosses a stack page.
+// endpoints alone are observed, and the volatile indirect self-call prevents
+// Release tail-recursion elimination from turning the recursion into a loop.
+// Every recursive frame crosses a stack page.
 ABSL_ATTRIBUTE_NOINLINE unsigned DeepWindowsStack(
     int depth, size_t frame_bytes, absl::FunctionRef<void()> leaf) {
   volatile char* page = static_cast<volatile char*>(_alloca(frame_bytes));
@@ -413,7 +415,9 @@ ABSL_ATTRIBUTE_NOINLINE unsigned DeepWindowsStack(
   if (depth == 0) {
     leaf();
   } else {
-    result = DeepWindowsStack(depth - 1, frame_bytes, leaf);
+    using Self = unsigned (*)(int, size_t, absl::FunctionRef<void()>);
+    volatile Self recurse = &DeepWindowsStack;
+    result = recurse(depth - 1, frame_bytes, leaf);
   }
   return result + static_cast<unsigned char>(page[0]) +
          static_cast<unsigned char>(page[frame_bytes - 1]);

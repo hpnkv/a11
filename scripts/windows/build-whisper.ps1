@@ -16,6 +16,8 @@ $version = '1.9.2'
 $digest = 'a6abd064fcca8b85e794d205abf328c522e9451db43a3eadc178b883b7d0e9cd'
 $patch = Join-Path $PSScriptRoot '..\patches\whisper-windows-utf16-paths.patch'
 $patchDigest = (Get-FileHash $patch -Algorithm SHA256).Hash.Substring(0, 16)
+$vadPatch = Join-Path $PSScriptRoot '..\patches\whisper-vad-threads.patch'
+$vadPatchDigest = (Get-FileHash $vadPatch -Algorithm SHA256).Hash.Substring(0, 16)
 $compilerVersion = '21.1.8'
 $clang = if ($env:A11_LLVM_ROOT) {
     Join-Path $env:A11_LLVM_ROOT 'bin\clang.exe'
@@ -26,7 +28,7 @@ $compiler = if ($compilerLines.Count -gt 0) { [string]$compilerLines[0] } else {
 if ($LASTEXITCODE -ne 0 -or $compiler -notmatch 'clang version 21\.1\.8(?:\s|$)') {
     throw "Whisper provisioning requires LLVM $compilerVersion; received $compiler"
 }
-$stamp = Join-Path $Prefix ".a11-windows-whisper-$version-$Architecture-clang-$compilerVersion-static-md-$patchDigest-v2"
+$stamp = Join-Path $Prefix ".a11-windows-whisper-$version-$Architecture-clang-$compilerVersion-static-md-$patchDigest-$vadPatchDigest-v3"
 if ((Test-Path $stamp) -and (Get-Content -Raw $stamp).Trim() -eq $digest -and
     (Test-Path "$Prefix\lib\ggml-cpu.lib") -and
     (Test-Path "$Prefix\lib\cmake\whisper\whisper-config.cmake")) {
@@ -59,10 +61,12 @@ if (!(Test-Path "$source\CMakeLists.txt")) {
 # Recreate patch inputs from the verified archive when updating build policy.
 & tar -xf $archive -C $work "whisper.cpp-$version/src/whisper.cpp"
 if ($LASTEXITCODE -ne 0) { throw 'Whisper patch input extraction failed.' }
-& git -C $source apply --check $patch
-if ($LASTEXITCODE -ne 0) { throw 'Pinned Whisper UTF-16 patch does not apply.' }
-& git -C $source apply $patch
-if ($LASTEXITCODE -ne 0) { throw 'Whisper UTF-16 patch failed.' }
+foreach ($patchFile in @($patch, $vadPatch)) {
+    & git -C $source apply --check $patchFile
+    if ($LASTEXITCODE -ne 0) { throw "Pinned Whisper patch does not apply: $patchFile" }
+    & git -C $source apply $patchFile
+    if ($LASTEXITCODE -ne 0) { throw "Whisper patch failed: $patchFile" }
+}
 $build = Join-Path $work "whisper-$version-$Architecture-clang"
 $triple = if ($Architecture -eq 'arm64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
 $processor = if ($Architecture -eq 'arm64') { 'ARM64' } else { 'AMD64' }

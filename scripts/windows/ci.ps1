@@ -68,12 +68,33 @@ try {
     } catch { $failures += "Python: $($_.Exception.Message)" }
     if ($failures.Count) { throw ($failures -join "`n") }
     if ($Package) {
-        # Reclaim debug build intermediates before compiling 4 wheel ABIs and
-        # the Release C++ SDK so hosted runners stay well within disk limits.
+        # Reclaim debug build intermediates and remove in-tree editable binaries
+        # before compiling 4 wheel ABIs and the Release C++ SDK so hosted runners
+        # stay within disk limits and wheels never bundle dev-build binaries.
         $devBuild = Join-Path $source "cmake-build-$preset"
         if (Test-Path -LiteralPath $devBuild) {
             Remove-Item -LiteralPath $devBuild -Recurse -Force -ErrorAction SilentlyContinue
         }
+        foreach ($pattern in @(
+            (Join-Path $source 'a11\_native*.pyd'),
+            (Join-Path $source 'a11\_native*.pdb'),
+            (Join-Path $source 'a11\_native*.lib'),
+            (Join-Path $source 'a11\_native*.exp'),
+            (Join-Path $source 'a11\*.dll'),
+            (Join-Path $source 'a11\_windows_console_signal.*'),
+            (Join-Path $source 'pybind11_abseil\*.pyd'),
+            (Join-Path $source 'pybind11_abseil\*.pdb'),
+            (Join-Path $source 'pybind11_abseil\*.lib'),
+            (Join-Path $source 'pybind11_abseil\*.exp'),
+            (Join-Path $source 'pybind11_abseil\*.dll')
+        )) {
+            Get-ChildItem -Path $pattern -ErrorAction SilentlyContinue | Remove-Item -Force
+        }
+        $libexec = Join-Path $source 'a11\libexec'
+        if (Test-Path -LiteralPath $libexec) {
+            Remove-Item -LiteralPath $libexec -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
         Invoke-Checked { & $testPython -m pip install 'cibuildwheel==4.1.1' } 'Wheel builder installation'
         & "$PSScriptRoot\build-wheels.ps1" -Python $testPython -Architecture $Architecture `
             -OutputDirectory "$WorkDirectory\wheelhouse"

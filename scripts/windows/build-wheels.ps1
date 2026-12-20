@@ -43,8 +43,19 @@ $arguments = @(
     '-DA11_SEARCH_GIT=OFF', '-DA11_BUILD_SEARCH_EXAMPLE=OFF'
 )
 $env:A11_WINDOWS_WHEEL_CMAKE_ARGS = $arguments -join ' '
+$stale = @(
+    Get-ChildItem -Path (Join-Path $source 'a11\_native*.pyd') -ErrorAction SilentlyContinue
+    Get-ChildItem -Path (Join-Path $source 'a11\_windows_console_signal.exe') -ErrorAction SilentlyContinue
+    Get-ChildItem -Path (Join-Path $source 'pybind11_abseil\*.pyd') -ErrorAction SilentlyContinue
+)
+if ($stale.Count -gt 0) {
+    throw ("Clean in-tree Python binaries before building wheels: " + (($stale | ForEach-Object { $_.FullName }) -join ', '))
+}
 $wheelPlat = if ($Architecture -eq 'arm64') { 'win_arm64' } else { 'win_amd64' }
 $abis = @('cp311', 'cp312', 'cp313', 'cp314')
+$hadPythonPath = Test-Path Env:PYTHONPATH
+$savedPythonPath = $env:PYTHONPATH
+Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
 Push-Location $source
 try {
     foreach ($abi in $abis) {
@@ -63,4 +74,7 @@ try {
             Remove-Item -LiteralPath $abiBuild -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
-} finally { Pop-Location }
+} finally {
+    Pop-Location
+    if ($hadPythonPath) { $env:PYTHONPATH = $savedPythonPath }
+}

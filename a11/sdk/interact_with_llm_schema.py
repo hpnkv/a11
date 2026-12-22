@@ -21,6 +21,9 @@ from a11.sdk.anthropic.interact_with_claude_code_schema import (
     CreateSessionConfig as ClaudeCodeConfig,
 )
 from a11.sdk.anthropic.interact_with_claude_schema import CreateMessageConfig
+from a11.sdk.antigravity.interact_with_antigravity_schema import (
+    CreateAntigravitySessionConfig,
+)
 from a11.sdk.gemini.interact_with_gemini_schema import CreateInteractionConfig
 from a11.sdk.llm import Interaction, LlmHeaders
 from a11.sdk.llm_context.config import LLM_CONTEXT_HEADERS
@@ -37,6 +40,7 @@ from a11.sdk.vllm.interact_with_vllm_schema import (
 PROVIDER_CONFIG_SCHEMA = TypeAdapter(
     CreateMessageConfig
     | ClaudeCodeConfig
+    | CreateAntigravitySessionConfig
     | CreateCodexSessionConfig
     | CreateChatCompletionConfig
     | CreateInteractionConfig

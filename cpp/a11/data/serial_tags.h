@@ -75,6 +75,8 @@ inline constexpr std::string_view kInteractionTag = "a11.sdk.Interaction";
 inline constexpr std::string_view kPeerTag = "a11.sdk.Peer";
 inline constexpr std::string_view kActionConfigTag = "a11.sdk.ActionConfig";
 inline constexpr std::string_view kUsageMetadataTag = "a11.sdk.UsageMetadata";
+inline constexpr std::string_view kInteractWithAntigravityConfigTag =
+    "a11.sdk.InteractWithAntigravityConfig";
 inline constexpr std::string_view kInteractWithClaudeConfigTag =
     "a11.sdk.InteractWithClaudeConfig";
 inline constexpr std::string_view kInteractWithClaudeCodeConfigTag =

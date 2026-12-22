@@ -66,9 +66,10 @@ Issues = "https://github.com/hpnkv/a11/issues"
 Discussions = "https://github.com/hpnkv/a11/discussions"
 
 [project.optional-dependencies]
+antigravity = ["google-antigravity>=0.1.24"]
 claude = ["anthropic>=0.120.0"]
 claude-code = ["claude-agent-sdk>=0.2.140"]
-gemini = ["google-genai>=1.55.0"]
+gemini = ["google-genai>=3.12.0"]
 openai = ["openai>=2.0.0"]
 s2 = ["s2-sdk>=0.10.0,<1"]
 codex = ["mcp>=2.1.1"]
@@ -88,7 +89,8 @@ mcp = ["mcp>=2.1.1"]
 llm = [
     "anthropic>=0.120.0",
     "claude-agent-sdk>=0.2.140",
-    "google-genai>=1.55.0",
+    "google-antigravity>=0.1.24",
+    "google-genai>=3.12.0",
     "mcp>=2.1.1",
     "ollama>=0.6.0",
     "openai>=2.0.0",
@@ -214,6 +216,42 @@ select = ["E501"]
 preview = true
 docstring-code-line-length = 80
 
+[tool.uv]
+conflicts = [
+    [
+        { extra = "antigravity" },
+        { extra = "s2" },
+    ],
+    [
+        { extra = "llm" },
+        { extra = "s2" },
+    ],
+    [
+        { group = "antigravity" },
+        { group = "s2" },
+    ],
+    [
+        { group = "dev" },
+        { group = "s2" },
+    ],
+    [
+        { extra = "antigravity" },
+        { group = "s2" },
+    ],
+    [
+        { extra = "llm" },
+        { group = "s2" },
+    ],
+    [
+        { group = "antigravity" },
+        { extra = "s2" },
+    ],
+    [
+        { group = "dev" },
+        { extra = "s2" },
+    ],
+]
+
 [dependency-groups]
 dev = [
     "anthropic>=0.120.0",
@@ -221,7 +259,8 @@ dev = [
     "cibuildwheel>=4.1.1",
     "claude-agent-sdk>=0.2.140",
     "cryptography>=49.0.0",
-    "google-genai>=1.55.0",
+    "google-antigravity>=0.1.24",
+    "google-genai>=3.12.0",
     "mcp>=2.1.1",
     "ollama>=0.6.0",
     "openai>=2.0.0",
@@ -233,6 +272,9 @@ dev = [
     "pyyaml>=6.0",
     "ruff>=0.12.0",
 ]
+antigravity = [
+    "google-antigravity>=0.1.24",
+]
 anthropic = [
     "anthropic>=0.120.0",
 ]
@@ -243,7 +285,7 @@ claude-code = [
     "claude-agent-sdk>=0.2.140",
 ]
 gemini = [
-    "google-genai>=1.55.0",
+    "google-genai>=3.12.0",
 ]
 openai = [
     "openai>=2.0.0",

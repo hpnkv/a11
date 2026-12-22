@@ -93,6 +93,7 @@ class SerialTagsTest {
             SerialTags.PEER,
             SerialTags.ACTION_CONFIG,
             SerialTags.USAGE_METADATA,
+            SerialTags.INTERACT_WITH_ANTIGRAVITY_CONFIG,
             SerialTags.INTERACT_WITH_CLAUDE_CONFIG,
             SerialTags.INTERACT_WITH_CLAUDE_CODE_CONFIG,
             SerialTags.INTERACT_WITH_GEMINI_CONFIG,

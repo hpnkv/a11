@@ -26,6 +26,9 @@ from a11.sdk.gemini.client import get_gemini_client
 from a11.sdk.gemini.interact_with_gemini_schema import (
     DEFAULT_MODEL,
     CreateInteractionConfig,
+    GeminiGoogleMapsConfig,
+    GeminiGoogleSearchConfig,
+    GeminiToolChoiceConfig,
 )
 from a11.sdk.llm_context.runtime import (
     llm_context_handler,
@@ -34,12 +37,15 @@ from a11.sdk.llm_context.runtime import (
     prepare_messages,
 )
 from a11.sdk.llm_tools import runner
-from a11.sdk.usage import UsageReporter, closing_stream, provider_event
+from a11.sdk.usage import (
+    UsageReporter,
+    closing_stream,
+    provider_event,
+    summarize_usage,
+)
 from a11.status import Status, StatusCode, StatusException
 
-# The Gemini server-side interaction id is stashed here on an assistant
-# interaction's `backend_specific_metadata` so subsequent turns can resume the
-# stored conversation through `previous_interaction_id`.
+# Server-side Gemini interaction id for `previous_interaction_id` resumption.
 _GEMINI_INTERACTION_ID = "gemini_interaction_id"
 
 
@@ -65,6 +71,8 @@ _STEP_TYPES = frozenset(
         "file_search_result",
         "google_maps_call",
         "google_maps_result",
+        "retrieval_call",
+        "retrieval_result",
     }
 )
 
@@ -92,6 +100,28 @@ def _sniffed_mimetype(data: str | None) -> str | None:
         if data.startswith(prefix):
             return mimetype
     return None
+
+
+def _api_status(exc: Exception) -> Status:
+    """Map Gemini SDK errors onto actionable A11 status codes."""
+    if isinstance(exc, genai_errors.ContinuationInterruptedError):
+        return Status(code=StatusCode.DEADLINE_EXCEEDED, message=str(exc))
+    code = getattr(exc, "code", None)
+    mapping = {
+        400: StatusCode.INVALID_ARGUMENT,
+        401: StatusCode.UNAUTHENTICATED,
+        403: StatusCode.PERMISSION_DENIED,
+        404: StatusCode.NOT_FOUND,
+        408: StatusCode.DEADLINE_EXCEEDED,
+        409: StatusCode.ABORTED,
+        429: StatusCode.RESOURCE_EXHAUSTED,
+        503: StatusCode.UNAVAILABLE,
+        504: StatusCode.DEADLINE_EXCEEDED,
+    }
+    return Status(
+        code=mapping.get(code, StatusCode.INTERNAL),
+        message=str(exc),
+    )
 
 
 def _native_content_blocks(blocks: list[Any]) -> list[Any]:
@@ -138,9 +168,8 @@ def _content_to_steps(content: Any) -> list[dict[str, Any]]:
 
     User content — a bare string, a list of content parts (``{"type": "text",
     ...}``, ``{"type": "image", ...}``, ...), or a ``{"role", "content"}``
-    envelope à la the Claude handler — becomes a single ``user_input`` step.
-    Content that is already a list of steps (e.g. ``function_result`` steps
-    produced from tool outputs) is passed through unchanged.
+    envelope — becomes a single ``user_input`` step. Content that is already a
+    list of steps (e.g. ``function_result`` steps) is passed through unchanged.
     """
     if isinstance(content, dict):
         inner = content.get("content")
@@ -210,13 +239,25 @@ def _normalized_parts_from_step(
             )
         ]
     if step_type == "function_result":
-        return [
+        raw_result = step.get("result")
+        result_parts: list[llm.NormalizedPart] = [
             llm.NormalizedPart(
                 type=llm.NormalizedContentType.TOOL_RESULT,
                 call_id=step.get("call_id"),
-                content=llm.stringify_content(step.get("result")),
+                content=llm.stringify_content(raw_result),
             )
         ]
+        if isinstance(raw_result, list):
+            for item in raw_result:
+                if isinstance(item, dict) and item.get("type") == "image":
+                    result_parts.append(
+                        llm.NormalizedPart(
+                            type=llm.NormalizedContentType.IMAGE,
+                            data=item.get("data"),
+                            mime_type=item.get("mime_type"),
+                        )
+                    )
+        return result_parts
     # `thought` and server-tool steps carry no portable content.
     return []
 
@@ -301,6 +342,7 @@ llm.register_interaction_normalizer(
     _gemini_to_normalized,
     replay_metadata_keys=(
         "gemini_interaction_id",
+        "continuation_ids",
         "status",
         "service_tier",
         "object",
@@ -479,7 +521,7 @@ class _StepAccumulator:
     """Reconstructs the model's steps from streamed Interactions events.
 
     In streaming mode the terminal `interaction.completed` event carries only
-    metadata: the model's produced content (text, images, thought signatures,
+    metadata: the model's produced content (text, media, thought signatures,
     function-call arguments) arrives incrementally as `step.delta`s keyed by a
     step index. This rebuilds the ordered list of steps so the assistant turn
     can be persisted and, in `full-history` mode, replayed back verbatim.
@@ -500,6 +542,10 @@ class _StepAccumulator:
             entry["_partial"] = ""
         elif step_type == "model_output":
             entry["content"] = []
+        elif hasattr(step, "model_dump"):
+            dumped = step.model_dump(exclude_none=True)
+            if isinstance(dumped, dict):
+                entry.update(dumped)
         self._steps[index] = entry
 
     def _entry(self, index: int) -> dict[str, Any]:
@@ -520,6 +566,30 @@ class _StepAccumulator:
                     "mime_type": delta.mime_type,
                 }
             )
+        elif delta_type in ("audio", "video", "document"):
+            entry.setdefault("type", "model_output")
+            part = (
+                delta.model_dump(exclude_none=True)
+                if hasattr(delta, "model_dump")
+                else {
+                    "type": delta_type,
+                    "data": getattr(delta, "data", None),
+                    "mime_type": getattr(delta, "mime_type", None),
+                }
+            )
+            entry.setdefault("content", []).append(part)
+        elif delta_type == "text_annotation_delta":
+            annotations = getattr(delta, "annotations", None)
+            if annotations:
+                content = entry.setdefault("content", [])
+                if content and content[-1].get("type") == "text":
+                    existing = content[-1].setdefault("annotations", [])
+                    for ann in annotations:
+                        existing.append(
+                            ann.model_dump(exclude_none=True)
+                            if hasattr(ann, "model_dump")
+                            else ann
+                        )
         elif delta_type == "arguments_delta":
             if delta.arguments:
                 entry["_partial"] = entry.get("_partial", "") + delta.arguments
@@ -582,8 +652,8 @@ async def _build_tool_results_from_outputs(
 ) -> list[dict[str, Any]]:
     """Turn each nested-action output or failure into a function result.
 
-    A ``function_result`` step carries text alone, so a call that wrote an
-    `image/*` output is followed by a ``user_input`` step holding the frames.
+    A call that wrote an `image/*` output is followed by a ``user_input`` step
+    holding the frames alongside the function result.
     """
 
     def as_function_result(
@@ -633,20 +703,26 @@ def _build_usage_metadata(
     if usage is None:
         return None
 
+    total_input = getattr(usage, "total_input_tokens", None)
+    total_cached = getattr(usage, "total_cached_tokens", None)
+    total_output = getattr(usage, "total_output_tokens", None)
+    total_thought = getattr(usage, "total_thought_tokens", None)
+    total_tokens = getattr(usage, "total_tokens", None)
+
     return llm.UsageMetadata(
         input_tokens=(
-            usage.total_input_tokens - (usage.total_cached_tokens or 0)
-            if usage.total_input_tokens is not None
+            total_input - (total_cached or 0)
+            if total_input is not None
             else None
         ),
         output_tokens=(
-            usage.total_output_tokens + (usage.total_thought_tokens or 0)
-            if usage.total_output_tokens is not None
+            total_output + (total_thought or 0)
+            if total_output is not None
             else None
         ),
-        total_tokens=usage.total_tokens,
-        cached_input_tokens=usage.total_cached_tokens,
-        reasoning_tokens=usage.total_thought_tokens,
+        total_tokens=total_tokens,
+        cached_input_tokens=total_cached,
+        reasoning_tokens=total_thought,
         input_tokens_scope="incremental" if incremental else "context",
     )
 
@@ -654,6 +730,8 @@ def _build_usage_metadata(
 def _build_backend_specific_metadata(
     snapshot: Any,
     interaction_id: str | None,
+    *,
+    continuation_ids: list[str] | None = None,
 ) -> dict[str, bytes]:
     """Collect Gemini-specific fields that don't map onto shared models."""
     metadata: dict[str, bytes] = {
@@ -664,6 +742,11 @@ def _build_backend_specific_metadata(
     if server_id:
         metadata[_GEMINI_INTERACTION_ID] = llm.encode_backend_value(
             str(server_id)
+        )
+
+    if continuation_ids and len(continuation_ids) > 1:
+        metadata["continuation_ids"] = llm.encode_backend_value(
+            continuation_ids
         )
 
     for field in ("status", "service_tier", "object"):
@@ -681,11 +764,60 @@ def _build_generation_config(config: CreateInteractionConfig) -> dict[str, Any]:
     generation_config: dict[str, Any] = {
         "max_output_tokens": config.max_output_tokens,
     }
-    if config.thinking_level is not None:
-        generation_config["thinking_level"] = config.thinking_level
-    if config.thinking_summaries:
+    for field in (
+        "temperature",
+        "top_p",
+        "seed",
+        "thinking_level",
+        "stream_function_call_arguments",
+    ):
+        value = getattr(config, field)
+        if value is not None:
+            generation_config[field] = value
+    if config.stop_sequences:
+        generation_config["stop_sequences"] = list(config.stop_sequences)
+    if config.thinking_summaries is True:
         generation_config["thinking_summaries"] = "auto"
+    elif isinstance(config.thinking_summaries, str):
+        generation_config["thinking_summaries"] = config.thinking_summaries
+    if config.tool_choice is not None:
+        if isinstance(config.tool_choice, GeminiToolChoiceConfig):
+            generation_config["tool_choice"] = config.tool_choice.model_dump(
+                exclude_none=True
+            )
+        else:
+            generation_config["tool_choice"] = config.tool_choice
+    if config.image_config is not None:
+        generation_config["image_config"] = config.image_config.model_dump(
+            exclude_none=True
+        )
+    if config.speech_config is not None:
+        if isinstance(config.speech_config, list):
+            generation_config["speech_config"] = [
+                item.model_dump(exclude_none=True)
+                for item in config.speech_config
+            ]
+        else:
+            generation_config["speech_config"] = (
+                config.speech_config.model_dump(exclude_none=True)
+            )
     return generation_config
+
+
+def _build_response_format(
+    config: CreateInteractionConfig,
+) -> dict[str, Any] | list[dict[str, Any]] | None:
+    if config.response_format is not None:
+        return config.response_format
+    if config.json_schema is not None:
+        return {
+            "type": "text",
+            "mime_type": "application/json",
+            "schema": config.json_schema,
+        }
+    if config.json_output:
+        return {"type": "text", "mime_type": "application/json"}
+    return None
 
 
 def _build_tools(
@@ -704,14 +836,62 @@ def _build_tools(
             }
         )
 
-    if config.google_search:
+    if isinstance(config.google_search, GeminiGoogleSearchConfig):
+        tools.append(
+            {
+                "type": "google_search",
+                **config.google_search.model_dump(exclude_none=True),
+            }
+        )
+    elif config.google_search:
         tools.append({"type": "google_search"})
+
     if config.code_execution:
         tools.append({"type": "code_execution"})
     if config.url_context:
         tools.append({"type": "url_context"})
 
+    if isinstance(config.google_maps, GeminiGoogleMapsConfig):
+        tools.append(
+            {
+                "type": "google_maps",
+                **config.google_maps.model_dump(exclude_none=True),
+            }
+        )
+    elif config.google_maps:
+        tools.append({"type": "google_maps"})
+
+    if config.file_search is not None:
+        tools.append(
+            {
+                "type": "file_search",
+                **config.file_search.model_dump(exclude_none=True),
+            }
+        )
+
+    for server in config.mcp_servers:
+        tools.append(
+            {"type": "mcp_server", **server.model_dump(exclude_none=True)}
+        )
+
+    if config.computer_use is not None:
+        tools.append(
+            {
+                "type": "computer_use",
+                **config.computer_use.model_dump(exclude_none=True),
+            }
+        )
+
     return tools
+
+
+def _timeout_seconds(deadline: a11.Time) -> float | None:
+    remaining = max(deadline - a11.now(), a11.zero_duration())
+    seconds = remaining.float_seconds()
+    # Guard against infinite deadlines overflowing httpx timeouts.
+    if seconds is None or seconds <= 0 or seconds > 86_400:
+        return None
+    return seconds
 
 
 @llm_context_handler
@@ -723,13 +903,7 @@ async def interact_with_gemini(action: a11.Action):
         return max(deadline - a11.now(), a11.zero_duration())
 
     api_key = action.get_header(llm.LlmHeaders.API_KEY.value, decode=True)
-    if api_key is None:
-        raise Status(
-            code=StatusCode.INVALID_ARGUMENT,
-            message="API key is required.",
-        ).to_exception()
-    api_key: str
-
+    base_url = action.get_header(llm.LlmHeaders.BASE_URL.value, decode=True)
     model: str = (
         action.get_header(llm.LlmHeaders.MODEL.value, decode=True)
         or DEFAULT_MODEL
@@ -740,6 +914,18 @@ async def interact_with_gemini(action: a11.Action):
     )
     if config is None:
         config = CreateInteractionConfig()
+
+    if not api_key and not config.vertex:
+        import os
+
+        api_key = os.environ.get("GEMINI_API_KEY", "") or os.environ.get(
+            "GOOGLE_API_KEY", ""
+        )
+        if not api_key:
+            raise Status(
+                code=StatusCode.INVALID_ARGUMENT,
+                message="API key is required.",
+            ).to_exception()
 
     previous_interaction_id = ""
     conversation = Conversation()
@@ -768,11 +954,19 @@ async def interact_with_gemini(action: a11.Action):
         except Exception:
             logging.debug("failed to record LLM span input", exc_info=True)
 
-    client = get_gemini_client(api_key)
+    client = get_gemini_client(
+        api_key,
+        base_url=base_url,
+        api_version=config.api_version,
+        vertexai=config.vertex,
+        project=config.project,
+        location=config.location,
+    )
 
     tools = await runner.collect_tools(action, deadline)
     gemini_tools = _build_tools(tools, config)
     generation_config = _build_generation_config(config)
+    response_format = _build_response_format(config)
 
     state_mode = config.state_mode
     # "full-history" pins to replay; "last-id" always chains by id; "auto"
@@ -798,6 +992,34 @@ async def interact_with_gemini(action: a11.Action):
             kwargs["previous_interaction_id"] = (
                 conversation.previous_server_interaction_id
             )
+        if config.store is not None:
+            kwargs["store"] = config.store
+        if config.automatic_continuation is not None:
+            kwargs["automatic_continuation"] = config.automatic_continuation
+        if config.service_tier is not None:
+            kwargs["service_tier"] = config.service_tier
+        if config.cache_control is not None:
+            kwargs["cache_control"] = config.cache_control
+        if config.cached_content is not None:
+            kwargs["cached_content"] = config.cached_content
+        if config.response_modalities:
+            kwargs["response_modalities"] = list(config.response_modalities)
+        if response_format is not None:
+            kwargs["response_format"] = response_format
+        if config.response_mime_type is not None:
+            kwargs["response_mime_type"] = config.response_mime_type
+        if config.safety_settings:
+            kwargs["safety_settings"] = [
+                setting.model_dump(exclude_none=True)
+                for setting in config.safety_settings
+            ]
+        if config.labels:
+            kwargs["labels"] = dict(config.labels)
+        if config.extra_body:
+            kwargs["extra_body"] = dict(config.extra_body)
+        if (timeout := _timeout_seconds(deadline)) is not None:
+            kwargs["timeout"] = timeout
+
         kwargs["input"] = await prepare_messages(
             action, kwargs["input"], stateful=not full
         )
@@ -808,6 +1030,7 @@ async def interact_with_gemini(action: a11.Action):
         while True:
             snapshot = None
             gemini_interaction_id = None
+            continuation_ids: list[str] = []
             have_prev = bool(conversation.previous_server_interaction_id)
             reporter = UsageReporter(action, "gemini", model)
             await reporter.report(
@@ -861,72 +1084,112 @@ async def interact_with_gemini(action: a11.Action):
                     stream = await client.aio.interactions.create(
                         **await build_create_kwargs(full=False)
                     )
-            except genai_errors.APIError as exc:
-                raise Status(
-                    code=StatusCode.INTERNAL, message=str(exc)
-                ).to_exception() from exc
+            except (
+                genai_errors.APIError,
+                genai_errors.ContinuationInterruptedError,
+            ) as exc:
+                raise _api_status(exc).to_exception() from exc
 
+            # Continuation hops each reset step indices and report hop usage.
+            completed_hop_steps: list[dict[str, Any]] = []
+            hop_usages: list[llm.UsageMetadata] = []
             accumulator = _StepAccumulator()
 
-            async with closing_stream(stream):
-                async for event in stream:
-                    await action["event_stream"].put(provider_event(event))
+            try:
+                async with closing_stream(stream):
+                    async for event in stream:
+                        await action["event_stream"].put(provider_event(event))
 
-                    event_type = event.event_type
-                    candidate = getattr(event, "interaction", None)
-                    if (
-                        candidate is not None
-                        and getattr(candidate, "usage", None) is not None
-                    ):
-                        await reporter.report(
-                            _build_usage_metadata(
-                                candidate.usage,
-                                incremental=have_prev
-                                and not replay_full_history,
-                            ),
-                            candidate.usage,
-                            source_id=getattr(candidate, "id", None),
-                            complete=event_type
-                            in {"interaction.completed", "interaction.failed"},
+                        event_type = event.event_type
+                        candidate = getattr(event, "interaction", None)
+                        candidate_status = (
+                            str(getattr(candidate, "status", ""))
+                            if candidate is not None
+                            else ""
                         )
+                        if (
+                            candidate is not None
+                            and getattr(candidate, "usage", None) is not None
+                        ):
+                            await reporter.report(
+                                _build_usage_metadata(
+                                    candidate.usage,
+                                    incremental=(
+                                        (have_prev and not replay_full_history)
+                                        or bool(hop_usages)
+                                    ),
+                                ),
+                                candidate.usage,
+                                source_id=getattr(candidate, "id", None),
+                                complete=event_type
+                                in {
+                                    "interaction.completed",
+                                    "interaction.failed",
+                                },
+                            )
 
-                    if event_type == "interaction.created":
-                        gemini_interaction_id = event.interaction.id
+                        if event_type == "interaction.created":
+                            gemini_interaction_id = event.interaction.id
+                            if gemini_interaction_id:
+                                continuation_ids.append(gemini_interaction_id)
 
-                    elif event_type == "step.start":
-                        accumulator.start(event.index, event.step)
+                        elif event_type == "step.start":
+                            accumulator.start(event.index, event.step)
 
-                    elif event_type == "step.delta":
-                        accumulator.delta(event.index, event.delta)
+                        elif event_type == "step.delta":
+                            accumulator.delta(event.index, event.delta)
 
-                        delta = event.delta
-                        delta_type = getattr(delta, "type", None)
-                        if delta_type == "text":
-                            if delta.text:
-                                await output.put(text=delta.text)
-                        elif delta_type == "thought_summary":
-                            content = getattr(delta, "content", None)
-                            if (
-                                content is not None
-                                and getattr(content, "type", None) == "text"
-                                and getattr(content, "text", None)
-                            ):
-                                await output.put(thought=content.text)
+                            delta = event.delta
+                            delta_type = getattr(delta, "type", None)
+                            if delta_type == "text":
+                                if delta.text:
+                                    await output.put(text=delta.text)
+                            elif delta_type == "thought_summary":
+                                content = getattr(delta, "content", None)
+                                if (
+                                    content is not None
+                                    and getattr(content, "type", None) == "text"
+                                    and getattr(content, "text", None)
+                                ):
+                                    await output.put(thought=content.text)
 
-                    elif event_type == "interaction.completed":
-                        snapshot = event.interaction
+                        elif event_type == "interaction.completed":
+                            if candidate_status == "requires_continuation":
+                                completed_hop_steps.extend(
+                                    accumulator.finalize()
+                                )
+                                accumulator = _StepAccumulator()
+                                if reporter.usage is not None:
+                                    hop_usages.append(reporter.usage)
+                                reporter = UsageReporter(
+                                    action, "gemini", model
+                                )
+                                reporter.operation = "continuation"
+                                await reporter.report(
+                                    llm.UsageMetadata(
+                                        input_tokens_scope="incremental"
+                                    ),
+                                    complete=False,
+                                )
+                            else:
+                                snapshot = event.interaction
 
-                    elif event_type == "error":
-                        message = "Gemini interaction failed."
-                        if event.error is not None and event.error.message:
-                            message = event.error.message
-                        raise Status(
-                            code=StatusCode.INTERNAL, message=message
-                        ).to_exception()
+                        elif event_type == "error":
+                            message = "Gemini interaction failed."
+                            if event.error is not None and event.error.message:
+                                message = event.error.message
+                            raise Status(
+                                code=StatusCode.INTERNAL, message=message
+                            ).to_exception()
+            except (
+                genai_errors.APIError,
+                genai_errors.ContinuationInterruptedError,
+            ) as exc:
+                raise _api_status(exc).to_exception() from exc
 
             # The completed event only carries metadata; the model's produced
-            # steps are reconstructed from the streamed deltas.
-            reconstructed_steps = accumulator.finalize()
+            # steps are reconstructed from the streamed deltas across all hops.
+            reconstructed_steps = completed_hop_steps + accumulator.finalize()
             tool_calls = _StepAccumulator.tool_calls(reconstructed_steps)
 
             if snapshot is None:
@@ -940,6 +1203,25 @@ async def interact_with_gemini(action: a11.Action):
                     code=StatusCode.INTERNAL,
                     message="Gemini reported a failed interaction.",
                 ).to_exception()
+            if str(snapshot.status) == "cancelled":
+                raise Status(
+                    code=StatusCode.CANCELLED,
+                    message="Gemini interaction was cancelled.",
+                ).to_exception()
+            if str(snapshot.status) == "budget_exceeded":
+                raise Status(
+                    code=StatusCode.RESOURCE_EXHAUSTED,
+                    message="Gemini interaction exceeded its budget.",
+                ).to_exception()
+
+            if hop_usages:
+                all_usages = [
+                    *hop_usages,
+                    *([] if reporter.usage is None else [reporter.usage]),
+                ]
+                final_usage = summarize_usage(all_usages)
+            else:
+                final_usage = reporter.usage
 
             snapshot_model = str(snapshot.model) if snapshot.model else model
             content_dict = snapshot.model_dump(exclude_none=True)
@@ -951,9 +1233,11 @@ async def interact_with_gemini(action: a11.Action):
                 model=snapshot_model,
                 content=[await asyncio.to_thread(a11.to_chunk, content_dict)],
                 backend_specific_metadata=_build_backend_specific_metadata(
-                    snapshot, gemini_interaction_id
+                    snapshot,
+                    gemini_interaction_id,
+                    continuation_ids=continuation_ids,
                 ),
-                usage_metadata=reporter.usage,
+                usage_metadata=final_usage,
             )
             previous_interaction_id = interaction.id
             rejected = await llm.add_tool_calls_to_interaction(

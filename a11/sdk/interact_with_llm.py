@@ -65,6 +65,11 @@ class _Provider:
 
 
 _PROVIDERS: dict[str, _Provider] = {
+    "antigravity": _Provider(
+        module="a11.sdk.antigravity.interact_with_antigravity",
+        handler="interact_with_antigravity",
+        extra="antigravity",
+    ),
     "claude": _Provider(
         module="a11.sdk.anthropic.interact_with_claude",
         handler="interact_with_claude",
@@ -339,7 +344,9 @@ async def interact_with_llm(action: a11.Action, *, event_observer=None) -> None:
     handler = _load_handler(provider)
     await action.logf("Selected the %s provider.", provider, channel="routing")
     await _run_backend(action, provider, handler, event_observer)
-    await action.logf("The %s interaction completed.", provider, channel="routing")
+    await action.logf(
+        "The %s interaction completed.", provider, channel="routing"
+    )
 
 
 __all__ = [

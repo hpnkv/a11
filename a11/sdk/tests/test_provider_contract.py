@@ -40,6 +40,13 @@ from a11.sdk.anthropic.interact_with_claude_schema import (
     INTERACT_WITH_CLAUDE_SCHEMA,
     ClaudeInteractionAdapter,
 )
+from a11.sdk.antigravity.interact_with_antigravity import (
+    to_normalized as _antigravity_loaded,
+)
+from a11.sdk.antigravity.interact_with_antigravity_schema import (
+    INTERACT_WITH_ANTIGRAVITY_SCHEMA,
+    AntigravityInteractionAdapter,
+)
 from a11.sdk.gemini import interact_with_gemini as gemini
 from a11.sdk.gemini.interact_with_gemini_schema import (
     INTERACT_WITH_GEMINI_SCHEMA,
@@ -125,6 +132,12 @@ def _chat(message: llm.NormalizedMessage) -> dict[str, Any]:
 
 
 CASES = (
+    ProviderCase(
+        llm.Backend.ANTIGRAVITY,
+        INTERACT_WITH_ANTIGRAVITY_SCHEMA,
+        AntigravityInteractionAdapter,
+        _anthropic,
+    ),
     ProviderCase(
         llm.Backend.CLAUDE,
         INTERACT_WITH_CLAUDE_SCHEMA,
@@ -293,6 +306,7 @@ async def test_live_outputs_have_one_thought_phase_before_text():
 assert all(
     normalizer is not None
     for normalizer in (
+        _antigravity_loaded,
         _claude_loaded,
         _claude_code_loaded,
         _gpt_to_normalized,

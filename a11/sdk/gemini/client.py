@@ -14,18 +14,40 @@
 
 import hashlib
 import os
+from typing import Any
 
 from google import genai
+from google.genai import types as genai_types
 
 from a11.status import Status, StatusCode
 
 
-def get_gemini_client(api_key: str | None = None) -> genai.Client:
-    if not api_key:
-        api_key = os.environ.get("GEMINI_API_KEY", "") or os.environ.get(
-            "GOOGLE_API_KEY", ""
-        )
-    if not api_key:
+def get_gemini_client(
+    api_key: str | None = None,
+    *,
+    base_url: str | None = None,
+    api_version: str | None = None,
+    vertexai: bool = False,
+    project: str | None = None,
+    location: str | None = None,
+) -> genai.Client:
+    """Return a cached Gemini API or Vertex AI client."""
+    resolved_key = (
+        api_key
+        or os.environ.get("GEMINI_API_KEY", "")
+        or os.environ.get("GOOGLE_API_KEY", "")
+    )
+    resolved_base_url = (
+        base_url or os.environ.get("GOOGLE_GEMINI_BASE_URL", "")
+    ).strip()
+    resolved_project = (
+        project or os.environ.get("GOOGLE_CLOUD_PROJECT", "")
+    ).strip()
+    resolved_location = (
+        location or os.environ.get("GOOGLE_CLOUD_LOCATION", "")
+    ).strip()
+
+    if not vertexai and not resolved_key:
         raise Status(
             code=StatusCode.FAILED_PRECONDITION,
             message="GEMINI_API_KEY is not set, nor is a key supplied.",
@@ -34,9 +56,39 @@ def get_gemini_client(api_key: str | None = None) -> genai.Client:
     if not hasattr(get_gemini_client, "_clients"):
         get_gemini_client._clients = {}
 
-    api_key_hash = hashlib.sha256(api_key.encode()).hexdigest()
+    cache_material = "\0".join(
+        [
+            resolved_key,
+            resolved_base_url,
+            api_version or "",
+            "vertex" if vertexai else "dev",
+            resolved_project,
+            resolved_location,
+        ]
+    )
+    cache_key = hashlib.sha256(cache_material.encode()).hexdigest()
 
-    if api_key_hash not in get_gemini_client._clients:
-        get_gemini_client._clients[api_key_hash] = genai.Client(api_key=api_key)
+    if cache_key not in get_gemini_client._clients:
+        kwargs: dict[str, Any] = {}
+        if vertexai:
+            kwargs["vertexai"] = True
+            if resolved_key:
+                kwargs["api_key"] = resolved_key
+            if resolved_project:
+                kwargs["project"] = resolved_project
+            if resolved_location:
+                kwargs["location"] = resolved_location
+        else:
+            kwargs["api_key"] = resolved_key
 
-    return get_gemini_client._clients[api_key_hash]
+        http_opts: dict[str, Any] = {}
+        if resolved_base_url:
+            http_opts["base_url"] = resolved_base_url
+        if api_version:
+            http_opts["api_version"] = api_version
+        if http_opts:
+            kwargs["http_options"] = genai_types.HttpOptions(**http_opts)
+
+        get_gemini_client._clients[cache_key] = genai.Client(**kwargs)
+
+    return get_gemini_client._clients[cache_key]

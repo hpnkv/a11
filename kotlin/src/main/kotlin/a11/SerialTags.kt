@@ -66,6 +66,7 @@ object SerialTags {
     const val ACTION_CONFIG = "a11.sdk.ActionConfig"
     const val USAGE_METADATA = "a11.sdk.UsageMetadata"
 
+    const val INTERACT_WITH_ANTIGRAVITY_CONFIG = "a11.sdk.InteractWithAntigravityConfig"
     const val INTERACT_WITH_CLAUDE_CONFIG = "a11.sdk.InteractWithClaudeConfig"
     const val INTERACT_WITH_CLAUDE_CODE_CONFIG = "a11.sdk.InteractWithClaudeCodeConfig"
     const val INTERACT_WITH_GEMINI_CONFIG = "a11.sdk.InteractWithGeminiConfig"

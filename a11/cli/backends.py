@@ -51,6 +51,11 @@ class Provider:
 
 
 PROVIDERS: dict[str, Provider] = {
+    "antigravity": Provider(
+        name="antigravity",
+        default_model="gemini-4-hydrogen",
+        api_key_env=("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    ),
     "claude": Provider(
         name="claude",
         default_model="claude-sonnet-4-6",
@@ -64,7 +69,7 @@ PROVIDERS: dict[str, Provider] = {
     ),
     "gemini": Provider(
         name="gemini",
-        default_model="gemini-3.5-flash",
+        default_model="gemini-3.8-flash",
         api_key_env=("GEMINI_API_KEY", "GOOGLE_API_KEY"),
     ),
     "gpt": Provider(

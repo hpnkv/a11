@@ -104,6 +104,7 @@ std::vector<std::string> CppTags() {
       std::string(kPeerTag),
       std::string(kActionConfigTag),
       std::string(kUsageMetadataTag),
+      std::string(kInteractWithAntigravityConfigTag),
       std::string(kInteractWithClaudeConfigTag),
       std::string(kInteractWithClaudeCodeConfigTag),
       std::string(kInteractWithGeminiConfigTag),

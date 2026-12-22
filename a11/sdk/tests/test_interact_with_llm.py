@@ -228,6 +228,39 @@ def test_claude_code_install_hint():
     )
 
 
+def test_antigravity_install_hint():
+    assert (
+        illm.install_hint("antigravity") == "pip install 'a11-kit[antigravity]'"
+    )
+
+
+@pytest.mark.asyncio
+async def test_antigravity_provider_routing(monkeypatch):
+    seen = {}
+
+    async def fake_handler(action):
+        seen["ran"] = True
+        await action["new_interactions"].put(Interaction(model="fake"))
+        for name in ("event_stream", "text_output", "thoughts"):
+            await action[name].finalize()
+        await action["new_interactions"].finalize()
+
+    module = types.ModuleType("a11.sdk._fake_antigravity")
+    module.fake_handler = fake_handler
+    monkeypatch.setitem(sys.modules, "a11.sdk._fake_antigravity", module)
+    monkeypatch.setitem(
+        illm._PROVIDERS,
+        "antigravity",
+        illm._Provider(
+            "a11.sdk._fake_antigravity", "fake_handler", "antigravity"
+        ),
+    )
+
+    out = await _run({LlmHeaders.PROVIDER.value: "antigravity"})
+    assert seen.get("ran") is True
+    assert len(out) == 1
+
+
 @pytest.mark.asyncio
 async def test_import_failure_is_graceful(monkeypatch):
     monkeypatch.setitem(

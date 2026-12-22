@@ -65,6 +65,7 @@ PEER = "a11.sdk.Peer"
 ACTION_CONFIG = "a11.sdk.ActionConfig"
 USAGE_METADATA = "a11.sdk.UsageMetadata"
 
+INTERACT_WITH_ANTIGRAVITY_CONFIG = "a11.sdk.InteractWithAntigravityConfig"
 INTERACT_WITH_CLAUDE_CONFIG = "a11.sdk.InteractWithClaudeConfig"
 INTERACT_WITH_CLAUDE_CODE_CONFIG = "a11.sdk.InteractWithClaudeCodeConfig"
 INTERACT_WITH_GEMINI_CONFIG = "a11.sdk.InteractWithGeminiConfig"
@@ -106,6 +107,7 @@ __all__ = [
     "PEER",
     "ACTION_CONFIG",
     "USAGE_METADATA",
+    "INTERACT_WITH_ANTIGRAVITY_CONFIG",
     "INTERACT_WITH_CLAUDE_CONFIG",
     "INTERACT_WITH_CLAUDE_CODE_CONFIG",
     "INTERACT_WITH_GEMINI_CONFIG",

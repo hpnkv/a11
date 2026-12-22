@@ -562,6 +562,7 @@ TOOL_STATUSES_METADATA_KEY = "tool_statuses"
 
 
 class Backend(enum.StrEnum):
+    ANTIGRAVITY = "antigravity"
     CLAUDE = "claude"
     CLAUDE_CODE = "claude_code"
     CODEX = "codex"

@@ -84,6 +84,8 @@ export const ACTION_CONFIG_TAG = 'a11.sdk.ActionConfig';
 /** Wire tag for provider-independent token accounting. */
 export const USAGE_METADATA_TAG = 'a11.sdk.UsageMetadata';
 
+/** Wire tag for an Antigravity session configuration. */
+export const INTERACT_WITH_ANTIGRAVITY_CONFIG_TAG = 'a11.sdk.InteractWithAntigravityConfig';
 /** Wire tag for a Claude interaction configuration. */
 export const INTERACT_WITH_CLAUDE_CONFIG_TAG = 'a11.sdk.InteractWithClaudeConfig';
 /** Wire tag for a Claude Code session configuration. */

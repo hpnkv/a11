@@ -26,9 +26,7 @@ const encoded = new TextEncoder();
 const statusBytes = a11.status.pack({code: 7, message: 'denied',
   details: [{reason: 'test'}]});
 assert.deepEqual(a11.status.unpack(statusBytes), {code: 7,
-  message: 'denied', details: [{reason: 'test'}],
-  payloads: {'type.a11.dev/status-details+json':
-    Buffer.from(JSON.stringify([{reason: 'test'}])).toString('base64')}});
+  message: 'denied', details: [{reason: 'test'}]});
 const statusChunk = a11.status.chunk({code: 7, message: 'denied',
   details: []}, true);
 assert.equal(a11.status.fromChunk(statusChunk).code, 7);

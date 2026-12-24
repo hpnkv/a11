@@ -34,6 +34,9 @@ on:
       reuse_linux_run:
         description: Optional run ID supplying tested Linux artifacts and sdist
         type: string
+      reuse_windows_run:
+        description: Optional run ID supplying tested Windows wheels and SDKs
+        type: string
 
 permissions:
   contents: read
@@ -42,6 +45,7 @@ permissions:
 env:
   A11_RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
   A11_REUSE_LINUX_RUN: ${{ inputs.reuse_linux_run }}
+  A11_REUSE_WINDOWS_RUN: ${{ inputs.reuse_windows_run }}
 
 concurrency:
   group: release-${{ inputs.release_tag || github.ref_name }}
@@ -65,12 +69,13 @@ jobs:
           version="$(python3 scripts/check_release_version.py a11 "$A11_RELEASE_TAG")"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "source_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          if [[ -n "$A11_REUSE_LINUX_RUN" ]]; then
-            [[ "$A11_REUSE_LINUX_RUN" =~ ^[0-9]+$ ]]
-            run="repos/$GITHUB_REPOSITORY/actions/runs/$A11_REUSE_LINUX_RUN"
+          for reuse_run in "$A11_REUSE_LINUX_RUN" "$A11_REUSE_WINDOWS_RUN"; do
+            if [[ -z "$reuse_run" ]]; then continue; fi
+            [[ "$reuse_run" =~ ^[0-9]+$ ]]
+            run="repos/$GITHUB_REPOSITORY/actions/runs/$reuse_run"
             test "$(gh api "$run" --jq .head_sha)" = "$(git rev-parse HEAD)"
             test "$(gh api "$run" --jq .path)" = '.github/workflows/release.yml'
-          fi
+          done
 
   wheels:
     needs: validate
@@ -212,6 +217,7 @@ jobs:
 
   windows:
     needs: validate
+    if: ${{ !inputs.reuse_windows_run }}
     uses: ./.github/workflows/windows.yml
     with:
       release_ref: ${{ needs.validate.outputs.source_sha }}
@@ -223,7 +229,8 @@ jobs:
       ${{ always() && needs.validate.result == 'success' &&
           needs.wheels.result == 'success' &&
           needs.cpp-archive.result == 'success' &&
-          needs.windows.result == 'success' &&
+          (needs.windows.result == 'success' ||
+           (inputs.reuse_windows_run && needs.windows.result == 'skipped')) &&
           (needs.sdist.result == 'success' ||
            (inputs.reuse_linux_run && needs.sdist.result == 'skipped')) }}
     runs-on: ubuntu-latest
@@ -238,27 +245,38 @@ jobs:
         with:
           ref: ${{ needs.validate.outputs.source_sha }}
       - name: Require the complete reused artifact set
-        if: inputs.reuse_linux_run
+        if: inputs.reuse_linux_run || inputs.reuse_windows_run
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh api "repos/$GH_REPO/actions/runs/$A11_REUSE_LINUX_RUN/artifacts?per_page=100" \
-            --jq '[.artifacts[] | select(.expired == false) | .name]' \
-            > "$RUNNER_TEMP/reused-artifacts.json"
-          python3 - "$RUNNER_TEMP/reused-artifacts.json" <<'PY'
+          require_artifacts() {
+            local reuse_run="$1"
+            shift
+            gh api "repos/$GH_REPO/actions/runs/$reuse_run/artifacts?per_page=100" \
+              --jq '[.artifacts[] | select(.expired == false) | .name]' \
+              > "$RUNNER_TEMP/reused-artifacts.json"
+            python3 - "$RUNNER_TEMP/reused-artifacts.json" "$@" <<'PY'
           import json
           import sys
           with open(sys.argv[1]) as source:
               available = set(json.load(source))
-          required = {
-              "wheels-linux-x86_64", "wheels-linux-aarch64",
-              "cpp-sdk-linux-x86_64", "sdist",
-          }
+          required = set(sys.argv[2:])
           missing = required - available
           if missing:
               raise SystemExit(f"Missing tested release artifacts: {sorted(missing)}")
           PY
+          }
+          if [[ -n "$A11_REUSE_LINUX_RUN" ]]; then
+            require_artifacts "$A11_REUSE_LINUX_RUN" \
+              wheels-linux-x86_64 wheels-linux-aarch64 \
+              cpp-sdk-linux-x86_64 sdist
+          fi
+          if [[ -n "$A11_REUSE_WINDOWS_RUN" ]]; then
+            require_artifacts "$A11_REUSE_WINDOWS_RUN" \
+              wheels-windows-x64 wheels-windows-arm64 \
+              cpp-sdk-windows-x64 cpp-sdk-windows-arm64
+          fi
       - uses: actions/download-artifact@v4
         with:
           pattern: wheels-*
@@ -298,6 +316,24 @@ jobs:
           github-token: ${{ github.token }}
           run-id: ${{ inputs.reuse_linux_run }}
           pattern: cpp-sdk-linux-*
+          path: release-assets
+          merge-multiple: true
+      - name: Reuse tested Windows wheels
+        if: inputs.reuse_windows_run
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.reuse_windows_run }}
+          pattern: wheels-windows-*
+          path: dist
+          merge-multiple: true
+      - name: Reuse Windows SDKs
+        if: inputs.reuse_windows_run
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.reuse_windows_run }}
+          pattern: cpp-sdk-windows-*
           path: release-assets
           merge-multiple: true
       - name: Require complete release artifacts

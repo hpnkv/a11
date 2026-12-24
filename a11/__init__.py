@@ -91,6 +91,14 @@ from .logging import (
     set_level as set_log_level,
 )
 from .net.http2 import (
+    HttpClient,
+    HttpServer,
+    HttpOptions,
+    HttpTlsOptions,
+    HttpRequestBodyStream,
+    HttpResponseStream,
+    HttpDuplexStream,
+    HttpResponseWriter,
     Http2Client,
     Http2DuplexStream,
     Http2Options,
@@ -116,6 +124,7 @@ from .net.in_process_wire_stream import (
     InProcessWireStream,
     create_in_process_wire_stream_pair,
 )
+
 if hasattr(_native_for_shutdown, "WebRtcWireStream"):
     from .net.signalling import (
         SignallingEndpoint,
@@ -153,6 +162,7 @@ from .observability import (
     new_traceparent,
     shutdown_otel,
 )
+
 if hasattr(_native_for_shutdown, "RedisClient"):
     from .redis.client import (
         RedisClient,
@@ -177,6 +187,7 @@ from .stores.chunk_store import ChunkStore, ChunkStoreFactory
 from .stores.chunk_store_reader import ChunkStoreReader, ChunkStoreReaderOptions
 from .stores.chunk_store_writer import ChunkStoreWriter, ChunkStoreWriterOptions
 from .stores.local_chunk_store import LocalChunkStore
+
 if hasattr(_native_for_shutdown, "RedisChunkStore"):
     from .stores.redis_chunk_store import (
         RedisChunkStore,

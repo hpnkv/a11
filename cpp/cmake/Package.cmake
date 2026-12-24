@@ -63,6 +63,10 @@ foreach(target IN LISTS A11_INSTALL_TARGETS)
       list(APPEND dependencies OpenSSL)
     elseif(reference MATCHES "^nghttp2::")
       list(APPEND dependencies NGHTTP2)
+    elseif(reference MATCHES "^nghttp3::")
+      list(APPEND dependencies NGHTTP3)
+    elseif(reference MATCHES "^ngtcp2::")
+      list(APPEND dependencies NGTCP2)
     elseif(reference MATCHES "^uvw::")
       list(APPEND dependencies UVW)
     elseif(reference MATCHES "^hiredis::")
@@ -161,6 +165,8 @@ if(A11_BUNDLE_DEPENDENCIES AND _a11_managed_components)
   set(_a11_patterns_OPENSSL "[Oo]pen[Ss][Ss][Ll]*;libssl*;libcrypto*")
   set(_a11_patterns_CURL "[Cc][Uu][Rr][Ll]*;libcurl*")
   set(_a11_patterns_UVW "uvw*;uv;uv.h;libuv*")
+  set(_a11_patterns_NGHTTP3 "nghttp3*;libnghttp3*")
+  set(_a11_patterns_NGTCP2 "ngtcp2*;libngtcp2*")
   set(_a11_patterns_NGHTTP2 "nghttp2*;libnghttp2*")
   set(_a11_patterns_HIREDIS "hiredis*;libhiredis*")
   set(_a11_patterns_PORTAUDIO
@@ -175,6 +181,8 @@ if(A11_BUNDLE_DEPENDENCIES AND _a11_managed_components)
           "CURL|curl"
           "UVW|uvw"
           "NGHTTP2|nghttp2"
+          "NGHTTP3|nghttp3"
+          "NGTCP2|ngtcp2"
           "HIREDIS|hiredis"
           "PORTAUDIO|portaudio"
           "WHISPER|whisper")

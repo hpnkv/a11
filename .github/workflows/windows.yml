@@ -56,13 +56,13 @@ jobs:
           python-version: '3.14'
           architecture: ${{ matrix.python_arch }}
       - name: Cache verified download archives
-        uses: actions/cache@v4
+        id: downloads-cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             ${{ runner.temp }}/a11-windows/archives
             ${{ runner.temp }}/a11-windows/audio-test-assets
           key: windows-archives-${{ matrix.arch }}-${{ hashFiles('scripts/bootstrap_windows_*.ps1', 'scripts/patches/**', 'scripts/windows/vcpkg.json') }}
-          save-always: true
       - name: Build, test and package
         env:
           A11_CI_PACKAGE: ${{ inputs.package || false }}
@@ -97,3 +97,13 @@ jobs:
           name: cpp-sdk-windows-${{ matrix.arch }}
           path: ${{ runner.temp }}/a11-windows/sdk/a11-cpp-*.zip
           if-no-files-found: error
+      - name: Save verified download archives
+        if: >-
+          ${{ always() && steps.downloads-cache.outputs.cache-hit != 'true' &&
+              steps.downloads-cache.outputs.cache-primary-key != '' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ runner.temp }}/a11-windows/archives
+            ${{ runner.temp }}/a11-windows/audio-test-assets
+          key: ${{ steps.downloads-cache.outputs.cache-primary-key }}

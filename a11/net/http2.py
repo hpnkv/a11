@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Python-facing nghttp2 client, server, and streaming primitives.
+"""Native HTTP clients, servers, and streaming protocols.
 
 These are A11's HTTP/2 building blocks -- an `Http2Client`,
 `Http2Server`, and the request/response body streams -- that underpin the
@@ -130,4 +130,24 @@ __all__ = [
     "HttpResponseHead",
     "get_http_header",
     "validate_http_headers",
+]
+
+from a11._native import HttpClient as HttpClient
+from a11._native import HttpServer as HttpServer
+from a11._native import HttpOptions as HttpOptions
+from a11._native import HttpTlsOptions as HttpTlsOptions
+from a11._native import HttpRequestBodyStream as HttpRequestBodyStream
+from a11._native import HttpResponseStream as HttpResponseStream
+from a11._native import HttpDuplexStream as HttpDuplexStream
+from a11._native import HttpResponseWriter as HttpResponseWriter
+
+__all__ += [
+    "HttpClient",
+    "HttpServer",
+    "HttpOptions",
+    "HttpTlsOptions",
+    "HttpRequestBodyStream",
+    "HttpResponseStream",
+    "HttpDuplexStream",
+    "HttpResponseWriter",
 ]

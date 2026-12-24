@@ -33,6 +33,7 @@
 #include "a11/concurrency/executor.h"
 #include "a11/net/internal/exception_guarded_callbacks.h"
 #include "a11/net/internal/http1_codec.h"
+#include "a11/net/internal/http_alternatives.h"
 #include "a11/net/internal/http_streams.h"
 #include "a11/status.h"
 #include "absl/strings/match.h"
@@ -299,7 +300,7 @@ absl::Status Http1Connection::DispatchRequest() {
 
   struct MakeWriterEnabler final : Http2ResponseWriter {
     MakeWriterEnabler(std::weak_ptr<HttpConnection> connection,
-                      std::int32_t stream_id,
+                      HttpStreamId stream_id,
                       std::shared_ptr<Http2ResponseWriter::State> state)
         : Http2ResponseWriter(std::move(connection), stream_id,
                               std::move(state)) {}
@@ -702,7 +703,7 @@ absl::Status Http1Connection::ClientParse() {
 
 // --- Response emission (server). ---
 
-absl::Status Http1Connection::SendHeaders(std::int32_t stream_id, int status,
+absl::Status Http1Connection::SendHeaders(HttpStreamId stream_id, int status,
                                           HttpHeaders headers) {
   std::shared_ptr<Http1Connection> self = Self();
   return RunStatusOnUvForConnection([self = std::move(self), stream_id, status,
@@ -711,7 +712,7 @@ absl::Status Http1Connection::SendHeaders(std::int32_t stream_id, int status,
   });
 }
 
-absl::Status Http1Connection::SendHeadersOnLoop(std::int32_t stream_id,
+absl::Status Http1Connection::SendHeadersOnLoop(HttpStreamId stream_id,
                                                 int status,
                                                 HttpHeaders headers) {
   if (server() == false) {
@@ -747,6 +748,8 @@ absl::Status Http1Connection::SendHeadersOnLoop(std::int32_t stream_id,
     }
     return absl::OkStatus();
   }
+  internal::AdvertiseHttpAlternative(
+      &headers, options_, static_cast<std::uint16_t>(tcp_->sock().port));
   NormalizeHttpHeaders(&headers);
   ABSL_RETURN_IF_ERROR(ValidateHttpHeaders(headers));
   // A streaming response (no Content-Length) uses chunked transfer-encoding.
@@ -764,7 +767,7 @@ absl::Status Http1Connection::SendHeadersOnLoop(std::int32_t stream_id,
   return absl::OkStatus();
 }
 
-absl::Status Http1Connection::Write(std::int32_t stream_id, std::string data) {
+absl::Status Http1Connection::Write(HttpStreamId stream_id, std::string data) {
   std::shared_ptr<Http1Connection> self = Self();
   const size_t bytes = data.size();
   return PostWrite(bytes, [self = std::move(self), stream_id,
@@ -773,7 +776,7 @@ absl::Status Http1Connection::Write(std::int32_t stream_id, std::string data) {
   });
 }
 
-absl::Status Http1Connection::WriteOnLoop(std::int32_t stream_id,
+absl::Status Http1Connection::WriteOnLoop(HttpStreamId stream_id,
                                           std::string data) {
   if (data.empty()) {
     return absl::OkStatus();
@@ -799,14 +802,14 @@ absl::Status Http1Connection::WriteOnLoop(std::int32_t stream_id,
       reinterpret_cast<const std::uint8_t*>(wire.data()), wire.size());
 }
 
-absl::Status Http1Connection::Finish(std::int32_t stream_id) {
+absl::Status Http1Connection::Finish(HttpStreamId stream_id) {
   std::shared_ptr<Http1Connection> self = Self();
   return RunStatusOnUvForConnection([self = std::move(self), stream_id]() {
     return self->FinishOnLoop(stream_id);
   });
 }
 
-absl::Status Http1Connection::FinishWithTrailers(std::int32_t stream_id,
+absl::Status Http1Connection::FinishWithTrailers(HttpStreamId stream_id,
                                                  HttpHeaders trailers) {
   std::shared_ptr<Http1Connection> self = Self();
   return RunStatusOnUvForConnection([self = std::move(self), stream_id,
@@ -815,7 +818,7 @@ absl::Status Http1Connection::FinishWithTrailers(std::int32_t stream_id,
   });
 }
 
-absl::Status Http1Connection::FinishOnLoop(std::int32_t stream_id,
+absl::Status Http1Connection::FinishOnLoop(HttpStreamId stream_id,
                                            HttpHeaders trailers) {
   if (stream_id != stream_id_ || response_finished_) {
     return absl::OkStatus();
@@ -839,7 +842,7 @@ absl::Status Http1Connection::FinishOnLoop(std::int32_t stream_id,
   return absl::OkStatus();
 }
 
-absl::Status Http1Connection::SendResponse(std::int32_t stream_id, int status,
+absl::Status Http1Connection::SendResponse(HttpStreamId stream_id, int status,
                                            HttpHeaders headers,
                                            std::string body) {
   std::shared_ptr<Http1Connection> self = Self();
@@ -880,14 +883,14 @@ absl::Status Http1Connection::SendResponse(std::int32_t stream_id, int status,
 }
 
 absl::StatusOr<std::shared_ptr<Http2ResponseWriter>>
-Http1Connection::SubmitPushPromise(std::int32_t /*stream_id*/,
+Http1Connection::SubmitPushPromise(HttpStreamId /*stream_id*/,
                                    std::string /*method*/, std::string /*path*/,
                                    HttpHeaders /*headers*/) {
   // HTTP/1.1 has one response per request and no frame to promise another with.
   return absl::UnimplementedError("HTTP/1.1 does not support server push");
 }
 
-absl::Status Http1Connection::AbortResponse(std::int32_t stream_id,
+absl::Status Http1Connection::AbortResponse(HttpStreamId stream_id,
                                             absl::Status status) {
   if (status.ok()) {
     return absl::InvalidArgumentError("Response abort status must be non-OK");
@@ -936,7 +939,7 @@ void Http1Connection::FinishResponseAndAdvance() {
 }
 
 absl::StatusOr<bool> Http1Connection::ResponseHeadersSent(
-    std::int32_t stream_id) {
+    HttpStreamId stream_id) {
   std::shared_ptr<Http1Connection> self = Self();
   return RunOnUvForConnection<bool>(
       [self = std::move(self), stream_id]() -> absl::StatusOr<bool> {
@@ -944,7 +947,7 @@ absl::StatusOr<bool> Http1Connection::ResponseHeadersSent(
       });
 }
 
-absl::StatusOr<bool> Http1Connection::ResponseFinished(std::int32_t stream_id) {
+absl::StatusOr<bool> Http1Connection::ResponseFinished(HttpStreamId stream_id) {
   std::shared_ptr<Http1Connection> self = Self();
   return RunOnUvForConnection<bool>(
       [self = std::move(self), stream_id]() -> absl::StatusOr<bool> {
@@ -954,7 +957,7 @@ absl::StatusOr<bool> Http1Connection::ResponseFinished(std::int32_t stream_id) {
 
 // Client WebSocket writes: the caller has already framed the bytes, so they go
 // straight to the socket.
-absl::Status Http1Connection::WriteRequest(std::int32_t /*stream_id*/,
+absl::Status Http1Connection::WriteRequest(HttpStreamId /*stream_id*/,
                                            std::string data) {
   if (data.empty()) {
     return absl::OkStatus();
@@ -987,7 +990,7 @@ absl::Status Http1Connection::WriteRequest(std::int32_t /*stream_id*/,
       });
 }
 
-absl::Status Http1Connection::FinishRequest(std::int32_t /*stream_id*/) {
+absl::Status Http1Connection::FinishRequest(HttpStreamId /*stream_id*/) {
   std::shared_ptr<Http1Connection> self = Self();
   return RunStatusOnUvForConnection([self = std::move(self)]() -> absl::Status {
     // A chunked request body ends with the terminating zero-length chunk, which

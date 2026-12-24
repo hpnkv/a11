@@ -69,6 +69,7 @@
 #include "a11/json_codec.h"
 #include "a11/net/byte_chunking.h"
 #include "a11/net/channel_wire_stream.h"
+#include "a11/net/http.h"
 #include "a11/net/http/relay.h"
 #include "a11/net/in_process_wire_stream.h"
 #include "a11/net/wire_stream.h"
@@ -138,3 +139,13 @@ bool A11HeadersCompileWithoutExceptions() {
 #include "sdk/search/actions.h"
 #include "sdk/search/log_tree.h"
 #endif
+
+// Instantiate byte-order operations in the no-exceptions header check.
+template std::uint8_t a11::io::LoadBigEndian<std::uint8_t>(std::string_view);
+template std::uint16_t a11::io::LoadBigEndian<std::uint16_t>(std::string_view);
+template std::uint32_t a11::io::LoadBigEndian<std::uint32_t>(std::string_view);
+template std::uint64_t a11::io::LoadBigEndian<std::uint64_t>(std::string_view);
+template void a11::io::StoreBigEndian(std::span<char>, std::uint8_t);
+template void a11::io::StoreBigEndian(std::span<char>, std::uint16_t);
+template void a11::io::StoreBigEndian(std::span<char>, std::uint32_t);
+template void a11::io::StoreBigEndian(std::span<char>, std::uint64_t);

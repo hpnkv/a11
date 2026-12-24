@@ -31,6 +31,7 @@
 namespace a11::net::internal {
 
 struct Http2WebSocketClientConfig {
+  std::string url;
   std::string host;
   std::uint16_t port = 0;
   std::string path = "/";

@@ -24,14 +24,70 @@
  */
 #ifndef A11_IO_BYTES_H_
 #define A11_IO_BYTES_H_
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstring>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
 
 namespace a11::io {
+namespace internal {
+template <class T>
+inline T ReverseByteOrder(T value) {
+  auto bytes = std::bit_cast<std::array<char, sizeof(T)>>(value);
+  std::reverse(bytes.begin(), bytes.end());
+  return std::bit_cast<T>(bytes);
+}
+}  // namespace internal
+
+/// Loads one unsigned integer in network byte order from unaligned storage.
+/// The caller supplies at least sizeof(T) accessible bytes. Reads exactly
+/// sizeof(T) bytes, including when the view contains a longer suffix.
+template <class T>
+inline T LoadBigEndian(std::string_view bytes) {
+  static_assert(std::is_unsigned_v<T> && !std::is_same_v<T, bool>);
+  if constexpr (std::endian::native == std::endian::little ||
+                std::endian::native == std::endian::big) {
+    T value;
+    std::memcpy(&value, bytes.data(), sizeof(T));
+    if constexpr (std::endian::native == std::endian::little) {
+      value = internal::ReverseByteOrder(value);
+    }
+    return value;
+  } else {
+    T value = 0;
+    for (size_t i = 0; i < sizeof(T); ++i) {
+      value =
+          static_cast<T>((value << 8U) | static_cast<unsigned char>(bytes[i]));
+    }
+    return value;
+  }
+}
+
+/// Stores one unsigned integer in network byte order into unaligned storage.
+/// The caller supplies at least sizeof(T) writable bytes. Writes exactly
+/// sizeof(T) bytes and leaves any remaining bytes unchanged.
+template <class T>
+inline void StoreBigEndian(std::span<char> bytes, T value) {
+  static_assert(std::is_unsigned_v<T> && !std::is_same_v<T, bool>);
+  if constexpr (std::endian::native == std::endian::little ||
+                std::endian::native == std::endian::big) {
+    if constexpr (std::endian::native == std::endian::little) {
+      value = internal::ReverseByteOrder(value);
+    }
+    std::memcpy(bytes.data(), &value, sizeof(T));
+  } else {
+    for (size_t i = 0; i < sizeof(T); ++i) {
+      bytes[sizeof(T) - i - 1] = static_cast<char>(value & 255U);
+      value >>= 8U;
+    }
+  }
+}
+
 /// Tests whether every byte is in [0, 127]. Empty input is ASCII.
 inline bool IsAscii(std::string_view bytes) {
   size_t at = 0;
@@ -132,10 +188,7 @@ template <class T>
 inline void AppendBigEndian(std::string& output, T value) {
   static_assert(std::is_unsigned_v<T> && !std::is_same_v<T, bool>);
   std::array<char, sizeof(T)> bytes;
-  for (size_t i = 0; i < bytes.size(); ++i) {
-    bytes[bytes.size() - i - 1] = static_cast<char>(value & 255U);
-    value >>= 8U;
-  }
+  StoreBigEndian(bytes, value);
   output.append(bytes.data(), bytes.size());
 }
 }  // namespace a11::io

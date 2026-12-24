@@ -501,6 +501,8 @@ void BindHttp(py::module_& module) {
              "Prefer HTTP/2, fall back to HTTP/1.1 (ALPN order / downgrade).")
       .value("HTTP2", net::Http2Options::ProtocolPreference::kHttp2,
              "Require HTTP/2 (h2 over TLS, prior-knowledge h2c cleartext).")
+      .value("HTTP3", net::Http2Options::ProtocolPreference::kHttp3,
+             "Require HTTP/3 over QUIC with TLS 1.3.")
       .value("HTTP11", net::Http2Options::ProtocolPreference::kHttp11,
              "Require HTTP/1.1.");
 
@@ -534,6 +536,26 @@ void BindHttp(py::module_& module) {
                      &net::Http2Options::max_buffered_response_bytes,
                      "Maximum buffered response bytes before backpressure.")
       .def_readwrite("tls", &net::Http2Options::tls, "The TLS options.")
+      .def_readwrite("http3_max_pending_write_bytes",
+                     &net::Http2Options::http3_max_pending_write_bytes,
+                     "Maximum unacknowledged body bytes per QUIC stream.")
+      .def_readwrite(
+          "discover_http3", &net::Http2Options::discover_http3,
+          "Automatically select discovered HTTP/3 alternatives for URLs.")
+      .def_readwrite("enable_h3", &net::Http2Options::enable_h3,
+                     "Enable HTTP/3 alongside TCP HTTP transports.")
+      .def_readwrite("require_extended_connect",
+                     &net::Http2Options::require_extended_connect,
+                     "Require peer extended CONNECT support.")
+      .def_property(
+          "http3_connect_timeout",
+          [](const net::Http2Options& self) {
+            return NativeDuration(self.http3_connect_timeout);
+          },
+          [](net::Http2Options& self, const NativeDuration& timeout) {
+            self.http3_connect_timeout = timeout.value();
+          },
+          "Maximum duration of the QUIC connection attempt.")
       .def_readwrite("enable_h2", &net::Http2Options::enable_h2,
                      "Serve/accept HTTP/2 over TLS (ALPN \"h2\").")
       .def_readwrite("enable_h2c", &net::Http2Options::enable_h2c,
@@ -924,6 +946,17 @@ void BindHttp(py::module_& module) {
           "Return an opaque capsule wrapping the native server handle.");
 
   py::classh<net::Http2Client>(module, "Http2Client")
+      .def_static(
+          "connect_url",
+          [](std::string url, net::Http2Options options) {
+            return FutureToPython(WithoutGil([&] {
+              return net::Http2Client::ConnectUrl(std::move(url), options);
+            }));
+          },
+          py::arg("url"), py::arg("options") = net::Http2Options{},
+          "Connect an HTTP or WebSocket URL using automatic transport selection.")
+      .def_property_readonly("protocol", &net::Http2Client::protocol,
+          "Negotiated protocol as h3, h2, or http/1.1; empty after close.")
       .def_static(
           "connect",
           [](std::string host, std::uint16_t port, net::Http2Options options) {
@@ -1497,6 +1530,14 @@ Returns the destination path. A destination that already exists and matches
       std::string(net::kDefaultSseConnectEndpoint);
   module.attr("DEFAULT_SSE_MESSAGE_ENDPOINT") =
       std::string(net::kDefaultSseMessageEndpoint);
+  module.attr("HttpClient") = module.attr("Http2Client");
+  module.attr("HttpServer") = module.attr("Http2Server");
+  module.attr("HttpOptions") = module.attr("Http2Options");
+  module.attr("HttpTlsOptions") = module.attr("Http2TlsOptions");
+  module.attr("HttpRequestBodyStream") = module.attr("Http2RequestBodyStream");
+  module.attr("HttpResponseStream") = module.attr("Http2ResponseStream");
+  module.attr("HttpDuplexStream") = module.attr("Http2DuplexStream");
+  module.attr("HttpResponseWriter") = module.attr("Http2ResponseWriter");
 }
 
 }  // namespace a11::python

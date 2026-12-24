@@ -26,6 +26,11 @@ if(TARGET a11_flow_tool)
   set_tests_properties(a11_flow_cli_contract PROPERTIES TIMEOUT 60)
 endif()
 
+add_executable(a11_future_teardown_test future_teardown_test.cc)
+target_link_libraries(a11_future_teardown_test PRIVATE a11::concurrency a11::warnings)
+add_test(NAME a11_future_teardown_test COMMAND a11_future_teardown_test)
+set_tests_properties(a11_future_teardown_test PROPERTIES TIMEOUT 15)
+
 add_executable(a11_core_test
   activity_contract_test.cc
   byte_chunking_test.cc
@@ -39,7 +44,9 @@ add_executable(a11_core_test
   future_test.cc
   http1_codec_test.cc
   http1_connection_test.cc
+  http3_test.cc
   http2_test.cc
+  http2_flow_control_test.cc
   http2_concurrency_test.cc
   http_connect_cleanup_test.cc
   http_url_test.cc
@@ -68,6 +75,8 @@ add_executable(a11_core_test
   obs_action_span_test.cc
   obs_session_stream_test.cc)
 if(A11_BUILD_WEBRTC)
+  set_property(SOURCE http3_test.cc APPEND PROPERTY
+    COMPILE_DEFINITIONS A11_TEST_WEBRTC=1)
   target_sources(a11_core_test PRIVATE
     signalling_test.cc
     webrtc_wire_stream_test.cc

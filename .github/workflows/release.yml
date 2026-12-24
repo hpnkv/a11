@@ -20,8 +20,11 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: Existing A11 release tag to build and publish
+        description: A11 release tag to build and publish
         required: true
+        type: string
+      source_ref:
+        description: Optional branch or commit to validate before creating the tag
         type: string
       macos_runner:
         description: Native ARM runner image
@@ -40,21 +43,28 @@ env:
   A11_RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
   A11_REUSE_LINUX_RUN: ${{ inputs.reuse_linux_run }}
 
+concurrency:
+  group: release-${{ inputs.release_tag || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   validate:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
+      source_sha: ${{ steps.version.outputs.source_sha }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.release_tag || github.ref }}
+          ref: ${{ inputs.source_ref || inputs.release_tag || github.ref }}
       - id: version
         name: Validate A11 release tag
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          echo "version=$(python3 scripts/check_release_version.py a11 "$A11_RELEASE_TAG")" >> "$GITHUB_OUTPUT"
+          version="$(python3 scripts/check_release_version.py a11 "$A11_RELEASE_TAG")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "source_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           if [[ -n "$A11_REUSE_LINUX_RUN" ]]; then
             [[ "$A11_REUSE_LINUX_RUN" =~ ^[0-9]+$ ]]
             run="repos/$GITHUB_REPOSITORY/actions/runs/$A11_REUSE_LINUX_RUN"
@@ -86,7 +96,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.release_tag || github.ref }}
+          ref: ${{ needs.validate.outputs.source_sha }}
       - uses: actions/setup-python@v5
         if: matrix.platform != 'linux' || !inputs.reuse_linux_run
         with:
@@ -133,7 +143,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.release_tag || github.ref }}
+          ref: ${{ needs.validate.outputs.source_sha }}
       - uses: astral-sh/setup-uv@v6
       - run: uv build --sdist --out-dir dist
       - uses: actions/upload-artifact@v4
@@ -162,7 +172,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.release_tag || github.ref }}
+          ref: ${{ needs.validate.outputs.source_sha }}
       - name: Install build tools
         if: runner.os == 'Linux' && !inputs.reuse_linux_run
         run: sudo apt-get update && sudo apt-get install -y ninja-build perl cmake
@@ -204,12 +214,18 @@ jobs:
     needs: validate
     uses: ./.github/workflows/windows.yml
     with:
-      release_ref: ${{ inputs.release_tag || github.ref_name }}
+      release_ref: ${{ needs.validate.outputs.source_sha }}
       package: true
 
   publish:
     needs: [validate, wheels, sdist, cpp-archive, windows]
-    if: ${{ always() && !failure() && !cancelled() }}
+    if: >-
+      ${{ always() && needs.validate.result == 'success' &&
+          needs.wheels.result == 'success' &&
+          needs.cpp-archive.result == 'success' &&
+          needs.windows.result == 'success' &&
+          (needs.sdist.result == 'success' ||
+           (inputs.reuse_linux_run && needs.sdist.result == 'skipped')) }}
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -217,6 +233,10 @@ jobs:
       id-token: write
       actions: read
     steps:
+      # Checkout precedes downloads so git clean leaves release inputs intact.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.source_sha }}
       - name: Require the complete reused artifact set
         if: inputs.reuse_linux_run
         env:
@@ -280,37 +300,36 @@ jobs:
           pattern: cpp-sdk-linux-*
           path: release-assets
           merge-multiple: true
-      - name: Require complete Windows release artifacts
+      - name: Require complete release artifacts
         env:
           A11_RELEASE_VERSION: ${{ needs.validate.outputs.version }}
         run: |
-          python3 - <<'PY'
-          import os
-          from pathlib import Path
-          version = os.environ['A11_RELEASE_VERSION']
-          wheels = {path.name for path in Path('dist').glob('*.whl')}
-          expected = {
-              f'a11_kit-{version}-cp{abi}-cp{abi}-win_{arch}.whl'
-              for abi in ('311', '312', '313', '314')
-              for arch in ('amd64', 'arm64')
-          }
-          actual = {name for name in wheels if '-win_' in name}
-          if actual != expected:
-              raise SystemExit(f'Windows wheel matrix mismatch: missing={expected - actual}, unexpected={actual - expected}')
-          for arch in ('arm64', 'x64'):
-              path = Path('release-assets') / f'a11-cpp-{version}-windows-{arch}.zip'
-              if not path.is_file():
-                  raise SystemExit(f'Missing Windows SDK: {path}')
-          PY
+          python3 scripts/check_release_artifacts.py \
+            --version "$A11_RELEASE_VERSION" --dist dist --sdk release-assets
+      - name: Bind release tag to the validated source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          A11_RELEASE_SHA: ${{ needs.validate.outputs.source_sha }}
+        run: |
+          if gh api "repos/$GH_REPO/git/ref/tags/$A11_RELEASE_TAG" > "$RUNNER_TEMP/release-tag.json" 2>/dev/null; then
+            test "$(gh api "repos/$GH_REPO/commits/$A11_RELEASE_TAG" --jq .sha)" = "$A11_RELEASE_SHA"
+          else
+            gh api --method POST "repos/$GH_REPO/git/refs" \
+              -f "ref=refs/tags/$A11_RELEASE_TAG" -f "sha=$A11_RELEASE_SHA"
+          fi
       - name: Upload Python distributions to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist
+          skip-existing: true
       - name: Create GitHub release and attach all artifacts
         env:
           GH_TOKEN: ${{ github.token }}
-          # gh resolves the repository from GH_REPO, so no checkout is needed
-          # here -- a checkout would run `git clean` and wipe the downloaded
-          # dist/ and release-assets/ artifacts before they can be attached.
           GH_REPO: ${{ github.repository }}
-        run: gh release create "$A11_RELEASE_TAG" dist/* release-assets/* --generate-notes --verify-tag
+        run: |
+          if gh release view "$A11_RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$A11_RELEASE_TAG" dist/* release-assets/* --clobber
+          else
+            gh release create "$A11_RELEASE_TAG" dist/* release-assets/* --generate-notes --verify-tag
+          fi

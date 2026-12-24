@@ -89,23 +89,27 @@ class Http1Connection : public internal::HttpTransport, public HttpConnection {
       std::string path, HttpHeaders headers) override;
 
   // --- HttpConnection interface. ---
-  absl::Status WriteRequest(std::int32_t stream_id, std::string data) override;
-  absl::Status FinishRequest(std::int32_t stream_id) override;
-  absl::Status SendHeaders(std::int32_t stream_id, int status,
+  absl::Status WriteRequest(HttpStreamId stream_id, std::string data) override;
+  absl::Status FinishRequest(HttpStreamId stream_id) override;
+  absl::Status SendHeaders(HttpStreamId stream_id, int status,
                            HttpHeaders headers) override;
-  absl::Status Write(std::int32_t stream_id, std::string data) override;
-  absl::Status Finish(std::int32_t stream_id) override;
-  absl::Status FinishWithTrailers(std::int32_t stream_id,
+  absl::Status Write(HttpStreamId stream_id, std::string data) override;
+  absl::Status Finish(HttpStreamId stream_id) override;
+  absl::Status FinishWithTrailers(HttpStreamId stream_id,
                                   HttpHeaders trailers) override;
-  absl::Status SendResponse(std::int32_t stream_id, int status,
+  absl::Status SendResponse(HttpStreamId stream_id, int status,
                             HttpHeaders headers, std::string body) override;
-  absl::Status AbortResponse(std::int32_t stream_id,
+  absl::Status AbortResponse(HttpStreamId stream_id,
                              absl::Status status) override;
   absl::StatusOr<std::shared_ptr<Http2ResponseWriter>> SubmitPushPromise(
-      std::int32_t stream_id, std::string method, std::string path,
+      HttpStreamId stream_id, std::string method, std::string path,
       HttpHeaders headers) override;
-  absl::StatusOr<bool> ResponseHeadersSent(std::int32_t stream_id) override;
-  absl::StatusOr<bool> ResponseFinished(std::int32_t stream_id) override;
+  absl::StatusOr<bool> ResponseHeadersSent(HttpStreamId stream_id) override;
+  absl::StatusOr<bool> ResponseFinished(HttpStreamId stream_id) override;
+
+  std::string_view protocol() const override { return "http/1.1"; }
+
+  bool multiplexed() const override { return false; }
 
   [[nodiscard]] bool secure() const override { return ssl_context_ != nullptr; }
 
@@ -143,10 +147,10 @@ class Http1Connection : public internal::HttpTransport, public HttpConnection {
   absl::Status ClientParse();
 
   // Response emission (server, on the loop thread).
-  absl::Status SendHeadersOnLoop(std::int32_t stream_id, int status,
+  absl::Status SendHeadersOnLoop(HttpStreamId stream_id, int status,
                                  HttpHeaders headers);
-  absl::Status WriteOnLoop(std::int32_t stream_id, std::string data);
-  absl::Status FinishOnLoop(std::int32_t stream_id, HttpHeaders trailers = {});
+  absl::Status WriteOnLoop(HttpStreamId stream_id, std::string data);
+  absl::Status FinishOnLoop(HttpStreamId stream_id, HttpHeaders trailers = {});
   void FinishResponseAndAdvance();
 
   const Http2RequestHandler handler_;
@@ -157,8 +161,8 @@ class Http1Connection : public internal::HttpTransport, public HttpConnection {
   ParseState state_ = ParseState::kHead;
 
   // The current exchange's synthetic id and per-exchange state.
-  std::int32_t next_stream_id_ = 1;
-  std::int32_t stream_id_ = 0;
+  HttpStreamId next_stream_id_ = 1;
+  HttpStreamId stream_id_ = 0;
 
   // Server request being assembled.
   internal::Http1RequestHead request_head_;

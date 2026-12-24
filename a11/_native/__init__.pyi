@@ -108,17 +108,25 @@ __all__: list[str] = [
     "Http2ResponseWriter",
     "Http2Server",
     "Http2TlsOptions",
+    "HttpClient",
+    "HttpDuplexStream",
+    "HttpOptions",
     "HttpProtocolPreference",
     "HttpPushedResponse",
     "HttpRequest",
+    "HttpRequestBodyStream",
     "HttpResponse",
     "HttpResponseHead",
+    "HttpResponseStream",
+    "HttpResponseWriter",
+    "HttpServer",
     "HttpSseClientWireStream",
     "HttpSseOptions",
     "HttpSseServer",
     "HttpSseServerWireStream",
     "HttpSseWireStream",
     "HttpSseWireStreamServer",
+    "HttpTlsOptions",
     "InProcessWireStream",
     "JSON_MIMETYPE",
     "LOG_CHANNEL_ATTRIBUTE",
@@ -3757,6 +3765,14 @@ class Http2Client:
         Asynchronously connect to an HTTP/2 server, returning a future that resolves to the connected client.
         """
 
+    @staticmethod
+    def connect_url(
+        url: str, options: Http2Options = ...
+    ) -> asyncio.Future[Http2Client]:
+        """
+        Connect an HTTP or WebSocket URL using automatic transport selection.
+        """
+
     async def __aenter__(self) -> "Http2Client": ...
     async def __aexit__(self, exc_type, exc, traceback) -> None: ...
     def close(self) -> None:
@@ -3837,6 +3853,12 @@ class Http2Client:
     def port(self) -> int:
         """
         The port the client is connected to.
+        """
+
+    @property
+    def protocol(self) -> str:
+        """
+        Negotiated protocol as h3, h2, or http/1.1; empty after close.
         """
 
     @property
@@ -3937,6 +3959,14 @@ class Http2Options:
     def deadline(self, arg1: Time | None) -> None: ...
 
     @property
+    def discover_http3(self) -> bool:
+        """
+        Automatically select discovered HTTP/3 alternatives for URLs.
+        """
+    @discover_http3.setter
+    def discover_http3(self, arg0: bool) -> None: ...
+
+    @property
     def enable_h2(self) -> bool:
         """
         Serve/accept HTTP/2 over TLS (ALPN "h2").
@@ -3953,6 +3983,14 @@ class Http2Options:
     def enable_h2c(self, arg0: bool) -> None: ...
 
     @property
+    def enable_h3(self) -> bool:
+        """
+        Enable HTTP/3 alongside TCP HTTP transports.
+        """
+    @enable_h3.setter
+    def enable_h3(self, arg0: bool) -> None: ...
+
+    @property
     def enable_http1(self) -> bool:
         """
         Serve/accept HTTP/1.1 (ALPN and/or cleartext).
@@ -3967,6 +4005,24 @@ class Http2Options:
         """
     @enable_push.setter
     def enable_push(self, arg0: bool) -> None: ...
+
+    @property
+    def http3_connect_timeout(self) -> Duration:
+        """
+        Maximum duration of the QUIC connection attempt.
+        """
+    @http3_connect_timeout.setter
+    def http3_connect_timeout(self, arg1: Duration) -> None: ...
+
+    @property
+    def http3_max_pending_write_bytes(self) -> int:
+        """
+        Maximum unacknowledged body bytes per QUIC stream.
+        """
+    @http3_max_pending_write_bytes.setter
+    def http3_max_pending_write_bytes(
+        self, arg0: typing.SupportsInt
+    ) -> None: ...
 
     @property
     def max_buffered_request_bytes(self) -> int:
@@ -3999,6 +4055,14 @@ class Http2Options:
         """
     @max_response_body_size.setter
     def max_response_body_size(self, arg0: typing.SupportsInt) -> None: ...
+
+    @property
+    def require_extended_connect(self) -> bool:
+        """
+        Require peer extended CONNECT support.
+        """
+    @require_extended_connect.setter
+    def require_extended_connect(self, arg0: bool) -> None: ...
 
     @property
     def tls(self) -> Http2TlsOptions:
@@ -4271,12 +4335,15 @@ class HttpProtocolPreference:
 
     HTTP2 : Require HTTP/2 (h2 over TLS, prior-knowledge h2c cleartext).
 
+    HTTP3 : Require HTTP/3 over QUIC with TLS 1.3.
+
     HTTP11 : Require HTTP/1.1.
     """
 
     AUTO: typing.ClassVar[HttpProtocolPreference]
     HTTP11: typing.ClassVar[HttpProtocolPreference]
     HTTP2: typing.ClassVar[HttpProtocolPreference]
+    HTTP3: typing.ClassVar[HttpProtocolPreference]
     __members__: typing.ClassVar[dict[str, HttpProtocolPreference]]
     def __eq__(self, other: object) -> bool: ...
     def __getstate__(self) -> int: ...
@@ -10627,4 +10694,12 @@ WIRE_MESSAGE_VERSION: int = 1
 WIRE_STREAM_ABORT_STATUS_HEADER: str = "x-a11-abort-status"
 WIRE_STREAM_MAX_SINGLE_MESSAGE_SIZE: int = 33554432
 __version__: str
+HttpClient = Http2Client
+HttpDuplexStream = Http2DuplexStream
+HttpOptions = Http2Options
+HttpRequestBodyStream = Http2RequestBodyStream
+HttpResponseStream = Http2ResponseStream
+HttpResponseWriter = Http2ResponseWriter
+HttpServer = Http2Server
 HttpSseWireStreamServer = HttpSseServer
+HttpTlsOptions = Http2TlsOptions

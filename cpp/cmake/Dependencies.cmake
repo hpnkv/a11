@@ -42,6 +42,8 @@ foreach(
         CURL
         UVW
         NGHTTP2
+        NGHTTP3
+        NGTCP2
         HIREDIS
         PORTAUDIO
         WHISPER
@@ -185,6 +187,12 @@ if(A11_WITH_OTLP_HTTP AND NOT A11_USE_SYSTEM_CURL)
 endif()
 if(A11_BUILD_HTTP AND NOT A11_USE_SYSTEM_NGHTTP2)
   list(APPEND _a11_managed_components nghttp2)
+endif()
+if(A11_BUILD_HTTP AND NOT A11_USE_SYSTEM_NGHTTP3)
+  list(APPEND _a11_managed_components nghttp3)
+endif()
+if(A11_BUILD_HTTP AND NOT A11_USE_SYSTEM_NGTCP2)
+  list(APPEND _a11_managed_components ngtcp2)
 endif()
 if(A11_BUILD_REDIS AND NOT A11_USE_SYSTEM_HIREDIS)
   list(APPEND _a11_managed_components hiredis)
@@ -444,6 +452,14 @@ if(A11_BUILD_HTTP)
   a11_find_package(NGHTTP2 nghttp2 CONFIG REQUIRED)
   a11_require_static_target(nghttp2::nghttp2_static)
   a11_require_managed_targets(NGHTTP2 nghttp2::nghttp2_static)
+  a11_find_package(NGHTTP3 nghttp3 1.20 CONFIG REQUIRED)
+  a11_find_package(NGTCP2 ngtcp2 1.27 CONFIG REQUIRED)
+  find_package(OpenSSL 3.5 REQUIRED)
+  a11_require_static_target(nghttp3::nghttp3_static)
+  a11_require_static_target(ngtcp2::ngtcp2_static)
+  a11_require_static_target(ngtcp2::ngtcp2_crypto_ossl_static)
+  a11_require_managed_targets(NGHTTP3 nghttp3::nghttp3_static)
+  a11_require_managed_targets(NGTCP2 ngtcp2::ngtcp2_static ngtcp2::ngtcp2_crypto_ossl_static)
   add_library(a11_nghttp2 INTERFACE)
   add_library(a11::nghttp2 ALIAS a11_nghttp2)
   set_target_properties(a11_nghttp2 PROPERTIES EXPORT_NAME nghttp2)

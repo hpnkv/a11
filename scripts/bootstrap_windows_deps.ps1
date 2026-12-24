@@ -12,7 +12,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 foreach ($component in ($Components -split '\s+')) {
-    if ($component -notin @('boost', 'openssl', 'curl', 'json', 'uvw', 'nghttp2', 'portaudio', 'whisper', 'hiredis', 'alsa', 'mimalloc')) {
+    if ($component -notin @('boost', 'openssl', 'curl', 'json', 'uvw', 'nghttp2', 'nghttp3', 'ngtcp2', 'portaudio', 'whisper', 'hiredis', 'alsa', 'mimalloc')) {
         throw "Unknown Windows managed dependency: $component"
     }
 }
@@ -195,6 +195,38 @@ endif()
                 ConvertTo-Json | Set-Content -Encoding UTF8 "$statePath.partial"
             Move-Item -Force "$statePath.partial" $statePath
         }
+    }
+    foreach ($quic in @(@('nghttp3', '1.20.0'), @('ngtcp2', '1.27.0'))) {
+        $name, $version = $quic
+        if ($Components -notmatch "\b$name\b") { continue }
+        $quicStamp = Join-Path $Prefix ".a11-windows-$name-$version-$Architecture-v1"
+        if (Test-Path $quicStamp) { continue }
+        $quicArchive = Join-Path $ArchiveDirectory "$name-$version.tar.xz"
+        if (!(Test-Path $quicArchive)) {
+            if ($NoDownload -eq 'ON') { throw "Missing offline archive: $quicArchive" }
+            Invoke-WebRequest -UseBasicParsing "https://github.com/ngtcp2/$name/releases/download/v$version/$name-$version.tar.xz" -OutFile "$quicArchive.partial"
+            Move-Item -Force "$quicArchive.partial" $quicArchive
+        }
+        Push-Location -LiteralPath $work
+        try {
+            & cmake -E tar xf $quicArchive
+            if ($LASTEXITCODE -ne 0) { throw "$name extraction failed." }
+        } finally { Pop-Location }
+        $quicArgs = @('-DENABLE_LIB_ONLY=ON', '-DENABLE_STATIC_LIB=ON',
+            '-DENABLE_SHARED_LIB=OFF', '-DBUILD_TESTING=OFF',
+            '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL',
+            "-DCMAKE_INSTALL_PREFIX=$Prefix", '-DCMAKE_INSTALL_LIBDIR=lib')
+        if ($name -eq 'ngtcp2') {
+            $quicArgs += @('-DENABLE_OPENSSL=ON', '-DOPENSSL_USE_STATIC_LIBS=ON',
+                "-DOPENSSL_ROOT_DIR=$Prefix")
+        }
+        & cmake -S "$work\$name-$version" -B "$work\$name-build" -G Ninja @quicArgs
+        if ($LASTEXITCODE -ne 0) { throw "$name configuration failed." }
+        & cmake --build "$work\$name-build" --target install --parallel $Jobs
+        if ($LASTEXITCODE -ne 0) { throw "$name build failed." }
+        New-Item -ItemType Directory -Force "$Prefix\share\licenses\a11" | Out-Null
+        Copy-Item "$work\$name-$version\COPYING" "$Prefix\share\licenses\a11\$name.txt"
+        New-Item -ItemType File -Force $quicStamp | Out-Null
     }
     if ($Components -match '\bwhisper\b') {
         & "$PSScriptRoot\windows\build-whisper.ps1" -Prefix $Prefix -ArchiveDirectory $ArchiveDirectory -Architecture $Architecture -Jobs $Jobs -NoDownload $NoDownload

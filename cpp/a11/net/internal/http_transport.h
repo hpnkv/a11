@@ -66,6 +66,7 @@
 #include "a11/concurrency/future.h"
 #include "a11/internal/environment.h"
 #include "a11/net/http2.h"
+#include "a11/net/internal/http_session.h"
 #if defined(_WIN32)
 #include "a11/net/internal/tls_windows.h"
 #endif
@@ -351,24 +352,28 @@ constexpr std::size_t kMaxQueuedWriteBytes = 4 * 1024 * 1024;
  * ready/closed lifecycle. Derived protocol connections implement the three
  * pure-virtual seams. All non-const methods run on the libuv loop thread.
  */
-class HttpTransport : public std::enable_shared_from_this<HttpTransport> {
+class HttpTransport : public HttpSession,
+                      public std::enable_shared_from_this<HttpTransport> {
  public:
-  virtual ~HttpTransport() {
+  ~HttpTransport() override {
     if (ssl_ != nullptr) {
       SSL_free(ssl_);
     }
   }
 
-  [[nodiscard]] a11::Task Ready() const { return ready_future_; }
+  [[nodiscard]] a11::Task Ready() const override { return ready_future_; }
 
-  [[nodiscard]] bool connected() const { return connected_.load(); }
+  [[nodiscard]] bool connected() const override { return connected_.load(); }
 
-  [[nodiscard]] bool secure() const { return ssl_context_ != nullptr; }
+  [[nodiscard]] bool secure() const override { return ssl_context_ != nullptr; }
 
-  [[nodiscard]] void* absl_nonnull GetImpl() const { return tcp_.get(); }
+  [[nodiscard]] void* absl_nonnull GetImpl() const override {
+    return tcp_.get();
+  }
 
-  absl::Status Close(
-      absl::Status status = absl::CancelledError("HTTP connection closed")) {
+  using HttpSession::Close;
+
+  absl::Status Close(absl::Status status) override {
     std::shared_ptr<HttpTransport> self = shared_from_this();
     return RunStatusOnUvForConnection(
         [self = std::move(self), status = std::move(status)]() {

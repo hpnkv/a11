@@ -268,7 +268,8 @@
 
 ## Networking
 
-- WebSocket transport and WebSocket signalling use A11's nghttp2/HTTP2 stack.
+- WebSocket transport and WebSocket signalling use A11's HTTP stack, including
+  HTTP/1.1, HTTP/2 through nghttp2, and HTTP/3 through nghttp3 and ngtcp2.
   libdatachannel is reserved for WebRTC data channels and peer connections.
 - All channel transports use the Action Engine-compatible byte-chunking wire
   format. Keep `ChannelFramingOptions` aligned with `ByteChunkingOptions`,
@@ -351,11 +352,12 @@
   only where a runtime/module boundary requires them; any such dependency must
   use loader-relative RPATH/RUNPATH and never an absolute build-machine path.
 - Abseil is pinned and fetched from upstream because A11 depends on current
-  status macros. Boost, OpenSSL, nghttp2, uvw/libuv, and libdatachannel targets
-  must pass the static-target checks. Installed CMake targets must pass the
-  out-of-tree smoke test.
+  status macros. Boost, OpenSSL, nghttp2, nghttp3, ngtcp2, uvw/libuv, and
+  libdatachannel targets must pass the static-target checks. Installed CMake
+  targets must pass the out-of-tree smoke test.
 - `scripts/build_wheels.py` builds architecture-specific CPython 3.11-3.14
-  wheels for macOS x86_64/arm64 and Linux x86_64/aarch64. Do not emit
+  wheels for macOS x86_64/arm64, Linux x86_64/aarch64, and Windows x64/arm64.
+  Windows builds and wheel audits run on native Windows hosts. Do not emit
   `universal2` wheels: Boost.Context contains architecture-specific assembly.
 - On macOS, build both macOS and Linux matrices; on Linux, Linux-only is valid.
   The dependency bootstrap builds static archives per target architecture and

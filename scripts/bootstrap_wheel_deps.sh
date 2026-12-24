@@ -80,7 +80,7 @@ if [[ -f "${stamp}" && ! -f "${prefix}/.a11-dep-stamps-v1" ]]; then
   legacy_prefix=true
 fi
 
-components=" ${A11_DEPS_COMPONENTS:-openssl curl boost mimalloc json nghttp2 hiredis uvw alsa portaudio whisper} "
+components=" ${A11_DEPS_COMPONENTS:-openssl curl boost mimalloc json nghttp2 nghttp3 ngtcp2 hiredis uvw alsa portaudio whisper} "
 component_stamp() {
   local component=$1
   local version
@@ -92,6 +92,8 @@ component_stamp() {
     mimalloc) version=2.1.7 ;;
     json) version=3.12.0 ;;
     nghttp2) version=1.69.0 ;;
+    nghttp3) version=1.20.0 ;;
+    ngtcp2) version=1.27.0 ;;
     hiredis) version=1.3.0 ;;
     uvw) version=3.4.0-libuv-1.48 ;;
     alsa) version=1.2.14 ;;
@@ -398,6 +400,38 @@ cmake --build "${work}/nghttp2-build" --target install -j "${jobs}"
 finish_component nghttp2 "${work}/nghttp2-1.69.0/COPYING"
 fi
 
+if needs_component nghttp3; then
+download_and_extract \
+  "https://github.com/ngtcp2/nghttp3/releases/download/v1.20.0/nghttp3-1.20.0.tar.xz" \
+  nghttp3.tar.xz
+cmake -S "${work}/nghttp3-1.20.0" -B "${work}/nghttp3-build" \
+  -G Ninja -DENABLE_LIB_ONLY=ON -DENABLE_STATIC_LIB=ON \
+  -DENABLE_SHARED_LIB=OFF -DBUILD_TESTING=OFF  \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+  -DCMAKE_INSTALL_PREFIX="${prefix}" -DCMAKE_INSTALL_LIBDIR=lib \
+  ${cmake_arch_args[@]+"${cmake_arch_args[@]}"}
+cmake --build "${work}/nghttp3-build" --target install -j "${jobs}"
+finish_component nghttp3 "${work}/nghttp3-1.20.0/COPYING"
+fi
+
+if needs_component ngtcp2; then
+download_and_extract \
+  "https://github.com/ngtcp2/ngtcp2/releases/download/v1.27.0/ngtcp2-1.27.0.tar.xz" \
+  ngtcp2.tar.xz
+cmake -S "${work}/ngtcp2-1.27.0" -B "${work}/ngtcp2-build" \
+  -G Ninja -DENABLE_LIB_ONLY=ON -DENABLE_STATIC_LIB=ON \
+  -DENABLE_SHARED_LIB=OFF -DBUILD_TESTING=OFF -DENABLE_OPENSSL=ON \
+  -DOPENSSL_USE_STATIC_LIBS=ON -DOPENSSL_ROOT_DIR="${prefix}" \
+  ${A11_DEPS_OPENSSL_INCLUDE:+-DOPENSSL_INCLUDE_DIR="${A11_DEPS_OPENSSL_INCLUDE}"} \
+  ${A11_DEPS_OPENSSL_SSL:+-DOPENSSL_SSL_LIBRARY="${A11_DEPS_OPENSSL_SSL}"} \
+  ${A11_DEPS_OPENSSL_CRYPTO:+-DOPENSSL_CRYPTO_LIBRARY="${A11_DEPS_OPENSSL_CRYPTO}"} \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+  -DCMAKE_INSTALL_PREFIX="${prefix}" -DCMAKE_INSTALL_LIBDIR=lib \
+  ${cmake_arch_args[@]+"${cmake_arch_args[@]}"}
+cmake --build "${work}/ngtcp2-build" --target install -j "${jobs}"
+finish_component ngtcp2 "${work}/ngtcp2-1.27.0/COPYING"
+fi
+
 if needs_component hiredis; then
 download_and_extract \
   "https://github.com/redis/hiredis/archive/refs/tags/v1.3.0.tar.gz" \
@@ -522,6 +556,8 @@ for entry in \
   'mimalloc|microsoft/mimalloc/v2.1.7/LICENSE' \
   'json|nlohmann/json/v3.12.0/LICENSE.MIT' \
   'nghttp2|nghttp2/nghttp2/v1.69.0/COPYING' \
+  'nghttp3|ngtcp2/nghttp3/v1.20.0/COPYING' \
+  'ngtcp2|ngtcp2/ngtcp2/v1.27.0/COPYING' \
   'hiredis|redis/hiredis/v1.3.0/COPYING' \
   'uvw|skypjack/uvw/v3.4.0_libuv_v1.48/LICENSE' \
   'alsa|alsa-project/alsa-lib/v1.2.14/COPYING' \

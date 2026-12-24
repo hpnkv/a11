@@ -392,3 +392,21 @@ def test_internal_registry_methods_also_convert_unexpected_exceptions():
         registry._take_order()
 
     assert raised.value.status.code == StatusCode.UNKNOWN
+
+
+@pytest.mark.parametrize("kind", ["uint32", "uint64", "float32", "float64"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_msgpack_numeric_arrays_use_the_native_registry(kind, nested):
+    if kind == "uint32":
+        values = [65536 + index for index in range(4096)]
+    elif kind == "uint64":
+        values = [(1 << 63) + index for index in range(4096)]
+    elif kind == "float32":
+        values = [1.25 + index * 0.125 for index in range(4096)]
+    else:
+        values = [1.2345678901 + index * 0.001 for index in range(4096)]
+    value = {"values": values, "suffix": "after"} if nested else values
+    registry = SerializationRegistry(register_defaults=True)
+    chunk = registry.to_chunk(value, MSGPACK_MIMETYPE)
+    assert chunk.get_mimetype() == MSGPACK_MIMETYPE
+    assert registry.from_chunk(chunk) == value

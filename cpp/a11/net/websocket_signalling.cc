@@ -198,6 +198,7 @@ WebSocketSignallingClient::Connect(std::string url, std::string identity,
   }
   options.http2_options.tls.enabled = parsed->secure();
   internal::Http2WebSocketClientConfig config{
+      .url = *identity_url,
       .host = std::move(parsed->host),
       .port = parsed->port,
       .path = parsed->target(),

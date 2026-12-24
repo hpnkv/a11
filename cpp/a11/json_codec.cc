@@ -19,17 +19,20 @@
 #include <cstdint>
 #include <exception>
 #include <limits>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include <absl/container/flat_hash_set.h>
+#include <absl/container/inlined_vector.h>
 #include <absl/status/status.h>
 #include <absl/status/status_macros.h>
 #include <absl/status/statusor.h>
 #include <absl/strings/str_cat.h>
 #include <nlohmann/json.hpp>
 
+#include "a11/io/bytes.h"
 #include "a11/utf8.h"
 
 namespace a11 {
@@ -39,6 +42,7 @@ using Json = nlohmann::json;
 
 /// Nesting depth a document may reach, matching data/msgpack.h's scanner.
 constexpr int kMaxMsgpackNesting = 256;
+constexpr size_t kMinNumericArrayBatch = 16;
 
 // Decodes MessagePack markers into the same JSON representations as
 // nlohmann::json::from_msgpack.
@@ -64,12 +68,8 @@ class MsgpackDecoder {
   template <typename Unsigned>
   absl::StatusOr<Unsigned> ReadBigEndian() {
     ABSL_RETURN_IF_ERROR(Need(sizeof(Unsigned)));
-    Unsigned value = 0;
-    for (size_t index = 0; index < sizeof(Unsigned); ++index) {
-      value = static_cast<Unsigned>(
-          static_cast<Unsigned>(value << 8U) |
-          static_cast<unsigned char>(bytes_[position_ + index]));
-    }
+    const auto value =
+        io::LoadBigEndian<Unsigned>(bytes_.substr(position_, sizeof(Unsigned)));
     position_ += sizeof(Unsigned);
     return value;
   }
@@ -90,6 +90,9 @@ class MsgpackDecoder {
   absl::StatusOr<std::uint64_t> ReadStringLength(std::uint8_t marker);
   absl::StatusOr<std::string> DecodeString(std::uint8_t marker);
   absl::StatusOr<Json> DecodeBinary(std::uint8_t marker);
+  std::optional<Json> TryDecodeNumericArray(std::uint64_t count, int depth);
+  template <typename Bits, typename Convert>
+  Json DecodeNumericArray(size_t count, Convert convert);
   absl::StatusOr<Json> DecodeArray(std::uint64_t count, int depth);
   absl::StatusOr<Json> DecodeObject(std::uint64_t count, int depth);
 
@@ -188,8 +191,75 @@ absl::StatusOr<Json> MsgpackDecoder::DecodeBinary(std::uint8_t marker) {
                      : Json::binary(std::move(bytes));
 }
 
+template <typename Bits, typename Convert>
+Json MsgpackDecoder::DecodeNumericArray(size_t count, Convert convert) {
+  constexpr size_t stride = sizeof(Bits) + 1;
+  Json value = Json::array();
+  auto& elements = value.get_ref<Json::array_t&>();
+  elements.reserve(count);
+  const char* element = bytes_.data() + position_;
+  for (size_t index = 0; index < count; ++index, element += stride) {
+    const Bits bits = io::LoadBigEndian<Bits>({element + 1, sizeof(Bits)});
+    elements.emplace_back(convert(bits));
+  }
+  position_ += count * stride;
+  return value;
+}
+
+std::optional<Json> MsgpackDecoder::TryDecodeNumericArray(std::uint64_t count,
+                                                          int depth) {
+  if (count < kMinNumericArrayBatch || depth >= kMaxMsgpackNesting ||
+      position_ >= bytes_.size()) {
+    return std::nullopt;
+  }
+  const auto marker = static_cast<std::uint8_t>(bytes_[position_]);
+  size_t width = 0;
+  switch (marker) {
+    case 0xce:
+    case 0xca:
+      width = 4;
+      break;
+    case 0xcf:
+    case 0xcb:
+      width = 8;
+      break;
+    default:
+      return std::nullopt;
+  }
+  const size_t stride = width + 1;
+  if (count > (bytes_.size() - position_) / stride) {
+    return std::nullopt;
+  }
+  const auto size = static_cast<size_t>(count);
+  for (size_t index = 0; index < size; ++index) {
+    if (static_cast<std::uint8_t>(bytes_[position_ + index * stride]) !=
+        marker) {
+      return std::nullopt;
+    }
+  }
+  switch (marker) {
+    case 0xce:
+      return DecodeNumericArray<std::uint32_t>(size, [](std::uint32_t bits) {
+        return static_cast<std::uint64_t>(bits);
+      });
+    case 0xcf:
+      return DecodeNumericArray<std::uint64_t>(
+          size, [](std::uint64_t bits) { return bits; });
+    case 0xca:
+      return DecodeNumericArray<std::uint32_t>(size, [](std::uint32_t bits) {
+        return static_cast<double>(std::bit_cast<float>(bits));
+      });
+    default:
+      return DecodeNumericArray<std::uint64_t>(
+          size, [](std::uint64_t bits) { return std::bit_cast<double>(bits); });
+  }
+}
+
 absl::StatusOr<Json> MsgpackDecoder::DecodeArray(std::uint64_t count,
                                                  int depth) {
+  if (auto value = TryDecodeNumericArray(count, depth); value.has_value()) {
+    return std::move(*value);
+  }
   Json value = Json::array();
   for (std::uint64_t index = 0; index < count; ++index) {
     ABSL_ASSIGN_OR_RETURN(Json element, Decode(depth + 1));
@@ -526,6 +596,58 @@ std::string DumpJsonLossy(const Json& value) {
 
 namespace {
 template <typename JsonValue>
+bool TryPackUint64Array(const JsonValue& value, std::string& encoded) {
+  if (!value.is_array() || value.size() < kMinNumericArrayBatch ||
+      value.size() > std::numeric_limits<std::uint32_t>::max()) {
+    return false;
+  }
+  using Unsigned = typename JsonValue::number_unsigned_t;
+  const auto& elements =
+      value.template get_ref<const typename JsonValue::array_t&>();
+  const auto* first = elements.front().template get_ptr<const Unsigned*>();
+  const auto* last = elements.back().template get_ptr<const Unsigned*>();
+  if (first == nullptr || last == nullptr ||
+      *first <= std::numeric_limits<std::uint32_t>::max() ||
+      *last <= std::numeric_limits<std::uint32_t>::max()) {
+    return false;
+  }
+  const size_t count = elements.size();
+  const size_t header =
+      count <= std::numeric_limits<std::uint16_t>::max() ? 3 : 5;
+  constexpr size_t stride = 9;
+  if (count > (encoded.max_size() - header) / stride) {
+    return false;
+  }
+  absl::InlinedVector<std::uint64_t, kMinNumericArrayBatch> numbers;
+  numbers.reserve(count);
+  for (const auto& element : elements) {
+    const auto* number = element.template get_ptr<const Unsigned*>();
+    if (number == nullptr ||
+        *number <= std::numeric_limits<std::uint32_t>::max()) {
+      return false;
+    }
+    numbers.push_back(*number);
+  }
+  encoded.resize(header + count * stride);
+  if (header == 3) {
+    encoded[0] = static_cast<char>(0xdc);
+    io::StoreBigEndian({encoded.data() + 1, 2},
+                       static_cast<std::uint16_t>(count));
+  } else {
+    encoded[0] = static_cast<char>(0xdd);
+    io::StoreBigEndian({encoded.data() + 1, 4},
+                       static_cast<std::uint32_t>(count));
+  }
+  char* element = encoded.data() + header;
+  for (const auto number : numbers) {
+    element[0] = static_cast<char>(0xcf);
+    io::StoreBigEndian({element + 1, 8}, number);
+    element += stride;
+  }
+  return true;
+}
+
+template <typename JsonValue>
 absl::StatusOr<std::string> PackMsgpackImpl(const JsonValue& value,
                                             std::string_view what) {
   // to_msgpack has no allow_exceptions overload, and it does raise: a string
@@ -533,6 +655,9 @@ absl::StatusOr<std::string> PackMsgpackImpl(const JsonValue& value,
   try {
     // The string-backed adapter writes directly into the returned buffer.
     std::string encoded;
+    if (TryPackUint64Array(value, encoded)) {
+      return encoded;
+    }
     JsonValue::to_msgpack(value,
                           nlohmann::detail::output_adapter<char>(encoded));
     return encoded;

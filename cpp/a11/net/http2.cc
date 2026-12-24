@@ -52,8 +52,11 @@
 
 #include "a11/concurrency/executor.h"
 #include "a11/concurrency/future.h"
+#include "a11/net/http/url.h"
 #include "a11/net/internal/exception_guarded_callbacks.h"
 #include "a11/net/internal/http1_connection.h"
+#include "a11/net/internal/http3_connection.h"
+#include "a11/net/internal/http_alternatives.h"
 #include "a11/net/internal/http_connection.h"
 #include "a11/net/internal/http_streams.h"
 #include "a11/net/internal/http_transport.h"
@@ -90,22 +93,10 @@ bool IsLowercaseToken(std::string_view text) {
 }
 
 /** The connection-level HTTP/2 receive window. */
-/**
- * The connection-level HTTP/2 receive window.
- *
- * Sized as a bandwidth-delay product with room to spare: 8 MiB covers a gigabit
- * path at 60 ms of latency, which is well past anything a local or regional
- * endpoint presents. The peer never has to wait for an acknowledgement to keep
- * sending, so a bulk transfer runs at line rate rather than at
- * window-per-round-trip.
- *
- * This is a *receive* window, so the cost is bounded by what a peer chooses to
- * send ahead; A11's own reader applies backpressure separately, through
- * Http2Options::max_buffered_response_bytes.
- */
-constexpr std::int32_t kConnectionWindowSize = 16 * 1024 * 1024;
+// A connection grants at least this credit and at least one stream's receive
+// budget. Body readers enforce their separately configured storage bounds.
+constexpr std::int32_t kDefaultConnectionWindowSize = 16 * 1024 * 1024;
 
-/** The per-stream receive window, bounded by what we will buffer. */
 /**
  * How much space a response batch reserves on its first DATA frame.
  *
@@ -117,11 +108,12 @@ constexpr std::int32_t kConnectionWindowSize = 16 * 1024 * 1024;
  */
 constexpr size_t kResponseBatchReserve = 64 * 1024;
 
-inline std::int32_t StreamWindowSize(const Http2Options& options) {
+// The per-stream receive credit is bounded by the receiving body budget.
+inline std::int32_t StreamWindowSize(size_t receive_budget) {
   constexpr size_t kFloor = 256 * 1024;
-  constexpr size_t kCeiling = 16 * 1024 * 1024;
+  constexpr size_t kCeiling = 128 * 1024 * 1024;
   return static_cast<std::int32_t>(
-      std::clamp(options.max_buffered_response_bytes, kFloor, kCeiling));
+      std::clamp(receive_budget, kFloor, kCeiling));
 }
 
 absl::Status Nghttp2Error(int code, std::string_view operation) {
@@ -209,6 +201,7 @@ std::uint32_t StatusToHttp2Error(const absl::Status& status) {
 a11::Future<std::optional<std::string>> Http2RequestBodyStream::Read() {
   std::string chunk;
   bool has_chunk = false;
+  std::function<void(size_t)> consumed;
   bool done = false;
   absl::Status status;
   std::shared_ptr<a11::Promise<std::optional<std::string>>> promise;
@@ -223,6 +216,9 @@ a11::Future<std::optional<std::string>> Http2RequestBodyStream::Read() {
       chunk = std::move(state_->chunks.front());
       state_->chunks.pop_front();
       state_->buffered_bytes -= chunk.size();
+      if (!state_->done) {
+        consumed = state_->consume;
+      }
       has_chunk = true;
     } else if (state_->done) {
       done = true;
@@ -233,6 +229,9 @@ a11::Future<std::optional<std::string>> Http2RequestBodyStream::Read() {
     }
   }
   if (has_chunk) {
+    if (consumed) {
+      consumed(chunk.size());
+    }
     return a11::ReadyFuture(std::optional<std::string>(std::move(chunk)));
   }
   if (done) {
@@ -267,7 +266,7 @@ absl::Status Http2RequestBodyStream::Cancel(absl::Status status) {
   return cancel(std::move(status));
 }
 
-std::int32_t Http2RequestBodyStream::stream_id() const {
+HttpStreamId Http2RequestBodyStream::stream_id() const {
   thread::MutexLock lock(&state_->mu);
   return state_->stream_id;
 }
@@ -279,6 +278,7 @@ a11::Future<HttpResponseHead> Http2ResponseStream::Headers() const {
 a11::Future<std::optional<std::string>> Http2ResponseStream::Read() {
   std::string chunk;
   bool has_chunk = false;
+  std::function<void(size_t)> consumed;
   bool done = false;
   absl::Status status;
   std::shared_ptr<a11::Promise<std::optional<std::string>>> promise;
@@ -294,6 +294,9 @@ a11::Future<std::optional<std::string>> Http2ResponseStream::Read() {
       chunk = std::move(state_->chunks.front());
       state_->chunks.pop_front();
       state_->buffered_bytes -= chunk.size();
+      if (!state_->done) {
+        consumed = state_->consume;
+      }
       has_chunk = true;
       // Resume at the low-water mark rather than as soon as one chunk leaves,
       // so a reader keeping pace does not toggle the socket on every chunk.
@@ -314,6 +317,9 @@ a11::Future<std::optional<std::string>> Http2ResponseStream::Read() {
     resume(false);
   }
   if (has_chunk) {
+    if (consumed) {
+      consumed(chunk.size());
+    }
     return a11::ReadyFuture(std::optional<std::string>(std::move(chunk)));
   }
   if (done) {
@@ -390,7 +396,7 @@ absl::Status Http2ResponseStream::Cancel(absl::Status status) {
   return cancel(std::move(status));
 }
 
-std::int32_t Http2ResponseStream::stream_id() const {
+HttpStreamId Http2ResponseStream::stream_id() const {
   thread::MutexLock lock(&state_->mu);
   return state_->stream_id;
 }
@@ -463,15 +469,16 @@ absl::Status Http2TlsOptions::Validate() const {
 
 absl::Status Http2Options::Validate() const {
   if (max_request_body_size == 0 || max_response_body_size == 0 ||
-      max_buffered_request_bytes == 0 || max_buffered_response_bytes == 0) {
+      max_buffered_request_bytes == 0 || max_buffered_response_bytes == 0 ||
+      http3_max_pending_write_bytes == 0) {
     return absl::InvalidArgumentError(
         "HTTP/2 body and buffer limits must be positive");
   }
-  if (!enable_h2 && !enable_h2c && !enable_http1) {
+  if (!enable_h3 && !enable_h2 && !enable_h2c && !enable_http1) {
     return absl::InvalidArgumentError(
         "At least one of enable_h2, enable_h2c, enable_http1 must be set");
   }
-  if (tls.enabled && !enable_h2 && !enable_http1) {
+  if (tls.enabled && !enable_h3 && !enable_h2 && !enable_http1) {
     return absl::InvalidArgumentError(
         "A TLS endpoint must enable HTTP/2 (h2) or HTTP/1.1; h2c is cleartext");
   }
@@ -488,11 +495,25 @@ absl::Status Http2Options::Validate() const {
     return absl::InvalidArgumentError(
         "client_preference=kHttp11 requires enable_http1");
   }
+  if (enable_h3 && !tls.enabled) {
+    return absl::InvalidArgumentError("HTTP/3 requires TLS");
+  }
+  if (http3_connect_timeout <= absl::ZeroDuration()) {
+    return absl::InvalidArgumentError(
+        "HTTP/3 connect timeout must be positive");
+  }
+  if (client_preference == ProtocolPreference::kHttp3 && !enable_h3) {
+    return absl::InvalidArgumentError("HTTP/3 preference requires enable_h3");
+  }
   return tls.Validate();
 }
 
 class Http2Connection : public internal::HttpTransport, public HttpConnection {
  public:
+  std::string_view protocol() const override { return "h2"; }
+
+  bool multiplexed() const override { return true; }
+
   /// Down-casts the shared HttpTransport identity to this concrete type.
   std::shared_ptr<Http2Connection> Self() {
     return std::static_pointer_cast<Http2Connection>(shared_from_this());
@@ -581,7 +602,7 @@ class Http2Connection : public internal::HttpTransport, public HttpConnection {
         });
   }
 
-  absl::Status WriteRequest(std::int32_t stream_id, std::string data) override {
+  absl::Status WriteRequest(HttpStreamId stream_id, std::string data) override {
     std::shared_ptr<Http2Connection> self = Self();
     const size_t bytes = data.size();
     return PostWrite(bytes, [self = std::move(self), stream_id,
@@ -590,14 +611,14 @@ class Http2Connection : public internal::HttpTransport, public HttpConnection {
     });
   }
 
-  absl::Status FinishRequest(std::int32_t stream_id) override {
+  absl::Status FinishRequest(HttpStreamId stream_id) override {
     std::shared_ptr<Http2Connection> self = Self();
     return RunStatusOnUvForConnection([self = std::move(self), stream_id]() {
       return self->FinishRequestOnLoop(stream_id);
     });
   }
 
-  absl::Status SendHeaders(std::int32_t stream_id, int status,
+  absl::Status SendHeaders(HttpStreamId stream_id, int status,
                            HttpHeaders headers) override {
     std::shared_ptr<Http2Connection> self = Self();
     return RunStatusOnUvForConnection([self = std::move(self), stream_id,
@@ -607,7 +628,7 @@ class Http2Connection : public internal::HttpTransport, public HttpConnection {
     });
   }
 
-  absl::Status Write(std::int32_t stream_id, std::string data) override {
+  absl::Status Write(HttpStreamId stream_id, std::string data) override {
     std::shared_ptr<Http2Connection> self = Self();
     const size_t bytes = data.size();
     return PostWrite(bytes, [self = std::move(self), stream_id,
@@ -616,14 +637,14 @@ class Http2Connection : public internal::HttpTransport, public HttpConnection {
     });
   }
 
-  absl::Status Finish(std::int32_t stream_id) override {
+  absl::Status Finish(HttpStreamId stream_id) override {
     std::shared_ptr<Http2Connection> self = Self();
     return RunStatusOnUvForConnection([self = std::move(self), stream_id]() {
       return self->FinishOnLoop(stream_id);
     });
   }
 
-  absl::Status FinishWithTrailers(std::int32_t stream_id,
+  absl::Status FinishWithTrailers(HttpStreamId stream_id,
                                   HttpHeaders trailers) override {
     std::shared_ptr<Http2Connection> self = Self();
     return RunStatusOnUvForConnection(
@@ -633,7 +654,7 @@ class Http2Connection : public internal::HttpTransport, public HttpConnection {
         });
   }
 
-  absl::Status SendResponse(std::int32_t stream_id, int status,
+  absl::Status SendResponse(HttpStreamId stream_id, int status,
                             HttpHeaders headers, std::string body) override {
     std::shared_ptr<Http2Connection> self = Self();
     return RunStatusOnUvForConnection(
@@ -650,7 +671,7 @@ class Http2Connection : public internal::HttpTransport, public HttpConnection {
   }
 
   absl::StatusOr<std::shared_ptr<Http2ResponseWriter>> SubmitPushPromise(
-      std::int32_t stream_id, std::string method, std::string path,
+      HttpStreamId stream_id, std::string method, std::string path,
       HttpHeaders headers) override {
     std::shared_ptr<Http2Connection> self = Self();
     return RunOnUvForConnection<std::shared_ptr<Http2ResponseWriter>>(
@@ -663,7 +684,7 @@ class Http2Connection : public internal::HttpTransport, public HttpConnection {
         });
   }
 
-  absl::Status AbortResponse(std::int32_t stream_id,
+  absl::Status AbortResponse(HttpStreamId stream_id,
                              absl::Status status) override {
     if (status.ok()) {
       return absl::InvalidArgumentError("Response abort status must be non-OK");
@@ -684,7 +705,7 @@ class Http2Connection : public internal::HttpTransport, public HttpConnection {
       }
       const int submitted =
           nghttp2_submit_rst_stream(self->session_, NGHTTP2_FLAG_NONE,
-                                    stream_id, StatusToHttp2Error(status));
+                                    stream->id, StatusToHttp2Error(status));
       if (submitted != 0) {
         return Nghttp2Error(submitted, "nghttp2_submit_rst_stream");
       }
@@ -708,7 +729,7 @@ class Http2Connection : public internal::HttpTransport, public HttpConnection {
       }
       const int submitted =
           nghttp2_submit_rst_stream(self->session_, NGHTTP2_FLAG_NONE,
-                                    stream_id, StatusToHttp2Error(status));
+                                    stream->id, StatusToHttp2Error(status));
       if (submitted != 0 && submitted != NGHTTP2_ERR_STREAM_CLOSED) {
         return Nghttp2Error(submitted, "nghttp2_submit_rst_stream");
       }
@@ -716,7 +737,7 @@ class Http2Connection : public internal::HttpTransport, public HttpConnection {
     });
   }
 
-  absl::StatusOr<bool> ResponseHeadersSent(std::int32_t stream_id) override {
+  absl::StatusOr<bool> ResponseHeadersSent(HttpStreamId stream_id) override {
     std::shared_ptr<Http2Connection> self = Self();
     return RunOnUvForConnection<bool>(
         [self = std::move(self), stream_id]() -> absl::StatusOr<bool> {
@@ -728,7 +749,7 @@ class Http2Connection : public internal::HttpTransport, public HttpConnection {
         });
   }
 
-  absl::StatusOr<bool> ResponseFinished(std::int32_t stream_id) override {
+  absl::StatusOr<bool> ResponseFinished(HttpStreamId stream_id) override {
     std::shared_ptr<Http2Connection> self = Self();
     return RunOnUvForConnection<bool>(
         [self = std::move(self), stream_id]() -> absl::StatusOr<bool> {
@@ -828,10 +849,13 @@ class Http2Connection : public internal::HttpTransport, public HttpConnection {
       return Nghttp2Error(result, server_ ? "nghttp2_session_server_new"
                                           : "nghttp2_session_client_new");
     }
+    const auto receive_window =
+        StreamWindowSize(server_ ? options_.max_buffered_request_bytes
+                                 : options_.max_buffered_response_bytes);
     std::vector<nghttp2_settings_entry> settings{
         {NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS, 256},
         {NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE,
-         static_cast<std::uint32_t>(StreamWindowSize(options_))}};
+         static_cast<std::uint32_t>(receive_window)}};
     if (server_) {
       // Extended CONNECT is a server capability. ENABLE_PUSH is
       // absent: a server may only ever send it as 0, so saying so adds nothing.
@@ -850,7 +874,8 @@ class Http2Connection : public internal::HttpTransport, public HttpConnection {
     }
     // SETTINGS_INITIAL_WINDOW_SIZE above governs *stream* windows only.
     result = nghttp2_session_set_local_window_size(
-        session_, NGHTTP2_FLAG_NONE, /*stream_id=*/0, kConnectionWindowSize);
+        session_, NGHTTP2_FLAG_NONE, /*stream_id=*/0,
+        std::max(kDefaultConnectionWindowSize, receive_window));
     if (result != 0) {
       return Nghttp2Error(result, "nghttp2_session_set_local_window_size");
     }
@@ -947,8 +972,12 @@ class Http2Connection : public internal::HttpTransport, public HttpConnection {
     }
   }
 
-  Stream* FindStream(std::int32_t stream_id) {
-    const auto iterator = streams_.find(stream_id);
+  Stream* FindStream(HttpStreamId stream_id) {
+    if (stream_id < 0 || stream_id > std::numeric_limits<std::int32_t>::max()) {
+      return nullptr;
+    }
+    const auto id = static_cast<std::int32_t>(stream_id);
+    const auto iterator = streams_.find(id);
     return iterator == streams_.end() ? nullptr : iterator->second.get();
   }
 
@@ -1184,7 +1213,7 @@ class Http2Connection : public internal::HttpTransport, public HttpConnection {
     return duplex;
   }
 
-  absl::Status SendHeadersOnLoop(std::int32_t stream_id, int status,
+  absl::Status SendHeadersOnLoop(HttpStreamId stream_id, int status,
                                  HttpHeaders headers) {
     if (!server_) {
       return absl::FailedPreconditionError(
@@ -1193,6 +1222,8 @@ class Http2Connection : public internal::HttpTransport, public HttpConnection {
     if (status < 100 || status > 599) {
       return absl::InvalidArgumentError("HTTP response status is invalid");
     }
+    internal::AdvertiseHttpAlternative(
+        &headers, options_, static_cast<std::uint16_t>(tcp_->sock().port));
     NormalizeHttpHeaders(&headers);
     ABSL_RETURN_IF_ERROR(ValidateHttpHeaders(headers));
     Stream* stream = FindStream(stream_id);
@@ -1209,7 +1240,7 @@ class Http2Connection : public internal::HttpTransport, public HttpConnection {
     provider.source.ptr = stream;
     provider.read_callback = &DataSourceReadCallback;
     const int submitted = nghttp2_submit_response(
-        session_, stream_id, fields.data(), fields.size(), &provider);
+        session_, stream->id, fields.data(), fields.size(), &provider);
     if (submitted != 0) {
       return Nghttp2Error(submitted, "nghttp2_submit_response");
     }
@@ -1217,7 +1248,7 @@ class Http2Connection : public internal::HttpTransport, public HttpConnection {
     return SendSession();
   }
 
-  absl::Status WriteOnLoop(std::int32_t stream_id, std::string data) {
+  absl::Status WriteOnLoop(HttpStreamId stream_id, std::string data) {
     if (data.empty()) {
       return absl::OkStatus();
     }
@@ -1234,14 +1265,14 @@ class Http2Connection : public internal::HttpTransport, public HttpConnection {
           "HTTP/2 response has already finished");
     }
     stream->outbound.push_back(std::move(data));
-    const int resumed = nghttp2_session_resume_data(session_, stream_id);
+    const int resumed = nghttp2_session_resume_data(session_, stream->id);
     if (resumed != 0 && resumed != NGHTTP2_ERR_INVALID_ARGUMENT) {
       return Nghttp2Error(resumed, "nghttp2_session_resume_data");
     }
     return SendSession();
   }
 
-  absl::Status WriteRequestOnLoop(std::int32_t stream_id, std::string data) {
+  absl::Status WriteRequestOnLoop(HttpStreamId stream_id, std::string data) {
     if (data.empty()) {
       return absl::OkStatus();
     }
@@ -1262,7 +1293,7 @@ class Http2Connection : public internal::HttpTransport, public HttpConnection {
           "HTTP/2 request body has already finished");
     }
     stream->outbound.push_back(std::move(data));
-    const int resumed = nghttp2_session_resume_data(session_, stream_id);
+    const int resumed = nghttp2_session_resume_data(session_, stream->id);
     if (resumed != 0 && resumed != NGHTTP2_ERR_INVALID_ARGUMENT) {
       return Nghttp2Error(resumed, "nghttp2_session_resume_data");
     }
@@ -1278,7 +1309,7 @@ class Http2Connection : public internal::HttpTransport, public HttpConnection {
    * about it.
    */
   absl::StatusOr<std::shared_ptr<Http2ResponseWriter>> SubmitPushPromiseOnLoop(
-      std::int32_t stream_id, std::string method, std::string path,
+      HttpStreamId stream_id, std::string method, std::string path,
       HttpHeaders headers) {
     if (!server_) {
       return absl::FailedPreconditionError(
@@ -1317,7 +1348,7 @@ class Http2Connection : public internal::HttpTransport, public HttpConnection {
                                  path, /*protocol=*/{}, std::move(headers));
     auto fields = MakeNv(values);
     const std::int32_t promised_id =
-        nghttp2_submit_push_promise(session_, NGHTTP2_FLAG_NONE, stream_id,
+        nghttp2_submit_push_promise(session_, NGHTTP2_FLAG_NONE, associated->id,
                                     fields.data(), fields.size(), nullptr);
     if (promised_id == NGHTTP2_ERR_PUSH_DISABLED) {
       return absl::FailedPreconditionError(
@@ -1358,7 +1389,7 @@ class Http2Connection : public internal::HttpTransport, public HttpConnection {
     return std::static_pointer_cast<Http2ResponseWriter>(writer);
   }
 
-  absl::Status FinishOnLoop(std::int32_t stream_id, HttpHeaders trailers = {}) {
+  absl::Status FinishOnLoop(HttpStreamId stream_id, HttpHeaders trailers = {}) {
     Stream* stream = FindStream(stream_id);
     if (stream == nullptr) {
       return absl::OkStatus();
@@ -1377,14 +1408,14 @@ class Http2Connection : public internal::HttpTransport, public HttpConnection {
       stream->outbound_trailers_pending = true;
     }
     stream->outbound_finished = true;
-    const int resumed = nghttp2_session_resume_data(session_, stream_id);
+    const int resumed = nghttp2_session_resume_data(session_, stream->id);
     if (resumed != 0 && resumed != NGHTTP2_ERR_INVALID_ARGUMENT) {
       return Nghttp2Error(resumed, "nghttp2_session_resume_data");
     }
     return SendSession();
   }
 
-  absl::Status FinishRequestOnLoop(std::int32_t stream_id) {
+  absl::Status FinishRequestOnLoop(HttpStreamId stream_id) {
     if (server_) {
       return absl::FailedPreconditionError(
           "A server HTTP/2 connection cannot finish request DATA");
@@ -1401,14 +1432,14 @@ class Http2Connection : public internal::HttpTransport, public HttpConnection {
       return absl::OkStatus();
     }
     stream->outbound_finished = true;
-    const int resumed = nghttp2_session_resume_data(session_, stream_id);
+    const int resumed = nghttp2_session_resume_data(session_, stream->id);
     if (resumed != 0 && resumed != NGHTTP2_ERR_INVALID_ARGUMENT) {
       return Nghttp2Error(resumed, "nghttp2_session_resume_data");
     }
     return SendSession();
   }
 
-  absl::Status SendResponseOnLoop(std::int32_t stream_id, int status,
+  absl::Status SendResponseOnLoop(HttpStreamId stream_id, int status,
                                   HttpHeaders headers, std::string body) {
     ABSL_RETURN_IF_ERROR(
         SendHeadersOnLoop(stream_id, status, std::move(headers)));
@@ -2057,7 +2088,7 @@ a11::Task Http2DuplexStream::Done() const {
   return response_->Done();
 }
 
-std::int32_t Http2DuplexStream::stream_id() const {
+HttpStreamId Http2DuplexStream::stream_id() const {
   return response_->stream_id();
 }
 
@@ -2170,6 +2201,7 @@ struct Http2Server::State {
   std::uint16_t port ABSL_GUARDED_BY(mu) = 0;
   bool running ABSL_GUARDED_BY(mu) = false;
   std::shared_ptr<uvw::tcp_handle> listener ABSL_GUARDED_BY(mu);
+  std::shared_ptr<internal::Http3Server> quic ABSL_GUARDED_BY(mu);
   // Holds both HTTP/2 and HTTP/1.1 connections via their shared base.
   std::vector<std::shared_ptr<HttpTransport>> connections ABSL_GUARDED_BY(mu);
 };
@@ -2245,6 +2277,19 @@ absl::StatusOr<std::shared_ptr<Http2Server>> Http2Server::Create(
                               options, std::move(tls_context));
   return RunOnUv<std::shared_ptr<Http2Server>>(
       [state, port]() -> absl::StatusOr<std::shared_ptr<Http2Server>> {
+        if (!state->options.enable_h2 && !state->options.enable_http1 &&
+            state->options.enable_h3) {
+          ABSL_ASSIGN_OR_RETURN(
+              auto quic, internal::ListenHttp3(state->bind_address, port,
+                                               state->handler, state->options));
+          {
+            thread::MutexLock lock(&state->mu);
+            state->quic = quic;
+            state->port = quic->port();
+            state->running = true;
+          }
+          return std::shared_ptr<Http2Server>(new Http2Server(state));
+        }
         std::shared_ptr<uvw::tcp_handle> listener;
         listener = UvExecutor::Instance().loop()->resource<uvw::tcp_handle>();
         std::weak_ptr<State> weak = state;
@@ -2407,6 +2452,17 @@ absl::StatusOr<std::shared_ptr<Http2Server>> Http2Server::Create(
           state->port = static_cast<std::uint16_t>(address.port);
           state->running = true;
         }
+        if (state->options.enable_h3) {
+          auto quic = internal::ListenHttp3(
+              state->bind_address, static_cast<std::uint16_t>(address.port),
+              state->handler, state->options);
+          if (!quic.ok()) {
+            listener->close();
+            return quic.status();
+          }
+          thread::MutexLock lock(&state->mu);
+          state->quic = *quic;
+        }
         struct MakeSharedEnabler final : Http2Server {
           explicit MakeSharedEnabler(std::shared_ptr<State> state)
               : Http2Server(std::move(state)) {}
@@ -2423,19 +2479,25 @@ Http2Server::~Http2Server() {
 absl::Status Http2Server::Stop() {
   std::shared_ptr<State> state = state_;
   return RunStatusOnUv([state = std::move(state)]() {
+    std::shared_ptr<internal::Http3Server> quic;
     std::vector<std::shared_ptr<HttpTransport>> connections;
     std::shared_ptr<uvw::tcp_handle> listener;
     {
       thread::MutexLock lock(&state->mu);
-      if (!state->running && state->listener == nullptr) {
+      if (!state->running && state->listener == nullptr &&
+          state->quic == nullptr) {
         return absl::OkStatus();
       }
       state->running = false;
       listener = std::move(state->listener);
       connections.swap(state->connections);
+      quic = std::move(state->quic);
     }
     if (listener != nullptr && !listener->closing()) {
       listener->close();
+    }
+    if (quic != nullptr) {
+      quic->Stop();
     }
     for (const auto& connection : connections) {
       if (connection != nullptr) {
@@ -2517,6 +2579,28 @@ a11::Future<std::shared_ptr<Http2Client>> Http2Client::Connect(
   if (options.deadline <= absl::Now()) {
     return a11::FailedFuture<std::shared_ptr<Http2Client>>(
         absl::DeadlineExceededError("HTTP/2 connect deadline exceeded"));
+  }
+  if (options.enable_h3 &&
+      (options.client_preference == Http2Options::ProtocolPreference::kAuto ||
+       options.client_preference == Http2Options::ProtocolPreference::kHttp3)) {
+    return a11::Submit<std::shared_ptr<Http2Client>>(
+        [host = std::move(host), port,
+         options]() -> absl::StatusOr<std::shared_ptr<Http2Client>> {
+          auto connection = internal::ConnectHttp3(host, port, options)
+                                .Await(options.deadline);
+          if (connection.ok()) {
+            return std::shared_ptr<Http2Client>(
+                new Http2Client(host, port, options, *connection));
+          }
+          if (options.client_preference ==
+                  Http2Options::ProtocolPreference::kHttp3 ||
+              !options.client_allow_downgrade) {
+            return connection.status();
+          }
+          Http2Options fallback = options;
+          fallback.enable_h3 = false;
+          return Connect(host, port, fallback).Await(options.deadline);
+        });
   }
   absl::StatusOr<SslContext> tls_context = CreateTlsContext(
       options.tls, false, ProtocolPolicy::FromOptions(options));
@@ -2749,22 +2833,26 @@ a11::Future<std::shared_ptr<Http2Client>> Http2Client::Connect(
 struct Http2Client::Impl {
   Impl(std::string client_host, std::uint16_t client_port,
        Http2Options client_options,
-       std::shared_ptr<HttpTransport> client_connection)
+       std::shared_ptr<internal::HttpSession> client_connection,
+       std::optional<std::uint16_t> client_alternative_port)
       : host(std::move(client_host)),
         port(client_port),
         options(std::move(client_options)),
-        connection(std::move(client_connection)) {}
+        connection(std::move(client_connection)),
+        alternative_port(client_alternative_port) {}
 
   const std::string host;
   const std::uint16_t port;
   const Http2Options options;
   mutable thread::Mutex mu;
-  std::shared_ptr<HttpTransport> connection ABSL_GUARDED_BY(mu);
+  std::shared_ptr<internal::HttpSession> connection ABSL_GUARDED_BY(mu);
+  const std::optional<std::uint16_t> alternative_port;
 };
 
 Http2Client::Http2Client(std::string host, std::uint16_t port,
                          const Http2Options& options,
-                         std::shared_ptr<HttpTransport> connection) {
+                         std::shared_ptr<internal::HttpSession> connection,
+                         std::optional<std::uint16_t> alternative_port) {
   static_assert(sizeof(Impl) <= kImplSize,
                 "Http2Client::Impl outgrew its inline storage. kImplSize in "
                 "http2.h is derived from Impl's member types, so this means a "
@@ -2773,7 +2861,64 @@ Http2Client::Http2Client(std::string host, std::uint16_t port,
                 "hide the same overflow on the other standard library.");
   static_assert(alignof(Impl) <= kImplAlignment);
   std::construct_at(reinterpret_cast<Impl*>(impl_), std::move(host), port,
-                    options, std::move(connection));
+                    options, std::move(connection), alternative_port);
+}
+
+a11::Future<std::shared_ptr<Http2Client>> Http2Client::ConnectUrl(
+    std::string url, const Http2Options& options) {
+  auto parsed = ParseUrl(url);
+  if (!parsed.ok()) {
+    return a11::FailedFuture<std::shared_ptr<Http2Client>>(parsed.status());
+  }
+  Http2Options configured = options;
+  configured.tls.enabled = parsed->secure();
+  if (options.tls.enabled && !parsed->secure()) {
+    return a11::FailedFuture<std::shared_ptr<Http2Client>>(
+        absl::InvalidArgumentError("TLS policy requires an https or wss URL"));
+  }
+  if (!parsed->secure() || !configured.discover_http3 ||
+      configured.client_preference != Http2Options::ProtocolPreference::kAuto ||
+      configured.enable_h3) {
+    return Connect(parsed->host, parsed->port, configured);
+  }
+  return a11::Submit<std::shared_ptr<Http2Client>>(
+      [origin = *parsed,
+       configured]() -> absl::StatusOr<std::shared_ptr<Http2Client>> {
+        if (auto alternative = internal::FindHttpAlternative(
+                origin.host, origin.port, configured)) {
+          Http2Options quic = configured;
+          quic.enable_h3 = true;
+          quic.client_preference = Http2Options::ProtocolPreference::kHttp3;
+          auto connected = Connect(origin.host, *alternative, quic)
+                               .Await(configured.deadline);
+          if (connected.ok()) {
+            std::shared_ptr<internal::HttpSession> session;
+            {
+              thread::MutexLock lock(&(*connected)->state()->mu);
+              session = std::move((*connected)->state()->connection);
+            }
+            return std::shared_ptr<Http2Client>(
+                new Http2Client(origin.host, origin.port, configured,
+                                std::move(session), *alternative));
+          }
+          internal::ForgetHttpAlternative(origin.host, origin.port, configured);
+          if (!configured.client_allow_downgrade) {
+            return connected.status();
+          }
+        }
+        auto tcp = Connect(origin.host, origin.port, configured)
+                       .Await(configured.deadline);
+        if (tcp.ok() || !configured.client_allow_downgrade ||
+            thread::Cancelled() || absl::Now() >= configured.deadline) {
+          return tcp;
+        }
+        Http2Options quic = configured;
+        quic.enable_h3 = true;
+        quic.client_preference = Http2Options::ProtocolPreference::kHttp3;
+        auto alternative =
+            Connect(origin.host, origin.port, quic).Await(configured.deadline);
+        return alternative.ok() ? alternative : tcp;
+      });
 }
 
 Http2Client::Impl* Http2Client::state() {
@@ -2792,7 +2937,7 @@ Http2Client::~Http2Client() {
 absl::StatusOr<std::shared_ptr<Http2ResponseStream>> Http2Client::RequestStream(
     std::string method, std::string path, HttpHeaders headers, std::string body,
     std::string scheme) {
-  std::shared_ptr<HttpTransport> connection;
+  std::shared_ptr<internal::HttpSession> connection;
   {
     thread::MutexLock lock(&state()->mu);
     connection = state()->connection;
@@ -2810,15 +2955,25 @@ absl::StatusOr<std::shared_ptr<Http2ResponseStream>> Http2Client::RequestStream(
     authority = absl::StrCat("[", authority, "]");
   }
   absl::StrAppend(&authority, ":", state()->port);
-  return http->SubmitRequest(std::move(method), std::move(scheme),
-                             std::move(authority), std::move(path),
-                             std::move(headers), std::move(body));
+  internal::SetHttpAlternativeUsed(&headers, state()->host,
+                                   state()->alternative_port);
+  auto opened = http->SubmitRequest(std::move(method), std::move(scheme),
+                                    std::move(authority), std::move(path),
+                                    std::move(headers), std::move(body));
+  if (opened.ok() && state()->options.discover_http3 &&
+      state()->options.client_preference ==
+          Http2Options::ProtocolPreference::kAuto &&
+      state()->options.tls.enabled) {
+    internal::ObserveHttpAlternative(*opened, state()->host, state()->port,
+                                     state()->options);
+  }
+  return opened;
 }
 
 absl::StatusOr<std::shared_ptr<Http2DuplexStream>> Http2Client::ExtendedConnect(
     std::string protocol, std::string path, HttpHeaders headers,
     std::string scheme) {
-  std::shared_ptr<HttpTransport> connection;
+  std::shared_ptr<internal::HttpSession> connection;
   {
     thread::MutexLock lock(&state()->mu);
     connection = state()->connection;
@@ -2836,15 +2991,26 @@ absl::StatusOr<std::shared_ptr<Http2DuplexStream>> Http2Client::ExtendedConnect(
     authority = absl::StrCat("[", authority, "]");
   }
   absl::StrAppend(&authority, ":", state()->port);
-  return http->SubmitDuplex(std::move(protocol), std::move(scheme),
-                            std::move(authority), std::move(path),
-                            std::move(headers));
+  internal::SetHttpAlternativeUsed(&headers, state()->host,
+                                   state()->alternative_port);
+  auto opened = http->SubmitDuplex(std::move(protocol), std::move(scheme),
+                                   std::move(authority), std::move(path),
+                                   std::move(headers));
+  if (opened.ok() && state()->options.discover_http3 &&
+      state()->options.client_preference ==
+          Http2Options::ProtocolPreference::kAuto &&
+      state()->options.tls.enabled) {
+    auto response = (*opened)->response();
+    internal::ObserveHttpAlternative(response, state()->host, state()->port,
+                                     state()->options);
+  }
+  return opened;
 }
 
 absl::StatusOr<std::shared_ptr<Http2DuplexStream>>
 Http2Client::RequestStreamingBody(std::string method, std::string path,
                                   HttpHeaders headers, std::string scheme) {
-  std::shared_ptr<HttpTransport> connection;
+  std::shared_ptr<internal::HttpSession> connection;
   {
     thread::MutexLock lock(&state()->mu);
     connection = state()->connection;
@@ -2862,9 +3028,20 @@ Http2Client::RequestStreamingBody(std::string method, std::string path,
     authority = absl::StrCat("[", authority, "]");
   }
   absl::StrAppend(&authority, ":", state()->port);
-  return http->SubmitStreamingRequest(std::move(method), std::move(scheme),
-                                      std::move(authority), std::move(path),
-                                      std::move(headers));
+  internal::SetHttpAlternativeUsed(&headers, state()->host,
+                                   state()->alternative_port);
+  auto opened = http->SubmitStreamingRequest(
+      std::move(method), std::move(scheme), std::move(authority),
+      std::move(path), std::move(headers));
+  if (opened.ok() && state()->options.discover_http3 &&
+      state()->options.client_preference ==
+          Http2Options::ProtocolPreference::kAuto &&
+      state()->options.tls.enabled) {
+    auto response = (*opened)->response();
+    internal::ObserveHttpAlternative(response, state()->host, state()->port,
+                                     state()->options);
+  }
+  return opened;
 }
 
 a11::Future<HttpResponse> Http2Client::Request(std::string method,
@@ -2908,7 +3085,7 @@ a11::Future<HttpResponse> Http2Client::Request(std::string method,
 }
 
 absl::Status Http2Client::Close() {
-  std::shared_ptr<HttpTransport> connection;
+  std::shared_ptr<internal::HttpSession> connection;
   {
     thread::MutexLock lock(&state()->mu);
     connection = std::move(state()->connection);
@@ -2917,6 +3094,13 @@ absl::Status Http2Client::Close() {
     return absl::OkStatus();
   }
   return connection->Close();
+}
+
+std::string Http2Client::protocol() const {
+  thread::MutexLock lock(&state()->mu);
+  return state()->connection == nullptr
+             ? std::string{}
+             : std::string(state()->connection->protocol());
 }
 
 std::string Http2Client::host() const {
@@ -2928,7 +3112,7 @@ std::uint16_t Http2Client::port() const {
 }
 
 bool Http2Client::connected() const {
-  std::shared_ptr<HttpTransport> connection;
+  std::shared_ptr<internal::HttpSession> connection;
   {
     thread::MutexLock lock(&state()->mu);
     connection = state()->connection;
@@ -2941,18 +3125,18 @@ bool Http2Client::secure() const {
 }
 
 bool Http2Client::multiplexed() const {
-  std::shared_ptr<HttpTransport> connection;
+  std::shared_ptr<internal::HttpSession> connection;
   {
     thread::MutexLock lock(&state()->mu);
     connection = state()->connection;
   }
   // Which transport was negotiated is the answer; the option was only a
   // preference, and kAuto is resolved by ALPN or by a downgrade.
-  return dynamic_cast<Http2Connection*>(connection.get()) != nullptr;
+  return connection != nullptr && connection->multiplexed();
 }
 
 void* absl_nullable Http2Client::GetImpl() const {
-  std::shared_ptr<HttpTransport> connection;
+  std::shared_ptr<internal::HttpSession> connection;
   {
     thread::MutexLock lock(&state()->mu);
     connection = state()->connection;

@@ -51,17 +51,17 @@ class HttpConnection {
   virtual ~HttpConnection() = default;
 
   /** Writes request DATA on a duplex (extended CONNECT / upgraded) stream. */
-  virtual absl::Status WriteRequest(std::int32_t stream_id,
+  virtual absl::Status WriteRequest(HttpStreamId stream_id,
                                     std::string data) = 0;
   /** Half-closes the request side of a duplex stream. */
-  virtual absl::Status FinishRequest(std::int32_t stream_id) = 0;
+  virtual absl::Status FinishRequest(HttpStreamId stream_id) = 0;
   /** Sends the response status line and headers (server side). */
-  virtual absl::Status SendHeaders(std::int32_t stream_id, int status,
+  virtual absl::Status SendHeaders(HttpStreamId stream_id, int status,
                                    HttpHeaders headers) = 0;
   /** Writes a chunk of response body data (server side). */
-  virtual absl::Status Write(std::int32_t stream_id, std::string data) = 0;
+  virtual absl::Status Write(HttpStreamId stream_id, std::string data) = 0;
   /** Signals the end of the response body (server side). */
-  virtual absl::Status Finish(std::int32_t stream_id) = 0;
+  virtual absl::Status Finish(HttpStreamId stream_id) = 0;
   /**
    * Ends the response body with a trailer section (server side).
    *
@@ -70,13 +70,13 @@ class HttpConnection {
    * the wire: a trailing HEADERS frame carries END_STREAM instead of the last
    * DATA frame.
    */
-  virtual absl::Status FinishWithTrailers(std::int32_t stream_id,
+  virtual absl::Status FinishWithTrailers(HttpStreamId stream_id,
                                           HttpHeaders trailers) = 0;
   /** Sends a complete response (status, headers, and body) in one call. */
-  virtual absl::Status SendResponse(std::int32_t stream_id, int status,
+  virtual absl::Status SendResponse(HttpStreamId stream_id, int status,
                                     HttpHeaders headers, std::string body) = 0;
   /** Aborts the response with the given status. */
-  virtual absl::Status AbortResponse(std::int32_t stream_id,
+  virtual absl::Status AbortResponse(HttpStreamId stream_id,
                                      absl::Status status) = 0;
   /**
    * Promises a pushed response on @p stream_id, returning its writer.
@@ -85,12 +85,12 @@ class HttpConnection {
    * protocol has no way to send a response that was not requested.
    */
   virtual absl::StatusOr<std::shared_ptr<Http2ResponseWriter>>
-  SubmitPushPromise(std::int32_t stream_id, std::string method,
+  SubmitPushPromise(HttpStreamId stream_id, std::string method,
                     std::string path, HttpHeaders headers) = 0;
   /** @return Whether the response headers have been sent. */
-  virtual absl::StatusOr<bool> ResponseHeadersSent(std::int32_t stream_id) = 0;
+  virtual absl::StatusOr<bool> ResponseHeadersSent(HttpStreamId stream_id) = 0;
   /** @return Whether the response has been finished. */
-  virtual absl::StatusOr<bool> ResponseFinished(std::int32_t stream_id) = 0;
+  virtual absl::StatusOr<bool> ResponseFinished(HttpStreamId stream_id) = 0;
   /** @return Whether the underlying transport negotiated TLS. */
   [[nodiscard]] virtual bool secure() const = 0;
 

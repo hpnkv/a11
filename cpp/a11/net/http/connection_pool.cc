@@ -45,7 +45,7 @@ a11::Future<std::shared_ptr<Http2Client>> Dial(const ParsedUrl& origin,
                                                Http2Options options) {
   options.tls.enabled = origin.secure();
   options.deadline = absl::InfiniteFuture();
-  return Http2Client::Connect(origin.host, origin.port, options);
+  return Http2Client::ConnectUrl(origin.ToString(), options);
 }
 
 /**
@@ -96,9 +96,14 @@ std::string HttpConnectionPool::KeyFor(const ParsedUrl& origin,
       options.tls.ca_certificate_pem_file, "|",
       options.tls.certificate_pem_file, "|", options.tls.key_pem_file, "|",
       static_cast<int>(options.client_preference), "|",
+      options.discover_http3 ? "1" : "0", options.enable_h3 ? "1" : "0",
+      options.require_extended_connect ? "1" : "0",
+      options.client_allow_downgrade ? "1" : "0",
+      absl::ToInt64Nanoseconds(options.http3_connect_timeout), "|",
       options.enable_h2 ? "1" : "0", options.enable_h2c ? "1" : "0",
       options.enable_http1 ? "1" : "0", options.enable_push ? "1" : "0", "|",
-      options.max_buffered_response_bytes);
+      options.max_buffered_response_bytes, "|",
+      options.http3_max_pending_write_bytes);
 }
 
 void HttpConnectionPool::Forget(std::string_view key) {

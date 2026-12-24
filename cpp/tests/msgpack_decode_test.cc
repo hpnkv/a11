@@ -17,8 +17,12 @@
  * MessagePack size classes and representations.
  */
 
+#include <array>
+#include <bit>
 #include <cstdint>
+#include <cstring>
 #include <limits>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -27,7 +31,13 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include "a11/io/bytes.h"
 #include "a11/json_codec.h"
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace a11 {
 namespace {
@@ -151,7 +161,7 @@ TEST(MsgpackDecodeTest, FloatsMatchBothWidths) {
        {0.0, -0.0, 1.5, -1.5, 3.141592653589793, 1e-300, 1e300}) {
     ExpectEncodedMatch(Json(value), "double " + std::to_string(value));
   }
-  // nlohmann encodes doubles as float64. This manual value covers float32.
+  // Force float32 independently of the encoder's float-width selection.
   const std::string float32 =
       std::string("\xca", 1) + std::string("\x3f\xc0\x00\x00", 4);
   ExpectSameAsNlohmann(float32, "float32 1.5");
@@ -306,6 +316,244 @@ TEST(MsgpackDecodeTest, TheEncoderRoundTripsThroughTheDecoder) {
   const absl::StatusOr<Json> decoded = UnpackMsgpack(*encoded, "a value");
   ASSERT_TRUE(decoded.ok()) << decoded.status().message();
   EXPECT_EQ(*decoded, value);
+}
+
+void AppendNetworkBytes(std::string& bytes, std::uint64_t value, size_t width) {
+  for (size_t i = width; i != 0; --i) {
+    bytes.push_back(static_cast<char>((value >> ((i - 1) * 8)) & 255U));
+  }
+}
+
+std::string NumericArray(std::uint8_t marker, size_t count) {
+  std::string bytes;
+  if (count < 16) {
+    bytes.push_back(static_cast<char>(0x90U | count));
+  } else if (count <= 65535) {
+    bytes.push_back(static_cast<char>(0xdc));
+    AppendNetworkBytes(bytes, count, 2);
+  } else {
+    bytes.push_back(static_cast<char>(0xdd));
+    AppendNetworkBytes(bytes, count, 4);
+  }
+  const std::array<std::uint64_t, 6> integers{
+      0,
+      1,
+      127,
+      4294967295ULL,
+      4294967296ULL,
+      std::numeric_limits<std::uint64_t>::max()};
+  const std::array<std::uint64_t, 10> doubles{0,
+                                              0x8000000000000000ULL,
+                                              0x3ff8000000000000ULL,
+                                              0xbff8000000000000ULL,
+                                              1,
+                                              0x0010000000000000ULL,
+                                              0x7fefffffffffffffULL,
+                                              0x7ff0000000000000ULL,
+                                              0xfff0000000000000ULL,
+                                              0x7ff8000000001234ULL};
+  const std::array<std::uint32_t, 10> floats{
+      0,           0x80000000U, 0x3fc00000U, 0xbfc00000U, 1,
+      0x00800000U, 0x7f7fffffU, 0x7f800000U, 0xff800000U, 0x7fc01234U};
+  for (size_t i = 0; i < count; ++i) {
+    bytes.push_back(static_cast<char>(marker));
+    if (marker == 0xca) {
+      AppendNetworkBytes(bytes, floats[i % floats.size()], 4);
+    } else if (marker == 0xcb) {
+      AppendNetworkBytes(bytes, doubles[i % doubles.size()], 8);
+    } else {
+      AppendNetworkBytes(bytes, integers[i % integers.size()],
+                         marker == 0xce ? 4 : 8);
+    }
+  }
+  return bytes;
+}
+
+void ExpectNumericArrayMatch(std::string_view bytes) {
+  const Json expected = FromNlohmann(bytes);
+  ASSERT_TRUE(expected.is_array());
+  const auto actual = UnpackMsgpack(bytes, "numeric array");
+  ASSERT_TRUE(actual.ok()) << actual.status();
+  ASSERT_EQ(actual->size(), expected.size());
+  for (size_t i = 0; i < expected.size(); ++i) {
+    SCOPED_TRACE(i);
+    const auto& left = (*actual)[i];
+    const auto& right = expected[i];
+    ASSERT_EQ(left.type(), right.type());
+    if (right.is_number_float()) {
+      EXPECT_EQ(std::bit_cast<std::uint64_t>(left.get<double>()),
+                std::bit_cast<std::uint64_t>(right.get<double>()));
+    } else {
+      EXPECT_EQ(left, right);
+    }
+  }
+}
+
+TEST(MsgpackDecodeTest, NumericArrayBatchesPreserveValuesAndStorageTypes) {
+  for (const auto marker :
+       std::array<std::uint8_t, 4>{0xce, 0xcf, 0xca, 0xcb}) {
+    for (const size_t count :
+         {size_t{0}, size_t{1}, size_t{15}, size_t{16}, size_t{17}, size_t{127},
+          size_t{128}, size_t{129}, size_t{4096}, size_t{65535},
+          size_t{65536}}) {
+      SCOPED_TRACE(static_cast<unsigned>(marker));
+      SCOPED_TRACE(count);
+      ExpectNumericArrayMatch(NumericArray(marker, count));
+    }
+  }
+}
+
+TEST(MsgpackDecodeTest, MixedNumericArrayBatchesUseTheGeneralDecoder) {
+  for (const size_t index : {size_t{0}, size_t{8}, size_t{15}}) {
+    auto bytes = NumericArray(0xcf, 16);
+    bytes[3 + index * 9] = static_cast<char>(0xcb);
+    ExpectNumericArrayMatch(bytes);
+    bytes[3 + index * 9] = static_cast<char>(0xc1);
+    EXPECT_FALSE(UnpackMsgpack(bytes, "numeric array").ok());
+  }
+  const auto numeric = NumericArray(0xce, 16);
+  const auto nested = std::string(1, static_cast<char>(0x93)) +
+                      std::string(1, static_cast<char>(0xc0)) + numeric +
+                      ToMsgpack(Json{{"after", true}});
+  ExpectSameAsNlohmann(nested, "nested numeric array and following values");
+  EXPECT_FALSE(UnpackMsgpack(numeric + ToMsgpack(Json(1)), "array").ok());
+}
+
+TEST(MsgpackDecodeTest, NumericArrayTruncationAndCountsRemainChecked) {
+  for (const auto marker :
+       std::array<std::uint8_t, 4>{0xce, 0xcf, 0xca, 0xcb}) {
+    const auto bytes = NumericArray(marker, 17);
+    for (size_t count = 0; count < bytes.size(); ++count) {
+      SCOPED_TRACE(count);
+      const auto result = UnpackMsgpack(
+          std::string_view(bytes).substr(0, count), "numeric array");
+      ASSERT_FALSE(result.ok());
+      EXPECT_TRUE(absl::IsInvalidArgument(result.status()));
+      EXPECT_NE(result.status().message().find("truncated"),
+                std::string_view::npos);
+    }
+  }
+  const std::string oversized("\xdd\xff\xff\xff\xff", 5);
+  EXPECT_FALSE(UnpackMsgpack(oversized, "array").ok());
+  EXPECT_FALSE(UnpackMsgpack(oversized + NumericArray(0xcf, 16), "array").ok());
+}
+
+TEST(MsgpackDecodeTest, NumericBatchesPreserveTheGlobalNestingLimit) {
+  const auto numeric = NumericArray(0xcf, 16);
+  EXPECT_TRUE(
+      UnpackMsgpack(Repeat(255, static_cast<char>(0x91)) + numeric, "array")
+          .ok());
+  const auto deep =
+      UnpackMsgpack(Repeat(256, static_cast<char>(0x91)) + numeric, "array");
+  ASSERT_FALSE(deep.ok());
+  EXPECT_TRUE(absl::IsResourceExhausted(deep.status()));
+  EXPECT_TRUE(
+      UnpackMsgpack(
+          Repeat(256, static_cast<char>(0x91)) + NumericArray(0xcf, 0), "array")
+          .ok());
+}
+
+#if defined(__unix__) || defined(__APPLE__)
+TEST(MsgpackDecodeTest, NumericBatchesReadExactProtectedPageTails) {
+  const long native_page = ::sysconf(_SC_PAGESIZE);
+  ASSERT_GT(native_page, 0);
+  const auto page = static_cast<size_t>(native_page);
+  void* address = ::mmap(nullptr, page * 2, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(address, MAP_FAILED);
+  const auto release = [page](void* memory) {
+    ::munmap(memory, page * 2);
+  };
+  const std::unique_ptr<void, decltype(release)> owner(address, release);
+  auto* end = static_cast<char*>(address) + page;
+  ASSERT_EQ(::mprotect(end, page, PROT_NONE), 0);
+  for (const auto marker :
+       std::array<std::uint8_t, 4>{0xce, 0xcf, 0xca, 0xcb}) {
+    for (const size_t count :
+         {size_t{16}, size_t{17}, size_t{128}, size_t{129}}) {
+      const auto bytes = NumericArray(marker, count);
+      ASSERT_LE(bytes.size(), page);
+      char* start = end - bytes.size();
+      std::memcpy(start, bytes.data(), bytes.size());
+      ExpectNumericArrayMatch({start, bytes.size()});
+      ++start;
+      std::memcpy(start, bytes.data(), bytes.size() - 1);
+      EXPECT_FALSE(UnpackMsgpack({start, bytes.size() - 1}, "array").ok());
+    }
+  }
+}
+#endif
+
+template <typename T>
+void CheckNetworkByteHelpers() {
+  for (const T value : {T{0}, T{1}, std::numeric_limits<T>::max()}) {
+    std::string expected;
+    AppendNetworkBytes(expected, value, sizeof(T));
+    for (size_t offset = 0; offset < 16; ++offset) {
+      std::string storage(offset + sizeof(T) + 3, 'z');
+      io::StoreBigEndian({storage.data() + offset, sizeof(T) + 3}, value);
+      EXPECT_EQ(storage.substr(offset, sizeof(T)), expected);
+      EXPECT_EQ(storage.substr(0, offset), Repeat(offset, 'z'));
+      EXPECT_EQ(storage.substr(offset + sizeof(T)), "zzz");
+      EXPECT_EQ(io::LoadBigEndian<T>(std::string_view(storage).substr(offset)),
+                value);
+      std::string appended;
+      io::AppendBigEndian(appended, value);
+      EXPECT_EQ(appended, expected);
+    }
+  }
+}
+
+TEST(MsgpackDecodeTest, NetworkByteHelpersPermitUnalignedExactSpans) {
+  CheckNetworkByteHelpers<std::uint8_t>();
+  CheckNetworkByteHelpers<std::uint16_t>();
+  CheckNetworkByteHelpers<std::uint32_t>();
+  CheckNetworkByteHelpers<std::uint64_t>();
+}
+
+TEST(MsgpackDecodeTest, BatchedUint64EncodingMatchesTheExistingWireBytes) {
+  for (const size_t count :
+       {size_t{0}, size_t{1}, size_t{15}, size_t{16}, size_t{17}, size_t{4096},
+        size_t{65535}, size_t{65536}}) {
+    Json array = Json::array();
+    for (size_t i = 0; i < count; ++i) {
+      array.emplace_back(i % 2 == 0
+                             ? 4294967296ULL
+                             : std::numeric_limits<std::uint64_t>::max());
+    }
+    const auto actual = PackMsgpack(array, "array");
+    ASSERT_TRUE(actual.ok()) << actual.status();
+    EXPECT_EQ(*actual, ToMsgpack(array));
+    const auto ordered = nlohmann::ordered_json(array);
+    const auto ordered_bytes = PackOrderedMsgpack(ordered, "array");
+    ASSERT_TRUE(ordered_bytes.ok()) << ordered_bytes.status();
+    EXPECT_EQ(*ordered_bytes, *actual);
+  }
+}
+
+TEST(MsgpackDecodeTest, BatchedEncodingFallsBackForOtherRepresentations) {
+  const Json wide(std::uint64_t{4294967296ULL});
+  const std::vector<Json> replacements{Json(std::uint64_t{4294967295ULL}),
+                                       Json(std::int64_t{4294967296LL}),
+                                       Json(-1),
+                                       Json(1.5),
+                                       Json(-0.0),
+                                       Json(nullptr),
+                                       Json(true),
+                                       Json("text"),
+                                       Json::array({1, 2}),
+                                       Json{{"a", 1}},
+                                       Json::binary({1, 2, 3})};
+  for (const size_t index : {size_t{0}, size_t{8}, size_t{15}}) {
+    for (const auto& replacement : replacements) {
+      Json array = Json::array();
+      array.get_ref<Json::array_t&>().resize(16, wide);
+      array[index] = replacement;
+      const auto actual = PackMsgpack(array, "array");
+      ASSERT_TRUE(actual.ok()) << actual.status();
+      EXPECT_EQ(*actual, ToMsgpack(array));
+    }
+  }
 }
 
 }  // namespace

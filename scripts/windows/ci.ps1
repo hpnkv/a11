@@ -34,7 +34,7 @@ function Invoke-Checked([scriptblock]$Command, [string]$Description) {
 & "$source\scripts\bootstrap_windows_llvm.ps1" -Prefix $env:A11_LLVM_ROOT
 . "$source\scripts\enter_windows_toolchain.ps1" -Architecture $Architecture
 & "$source\scripts\bootstrap_windows_deps.ps1" -Prefix $env:A11_DEPS_PREFIX `
-    -Architecture $Architecture -Components 'boost openssl curl json uvw nghttp2 portaudio whisper hiredis' -Jobs 4
+    -Architecture $Architecture -Components 'boost openssl curl json uvw nghttp2 nghttp3 ngtcp2 portaudio whisper hiredis' -Jobs 4
 & "$source\scripts\bootstrap_windows_mxc.ps1" -Prefix $env:A11_DEPS_PREFIX -Architecture $Architecture -ArchiveDirectory $env:A11_ARCHIVE_CACHE -Jobs 4
 $git = Join-Path $WorkDirectory "git-$Architecture"
 & "$source\scripts\bootstrap_windows_git.ps1" -Prefix $git -Architecture $Architecture

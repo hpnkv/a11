@@ -35,6 +35,7 @@
 #include <utility>
 #include <vector>
 
+#include <absl/base/no_destructor.h>
 #include <absl/base/nullability.h>
 #include <absl/functional/any_invocable.h>
 #include <absl/log/check.h>
@@ -460,8 +461,9 @@ using Task = Future<Unit>;
 
 /// Return an already-successful Task.
 inline Task ReadyTask() {
-  static const Task ready = ReadyFuture(Unit{});
-  return ready;
+  // Process-wide schedulers can finish callbacks during static destruction.
+  static const absl::NoDestructor<Task> ready(ReadyFuture(Unit{}));
+  return *ready;
 }
 
 /// Return an already-failed Task.

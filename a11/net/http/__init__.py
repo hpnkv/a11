@@ -119,3 +119,25 @@ __all__ = [
     "parse_url",
     "resolve_url_reference",
 ]
+
+from a11.net.http2 import (
+    HttpClient as HttpClient,
+    HttpServer as HttpServer,
+    HttpOptions as HttpOptions,
+    HttpTlsOptions as HttpTlsOptions,
+    HttpRequestBodyStream as HttpRequestBodyStream,
+    HttpResponseStream as HttpResponseStream,
+    HttpDuplexStream as HttpDuplexStream,
+    HttpResponseWriter as HttpResponseWriter,
+)
+
+__all__ += [
+    "HttpClient",
+    "HttpServer",
+    "HttpOptions",
+    "HttpTlsOptions",
+    "HttpRequestBodyStream",
+    "HttpResponseStream",
+    "HttpDuplexStream",
+    "HttpResponseWriter",
+]

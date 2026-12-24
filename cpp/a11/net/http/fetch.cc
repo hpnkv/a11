@@ -165,9 +165,9 @@ absl::StatusOr<HttpResponseHead> RunFetch(std::string_view url_text,
 
     close_client();
     ABSL_ASSIGN_OR_RETURN(
-        client, AwaitControlled(
-                    Http2Client::Connect(target.host, target.port, transport),
-                    options.control, deadline));
+        client,
+        AwaitControlled(Http2Client::ConnectUrl(target.ToString(), transport),
+                        options.control, deadline));
 
     HttpHeaders headers = options.headers;
     NormalizeHttpHeaders(&headers);

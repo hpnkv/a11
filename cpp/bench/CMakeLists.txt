@@ -76,3 +76,15 @@ endif()
 if(A11_BUILD_RUNTIME AND A11_BUILD_FLOW_ACTIONS)
   target_link_libraries(a11_bench PRIVATE a11::process)
 endif()
+
+if(A11_BUILD_HTTP)
+  add_executable(a11_http3_bench http3_main.cc)
+  target_link_libraries(a11_http3_bench PRIVATE a11::net a11::allocator
+      absl::log absl::strings absl::time)
+endif()
+
+if(A11_BUILD_HTTP)
+  add_executable(a11_http3_wire_bench http3_wire_main.cc)
+  target_link_libraries(a11_http3_wire_bench PRIVATE a11::net a11::allocator
+      absl::log absl::strings absl::time)
+endif()

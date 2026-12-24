@@ -694,9 +694,8 @@ a11::Task HttpSseClientWireStream::OpenTransport() {
     }
     if (client == nullptr) {
       ABSL_ASSIGN_OR_RETURN(
-          client,
-          Http2Client::Connect(url.host, url.port, options.http2_options)
-              .Await(options.stream_options.deadline));
+          client, Http2Client::ConnectUrl(url.ToString(), options.http2_options)
+                      .Await(options.stream_options.deadline));
       thread::MutexLock lock(&self->client_state_->mu);
       self->client_state_->client = client;
     }
@@ -803,7 +802,7 @@ absl::Status HttpSseClientWireStream::OpenOutboundStream(
   if (!client->multiplexed()) {
     ABSL_ASSIGN_OR_RETURN(
         upload_client,
-        Http2Client::Connect(url.host, url.port, stream_options.http2_options)
+        Http2Client::ConnectUrl(url.ToString(), stream_options.http2_options)
             .Await(stream_options.stream_options.deadline));
     client = upload_client;
   }
@@ -921,7 +920,7 @@ absl::Status HttpSseClientWireStream::TransmitAsPost(std::string payload) {
     const HttpSseOptions post_options = options();
     ABSL_ASSIGN_OR_RETURN(
         post_client,
-        Http2Client::Connect(url.host, url.port, post_options.http2_options)
+        Http2Client::ConnectUrl(url.ToString(), post_options.http2_options)
             .Await(post_options.stream_options.deadline));
     client = post_client;
   }

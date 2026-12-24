@@ -529,7 +529,7 @@ target_link_libraries(
         PUBLIC $<BUILD_INTERFACE:absl::status> $<INSTALL_INTERFACE:absl::status> $<BUILD_INTERFACE:absl::status_macros> $<INSTALL_INTERFACE:absl::status_macros> $<BUILD_INTERFACE:absl::statusor> $<INSTALL_INTERFACE:absl::statusor> $<BUILD_INTERFACE:absl::strings> $<INSTALL_INTERFACE:absl::strings>
         $<BUILD_INTERFACE:absl::time> $<INSTALL_INTERFACE:absl::time>
         PUBLIC nlohmann_json::nlohmann_json a11::exception_guard
-        PRIVATE absl::flat_hash_set
+        PRIVATE absl::flat_hash_set absl::inlined_vector
         PRIVATE $<BUILD_INTERFACE:absl::log> $<INSTALL_INTERFACE:absl::log> a11::warnings
         $<BUILD_INTERFACE:absl::random_random> $<INSTALL_INTERFACE:absl::random_random>
         $<BUILD_INTERFACE:absl::str_format> $<INSTALL_INTERFACE:absl::str_format>)
@@ -779,7 +779,9 @@ if (A11_BUILD_WEBRTC)
 endif ()
 if (A11_BUILD_HTTP)
     target_link_libraries(a11_net PRIVATE a11::io a11::blocking a11::nghttp2 uvw::uvw a11::uv $<BUILD_INTERFACE:absl::log> $<INSTALL_INTERFACE:absl::log>
-            OpenSSL::SSL OpenSSL::Crypto)
+            OpenSSL::SSL OpenSSL::Crypto
+            nghttp3::nghttp3_static ngtcp2::ngtcp2_static
+            ngtcp2::ngtcp2_crypto_ossl_static)
 endif ()
 # ChunkStoreWriter tees persisted fragments through this transport interface.
 # a11_net itself deliberately has no dependency on stores, so this is acyclic.

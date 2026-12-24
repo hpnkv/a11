@@ -236,3 +236,7 @@ omits RE2. Highway acceleration is enabled by default on supported toolchains;
 `-DA11_IO_HIGHWAY=OFF` selects the portable path. See
 [Search and process native byte sources](io-search.md) for source adapters,
 indexes, shared execution resources and optional shared-memory administration.
+
+HTTP/3 adds static nghttp3 1.20.0 and ngtcp2 1.27.0 archives, including
+ngtcp2’s OpenSSL crypto adapter. The managed dependency scripts build these
+against A11’s OpenSSL 3.5 prefix.

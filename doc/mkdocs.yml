@@ -196,6 +196,7 @@ nav:
       - Agent harnesses and evaluations: guides/harnesses-evals.md
       - Going distributed: guides/going-distributed.md
       - Browser clients: guides/browser-clients.md
+      - HTTP/3 transport: guides/http3.md
       - A chat that survives a reload: guides/chat-sessions.md
       - Parallel research agent in Python: guides/deep-research.md
       - The model calls back into the page: guides/browser-tools.md

@@ -103,6 +103,7 @@ WebSocketWireStream::CreateClient(std::string_view url,
       std::min(websocket_options.http2_options.deadline, options.deadline);
   ABSL_RETURN_IF_ERROR(websocket_options.Validate());
   internal::Http2WebSocketClientConfig config{
+      .url = std::string(url),
       // target(), not path: a pathless URL must still request "/", and any
       // query belongs in the request line.
       .host = std::move(parsed.host),

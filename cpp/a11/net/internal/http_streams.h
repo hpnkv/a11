@@ -55,7 +55,7 @@ struct Http2RequestBodyStream::State {
         done_future(done_promise->future()) {}
 
   mutable thread::Mutex mu;
-  std::int32_t stream_id ABSL_GUARDED_BY(mu) = -1;
+  HttpStreamId stream_id ABSL_GUARDED_BY(mu) = -1;
   const size_t max_buffered_bytes;
   size_t buffered_bytes ABSL_GUARDED_BY(mu) = 0;
   std::deque<std::string> chunks ABSL_GUARDED_BY(mu);
@@ -67,8 +67,12 @@ struct Http2RequestBodyStream::State {
       ABSL_GUARDED_BY(mu);
   std::function<absl::Status(absl::Status)> cancel ABSL_GUARDED_BY(mu);
 
+  std::atomic<size_t> pending_credit{0};
+  std::function<void(size_t)> consume ABSL_GUARDED_BY(mu);
+
   absl::Status Push(std::string data) {
     std::shared_ptr<a11::Promise<std::optional<std::string>>> reader;
+    std::function<void(size_t)> consumed;
     {
       thread::MutexLock lock(&mu);
       if (done) {
@@ -77,6 +81,7 @@ struct Http2RequestBodyStream::State {
       }
       if (pending_read != nullptr) {
         reader = std::move(pending_read);
+        consumed = consume;
       } else {
         if (!chunks.empty() &&
             (buffered_bytes > max_buffered_bytes ||
@@ -88,6 +93,9 @@ struct Http2RequestBodyStream::State {
         chunks.push_back(std::move(data));
         return absl::OkStatus();
       }
+    }
+    if (consumed) {
+      consumed(data.size());
     }
     (void)reader->SetValue(std::optional<std::string>(std::move(data)));
     return absl::OkStatus();
@@ -130,7 +138,7 @@ struct Http2ResponseStream::State {
         done_future(done_promise->future()) {}
 
   mutable thread::Mutex mu;
-  std::int32_t stream_id ABSL_GUARDED_BY(mu) = -1;
+  HttpStreamId stream_id ABSL_GUARDED_BY(mu) = -1;
   const size_t max_buffered_bytes;
   size_t buffered_bytes ABSL_GUARDED_BY(mu) = 0;
   std::deque<std::string> chunks ABSL_GUARDED_BY(mu);
@@ -223,9 +231,13 @@ struct Http2ResponseStream::State {
         std::optional<HttpPushedResponse>(std::move(promised)));
   }
 
+  std::atomic<size_t> pending_credit{0};
+  std::function<void(size_t)> consume ABSL_GUARDED_BY(mu);
+
   absl::Status Push(std::string data) {
     std::shared_ptr<a11::Promise<std::optional<std::string>>> reader;
     std::function<void(bool)> pause;
+    std::function<void(size_t)> consumed;
     {
       thread::MutexLock lock(&mu);
       if (done) {
@@ -233,6 +245,7 @@ struct Http2ResponseStream::State {
       }
       if (pending_read != nullptr) {
         reader = std::move(pending_read);
+        consumed = consume;
       } else {
         buffered_bytes += data.size();
         chunks.push_back(std::move(data));
@@ -252,9 +265,11 @@ struct Http2ResponseStream::State {
     if (reader == nullptr) {
       return absl::OkStatus();
     }
-    // The data is moved into `chunks` only on the arm that leaves `reader`
-    // null,
-    // so reaching here means it was not moved.
+    // Only the branch leaving `reader` null moves `data` into `chunks`.
+    if (consumed) {
+      // NOLINTNEXTLINE(bugprone-use-after-move)
+      consumed(data.size());
+    }
     // NOLINTNEXTLINE(bugprone-use-after-move)
     (void)reader->SetValue(std::optional<std::string>(std::move(data)));
     return absl::OkStatus();

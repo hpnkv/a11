@@ -17,6 +17,7 @@
 #include "bench/consumer_suites.h"
 
 #include <atomic>
+#include <bit>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -29,6 +30,8 @@
 #include "a11/data/msgpack.h"
 #include "a11/flow/diagnostic.h"
 #include "a11/flow/offsets.h"
+#include "a11/io/bytes.h"
+#include "a11/json_codec.h"
 #include "a11/net/byte_chunking.h"
 #include "a11/net/http/download.h"
 #include "a11/net/http2.h"
@@ -43,9 +46,82 @@
 namespace a11::bench {
 namespace {
 std::atomic<std::uint64_t> consumed{0};
+
+void NumericMsgpackSuite(Recorder& recorder, double scale) {
+  for (const size_t count : {size_t{16}, size_t{4096}, size_t{65536}}) {
+    for (const std::string_view kind :
+         {"uint32", "uint64", "float32", "float64", "mixed_late", "fixint"}) {
+      std::string encoded;
+      data::MsgpackWriter header(&encoded);
+      CHECK_OK(header.PackArrayHeader(count));
+      for (size_t index = 0; index < count; ++index) {
+        if (kind == "fixint") {
+          encoded.push_back(static_cast<char>(index % 128));
+        } else if (kind == "uint32") {
+          encoded.push_back(static_cast<char>(0xce));
+          io::AppendBigEndian(encoded,
+                              static_cast<std::uint32_t>(65536 + index));
+        } else if (kind == "float32") {
+          encoded.push_back(static_cast<char>(0xca));
+          io::AppendBigEndian(encoded,
+                              std::bit_cast<std::uint32_t>(
+                                  1.25F + static_cast<float>(index) * 0.125F));
+        } else if (kind == "float64") {
+          encoded.push_back(static_cast<char>(0xcb));
+          io::AppendBigEndian(
+              encoded, std::bit_cast<std::uint64_t>(
+                           1.2345678901 + static_cast<double>(index) * 0.001));
+        } else {
+          encoded.push_back(static_cast<char>(
+              kind == "mixed_late" && index + 1 == count ? 0xcb : 0xcf));
+          io::AppendBigEndian(encoded, std::uint64_t{1} << 40U | index);
+        }
+      }
+      const auto iterations =
+          Scaled(2000000 / static_cast<std::int64_t>(count), scale, 8);
+      const auto decoded = UnpackMsgpack(encoded, "benchmark array");
+      CHECK_OK(decoded.status());
+      CHECK_EQ(decoded->size(), count);
+      recorder.Add(
+          {.suite = "consumers",
+           .name = "msgpack_numeric_decode",
+           .metrics = Throughput(
+               [&](std::int64_t) {
+                 auto result = UnpackMsgpack(encoded, "benchmark array");
+                 CHECK_OK(result.status());
+                 consumed.fetch_add(result->size(), std::memory_order_relaxed);
+               },
+               iterations, iterations / 10, 1,
+               static_cast<std::int64_t>(encoded.size())),
+           .params = {{"kind", std::string(kind)},
+                      {"elements", absl::StrCat(count)}}});
+      if (kind == "uint64") {
+        const auto checked = PackMsgpack(*decoded, "benchmark array");
+        CHECK_OK(checked.status());
+        CHECK_EQ(*checked, encoded);
+        recorder.Add({.suite = "consumers",
+                      .name = "msgpack_numeric_encode",
+                      .metrics = Throughput(
+                          [&](std::int64_t) {
+                            auto result =
+                                PackMsgpack(*decoded, "benchmark array");
+                            CHECK_OK(result.status());
+                            consumed.fetch_add(result->size(),
+                                               std::memory_order_relaxed);
+                          },
+                          iterations, iterations / 10, 1,
+                          static_cast<std::int64_t>(encoded.size())),
+                      .params = {{"kind", std::string(kind)},
+                                 {"elements", absl::StrCat(count)}}});
+      }
+    }
+  }
 }
 
+}  // namespace
+
 void ConsumerSuite(Recorder& recorder, double scale) {
+  NumericMsgpackSuite(recorder, scale);
   const auto count = Scaled(10000, scale, 100);
   for (size_t length : {size_t{64}, size_t{65536}}) {
     const std::string line(length, 'x');

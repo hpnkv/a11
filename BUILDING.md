@@ -469,22 +469,32 @@ ABI-specific `build/wheel/<wheel-tag>` directory, while editable builds use
 invalidate the editable rebuild tree, and a native module from one interpreter
 cannot leak into another wheel.
 
-### Resume a tagged release
+### Resume a release
 
-The Release A11 workflow supports manual dispatch after a runner-capacity
-failure. Select the existing release tag and an available native ARM image:
+The Release A11 workflow accepts a source commit and reuses tested artifacts
+after a runner-capacity failure. Select the release tag, full source SHA and
+an available native ARM image:
 
 ```sh
 gh workflow run release.yml --ref main \
-  -f release_tag=a11-vX.Y.Z -f macos_runner=macos-26 \
-  -f reuse_linux_run=RUN_ID
+  -f release_tag=a11-vX.Y.Z -f source_ref=FULL_COMMIT_SHA \
+  -f macos_runner=macos-26 \
+  -f reuse_linux_run=RUN_ID -f reuse_windows_run=RUN_ID
 ```
 
-Replace the tag and run ID with the release to resume. Reuse requires an earlier
-release-workflow run at the tagged commit. Its Linux wheels, Linux SDK and
-source distribution retain their original validation; missing artifacts stop
-publication. Omitting `reuse_linux_run` builds the complete matrix. The package
-source and existing tag remain unchanged.
+Each reuse input is optional and requires an earlier release-workflow run at
+the selected source commit. Linux reuse supplies eight wheels, the Linux SDK
+and source distribution; Windows reuse supplies eight wheels and both Windows
+SDKs. Publication requires all 20 wheels, one source distribution and four SDK
+archives. The workflow binds the release tag to the validated source commit.
+
+When hosted macOS runners cannot be acquired, build all four ARM64 wheels from
+an isolated checkout of the selected commit and run the wheel audits above.
+Build the macOS C++ SDK and run `scripts/smoke_cmake_install.sh` against its
+build directory. Attach these five artifacts to a draft GitHub release whose
+tag points to that commit, and pass `reuse_macos_release=a11-vX.Y.Z`. The
+publishing job verifies the tag, downloads the macOS artifacts, checks the
+complete matrix, uploads to PyPI and publishes the GitHub release.
 
 ### Audit
 

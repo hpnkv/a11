@@ -37,6 +37,9 @@ on:
       reuse_windows_run:
         description: Optional run ID supplying tested Windows wheels and SDKs
         type: string
+      reuse_macos_release:
+        description: Optional release tag supplying audited macOS wheels and SDK
+        type: string
 
 permissions:
   contents: read
@@ -46,6 +49,7 @@ env:
   A11_RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
   A11_REUSE_LINUX_RUN: ${{ inputs.reuse_linux_run }}
   A11_REUSE_WINDOWS_RUN: ${{ inputs.reuse_windows_run }}
+  A11_REUSE_MACOS_RELEASE: ${{ inputs.reuse_macos_release }}
 
 concurrency:
   group: release-${{ inputs.release_tag || github.ref_name }}
@@ -76,6 +80,10 @@ jobs:
             test "$(gh api "$run" --jq .head_sha)" = "$(git rev-parse HEAD)"
             test "$(gh api "$run" --jq .path)" = '.github/workflows/release.yml'
           done
+          if [[ -n "$A11_REUSE_MACOS_RELEASE" ]]; then
+            test "$A11_REUSE_MACOS_RELEASE" = "$A11_RELEASE_TAG"
+            test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$A11_REUSE_MACOS_RELEASE" --jq .sha)" = "$(git rev-parse HEAD)"
+          fi
 
   wheels:
     needs: validate
@@ -94,7 +102,7 @@ jobs:
           # - runner: macos-15-intel
           #   platform: macos
           #   arch: x86_64
-          - runner: ${{ inputs.macos_runner || 'macos-15' }}
+          - runner: ${{ inputs.reuse_macos_release && 'ubuntu-latest' || inputs.macos_runner || 'macos-15' }}
             platform: macos
             arch: arm64
     runs-on: ${{ matrix.runner }}
@@ -103,14 +111,20 @@ jobs:
         with:
           ref: ${{ needs.validate.outputs.source_sha }}
       - uses: actions/setup-python@v5
-        if: matrix.platform != 'linux' || !inputs.reuse_linux_run
+        if: >-
+          (matrix.platform != 'linux' || !inputs.reuse_linux_run) &&
+          (matrix.platform != 'macos' || !inputs.reuse_macos_release)
         with:
           python-version: "3.12"
       - name: Install wheel builder
-        if: matrix.platform != 'linux' || !inputs.reuse_linux_run
+        if: >-
+          (matrix.platform != 'linux' || !inputs.reuse_linux_run) &&
+          (matrix.platform != 'macos' || !inputs.reuse_macos_release)
         run: python -m pip install "cibuildwheel==4.1.1"
       - name: Build and audit wheels
-        if: matrix.platform != 'linux' || !inputs.reuse_linux_run
+        if: >-
+          (matrix.platform != 'linux' || !inputs.reuse_linux_run) &&
+          (matrix.platform != 'macos' || !inputs.reuse_macos_release)
         env:
           A11_DEPS_PREFIX: ${{ runner.temp }}/a11-deps-${{ matrix.arch }}
           A11_WHEEL_ARCH: ${{ matrix.arch }}
@@ -135,7 +149,9 @@ jobs:
           path: ${{ runner.temp }}/wheel-audit/*.whl
           if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
-        if: matrix.platform != 'linux' || !inputs.reuse_linux_run
+        if: >-
+          (matrix.platform != 'linux' || !inputs.reuse_linux_run) &&
+          (matrix.platform != 'macos' || !inputs.reuse_macos_release)
         with:
           name: wheels-${{ matrix.platform }}-${{ matrix.arch }}
           path: wheelhouse/*.whl
@@ -167,7 +183,7 @@ jobs:
             platform: linux
             arch: x86_64
             cmake_arch_args: ""
-          - runner: ${{ inputs.macos_runner || 'macos-15' }}
+          - runner: ${{ inputs.reuse_macos_release && 'ubuntu-latest' || inputs.macos_runner || 'macos-15' }}
             platform: macos
             arch: arm64
             cmake_arch_args: >-
@@ -179,17 +195,21 @@ jobs:
         with:
           ref: ${{ needs.validate.outputs.source_sha }}
       - name: Install build tools
-        if: runner.os == 'Linux' && !inputs.reuse_linux_run
+        if: matrix.platform == 'linux' && !inputs.reuse_linux_run
         run: sudo apt-get update && sudo apt-get install -y ninja-build perl cmake
       - name: Build static dependency prefix
-        if: matrix.platform != 'linux' || !inputs.reuse_linux_run
+        if: >-
+          (matrix.platform != 'linux' || !inputs.reuse_linux_run) &&
+          (matrix.platform != 'macos' || !inputs.reuse_macos_release)
         run: scripts/bootstrap_wheel_deps.sh
         env:
           A11_DEPS_PREFIX: ${{ runner.temp }}/a11-deps
           A11_WHEEL_ARCH: ${{ matrix.arch }}
           MACOSX_DEPLOYMENT_TARGET: "14.4"
       - name: Build and install C++ SDK
-        if: matrix.platform != 'linux' || !inputs.reuse_linux_run
+        if: >-
+          (matrix.platform != 'linux' || !inputs.reuse_linux_run) &&
+          (matrix.platform != 'macos' || !inputs.reuse_macos_release)
         run: |
           cmake -S cpp -B build-cpp -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
@@ -209,7 +229,9 @@ jobs:
           PKG_CONFIG_PATH: ${{ runner.temp }}/a11-deps/lib/pkgconfig
           MACOSX_DEPLOYMENT_TARGET: "14.4"
       - uses: actions/upload-artifact@v4
-        if: matrix.platform != 'linux' || !inputs.reuse_linux_run
+        if: >-
+          (matrix.platform != 'linux' || !inputs.reuse_linux_run) &&
+          (matrix.platform != 'macos' || !inputs.reuse_macos_release)
         with:
           name: cpp-sdk-${{ matrix.platform }}-${{ matrix.arch }}
           path: a11-cpp-*.tar.gz
@@ -336,6 +358,19 @@ jobs:
           pattern: cpp-sdk-windows-*
           path: release-assets
           merge-multiple: true
+      - name: Reuse audited macOS release assets
+        if: inputs.reuse_macos_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          A11_RELEASE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          gh release download "$A11_REUSE_MACOS_RELEASE" \
+            --pattern "a11_kit-${A11_RELEASE_VERSION}-*-macosx_*_arm64.whl" \
+            --dir dist
+          gh release download "$A11_REUSE_MACOS_RELEASE" \
+            --pattern "a11-cpp-${A11_RELEASE_VERSION}-macos-arm64.tar.gz" \
+            --dir release-assets
       - name: Require complete release artifacts
         env:
           A11_RELEASE_VERSION: ${{ needs.validate.outputs.version }}
@@ -366,6 +401,7 @@ jobs:
         run: |
           if gh release view "$A11_RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$A11_RELEASE_TAG" dist/* release-assets/* --clobber
+            gh release edit "$A11_RELEASE_TAG" --draft=false --latest
           else
             gh release create "$A11_RELEASE_TAG" dist/* release-assets/* --generate-notes --verify-tag
           fi

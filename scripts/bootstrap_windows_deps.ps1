@@ -217,8 +217,14 @@ endif()
             '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL',
             "-DCMAKE_INSTALL_PREFIX=$Prefix", '-DCMAKE_INSTALL_LIBDIR=lib')
         if ($name -eq 'ngtcp2') {
+            $quicOpenSslRoot = $Prefix.Replace('\', '/')
             $quicArgs += @('-DENABLE_OPENSSL=ON', '-DOPENSSL_USE_STATIC_LIBS=ON',
-                "-DOPENSSL_ROOT_DIR=$Prefix")
+                "-DOPENSSL_ROOT_DIR=$quicOpenSslRoot",
+                "-DOPENSSL_INCLUDE_DIR=$quicOpenSslRoot/include",
+                "-DOPENSSL_SSL_LIBRARY=$quicOpenSslRoot/lib/libssl.lib",
+                "-DOPENSSL_CRYPTO_LIBRARY=$quicOpenSslRoot/lib/libcrypto.lib",
+                "-DSSL_EAY=$quicOpenSslRoot/lib/libssl.lib",
+                "-DLIB_EAY=$quicOpenSslRoot/lib/libcrypto.lib")
         }
         & cmake -S "$work\$name-$version" -B "$work\$name-build" -G Ninja @quicArgs
         if ($LASTEXITCODE -ne 0) { throw "$name configuration failed." }

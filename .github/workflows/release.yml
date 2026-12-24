@@ -300,6 +300,9 @@ jobs:
               cpp-sdk-windows-x64 cpp-sdk-windows-arm64
           fi
       - uses: actions/download-artifact@v4
+        if: >-
+          !inputs.reuse_linux_run || !inputs.reuse_windows_run ||
+          !inputs.reuse_macos_release
         with:
           pattern: wheels-*
           path: dist
@@ -310,6 +313,9 @@ jobs:
           name: sdist
           path: dist
       - uses: actions/download-artifact@v4
+        if: >-
+          !inputs.reuse_linux_run || !inputs.reuse_windows_run ||
+          !inputs.reuse_macos_release
         with:
           pattern: cpp-sdk-*
           path: release-assets

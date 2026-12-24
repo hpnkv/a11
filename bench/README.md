@@ -12,15 +12,15 @@ python -m bench -k websocket                 # substring match
 python -m bench --slow                       # include the capacity ramps
 python -m bench --scale 0.1                  # a tenth of the iterations, for a smoke run
 
-python -m bench --json runs/today.json                            # record
-python -m bench --json runs/new.json --baseline runs/today.json   # and diff
+python -m bench --json /tmp/a11-today.json
+python -m bench --json /tmp/a11-new.json --baseline /tmp/a11-today.json
 ```
 
 Client-side, in the language the browser speaks:
 
 ```bash
 cd js && npm run build
-node --expose-gc bench/bench.mjs --json ../bench/runs/js.json
+node --expose-gc bench/bench.mjs --json /tmp/a11-js.json
 ```
 
 The core on its own, with no Python and no binding:
@@ -28,7 +28,7 @@ The core on its own, with no Python and no binding:
 ```bash
 cmake -S . -B build/ctests -DA11_BUILD_BENCH=ON
 cmake --build build/ctests --target a11_bench -j 10
-./build/ctests/cpp/bench/a11_bench --json bench/runs/native.json
+./build/ctests/cpp/bench/a11_bench --json /tmp/a11-native.json
 ./build/ctests/cpp/bench/a11_bench --suite flow --only pipe_stages   # one row
 ```
 
@@ -106,9 +106,8 @@ microsecond. So sub-microsecond work is timed as a *batch* and reports a rate
 only, and anything larger reports p50/p90/p99.
 
 **Sequential and pipelined are different questions.** In Python every `await`
-costs an event-loop turn, and on a selector loop that turn is a syscall — 14.6
-microseconds on the reference machine, none of it A11's. A caller awaiting one
-thing at a time cannot beat that no matter how fast the thing is. Benchmarks
+costs an event-loop turn, and a selector loop can require a system call. A caller
+awaiting one thing at a time pays that cost for each operation. Benchmarks
 that can report both do, and the gap between them is how much a caller wins by
 having work in flight. Read `runtime/await_floor` before reading anything else.
 
@@ -304,7 +303,7 @@ crash costs only the suite it happened in. **Check the exit status** --
 looks exactly like one that printed nothing:
 
 ```bash
-./build/ctests/cpp/bench/a11_bench --json bench/runs/native.json > /tmp/out; echo $?
+./build/ctests/cpp/bench/a11_bench --json /tmp/a11-native.json > /tmp/out; echo $?
 ```
 
 ## Adding one
@@ -336,5 +335,5 @@ Rules worth keeping:
 
 Run `a11_bench --suite flow --only frame_` for fixed-frame allocation, reuse,
 capacity, and live-population measurements. The rows compare zero cached
-capacity with the default retention cap. See [Flow frame measurements](flow-frames.md)
-for the workloads, recorded results, and accounting coverage.
+capacity with the default retention cap. Use `--json /tmp/a11-flow-frames.json`
+to save output outside the repository.

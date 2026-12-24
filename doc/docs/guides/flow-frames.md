@@ -83,7 +83,7 @@ The benchmark's `frame_*` rows measure timing and C++ allocation calls in
 separate runs, exercise cached and uncached frames, and report frame counters.
 `frame_live_population` fits an RSS slope over parked invocations. RSS includes
 resources outside the frame budget. See the repository's
-`bench/flow-frames.md` for measurements and reproduction commands.
+`bench/README.md` for benchmark commands.
 
 ## Extend runtime state
 

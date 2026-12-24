@@ -16,8 +16,8 @@
 
     python -m bench --list
     python -m bench --suite stores --suite wire
-    python -m bench -k websocket --json runs/today.json
-    python -m bench --json runs/today.json --baseline runs/last-week.json
+    python -m bench -k websocket --json /tmp/a11-today.json
+    python -m bench --json /tmp/a11-today.json --baseline /tmp/a11-last-week.json
 
 `--scale` multiplies every iteration count. Use it below 1 for a smoke run that
 proves the suite still works, and above 1 when a number looks noisy.

@@ -27,7 +27,7 @@
 // the browser's language.
 //
 //   node bench/bench.mjs
-//   node bench/bench.mjs --json ../bench/runs/js.json --scale 0.2
+//   node bench/bench.mjs --json /tmp/a11-js.json --scale 0.2
 //   node bench/bench.mjs --suite wire
 //
 // Run `npm run build` first; this imports from `dist/`.

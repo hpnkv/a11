@@ -152,6 +152,104 @@ def _complete_future(
         future.set_exception(exception)
 
 
+def _invoke_result_completion(
+    loop: asyncio.AbstractEventLoop,
+    completion: Callable[[Any, BaseException | None], None],
+    value: Any,
+    exc: BaseException | None,
+) -> None:
+    try:
+        completion(value, exc)
+    except BaseException as callback_exc:
+        try:
+            loop.call_soon_threadsafe(
+                loop.call_exception_handler,
+                {
+                    "message": "A11 awaitable completion callback failed",
+                    "exception": callback_exc,
+                },
+            )
+        except RuntimeError:
+            pass
+
+
+async def _run_call_direct(
+    loop: asyncio.AbstractEventLoop,
+    function: Callable[..., Awaitable[Any]],
+    args: tuple[Any, ...],
+    completion: Callable[[Any, BaseException | None], None],
+    cancel_flag: list[bool],
+) -> None:
+    """Invoke and await a Python async override on its running event loop.
+
+    Checks ``cancel_flag[0]`` before calling ``function(*args)`` so a
+    cancellation requested immediately after scheduling prevents the handler
+    from starting even when the task was created directly on the loop thread.
+    """
+    if cancel_flag[0]:
+        _invoke_result_completion(
+            loop, completion, None, asyncio.CancelledError()
+        )
+        return
+    try:
+        value = await function(*args)
+    except BaseException as exc:
+        _invoke_result_completion(loop, completion, None, exc)
+        return
+    _invoke_result_completion(loop, completion, value, None)
+
+
+async def _run_awaitable_direct(
+    loop: asyncio.AbstractEventLoop,
+    awaitable: Awaitable[Any],
+    completion: Callable[[asyncio.Future[Any]], None],
+    cancel_flag: list[bool],
+) -> None:
+    """Await a Python awaitable on its running event loop and notify completion."""
+    if cancel_flag[0]:
+        if hasattr(awaitable, "close"):
+            try:
+                awaitable.close()
+            except BaseException:
+                pass
+        failed = loop.create_future()
+        failed.cancel()
+        try:
+            completion(failed)
+        except BaseException as callback_exc:
+            try:
+                loop.call_soon_threadsafe(
+                    loop.call_exception_handler,
+                    {
+                        "message": "A11 awaitable completion callback failed",
+                        "exception": callback_exc,
+                        "future": failed,
+                    },
+                )
+            except RuntimeError:
+                pass
+        return
+    outcome = loop.create_future()
+    try:
+        outcome.set_result(await awaitable)
+    except BaseException as exc:
+        outcome.set_exception(exc)
+    try:
+        completion(outcome)
+    except BaseException as callback_exc:
+        try:
+            loop.call_soon_threadsafe(
+                loop.call_exception_handler,
+                {
+                    "message": "A11 awaitable completion callback failed",
+                    "exception": callback_exc,
+                    "future": outcome,
+                },
+            )
+        except RuntimeError:
+            pass
+
+
 def _schedule_awaitable_threadsafe(
     loop: asyncio.AbstractEventLoop,
     awaitable: Awaitable[Any],

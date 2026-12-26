@@ -31,6 +31,7 @@
 #ifndef A11_NET_IN_PROCESS_WIRE_STREAM_H_
 #define A11_NET_IN_PROCESS_WIRE_STREAM_H_
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -122,7 +123,9 @@ class InProcessWireStream final : public WireStream,
   static void DeliverClaimed(const std::shared_ptr<State>& state,
                              data::WireMessage message);
   static void Receiver(const std::shared_ptr<State>& state);
-  static void WatchTiming(const std::shared_ptr<State>& state);
+  static void ArmTimingTimer(const std::shared_ptr<State>& state);
+  static void OnTimingFired(const std::weak_ptr<State>& weak_state,
+                            uint64_t generation);
   static void MarkActivity(const std::shared_ptr<State>& first,
                            const std::shared_ptr<State>& second);
   static bool ForceAbort(const std::shared_ptr<State>& state,

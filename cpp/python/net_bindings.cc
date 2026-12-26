@@ -805,8 +805,10 @@ Examples:
           [](std::optional<net::WireStreamOptions> options,
              std::optional<net::WireStreamOptions> first_options,
              std::optional<net::WireStreamOptions> second_options) {
-            return ValueOrThrow(net::InProcessWireStream::CreatePair(
-                options, first_options, second_options));
+            return ValueWithoutGil([&] {
+              return net::InProcessWireStream::CreatePair(
+                  options, first_options, second_options);
+            });
           },
           "Create a connected pair of in-process wire streams that talk to "
           "each other directly in memory, with no network involved. One "
@@ -831,8 +833,10 @@ Examples:
       [](std::optional<net::WireStreamOptions> options,
          std::optional<net::WireStreamOptions> first_options,
          std::optional<net::WireStreamOptions> second_options) {
-        return ValueOrThrow(net::InProcessWireStream::CreatePair(
-            options, first_options, second_options));
+        return ValueWithoutGil([&] {
+          return net::InProcessWireStream::CreatePair(options, first_options,
+                                                      second_options);
+        });
       },
       "Create a connected pair of in-process wire streams (free-function form "
       "of InProcessWireStream.create_pair).",

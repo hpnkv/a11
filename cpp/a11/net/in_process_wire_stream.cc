@@ -43,6 +43,7 @@
 #include "a11/stores/internal/chunk_store_common.h"
 #include "a11/uuid.h"
 #include "thread/boost_primitives.h"
+#include "thread/executor.h"
 
 namespace a11::net {
 namespace {
@@ -98,7 +99,6 @@ struct InProcessWireStream::State {
   thread::CondVar outbound_cv;  // Sender, for something to send.
   thread::CondVar incoming_cv;  // Receiver, for something to deliver.
   thread::CondVar room_cv;      // The peer's Sender, for buffer room.
-  thread::CondVar timing_cv;    // WatchTiming, for a deadline that moved in.
   stores::internal::CompactFifo<Outbound> outbound ABSL_GUARDED_BY(mu);
   size_t outbound_bytes ABSL_GUARDED_BY(mu) = 0;
 
@@ -114,6 +114,10 @@ struct InProcessWireStream::State {
   // Set while somebody is delivering a message that is no longer in `outbound`:
   // either Sender, or the thread that called Send and took the fast path.
   bool sending ABSL_GUARDED_BY(mu) = false;
+  // Set once the lazy Sender fiber has been spawned. Sender runs at most once
+  // per endpoint lifetime and only exits when the stream is finished or no
+  // further outbound delivery is possible.
+  bool sender_running ABSL_GUARDED_BY(mu) = false;
 
   bool started ABSL_GUARDED_BY(mu) = false;
   bool transport_finished ABSL_GUARDED_BY(mu) = false;
@@ -132,6 +136,9 @@ struct InProcessWireStream::State {
 
   absl::Time deadline ABSL_GUARDED_BY(mu);
   absl::Time last_activity ABSL_GUARDED_BY(mu) = absl::InfinitePast();
+  thread::Timer timing_timer ABSL_GUARDED_BY(mu);
+  absl::Time armed_wake ABSL_GUARDED_BY(mu) = absl::InfiniteFuture();
+  uint64_t timer_generation ABSL_GUARDED_BY(mu) = 0;
   const a11::SharedPromise<a11::Unit> terminal_promise;
   const a11::Task terminal_future;
   const a11::SharedPromise<a11::Unit> done_promise;
@@ -139,6 +146,14 @@ struct InProcessWireStream::State {
   // Span covering this endpoint. Both endpoints share the stream id, so its
   // trace groups the two sides of the stream.
   obs::Span span ABSL_GUARDED_BY(mu);
+
+  bool MaybeClaimSenderLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu) {
+    if (!started || transport_finished || sender_running || outbound.empty()) {
+      return false;
+    }
+    sender_running = true;
+    return true;
+  }
 };
 
 absl::StatusOr<InProcessWireStream::Pair> InProcessWireStream::CreatePair(
@@ -189,6 +204,7 @@ absl::Status InProcessWireStream::Send(data::WireMessage message) {
   }
   bool claimed = false;
   bool queued = false;
+  bool spawn_sender = false;
   if (const std::shared_ptr<State> peer = state_->peer.lock()) {
     thread::MutexLock peer_lock(&peer->mu);
     if (peer->local_end == End::kAbort) {
@@ -260,11 +276,16 @@ absl::Status InProcessWireStream::Send(data::WireMessage message) {
             .message = std::move(message), .bytes = message_bytes, .end = end});
         state_->outbound_bytes += message_bytes;
         queued = true;
+        spawn_sender = state_->MaybeClaimSenderLocked();
       }
     }
   }
   if (queued) {
-    state_->outbound_cv.SignalAll();
+    if (spawn_sender) {
+      a11::Schedule([state = state_]() { Sender(state); });
+    } else {
+      state_->outbound_cv.SignalAll();
+    }
     return absl::OkStatus();
   }
   if (claimed) {
@@ -305,6 +326,7 @@ void InProcessWireStream::DeliverClaimed(const std::shared_ptr<State>& state,
     peer->incoming_cv.SignalAll();
   }
   bool wake_outbound = false;
+  bool spawn_sender = false;
   {
     thread::MutexLock lock(&state->mu);
     state->sending = false;
@@ -315,9 +337,12 @@ void InProcessWireStream::DeliverClaimed(const std::shared_ptr<State>& state,
           .message = std::move(message), .bytes = bytes, .end = End::kNone});
       state->outbound_bytes += bytes;
     }
-    wake_outbound = !state->outbound.empty();
+    spawn_sender = state->MaybeClaimSenderLocked();
+    wake_outbound = !spawn_sender && !state->outbound.empty();
   }
-  if (wake_outbound) {
+  if (spawn_sender) {
+    a11::Schedule([state]() { Sender(state); });
+  } else if (wake_outbound) {
     state->outbound_cv.SignalAll();
   }
   if (delivered) {
@@ -340,6 +365,7 @@ a11::Task InProcessWireStream::StartEndpoint(OnMessage on_message,
         absl::InvalidArgumentError("on_message and on_done must be callable"));
   }
   bool expired = false;
+  bool spawn_sender = false;
   {
     thread::MutexLock lock(&state_->mu);
     if (state_->started) {
@@ -358,13 +384,17 @@ a11::Task InProcessWireStream::StartEndpoint(OnMessage on_message,
     if (state_->span.IsRecording()) {
       state_->span.SetAttribute("a11.stream.id", state_->id);
     }
+    spawn_sender = state_->MaybeClaimSenderLocked();
   }
-  a11::Schedule([state = state_]() { Sender(state); });
+  if (spawn_sender) {
+    a11::Schedule([state = state_]() { Sender(state); });
+  }
   a11::Schedule([state = state_]() { Receiver(state); });
-  a11::Schedule([state = state_]() { WatchTiming(state); });
   if (expired) {
     ForceAbort(state_,
                absl::DeadlineExceededError("WireStream deadline exceeded"));
+  } else {
+    ArmTimingTimer(state_);
   }
   return a11::ReadyTask();
 }
@@ -373,6 +403,7 @@ absl::Status InProcessWireStream::HalfClose(data::ByteMap trailers) {
   ABSL_ASSIGN_OR_RETURN(data::ByteMap normalized,
                         NormalizeWireHeaders(std::move(trailers)));
   bool queued = false;
+  bool spawn_sender = false;
   {
     thread::MutexLock lock(&state_->mu);
     if (state_->deadline <= absl::Now()) {
@@ -390,10 +421,15 @@ absl::Status InProcessWireStream::HalfClose(data::ByteMap trailers) {
                                                  .end = End::kHalfClose});
       state_->outbound_bytes += bytes;
       queued = true;
+      spawn_sender = state_->MaybeClaimSenderLocked();
     }
   }
   if (queued) {
-    state_->outbound_cv.SignalAll();
+    if (spawn_sender) {
+      a11::Schedule([state = state_]() { Sender(state); });
+    } else {
+      state_->outbound_cv.SignalAll();
+    }
     return absl::OkStatus();
   }
   ForceAbort(state_,
@@ -423,6 +459,7 @@ absl::Status InProcessWireStream::Abort(absl::Status status) {
   }
   ABSL_ASSIGN_OR_RETURN(std::string encoded, data::PackStatus(status));
   bool queued = false;
+  bool spawn_sender = false;
   {
     thread::MutexLock lock(&state_->mu);
     if (state_->deadline <= absl::Now()) {
@@ -441,10 +478,15 @@ absl::Status InProcessWireStream::Abort(absl::Status status) {
           .message = std::move(message), .bytes = bytes, .end = End::kAbort});
       state_->outbound_bytes += bytes;
       queued = true;
+      spawn_sender = state_->MaybeClaimSenderLocked();
     }
   }
   if (queued) {
-    state_->outbound_cv.SignalAll();
+    if (spawn_sender) {
+      a11::Schedule([state = state_]() { Sender(state); });
+    } else {
+      state_->outbound_cv.SignalAll();
+    }
     return absl::OkStatus();
   }
   ForceAbort(state_,
@@ -454,15 +496,18 @@ absl::Status InProcessWireStream::Abort(absl::Status status) {
 
 absl::Status InProcessWireStream::SetDeadline(absl::Time deadline) {
   bool expired = false;
+  bool started = false;
   {
     thread::MutexLock lock(&state_->mu);
     state_->deadline = deadline;
+    started = state_->started && !state_->transport_finished;
     expired = deadline <= absl::Now();
   }
-  state_->timing_cv.SignalAll();
   if (expired) {
     ForceAbort(state_,
                absl::DeadlineExceededError("WireStream deadline exceeded"));
+  } else if (started) {
+    ArmTimingTimer(state_);
   }
   return absl::OkStatus();
 }
@@ -737,26 +782,48 @@ void InProcessWireStream::Receiver(const std::shared_ptr<State>& state) {
   }
 }
 
-void InProcessWireStream::WatchTiming(const std::shared_ptr<State>& state) {
-  while (true) {
-    absl::Time wake;
-    bool deadline_is_first = false;
-    {
-      thread::MutexLock lock(&state->mu);
-      if (state->transport_finished) {
-        return;
-      }
-      const absl::Time inactivity =
-          state->options.message_timeout == absl::InfiniteDuration()
-              ? absl::InfiniteFuture()
-              : state->last_activity + state->options.message_timeout;
-      wake = std::min(state->deadline, inactivity);
-      deadline_is_first = state->deadline <= inactivity;
-      if (wake > absl::Now()) {
-        state->timing_cv.WaitWithDeadline(&state->mu, wake);
-        continue;
-      }
+void InProcessWireStream::ArmTimingTimer(const std::shared_ptr<State>& state) {
+  thread::Timer old_timer;
+  absl::Time wake = absl::InfiniteFuture();
+  uint64_t generation = 0;
+  bool should_arm = false;
+  bool expired = false;
+  bool deadline_is_first = false;
+  {
+    thread::MutexLock lock(&state->mu);
+    if (!state->started || state->transport_finished) {
+      old_timer = std::move(state->timing_timer);
+      state->armed_wake = absl::InfiniteFuture();
+      ++state->timer_generation;
+      return;
     }
+    const absl::Time inactivity =
+        state->options.message_timeout == absl::InfiniteDuration()
+            ? absl::InfiniteFuture()
+            : state->last_activity + state->options.message_timeout;
+    wake = std::min(state->deadline, inactivity);
+    deadline_is_first = state->deadline <= inactivity;
+    if (wake == absl::InfiniteFuture()) {
+      old_timer = std::move(state->timing_timer);
+      state->armed_wake = absl::InfiniteFuture();
+      ++state->timer_generation;
+      return;
+    }
+    if (wake <= absl::Now()) {
+      old_timer = std::move(state->timing_timer);
+      state->armed_wake = absl::InfiniteFuture();
+      ++state->timer_generation;
+      expired = true;
+    } else if (!state->timing_timer.Active() || wake != state->armed_wake) {
+      old_timer = std::move(state->timing_timer);
+      state->armed_wake = wake;
+      generation = ++state->timer_generation;
+      should_arm = true;
+    }
+  }
+  old_timer.Cancel();
+
+  if (expired) {
     const absl::Status status =
         deadline_is_first
             ? absl::DeadlineExceededError("WireStream deadline exceeded")
@@ -764,6 +831,71 @@ void InProcessWireStream::WatchTiming(const std::shared_ptr<State>& state) {
                   "Timed out waiting for WireStream activity");
     ForceAbort(state, status);
     return;
+  }
+  if (!should_arm) {
+    return;
+  }
+
+  std::weak_ptr<State> weak_state = state;
+  thread::Timer new_timer = thread::ScheduleAt(
+      wake, [weak_state = std::move(weak_state), generation] {
+        OnTimingFired(weak_state, generation);
+      });
+  {
+    thread::MutexLock lock(&state->mu);
+    if (!state->transport_finished && state->timer_generation == generation) {
+      state->timing_timer = std::move(new_timer);
+    }
+  }
+  // If superseded or finished concurrently, ~Timer() cancels `new_timer`
+  // outside `state->mu`.
+}
+
+void InProcessWireStream::OnTimingFired(const std::weak_ptr<State>& weak_state,
+                                        uint64_t generation) {
+  const std::shared_ptr<State> state = weak_state.lock();
+  if (state == nullptr) {
+    return;
+  }
+  bool expired = false;
+  bool rearm = false;
+  bool deadline_is_first = false;
+  thread::Timer old_timer;
+  {
+    thread::MutexLock lock(&state->mu);
+    if (state->transport_finished || state->timer_generation != generation) {
+      return;
+    }
+    old_timer = std::move(state->timing_timer);
+    state->armed_wake = absl::InfiniteFuture();
+    const absl::Time inactivity =
+        state->options.message_timeout == absl::InfiniteDuration()
+            ? absl::InfiniteFuture()
+            : state->last_activity + state->options.message_timeout;
+    const absl::Time wake = std::min(state->deadline, inactivity);
+    deadline_is_first = state->deadline <= inactivity;
+    if (wake == absl::InfiniteFuture()) {
+      return;
+    }
+    if (wake <= absl::Now()) {
+      expired = true;
+    } else {
+      rearm = true;
+    }
+  }
+  old_timer.Cancel();
+
+  if (expired) {
+    const absl::Status status =
+        deadline_is_first
+            ? absl::DeadlineExceededError("WireStream deadline exceeded")
+            : absl::DeadlineExceededError(
+                  "Timed out waiting for WireStream activity");
+    ForceAbort(state, status);
+    return;
+  }
+  if (rearm) {
+    ArmTimingTimer(state);
   }
 }
 
@@ -801,6 +933,7 @@ bool InProcessWireStream::ForceAbort(const std::shared_ptr<State>& state,
       return false;
     }
   }
+  bool spawn_sender = false;
   {
     thread::MutexLock lock(&state->mu);
     if (state->transport_finished || state->remote_aborted ||
@@ -822,8 +955,13 @@ bool InProcessWireStream::ForceAbort(const std::shared_ptr<State>& state,
           .message = std::move(message), .bytes = bytes, .end = End::kAbort});
       state->outbound_bytes = bytes;
     }
+    spawn_sender = state->MaybeClaimSenderLocked();
   }
-  state->outbound_cv.SignalAll();
+  if (spawn_sender) {
+    a11::Schedule([state]() { Sender(state); });
+  } else {
+    state->outbound_cv.SignalAll();
+  }
   return true;
 }
 
@@ -844,12 +982,16 @@ void InProcessWireStream::Finish(const std::shared_ptr<State>& state) {
   OnDone callback;
   obs::Span span;
   absl::Status span_status;
+  thread::Timer timing_timer;
   {
     thread::MutexLock lock(&state->mu);
     if (state->transport_finished) {
       return;
     }
     state->transport_finished = true;
+    ++state->timer_generation;
+    state->armed_wake = absl::InfiniteFuture();
+    timing_timer = std::move(state->timing_timer);
     state->outbound.clear();
     state->outbound_bytes = 0;
     state->incoming.clear();
@@ -861,10 +1003,10 @@ void InProcessWireStream::Finish(const std::shared_ptr<State>& state) {
     span = std::move(state->span);
     span_status = state->status;
   }
+  timing_timer.Cancel();
   state->outbound_cv.SignalAll();
   state->incoming_cv.SignalAll();
   state->room_cv.SignalAll();
-  state->timing_cv.SignalAll();
   if (span.IsRecording()) {
     span.SetStatus(span_status);
     span.End();

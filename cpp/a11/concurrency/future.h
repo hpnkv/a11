@@ -99,12 +99,24 @@ void InvokeFutureCallback(
 template <typename T>
 struct FutureState {
   mutable thread::Mutex mu;
+  std::atomic<bool> ready{false};
   std::optional<thread::CondVar> cv ABSL_GUARDED_BY(mu);
   std::optional<absl::StatusOr<T>> result ABSL_GUARDED_BY(mu);
   std::function<void()> cancel ABSL_GUARDED_BY(mu);
   std::optional<thread::PermanentEvent> event ABSL_GUARDED_BY(mu);
   std::vector<absl::AnyInvocable<void(const absl::StatusOr<T>&)>> callbacks
       ABSL_GUARDED_BY(mu);
+
+  /// Lock-free read of the published result once `ready` is observed true.
+  /// Safe because `result` is written once before `ready.store(true, release)`
+  /// and is immutable thereafter for the lifetime of `FutureState`.
+  [[nodiscard]] const absl::StatusOr<T>* absl_nullable TryGetPublished()
+      const noexcept ABSL_NO_THREAD_SAFETY_ANALYSIS {
+    if (!ready.load(std::memory_order_acquire)) {
+      return nullptr;
+    }
+    return &*result;
+  }
 
   absl::Status SetCancellationCallback(std::function<void()> on_cancel) {
     thread::MutexLock lock(&mu);
@@ -141,6 +153,7 @@ struct FutureState {
         return absl::AlreadyExistsError("Promise has already been completed");
       }
       result.emplace(std::move(value));
+      ready.store(true, std::memory_order_release);
       cancel = {};
       published = &*result;
       wake_event = event.has_value() ? &*event : nullptr;
@@ -236,6 +249,31 @@ class Future {
   /// Whether this handle refers to completion state or an inline ready result.
   [[nodiscard]] bool valid() const {
     return !std::holds_alternative<std::monostate>(state_);
+  }
+
+  /// Return a pointer to the inline ready result if this Future holds one
+  /// directly (e.g., from ReadyFuture / CompletedFuture / FailedFuture),
+  /// without acquiring any mutex, touching atomics, or entering the fiber
+  /// scheduler.
+  [[nodiscard]] const absl::StatusOr<T>* absl_nullable TryGetInlineReady()
+      const noexcept {
+    return std::get_if<kReady>(&state_);
+  }
+
+  /// Return a pointer to the published result if this Future is already ready
+  /// (either inline-ready or already resolved on its shared state), without
+  /// acquiring any mutex or entering the fiber scheduler. The returned pointer
+  /// remains valid while this Future handle lives.
+  [[nodiscard]] const absl::StatusOr<T>* absl_nullable TryGetReady()
+      const noexcept {
+    if (const auto* ready = std::get_if<kReady>(&state_); ready != nullptr) {
+      return ready;
+    }
+    const auto* state = std::get_if<kPending>(&state_);
+    if (state == nullptr || *state == nullptr) {
+      return nullptr;
+    }
+    return (*state)->TryGetPublished();
   }
 
   /// Whether the producer has published either a value or an error.

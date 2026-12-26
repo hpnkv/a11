@@ -18,8 +18,11 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
+#include <vector>
 
 #include <absl/base/nullability.h>
 #include <absl/base/thread_annotations.h>
@@ -1299,6 +1302,380 @@ TEST(SessionTest, MultiFragmentMixedSyncAndAsyncPreservesOrderAndErrors) {
   ASSERT_TRUE(aa1.ok() && aa1->has_value());
   EXPECT_EQ((**aa1).data, "second");
   session->Abort(absl::CancelledError("Test finished")).IgnoreError();
+}
+
+TEST(SessionTest,
+     ConcurrentInProcessCallCancelStormKeepsSessionAndWireStreamHealthy) {
+  auto registry = std::make_shared<actions::ActionRegistry>();
+
+  actions::ActionSchema stream_schema;
+  stream_schema.name = "stream_reply";
+  stream_schema.outputs.emplace("result",
+                                actions::ActionPortSchema{
+                                    .name = "result",
+                                    .type = "application/octet-stream",
+                                });
+  ASSERT_TRUE(
+      registry
+          ->Register(
+              stream_schema.name, stream_schema,
+              [](std::shared_ptr<actions::Action> action) -> a11::Task {
+                return a11::SubmitTask([action = std::move(
+                                            action)]() -> absl::Status {
+                  ABSL_ASSIGN_OR_RETURN(std::shared_ptr<nodes::AsyncNode> out,
+                                        action->GetOutput("result"));
+                  for (std::uint32_t seq = 0; seq < 4; ++seq) {
+                    if (action->Cancelled()) {
+                      return absl::CancelledError("Handler cancelled");
+                    }
+                    const absl::Status put =
+                        out->PutChunk(
+                               data::Chunk{.data = absl::StrCat("chunk-", seq)},
+                               seq, /*final=*/seq == 3)
+                            .Await()
+                            .status();
+                    if (!put.ok()) {
+                      return put;
+                    }
+                    if ((seq % 2) == 0) {
+                      thread::SleepFor(absl::Microseconds(100));
+                    }
+                  }
+                  return out->Close().Await().status();
+                });
+              })
+          .ok());
+
+  actions::ActionSchema fast_schema;
+  fast_schema.name = "fast_reply";
+  fast_schema.outputs.emplace("result", actions::ActionPortSchema{
+                                            .name = "result",
+                                            .type = "application/octet-stream",
+                                            .unary = true,
+                                        });
+  ASSERT_TRUE(
+      registry
+          ->Register(fast_schema.name, fast_schema,
+                     [](std::shared_ptr<actions::Action> action) -> a11::Task {
+                       return a11::SubmitTask([action = std::move(
+                                                   action)]() -> absl::Status {
+                         ABSL_ASSIGN_OR_RETURN(
+                             std::shared_ptr<nodes::AsyncNode> out,
+                             action->GetOutput("result"));
+                         return out
+                             ->Finalize(data::Chunk{.data = "fast-ok"},
+                                        {.wait = true, .close = true, .seq = 0})
+                             .Await()
+                             .status();
+                       });
+                     })
+          .ok());
+
+  std::atomic<int> client_stream_done{0};
+  std::atomic<int> server_stream_done{0};
+  auto client = *Session::CreateShared(
+      "client-storm", {},
+      [&](std::shared_ptr<net::WireStream>, std::shared_ptr<Session>) {
+        client_stream_done.fetch_add(1, std::memory_order_relaxed);
+        return a11::ReadyTask();
+      },
+      {}, TestOptions());
+  auto server = *Session::CreateShared(
+      "server-storm", {},
+      [&](std::shared_ptr<net::WireStream>, std::shared_ptr<Session>) {
+        server_stream_done.fetch_add(1, std::memory_order_relaxed);
+        return a11::ReadyTask();
+      },
+      {}, TestOptions(), nullptr, registry);
+
+  const auto pair = *net::InProcessWireStream::CreatePair();
+  ASSERT_TRUE(client->AddStream(pair.first, StreamMode::kStart)
+                  ->Await(absl::Now() + absl::Seconds(5))
+                  .ok());
+  ASSERT_TRUE(server->AddStream(pair.second, StreamMode::kAccept)
+                  ->Await(absl::Now() + absl::Seconds(5))
+                  .ok());
+
+  constexpr int kWorkers = 8;
+  constexpr int kIterationsPerWorker = 40;
+  std::atomic<int> unexpected_call_errors{0};
+  std::atomic<int> cleanup_timeouts{0};
+
+  std::vector<std::thread> workers;
+  workers.reserve(kWorkers);
+  for (int worker = 0; worker < kWorkers; ++worker) {
+    workers.emplace_back([&, worker] {
+      for (int i = 0; i < kIterationsPerWorker; ++i) {
+        const int idx = worker * kIterationsPerWorker + i;
+        const bool fast = (idx % 2) == 0;
+        const actions::ActionSchema& schema =
+            fast ? fast_schema : stream_schema;
+        auto made = actions::Action::Create(
+            schema, absl::StrCat("storm-", worker, "-", i), {},
+            client->GetNodeMap(), pair.first, client);
+        if (!made.ok()) {
+          unexpected_call_errors.fetch_add(1, std::memory_order_relaxed);
+          continue;
+        }
+        std::shared_ptr<actions::Action> action = *std::move(made);
+        if ((idx % 3) == 0) {
+          action->ClearOutputsAfterRun().IgnoreError();
+        }
+        const int race_mode = idx % 3;
+        if (race_mode == 0) {
+          // Concurrent Call() vs Cancel() across threads (kPreparing/kSending).
+          std::atomic<bool> go{false};
+          a11::Task canceller = a11::SubmitTask([action, &go]() {
+            while (!go.load(std::memory_order_acquire)) {}
+            return action->Cancel();
+          });
+          go.store(true, std::memory_order_release);
+          absl::Status call_status =
+              action->Call().Await(absl::Now() + absl::Seconds(5)).status();
+          (void)canceller.Await(absl::Now() + absl::Seconds(5));
+          if (!call_status.ok() && !absl::IsCancelled(call_status)) {
+            unexpected_call_errors.fetch_add(1, std::memory_order_relaxed);
+          }
+        } else if (race_mode == 1) {
+          // Cancel immediately after Call() returns.
+          absl::Status call_status =
+              action->Call().Await(absl::Now() + absl::Seconds(5)).status();
+          if (!call_status.ok()) {
+            unexpected_call_errors.fetch_add(1, std::memory_order_relaxed);
+            continue;
+          }
+          action->Cancel().IgnoreError();
+        } else {
+          // Cancel mid-stream while #result fragments and close markers arrive.
+          absl::Status call_status =
+              action->Call().Await(absl::Now() + absl::Seconds(5)).status();
+          if (!call_status.ok()) {
+            unexpected_call_errors.fetch_add(1, std::memory_order_relaxed);
+            continue;
+          }
+          auto out = action->GetOutput("result");
+          if (out.ok()) {
+            (void)(*out)->NextChunk().Await(absl::Now() +
+                                            absl::Milliseconds(5));
+          }
+          action->Cancel().IgnoreError();
+        }
+        const absl::Status cleaned =
+            action->WaitForCleanup(absl::Seconds(5)).Await().status();
+        if (!cleaned.ok()) {
+          cleanup_timeouts.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    });
+  }
+
+  for (std::thread& worker : workers) {
+    worker.join();
+  }
+
+  EXPECT_EQ(unexpected_call_errors.load(), 0);
+  EXPECT_EQ(cleanup_timeouts.load(), 0);
+  EXPECT_EQ(client_stream_done.load(), 0);
+  EXPECT_EQ(server_stream_done.load(), 0);
+  EXPECT_TRUE(pair.first->GetStatus().ok()) << pair.first->GetStatus();
+  EXPECT_TRUE(pair.second->GetStatus().ok()) << pair.second->GetStatus();
+
+  // Verify the multiplexed Session and WireStream still accept normal RPCs.
+  auto follow_up =
+      *actions::Action::Create(fast_schema, "storm-followup", {},
+                               client->GetNodeMap(), pair.first, client);
+  ASSERT_TRUE(follow_up->Call().Await(absl::Now() + absl::Seconds(5)).ok());
+  auto out = *follow_up->GetOutput("result");
+  auto reply = out->NextChunk().Await(absl::Now() + absl::Seconds(5));
+  ASSERT_TRUE(reply.ok()) << reply.status();
+  ASSERT_TRUE(reply->has_value());
+  EXPECT_EQ((**reply).data, "fast-ok");
+  ASSERT_TRUE(follow_up->Wait(absl::Seconds(5)).Await().ok());
+
+  client->Abort(absl::CancelledError("Test finished")).IgnoreError();
+  server->Abort(absl::CancelledError("Test finished")).IgnoreError();
+  pair.first->Abort(absl::CancelledError("Test finished")).IgnoreError();
+  pair.second->Abort(absl::CancelledError("Test finished")).IgnoreError();
+}
+
+TEST(SessionTest,
+     PartialOutgoingSendFailureRetiresActionStatusWithoutAbortingStream) {
+  class FailSecondSendStream final : public net::WireStream {
+   public:
+    explicit FailSecondSendStream(std::shared_ptr<net::WireStream> inner)
+        : inner_(std::move(inner)) {}
+
+    bool PreservesObjects() const override {
+      return inner_->PreservesObjects();
+    }
+
+    absl::Status Send(data::WireMessage message) override {
+      return SendValidated(std::move(message));
+    }
+
+    absl::Status SendValidated(data::WireMessage message) override {
+      const int n = sends_.fetch_add(1, std::memory_order_relaxed);
+      if (fail_next_ && n == fail_index_) {
+        return absl::UnavailableError("Injected second-frame send failure");
+      }
+      return inner_->SendValidated(std::move(message));
+    }
+
+    a11::Task Start(net::OnMessage on_message, net::OnDone on_done) override {
+      return inner_->Start(std::move(on_message), std::move(on_done));
+    }
+
+    a11::Task Accept(net::OnMessage on_message, net::OnDone on_done) override {
+      return inner_->Accept(std::move(on_message), std::move(on_done));
+    }
+
+    absl::Status HalfClose(data::ByteMap trailers) override {
+      return inner_->HalfClose(std::move(trailers));
+    }
+
+    a11::Task DrainOutgoingMessages() override {
+      return inner_->DrainOutgoingMessages();
+    }
+
+    absl::Status Abort(absl::Status status) override {
+      return inner_->Abort(std::move(status));
+    }
+
+    absl::Status SetDeadline(absl::Time deadline) override {
+      return inner_->SetDeadline(deadline);
+    }
+
+    absl::Time deadline() const override { return inner_->deadline(); }
+
+    absl::Status GetStatus() const override { return inner_->GetStatus(); }
+
+    std::optional<data::ByteMap> GetTrailers() const override {
+      return inner_->GetTrailers();
+    }
+
+    std::string GetId() const override { return inner_->GetId(); }
+
+    void* absl_nullable GetImpl() const override { return inner_->GetImpl(); }
+
+    bool ValidatesIncomingMessages() const override {
+      return inner_->ValidatesIncomingMessages();
+    }
+
+    void FailAtSendIndex(int index) {
+      fail_index_ = index;
+      fail_next_ = true;
+    }
+
+   private:
+    std::shared_ptr<net::WireStream> inner_;
+    std::atomic<int> sends_{0};
+    int fail_index_ = -1;
+    bool fail_next_ = false;
+  };
+
+  auto registry = std::make_shared<actions::ActionRegistry>();
+  actions::ActionSchema schema;
+  schema.name = "big_input_echo";
+  schema.inputs.emplace("in", actions::ActionPortSchema{
+                                  .name = "in",
+                                  .type = "application/octet-stream",
+                              });
+  schema.outputs.emplace("out", actions::ActionPortSchema{
+                                    .name = "out",
+                                    .type = "application/octet-stream",
+                                    .unary = true,
+                                });
+  ASSERT_TRUE(
+      registry
+          ->Register(schema.name, schema,
+                     [](std::shared_ptr<actions::Action> action) -> a11::Task {
+                       return a11::SubmitTask([action = std::move(
+                                                   action)]() -> absl::Status {
+                         ABSL_ASSIGN_OR_RETURN(
+                             std::shared_ptr<nodes::AsyncNode> out,
+                             action->GetOutput("out"));
+                         return out
+                             ->Finalize(data::Chunk{.data = "server-done"},
+                                        {.wait = true, .close = true, .seq = 0})
+                             .Await()
+                             .status();
+                       });
+                     })
+          .ok());
+
+  SessionOptions opts = TestOptions();
+  opts.max_single_message_size = 512;
+
+  std::atomic<int> client_stream_done{0};
+  auto client = *Session::CreateShared(
+      "client-partial", {},
+      [&](std::shared_ptr<net::WireStream>, std::shared_ptr<Session>) {
+        client_stream_done.fetch_add(1, std::memory_order_relaxed);
+        return a11::ReadyTask();
+      },
+      {}, opts);
+  auto server = *Session::CreateShared("server-partial", {}, {}, {}, opts,
+                                       nullptr, registry);
+
+  const auto pair = *net::InProcessWireStream::CreatePair();
+  auto wrapped_client_stream =
+      std::make_shared<FailSecondSendStream>(pair.first);
+  ASSERT_TRUE(client->AddStream(wrapped_client_stream, StreamMode::kStart)
+                  ->Await(absl::Now() + absl::Seconds(5))
+                  .ok());
+  ASSERT_TRUE(server->AddStream(pair.second, StreamMode::kAccept)
+                  ->Await(absl::Now() + absl::Seconds(5))
+                  .ok());
+
+  // Populate two chunks whose combined size forces PackFragmentsRespectingLimit
+  // to split outgoing into at least 2 WireMessages (ActionMessage in [0],
+  // piggybacked input fragment in [1]).
+  auto broken =
+      *actions::Action::Create(schema, "partial-call", {}, client->GetNodeMap(),
+                               wrapped_client_stream, client);
+  auto input_node = *broken->GetInput("in");
+  ASSERT_TRUE(
+      input_node->PutChunk(data::Chunk{.data = std::string(300, 'a')}, 0, false)
+          .Await()
+          .ok());
+  ASSERT_TRUE(
+      input_node->PutChunk(data::Chunk{.data = std::string(300, 'b')}, 1, true)
+          .Await()
+          .ok());
+  ASSERT_TRUE(input_node->Close().Await().ok());
+
+  wrapped_client_stream->FailAtSendIndex(1);
+  absl::Status call_status =
+      broken->Call().Await(absl::Now() + absl::Seconds(5)).status();
+  ASSERT_EQ(call_status.code(), absl::StatusCode::kUnavailable);
+
+  // Give the server time to finish "partial-call" and send back its
+  // partial-call#__status__ frame. The client session must absorb it via
+  // retired_action_statuses without aborting the WireStream.
+  thread::SleepFor(absl::Milliseconds(50));
+  EXPECT_EQ(client_stream_done.load(), 0);
+  EXPECT_TRUE(pair.first->GetStatus().ok()) << pair.first->GetStatus();
+
+  // Subsequent action on the same session and stream must succeed cleanly.
+  auto ok_action = *actions::Action::Create(schema, "healthy-after-partial", {},
+                                            client->GetNodeMap(),
+                                            wrapped_client_stream, client);
+  auto ok_input = *ok_action->GetInput("in");
+  ASSERT_TRUE(ok_input->Finalize(data::Chunk{.data = "ok"}, {.wait = true})
+                  .Await()
+                  .ok());
+  ASSERT_TRUE(ok_action->Call().Await(absl::Now() + absl::Seconds(5)).ok());
+  auto out = *ok_action->GetOutput("out");
+  auto reply = out->NextChunk().Await(absl::Now() + absl::Seconds(5));
+  ASSERT_TRUE(reply.ok()) << reply.status();
+  ASSERT_TRUE(reply->has_value());
+  EXPECT_EQ((**reply).data, "server-done");
+  ASSERT_TRUE(ok_action->Wait(absl::Seconds(5)).Await().ok());
+
+  client->Abort(absl::CancelledError("Test finished")).IgnoreError();
+  server->Abort(absl::CancelledError("Test finished")).IgnoreError();
+  pair.first->Abort(absl::CancelledError("Test finished")).IgnoreError();
+  pair.second->Abort(absl::CancelledError("Test finished")).IgnoreError();
 }
 
 }  // namespace

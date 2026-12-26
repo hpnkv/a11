@@ -745,6 +745,7 @@ class AsyncNode : public std::enable_shared_from_this<AsyncNode>,
   }
 
   struct SlowState;
+  struct DirectWriteWaitState;
 
   static constexpr std::uint32_t kLogicalStarted = 1U << 0;
   static constexpr std::uint32_t kLogicalEnded = 1U << 1;
@@ -806,6 +807,10 @@ class AsyncNode : public std::enable_shared_from_this<AsyncNode>,
   NextLogicalFragmentsSlow(size_t limit, absl::Duration timeout);
   [[nodiscard]] bool CanUseDirectWriteLocked() const
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  std::shared_ptr<DirectWriteWaitState> ReleaseDirectWriteInFlightLocked()
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  static void NotifyDirectWriteWaiters(
+      std::shared_ptr<DirectWriteWaitState> wait_state);
   absl::StatusOr<std::uint32_t> RunDirectPutSync(
       data::Chunk* absl_nonnull chunk, std::optional<std::uint32_t> seq,
       bool final, bool release_in_flight, bool already_validated = false);

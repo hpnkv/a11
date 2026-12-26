@@ -33,6 +33,7 @@
 #include <absl/container/flat_hash_set.h>
 #include <absl/container/inlined_vector.h>
 #include <absl/functional/any_invocable.h>
+#include <absl/log/log.h>
 #include <absl/status/status.h>
 #include <absl/status/status_macros.h>
 #include <absl/status/statusor.h>
@@ -72,9 +73,31 @@ namespace {
 
 bool IsLocalTerminalConflict(const std::shared_ptr<nodes::AsyncNode>& node,
                              const absl::Status& status, bool normal_close) {
-  return absl::IsFailedPrecondition(status) &&
-         (node->WasWriterCancelled() ||
-          (normal_close && node->GetWriterAbortStatus().has_value()));
+  if (!absl::IsFailedPrecondition(status)) {
+    return false;
+  }
+  if (node->WasWriterCancelled() || node->GetWriterAbortStatus().has_value()) {
+    return true;
+  }
+  if (!normal_close) {
+    const std::optional<std::optional<absl::Status>> write_status =
+        node->GetChunkStore()->TryGetWriteStatusSync();
+    if (write_status.has_value() && write_status->has_value()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool IsLocalAbortWriteConflict(const std::shared_ptr<nodes::AsyncNode>& node,
+                               const absl::Status& status) {
+  const std::optional<absl::Status> abort = node->GetWriterAbortStatus();
+  if (abort.has_value()) {
+    return *abort == status || absl::IsFailedPrecondition(status);
+  }
+  return node->WasWriterCancelled() &&
+         (absl::IsAborted(status) || absl::IsCancelled(status) ||
+          absl::IsFailedPrecondition(status));
 }
 
 enum class Phase { kOpen, kClosing, kAborted };
@@ -821,6 +844,23 @@ void Session::UntrackAction(const std::shared_ptr<actions::Action>& action) {
   }
 }
 
+void Session::UntrackActionAndExpectRetiredStatus(
+    const std::shared_ptr<actions::Action>& action) {
+  if (action == nullptr) {
+    return;
+  }
+  const std::string id = action->GetId();
+  {
+    thread::MutexLock lock(&state_->mu);
+    if (state_->phase == Phase::kOpen &&
+        !state_->retired_action_statuses.contains(id) &&
+        state_->retired_action_statuses.size() < 1024) {
+      state_->retired_action_statuses.emplace(id);
+    }
+  }
+  UntrackAction(action);
+}
+
 std::shared_ptr<actions::ActionLimiter> Session::GetActionLimiter(
     bool nested) const {
   thread::MutexLock lock(&state_->mu);
@@ -948,7 +988,8 @@ a11::Future<std::uint32_t> Session::DispatchNodeFragmentValidated(
       action->SetDispatchStatus(*protocol_status);
       return a11::CompletedFuture<std::uint32_t>(fallback_seq);
     }
-    if ((*node)->GetWriterAbortStatus().has_value()) {
+    if ((*node)->GetWriterAbortStatus().has_value() ||
+        (*node)->WasWriterCancelled()) {
       return a11::CompletedFuture<std::uint32_t>(fallback_seq);
     }
     std::shared_ptr<nodes::AsyncNode> owned = *std::move(node);
@@ -957,8 +998,7 @@ a11::Future<std::uint32_t> Session::DispatchNodeFragmentValidated(
     if (stored_future.IsReady()) {
       absl::StatusOr<std::uint32_t> stored = stored_future.Await();
       if (!stored.ok()) {
-        const std::optional<absl::Status> abort = owned->GetWriterAbortStatus();
-        if (abort.has_value() && *abort == stored.status()) {
+        if (IsLocalAbortWriteConflict(owned, stored.status())) {
           return a11::CompletedFuture<std::uint32_t>(fallback_seq);
         }
         return a11::FailedFuture<std::uint32_t>(stored.status());
@@ -982,9 +1022,7 @@ a11::Future<std::uint32_t> Session::DispatchNodeFragmentValidated(
             // A write refused because the writer was aborted is not this
             // dispatch's failure: the peer is told through the abort, and the
             // fragment is accounted for. Same rule as the fiber path had.
-            const std::optional<absl::Status> abort =
-                owned->GetWriterAbortStatus();
-            if (abort.has_value() && *abort == stored.status()) {
+            if (IsLocalAbortWriteConflict(owned, stored.status())) {
               return fallback_seq;
             }
             return stored.status();
@@ -1042,7 +1080,7 @@ a11::Future<std::uint32_t> Session::DispatchNodeFragmentValidated(
         return a11::FailedFuture<std::uint32_t>(writable.status());
       }
       if ((*node)->GetWriterAbortStatus().has_value() ||
-          (!*writable && !close_marker)) {
+          (*node)->WasWriterCancelled() || (!*writable && !close_marker)) {
         return a11::CompletedFuture<std::uint32_t>(seq);
       }
       const bool normal_close = close_marker && carried->ok();
@@ -1098,7 +1136,8 @@ a11::Future<std::uint32_t> Session::DispatchNodeFragmentValidated(
         return seq;
       }
       ABSL_RETURN_IF_ERROR(mirror->IsWritable().Await().status());
-      if (mirror->GetWriterAbortStatus().has_value()) {
+      if (mirror->GetWriterAbortStatus().has_value() ||
+          mirror->WasWriterCancelled()) {
         return seq;
       }
       const bool normal_close = closed.ok();
@@ -1157,7 +1196,8 @@ a11::Future<std::uint32_t> Session::DispatchNodeFragmentValidated(
             "An ordinary node cannot be aborted with an OK status");
       }
       ABSL_ASSIGN_OR_RETURN(bool writable, node->IsWritable().Await());
-      if (writable && !node->GetWriterAbortStatus().has_value()) {
+      if (writable && !node->GetWriterAbortStatus().has_value() &&
+          !node->WasWriterCancelled()) {
         const auto applied = node->AbortWithStatus(decoded).Await().status();
         if (!applied.ok() && !IsLocalTerminalConflict(node, applied, false)) {
           return applied;
@@ -1165,13 +1205,13 @@ a11::Future<std::uint32_t> Session::DispatchNodeFragmentValidated(
       }
       return fragment.seq.value_or(0);
     }
-    if (node->GetWriterAbortStatus().has_value()) {
+    if (node->GetWriterAbortStatus().has_value() ||
+        node->WasWriterCancelled()) {
       return fragment.seq.value_or(0);
     }
     absl::StatusOr<std::uint32_t> stored = node->PutFragment(fragment).Await();
     if (!stored.ok()) {
-      const std::optional<absl::Status> abort = node->GetWriterAbortStatus();
-      if (abort.has_value() && *abort == stored.status()) {
+      if (IsLocalAbortWriteConflict(node, stored.status())) {
         return fragment.seq.value_or(0);
       }
       return stored.status();
@@ -2180,6 +2220,10 @@ a11::Task Session::HandleStreamMessage(
           self->NotifyStateChanged();
         }
         if (!callback_status.ok() && !session_aborted) {
+          LOG(WARNING) << "Session " << self->state_->id << " aborting stream "
+                       << stream_state->id
+                       << " after message callback failure: "
+                       << callback_status;
           (void)stream_state->stream->Abort(callback_status);
         }
         return absl::OkStatus();
@@ -2405,6 +2449,9 @@ void Session::ProcessStreamMessages(
       NotifyStateChanged();
     }
     if (!callback_status.ok() && !session_aborted) {
+      LOG(WARNING) << "Session " << state_->id << " aborting stream "
+                   << stream_state->id
+                   << " after message callback failure: " << callback_status;
       (void)stream_state->stream->Abort(callback_status);
       return;
     }

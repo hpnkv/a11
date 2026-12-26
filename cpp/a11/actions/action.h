@@ -573,13 +573,22 @@ class Action final : public std::enable_shared_from_this<Action>,
   };
 
   struct DispatchState {
+    enum class SendPhase : std::uint8_t {
+      kPreparing = 0,
+      kSending = 1,
+      kSent = 2,
+      kAborted = 3,
+    };
+
     DispatchState() : future(promise.future()) {}
 
     std::optional<absl::Status> status;
     a11::Promise<a11::Unit> promise;
     a11::Task future;
+    SendPhase send_phase = SendPhase::kPreparing;
     bool peer_finished = false;
     bool cancellation_pending = false;
+    bool deferred_remote_cancel = false;
     std::optional<a11::Promise<a11::Unit>> cleanup;
   };
 
@@ -845,7 +854,7 @@ class Action final : public std::enable_shared_from_this<Action>,
   void AbortLocalCallOutputs(const absl::Status& status);
   void FinishCallCleanup(bool peer_finished, bool cancellation_finished);
   absl::Status TrackInSession(const std::shared_ptr<service::Session>& session);
-  void UntrackFromSession();
+  void UntrackFromSession(bool expect_retired_status = false);
   void SetDispatchStatus(absl::Status status);
   void SetCompletionStatus(const absl::Status& status);
   [[nodiscard]] bool ClearOutputsAfterRunEnabled() const;

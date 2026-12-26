@@ -21,6 +21,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <absl/log/log_sink.h>
@@ -1100,6 +1101,54 @@ TEST(AsyncNodeTest, NodeMapTransparentLookupForLocalAndCustomStores) {
   EXPECT_EQ(*custom_map->Discard(std::string_view(long_id), custom_node),
             custom_node);
   EXPECT_EQ(custom_map->Size(), 0U);
+}
+
+TEST(AsyncNodeTest,
+     DirectPutValidatedRacingAbortWithStatusNeverReturnsRawFailedPrecondition) {
+  const absl::Status cancel_status = absl::CancelledError("cancelled call");
+  for (int iter = 0; iter < 400; ++iter) {
+    auto store = *stores::LocalChunkStore::CreateShared(
+        absl::StrCat("race-node-", iter));
+    auto node = *AsyncNode::CreateShared(store);
+
+    std::atomic<bool> go{false};
+    absl::Status put_status = absl::OkStatus();
+    absl::Status abort_status = absl::OkStatus();
+
+    std::thread putter([&] {
+      while (!go.load(std::memory_order_acquire)) {}
+      data::NodeFragment fragment{
+          .id = absl::StrCat("race-node-", iter),
+          .data = data::Chunk{.data = "payload"},
+          .seq = 0,
+          .continued = (iter % 2) == 0,
+      };
+      put_status = node->PutFragmentValidated(std::move(fragment))
+                       .Await(absl::Now() + absl::Seconds(5))
+                       .status();
+      if ((iter % 3) == 0) {
+        (void)node->Close().Await(absl::Now() + absl::Seconds(5));
+      }
+    });
+
+    std::thread aborter([&] {
+      while (!go.load(std::memory_order_acquire)) {}
+      abort_status = node->AbortWithStatus(cancel_status)
+                         .Await(absl::Now() + absl::Seconds(5))
+                         .status();
+    });
+
+    go.store(true, std::memory_order_release);
+    putter.join();
+    aborter.join();
+
+    if (!put_status.ok()) {
+      EXPECT_EQ(put_status.code(), absl::StatusCode::kCancelled)
+          << "iter=" << iter << " status=" << put_status;
+    }
+    EXPECT_TRUE(abort_status.ok() || absl::IsFailedPrecondition(abort_status))
+        << "iter=" << iter << " abort_status=" << abort_status;
+  }
 }
 
 }  // namespace

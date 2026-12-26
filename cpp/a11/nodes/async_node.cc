@@ -303,6 +303,12 @@ void LogIfFailed(const a11::Future<T>& pending, std::string_view what,
 
 }  // namespace
 
+struct AsyncNode::DirectWriteWaitState {
+  thread::Mutex mu;
+  thread::CondVar cv;
+  bool drained ABSL_GUARDED_BY(mu) = false;
+};
+
 struct AsyncNode::SlowState {
   stores::ChunkStoreReaderOptions reader_options{};
   stores::ChunkStoreWriterOptions writer_options{};
@@ -310,9 +316,11 @@ struct AsyncNode::SlowState {
   std::shared_ptr<stores::LogicalChunkStoreReader> logical_reader;
   std::shared_ptr<stores::ChunkStoreWriter> writer;
   std::shared_ptr<data::SerializationRegistry> serialization_registry;
+  std::shared_ptr<DirectWriteWaitState> direct_write_wait;
   std::string logical_mimetype;
   std::string node_map_key;
   std::uint64_t reader_generation = 0;
+  std::uint32_t writer_escalating = 0;
 };
 
 AsyncNode::AsyncNode(std::shared_ptr<stores::ChunkStore> store,
@@ -904,9 +912,32 @@ bool AsyncNode::CanUseDirectWriteLocked() const {
   if (slow_ == nullptr) {
     return true;
   }
-  return slow_->writer == nullptr && !slow_->writer_options.sticky_mimetype &&
+  return slow_->writer == nullptr && slow_->writer_escalating == 0 &&
+         !slow_->writer_options.sticky_mimetype &&
          slow_->writer_options.offset == 0 &&
          !slow_->writer_options.num_chunks_to_buffer.has_value();
+}
+
+std::shared_ptr<AsyncNode::DirectWriteWaitState>
+AsyncNode::ReleaseDirectWriteInFlightLocked() {
+  --direct_writes_in_flight_;
+  if (direct_writes_in_flight_ == 0 && slow_ != nullptr &&
+      slow_->direct_write_wait != nullptr) {
+    return std::move(slow_->direct_write_wait);
+  }
+  return nullptr;
+}
+
+void AsyncNode::NotifyDirectWriteWaiters(
+    std::shared_ptr<DirectWriteWaitState> wait_state) {
+  if (wait_state == nullptr) {
+    return;
+  }
+  {
+    thread::MutexLock lock(&wait_state->mu);
+    wait_state->drained = true;
+  }
+  wait_state->cv.SignalAll();
 }
 
 absl::StatusOr<std::uint32_t> AsyncNode::RunDirectPutSync(
@@ -940,16 +971,38 @@ absl::StatusOr<std::uint32_t> AsyncNode::RunDirectPutSync(
     }
   }
 
-  thread::internal::SpinLockGuard lock(&mu_);
-  if (release_in_flight) {
-    --direct_writes_in_flight_;
+  std::shared_ptr<DirectWriteWaitState> wait_to_notify;
+  std::shared_ptr<stores::ChunkStoreWriter> writer_for_abort_check;
+  {
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (release_in_flight) {
+      wait_to_notify = ReleaseDirectWriteInFlightLocked();
+    }
+    if (HasFlagLocked(kHasDirectWriterAbortStatus)) {
+      SetDirectWriterStatusLocked(direct_writer_abort_status_);
+      result = direct_writer_abort_status_;
+    } else if (!result.ok()) {
+      if (absl::IsFailedPrecondition(result.status()) && slow_ != nullptr &&
+          slow_->writer != nullptr) {
+        writer_for_abort_check = slow_->writer;
+      } else {
+        SetDirectWriterStatusLocked(result.status());
+      }
+    }
   }
-  if (HasFlagLocked(kHasDirectWriterAbortStatus)) {
-    SetDirectWriterStatusLocked(direct_writer_abort_status_);
-    return direct_writer_abort_status_;
-  }
-  if (!result.ok()) {
-    SetDirectWriterStatusLocked(result.status());
+  NotifyDirectWriteWaiters(std::move(wait_to_notify));
+  if (writer_for_abort_check != nullptr) {
+    if (const std::optional<absl::Status> writer_abort =
+            writer_for_abort_check->GetAbortStatus();
+        writer_abort.has_value()) {
+      result = *writer_abort;
+    } else if (writer_for_abort_check->WasCancelled()) {
+      result = absl::AbortedError("ChunkStoreWriter was cancelled");
+    }
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (!HasFlagLocked(kHasDirectWriterStatus)) {
+      SetDirectWriterStatusLocked(result.status());
+    }
   }
   return result;
 }
@@ -966,17 +1019,20 @@ absl::Status AsyncNode::RunDirectCloseSync() {
     operation_status = absl::DataLossError(
         "ChunkStore closed with a different status than requested");
   }
+  std::shared_ptr<DirectWriteWaitState> wait_to_notify;
   {
     thread::internal::SpinLockGuard lock(&mu_);
     if (!HasFlagLocked(kHasDirectWriterStatus)) {
       SetDirectWriterStatusLocked(operation_status);
     }
-    --direct_writes_in_flight_;
+    wait_to_notify = ReleaseDirectWriteInFlightLocked();
   }
+  NotifyDirectWriteWaiters(std::move(wait_to_notify));
   return operation_status;
 }
 
 absl::StatusOr<std::shared_ptr<stores::ChunkStoreWriter>> AsyncNode::writer() {
+  bool escalating = false;
   while (true) {
     stores::ChunkStoreWriterOptions options;
     bool has_status = false;
@@ -984,21 +1040,45 @@ absl::StatusOr<std::shared_ptr<stores::ChunkStoreWriter>> AsyncNode::writer() {
     std::optional<absl::Status> abort_status;
     bool closed = false;
     bool cancelled = false;
+    std::shared_ptr<DirectWriteWaitState> wait_state;
     {
       thread::internal::SpinLockGuard lock(&mu_);
       if (slow_ != nullptr && slow_->writer != nullptr) {
+        if (escalating) {
+          --slow_->writer_escalating;
+        }
         return slow_->writer;
       }
-      options = WriterOptionsLocked();
-      has_status = HasFlagLocked(kHasDirectWriterStatus);
-      if (has_status) {
-        direct_status = direct_writer_status_;
+      SlowState* slow = EnsureSlowLocked();
+      if (!escalating) {
+        ++slow->writer_escalating;
+        escalating = true;
       }
-      if (HasFlagLocked(kHasDirectWriterAbortStatus)) {
-        abort_status = direct_writer_abort_status_;
+      if (direct_writes_in_flight_ > 0) {
+        if (slow->direct_write_wait == nullptr) {
+          slow->direct_write_wait = std::make_shared<DirectWriteWaitState>();
+        }
+        wait_state = slow->direct_write_wait;
+      } else {
+        options = WriterOptionsLocked();
+        has_status = HasFlagLocked(kHasDirectWriterStatus);
+        if (has_status) {
+          direct_status = direct_writer_status_;
+        }
+        if (HasFlagLocked(kHasDirectWriterAbortStatus)) {
+          abort_status = direct_writer_abort_status_;
+        }
+        closed = HasFlagLocked(kDirectWriterClosed);
+        cancelled = HasFlagLocked(kDirectWriterCancelled);
       }
-      closed = HasFlagLocked(kDirectWriterClosed);
-      cancelled = HasFlagLocked(kDirectWriterCancelled);
+    }
+
+    if (wait_state != nullptr) {
+      thread::MutexLock lock(&wait_state->mu);
+      while (!wait_state->drained) {
+        wait_state->cv.Wait(&wait_state->mu);
+      }
+      continue;
     }
 
     absl::StatusOr<std::shared_ptr<stores::ChunkStoreWriter>> created =
@@ -1007,30 +1087,40 @@ absl::StatusOr<std::shared_ptr<stores::ChunkStoreWriter>> AsyncNode::writer() {
                          cancelled)
                    : stores::ChunkStoreWriter::Create(store_, options);
     if (!created.ok()) {
+      thread::internal::SpinLockGuard lock(&mu_);
+      --slow_->writer_escalating;
       return created.status();
     }
 
     std::shared_ptr<stores::ChunkStoreWriter> discarded;
+    std::shared_ptr<stores::ChunkStoreWriter> installed;
     {
       thread::internal::SpinLockGuard lock(&mu_);
       SlowState* slow = EnsureSlowLocked();
       if (slow->writer != nullptr) {
+        --slow->writer_escalating;
         discarded = std::move(*created);
-        return slow->writer;
+        installed = slow->writer;
+      } else {
+        const bool state_unchanged =
+            direct_writes_in_flight_ == 0 &&
+            has_status == HasFlagLocked(kHasDirectWriterStatus) &&
+            closed == HasFlagLocked(kDirectWriterClosed) &&
+            cancelled == HasFlagLocked(kDirectWriterCancelled) &&
+            abort_status.has_value() ==
+                HasFlagLocked(kHasDirectWriterAbortStatus);
+        if (state_unchanged) {
+          slow->writer = std::move(*created);
+          --slow->writer_escalating;
+          return slow->writer;
+        }
+        discarded = std::move(*created);
       }
-      const bool state_unchanged =
-          has_status == HasFlagLocked(kHasDirectWriterStatus) &&
-          closed == HasFlagLocked(kDirectWriterClosed) &&
-          cancelled == HasFlagLocked(kDirectWriterCancelled) &&
-          abort_status.has_value() ==
-              HasFlagLocked(kHasDirectWriterAbortStatus);
-      if (state_unchanged) {
-        slow->writer = std::move(*created);
-        return slow->writer;
-      }
-      discarded = std::move(*created);
     }
     discarded.reset();
+    if (installed != nullptr) {
+      return installed;
+    }
   }
 }
 
@@ -1309,13 +1399,19 @@ a11::Future<std::uint32_t> AsyncNode::PutFragmentValidated(
   std::optional<absl::Status> already_stopped;
   {
     thread::internal::SpinLockGuard lock(&mu_);
-    if (CanUseDirectWriteLocked()) {
+    if (CanUseDirectWriteLocked() && direct_writes_in_flight_ == 0) {
       if (HasFlagLocked(kHasDirectWriterStatus)) {
         already_stopped = direct_writer_status_.ok()
                               ? absl::FailedPreconditionError(
                                     "ChunkStoreWriter has already stopped")
                               : direct_writer_status_;
+      } else if (HasFlagLocked(kDirectWriterClosed)) {
+        already_stopped =
+            HasFlagLocked(kHasDirectWriterAbortStatus)
+                ? direct_writer_abort_status_
+                : absl::FailedPreconditionError("ChunkStoreWriter is closing");
       } else {
+        flags_ |= kDirectWriterStarted;
         ++direct_writes_in_flight_;
         use_direct = true;
       }
@@ -1443,14 +1539,16 @@ a11::Task AsyncNode::Finalize(data::Chunk chunk, FinalizeOptions options) {
     }
     absl::Status close_status;
     if (!put_result.ok()) {
+      std::shared_ptr<DirectWriteWaitState> wait_to_notify;
       {
         thread::internal::SpinLockGuard lock(&mu_);
         if (!HasFlagLocked(kDirectWriterCancelled) &&
             !HasFlagLocked(kHasDirectWriterAbortStatus)) {
           flags_ &= ~kDirectWriterClosed;
         }
-        --direct_writes_in_flight_;
+        wait_to_notify = ReleaseDirectWriteInFlightLocked();
       }
+      NotifyDirectWriteWaiters(std::move(wait_to_notify));
       close_status = put_result.status();
     } else {
       close_status = RunDirectCloseSync();

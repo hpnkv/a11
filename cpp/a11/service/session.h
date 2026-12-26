@@ -448,6 +448,8 @@ class Session : public std::enable_shared_from_this<Session>,
 
   absl::Status TrackAction(const std::shared_ptr<actions::Action>& action);
   void UntrackAction(const std::shared_ptr<actions::Action>& action);
+  void UntrackActionAndExpectRetiredStatus(
+      const std::shared_ptr<actions::Action>& action);
   [[nodiscard]] bool HasCustomActionIds() const;
   void MarkCustomActionId();
   std::shared_ptr<actions::ActionLimiter> GetActionLimiter(bool nested) const;

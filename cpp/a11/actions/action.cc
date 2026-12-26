@@ -955,7 +955,8 @@ absl::Status Action::BindStream(std::shared_ptr<net::WireStream> stream) {
                               &dropped_nodes);
     }
     cancel_peer = stream_ != nullptr && mode_locked() == Mode::kCall &&
-                  flag_locked(kFlagCancelRequested);
+                  flag_locked(kFlagCancelRequested) && dispatch_ != nullptr &&
+                  dispatch_->send_phase == DispatchState::SendPhase::kSent;
   }
   // A cancellation can be lost with its former physical stream. Repeat only
   // that idempotent control message on the same logical Session; a retired
@@ -1803,16 +1804,20 @@ a11::Future<std::shared_ptr<Action>> Action::Call(data::ByteMap wire_headers) {
   const auto fail_call = [this, &dispatch_receipt](absl::Status status) {
     std::unique_ptr<DispatchState> dispatch;
     absl::InlinedVector<std::shared_ptr<nodes::AsyncNode>, 1> dropped;
+    bool cancelled = false;
     {
       thread::internal::SpinLockGuard lock(&mu_);
-      set_mode_locked(Mode::kNone);
-      dispatch = std::exchange(dispatch_, nullptr);
-      if (dispatch_receipt != nullptr) {
-        ClearPortBindingFlag(&port_bindings_, dispatch_receipt,
-                             PortBinding::kOutput, &dropped);
+      cancelled = flag_locked(kFlagCancelRequested);
+      if (!cancelled) {
+        set_mode_locked(Mode::kNone);
+        dispatch = std::exchange(dispatch_, nullptr);
+        if (dispatch_receipt != nullptr) {
+          ClearPortBindingFlag(&port_bindings_, dispatch_receipt,
+                               PortBinding::kOutput, &dropped);
+        }
       }
     }
-    if (dispatch_receipt != nullptr) {
+    if (!cancelled && dispatch_receipt != nullptr) {
       const auto id = dispatch_receipt->GetId();
       if (const auto nodes = GetNodeMap(); nodes != nullptr && id.ok()) {
         nodes->Discard(*id, dispatch_receipt).IgnoreError();
@@ -1876,6 +1881,14 @@ a11::Future<std::shared_ptr<Action>> Action::Call(data::ByteMap wire_headers) {
   }
   std::shared_ptr<service::Session> session = GetSession();
   if (session != nullptr) {
+    bool already_cancelled = false;
+    {
+      thread::internal::SpinLockGuard lock(&mu_);
+      already_cancelled = flag_locked(kFlagCancelRequested);
+    }
+    if (already_cancelled) {
+      return fail_call(CancelledStatus());
+    }
     status = TrackInSession(session);
     if (!status.ok()) {
       return fail_call(status);
@@ -1899,13 +1912,27 @@ a11::Future<std::shared_ptr<Action>> Action::Call(data::ByteMap wire_headers) {
 
   std::vector<std::shared_ptr<nodes::AsyncNode>> newly_attached;
   std::vector<data::NodeFragment> piggybacked;
-  const auto rollback_call = [&](absl::Status error) {
+  const auto rollback_call = [&](absl::Status error,
+                                 bool action_message_sent = false) {
     if (stream != nullptr) {
       for (const auto& attached : newly_attached) {
         attached->DetachStream(stream).IgnoreError();
       }
     }
-    UntrackFromSession();
+    UntrackFromSession(/*expect_retired_status=*/action_message_sent);
+    bool cancelled = false;
+    {
+      thread::internal::SpinLockGuard lock(&mu_);
+      cancelled = flag_locked(kFlagCancelRequested);
+      if (dispatch_ != nullptr && !action_message_sent) {
+        dispatch_->send_phase = DispatchState::SendPhase::kAborted;
+      }
+    }
+    if (cancelled) {
+      ReleaseNodesAfterRun().IgnoreError();
+      FinishCallCleanup(/*peer_finished=*/true,
+                        /*cancellation_finished=*/false);
+    }
     return fail_call(std::move(error));
   };
 
@@ -2061,18 +2088,39 @@ a11::Future<std::shared_ptr<Action>> Action::Call(data::ByteMap wire_headers) {
     return rollback_call(outgoing.status());
   }
 
+  bool cancelled_before_send = false;
+  {
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (flag_locked(kFlagCancelRequested) || dispatch_ == nullptr ||
+        dispatch_->send_phase != DispatchState::SendPhase::kPreparing) {
+      cancelled_before_send = true;
+    } else {
+      dispatch_->send_phase = DispatchState::SendPhase::kSending;
+    }
+  }
+  if (cancelled_before_send) {
+    return rollback_call(CancelledStatus());
+  }
+
+  bool action_message_sent = false;
   if (stream != nullptr) {
-    for (data::WireMessage& wire : *outgoing) {
-      status = stream->SendValidated(std::move(wire));
+    for (size_t index = 0; index < outgoing->size(); ++index) {
+      status = stream->SendValidated(std::move((*outgoing)[index]));
       if (!status.ok()) {
         break;
       }
+      if (index == 0) {
+        action_message_sent = true;
+      }
     }
   } else if (session != nullptr) {
-    for (data::WireMessage& wire : *outgoing) {
-      status = session->Send(std::move(wire));
+    for (size_t index = 0; index < outgoing->size(); ++index) {
+      status = session->Send(std::move((*outgoing)[index]));
       if (!status.ok()) {
         break;
+      }
+      if (index == 0) {
+        action_message_sent = true;
       }
     }
   } else {
@@ -2080,17 +2128,50 @@ a11::Future<std::shared_ptr<Action>> Action::Call(data::ByteMap wire_headers) {
         "Calling an Action requires an attached WireStream or Session");
   }
 
+  bool send_deferred_cancel = false;
+  {
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (dispatch_ != nullptr) {
+      if (action_message_sent) {
+        dispatch_->send_phase = DispatchState::SendPhase::kSent;
+        send_deferred_cancel =
+            std::exchange(dispatch_->deferred_remote_cancel, false);
+      } else {
+        dispatch_->send_phase = DispatchState::SendPhase::kAborted;
+        dispatch_->deferred_remote_cancel = false;
+      }
+    }
+  }
+  if (action_message_sent && send_deferred_cancel) {
+    SendRemoteCancel().IgnoreError();
+  }
+
   if (!status.ok()) {
-    return rollback_call(status);
+    if (action_message_sent && !send_deferred_cancel) {
+      SendRemoteCancel().IgnoreError();
+    }
+    return rollback_call(status, action_message_sent);
   }
 
   absl::InlinedVector<std::shared_ptr<nodes::AsyncNode>, 2> dropped_nodes;
+  bool detach_newly_attached = false;
   {
     thread::internal::SpinLockGuard lock(&mu_);
     ClearAllPortBindingFlag(&port_bindings_, PortBinding::kDeferredInputBind,
                             &dropped_nodes);
+    if (flag_locked(kFlagCancelRequested) ||
+        flag_locked(kFlagHasCompletionStatus)) {
+      detach_newly_attached = true;
+    } else {
+      for (const auto& attached : newly_attached) {
+        AddPortBindingFlag(&port_bindings_, attached,
+                           PortBinding::kStreamBound);
+      }
+    }
+  }
+  if (detach_newly_attached && stream != nullptr) {
     for (const auto& attached : newly_attached) {
-      AddPortBindingFlag(&port_bindings_, attached, PortBinding::kStreamBound);
+      attached->DetachStream(stream).IgnoreError();
     }
   }
 
@@ -2359,6 +2440,8 @@ absl::Status Action::Cancel() {
   a11::Task task;
   std::shared_ptr<ActionLimiter> acquired_limiter;
   a11::Semaphore::Permit acquired_permit;
+  bool cancel_send_remote = false;
+  bool cancel_remove_from_session = false;
   {
     thread::internal::SpinLockGuard lock(&mu_);
     if (flag_locked(kFlagHasCompletionStatus) || flag_locked(kFlagFinishing) ||
@@ -2375,6 +2458,28 @@ absl::Status Action::Cancel() {
     mode = mode_locked();
     if (mode == Mode::kCall) {
       dispatch_->cancellation_pending = true;
+      switch (dispatch_->send_phase) {
+        case DispatchState::SendPhase::kPreparing:
+          dispatch_->send_phase = DispatchState::SendPhase::kAborted;
+          dispatch_->peer_finished = true;
+          cancel_send_remote = false;
+          cancel_remove_from_session = true;
+          break;
+        case DispatchState::SendPhase::kSending:
+          dispatch_->deferred_remote_cancel = true;
+          cancel_send_remote = false;
+          cancel_remove_from_session = false;
+          break;
+        case DispatchState::SendPhase::kSent:
+          cancel_send_remote = true;
+          cancel_remove_from_session = false;
+          break;
+        case DispatchState::SendPhase::kAborted:
+          dispatch_->peer_finished = true;
+          cancel_send_remote = false;
+          cancel_remove_from_session = true;
+          break;
+      }
     }
     task = task_;
   }
@@ -2390,8 +2495,10 @@ absl::Status Action::Cancel() {
   if (mode == Mode::kCall) {
     absl::Status cancelled = CancelledStatus();
     SetDispatchStatus(cancelled);
-    KeepFirstError(SendRemoteCancel(), &first);
-    CompleteCall(cancelled, false);
+    if (cancel_send_remote) {
+      KeepFirstError(SendRemoteCancel(), &first);
+    }
+    CompleteCall(cancelled, cancel_remove_from_session);
     std::shared_ptr<Action> self = shared_from_this();
     a11::Schedule([self, cancelled = std::move(cancelled)]() mutable {
       self->AbortLocalCallOutputs(cancelled);
@@ -4570,7 +4677,7 @@ absl::Status Action::TrackInSession(
   return absl::OkStatus();
 }
 
-void Action::UntrackFromSession() {
+void Action::UntrackFromSession(bool expect_retired_status) {
   std::shared_ptr<service::Session> session;
   {
     thread::internal::SpinLockGuard lock(&mu_);
@@ -4581,7 +4688,11 @@ void Action::UntrackFromSession() {
     session = session_.lock();
   }
   if (session != nullptr) {
-    session->UntrackAction(shared_from_this());
+    if (expect_retired_status) {
+      session->UntrackActionAndExpectRetiredStatus(shared_from_this());
+    } else {
+      session->UntrackAction(shared_from_this());
+    }
   }
 }
 

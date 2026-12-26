@@ -12,9 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "a11/obs/provider.h"
 #include "a11/obs/tracer.h"
 
 namespace a11::obs {
+
+bool IsConfigured() {
+  return false;
+}
 
 Span::~Span() = default;
 Span::Span(Span&&) noexcept = default;

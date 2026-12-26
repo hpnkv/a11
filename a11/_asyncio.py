@@ -43,20 +43,28 @@ def _resolve_event_loop() -> asyncio.AbstractEventLoop | None:
     return None if loop.is_closed() else loop
 
 
+_future_init = asyncio.Future.__init__
+_future_cancel = asyncio.Future.cancel
+_future_set_result = asyncio.Future.set_result
+_future_set_exception = asyncio.Future.set_exception
+_future_await = asyncio.Future.__await__
+_future_done = asyncio.Future.done
+
+
 class _NativeFuture(asyncio.Future[Any]):
     """Propagate cancellation before control returns to the caller."""
 
     __slots__ = ("_on_cancel", "_on_await")
 
     def __init__(self, loop, on_cancel: Callable[[], None]) -> None:
-        super().__init__(loop=loop)
+        _future_init(self, loop=loop)
         self._on_cancel: Callable[[], None] | None = on_cancel
         #: Runs once on the first await of an unresolved future. A writer can
         #: flush on the awaiting thread; admission-only writes use its pump.
-        self._on_await: Callable[[], None] | None = None
+        self._on_await: Any = None
 
     def cancel(self, msg: Any = None) -> bool:
-        cancelled = super().cancel(msg)
+        cancelled = _future_cancel(self, msg)
         if cancelled:
             on_cancel, self._on_cancel = self._on_cancel, None
             if on_cancel is not None:
@@ -68,11 +76,11 @@ class _NativeFuture(asyncio.Future[Any]):
 
     def set_result(self, result: Any) -> None:
         self._on_cancel = None
-        super().set_result(result)
+        _future_set_result(self, result)
 
     def set_exception(self, exception: BaseException) -> None:
         self._on_cancel = None
-        super().set_exception(exception)
+        _future_set_exception(self, exception)
 
 
 class _FlushingNativeFuture(_NativeFuture):
@@ -91,9 +99,37 @@ class _FlushingNativeFuture(_NativeFuture):
 
     def __await__(self):
         on_await, self._on_await = self._on_await, None
-        if on_await is not None and not self.done():
+        if on_await is not None and not _future_done(self):
             on_await()
-        return super().__await__()
+        return _future_await(self)
+
+    __iter__ = __await__
+
+
+class _WriterFlushingNativeFuture(_NativeFuture):
+    """Variant of `_FlushingNativeFuture` holding a writer directly."""
+
+    __slots__ = ()
+
+    def __await__(self):
+        writer, self._on_await = self._on_await, None
+        if writer is not None and not _future_done(self):
+            writer.flush()
+        return _future_await(self)
+
+    __iter__ = __await__
+
+
+class _NodeFlushingNativeFuture(_NativeFuture):
+    """Variant of `_FlushingNativeFuture` holding an AsyncNode directly."""
+
+    __slots__ = ()
+
+    def __await__(self):
+        node, self._on_await = self._on_await, None
+        if node is not None and not _future_done(self):
+            node._flush_writer()
+        return _future_await(self)
 
     __iter__ = __await__
 
@@ -107,10 +143,30 @@ def _flush_before_awaiting(
     writer, say -- which should happen only when the caller waits for the
     result. A resolved future has nothing to wait for and is left alone.
     """
-    if future.done():
+    if _future_done(future):
         return
     future.__class__ = _FlushingNativeFuture
     future._on_await = on_await
+
+
+def _flush_writer_before_awaiting(
+    future: asyncio.Future[Any], writer: Any
+) -> None:
+    """Arrange for `writer.flush()` to run when `future` is first awaited."""
+    if _future_done(future):
+        return
+    future.__class__ = _WriterFlushingNativeFuture
+    future._on_await = writer
+
+
+def _flush_node_before_awaiting(
+    future: asyncio.Future[Any], node: Any
+) -> None:
+    """Arrange for `node._flush_writer()` to run when `future` is first awaited."""
+    if _future_done(future):
+        return
+    future.__class__ = _NodeFlushingNativeFuture
+    future._on_await = node
 
 
 def _create_native_future(
@@ -196,7 +252,19 @@ async def _run_call_direct(
     except BaseException as exc:
         _invoke_result_completion(loop, completion, None, exc)
         return
-    _invoke_result_completion(loop, completion, value, None)
+    try:
+        completion(value, None)
+    except BaseException as callback_exc:
+        try:
+            loop.call_soon_threadsafe(
+                loop.call_exception_handler,
+                {
+                    "message": "A11 awaitable completion callback failed",
+                    "exception": callback_exc,
+                },
+            )
+        except RuntimeError:
+            pass
 
 
 async def _run_awaitable_direct(

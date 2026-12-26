@@ -65,13 +65,15 @@ namespace a11::python {
 namespace {
 
 nlohmann::json AuthorizationJsonFromPython(const py::handle& value) {
+  static PyObject* json_dumps = nullptr;
   const std::string encoded =
-      py::module_::import("json").attr("dumps")(value).cast<std::string>();
+      CachedImportAttr(&json_dumps, "json", "dumps")(value).cast<std::string>();
   return nlohmann::json::parse(encoded);
 }
 
 py::object AuthorizationJsonToPython(const nlohmann::json& value) {
-  return py::module_::import("json").attr("loads")(value.dump());
+  static PyObject* json_loads = nullptr;
+  return CachedImportAttr(&json_loads, "json", "loads")(value.dump());
 }
 
 template <typename T>
@@ -119,13 +121,15 @@ T SchemaValueFromPython(const py::handle& value) {
     return value.cast<T>();
   }
   if constexpr (std::is_same_v<T, actions::ActionPortSchema>) {
-    return py::module_::import("a11.actions.action")
-        .attr("ActionPortSchema")
+    static PyObject* port_schema_cls = nullptr;
+    return CachedImportAttr(&port_schema_cls, "a11.actions.action",
+                            "ActionPortSchema")
         .attr("model_validate")(value)
         .cast<T>();
   } else if constexpr (std::is_same_v<T, actions::ActionHeaderSchema>) {
-    return py::module_::import("a11.actions.action")
-        .attr("ActionHeaderSchema")
+    static PyObject* header_schema_cls = nullptr;
+    return CachedImportAttr(&header_schema_cls, "a11.actions.action",
+                            "ActionHeaderSchema")
         .attr("model_validate")(value)
         .cast<T>();
   } else {
@@ -146,7 +150,12 @@ void BindSchemaMapView(py::class_<SchemaMapView<T>>& cls) {
       .def(
           "__iter__",
           [](SchemaMapView<T>& view) -> py::typing::Iterator<py::str> {
-            return SchemaMapToPython(view).attr("__iter__")();
+            py::list keys(view.values().size());
+            size_t index = 0;
+            for (const auto& [key, unused] : view.values()) {
+              keys[index++] = py::str(key);
+            }
+            return keys.attr("__iter__")();
           },
           "Return an iterator over the map's keys.")
       .def(
@@ -221,8 +230,9 @@ void BindSchemaMapView(py::class_<SchemaMapView<T>>& cls) {
       .def(
           "update",
           [](SchemaMapView<T>& view, const py::object& updates) {
+            static PyObject* builtins_dict = nullptr;
             py::dict converted =
-                py::module_::import("builtins").attr("dict")(updates);
+                CachedImportAttr(&builtins_dict, "builtins", "dict")(updates);
             typename SchemaMapView<T>::Map values;
             for (auto [key, value] : converted) {
               values.insert_or_assign(key.cast<std::string>(),
@@ -293,10 +303,11 @@ std::vector<std::optional<data::NodeFragment>> ActionAutofillsFromPython(
     if (py::isinstance<data::NodeFragment>(item)) {
       result.emplace_back(item.cast<data::NodeFragment>());
     } else {
-      result.emplace_back(py::module_::import("a11.data.types")
-                              .attr("NodeFragment")
-                              .attr("model_validate")(item)
-                              .cast<data::NodeFragment>());
+      static PyObject* node_fragment_cls = nullptr;
+      result.emplace_back(
+          CachedImportAttr(&node_fragment_cls, "a11.data.types", "NodeFragment")
+              .attr("model_validate")(item)
+              .cast<data::NodeFragment>());
     }
   }
   return result;
@@ -314,7 +325,9 @@ std::string DescribeRequestToJson(const py::object& request) {
   if (py::isinstance<py::str>(request)) {
     return request.cast<std::string>();
   }
-  return py::module_::import("json").attr("dumps")(request).cast<std::string>();
+  static PyObject* json_dumps = nullptr;
+  return CachedImportAttr(&json_dumps, "json", "dumps")(request)
+      .cast<std::string>();
 }
 
 template <typename T>
@@ -332,10 +345,7 @@ absl::flat_hash_map<std::string, T> ActionSchemaMapFromPython(
     if (py::isinstance<T>(element)) {
       result.insert_or_assign(key, element.cast<T>());
     } else {
-      result.insert_or_assign(key, py::module_::import("a11.actions.action")
-                                       .attr(class_name)
-                                       .attr("model_validate")(element)
-                                       .cast<T>());
+      result.insert_or_assign(key, SchemaValueFromPython<T>(element));
     }
   }
   return result;
@@ -1335,8 +1345,8 @@ void BindActions(py::module_& module) {
             }));
             auto encoded =
                 ValueOrThrow(actions::StreamReferenceToChunk(reference));
-            return py::module_::import("json")
-                .attr("loads")(encoded.data)
+            static PyObject* json_loads = nullptr;
+            return CachedImportAttr(&json_loads, "json", "loads")(encoded.data)
                 .cast<py::dict>();
           },
           "Create an owned auxiliary stream and publish its source reference.",

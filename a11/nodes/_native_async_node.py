@@ -39,10 +39,11 @@ from collections.abc import AsyncIterator, Iterator, Sequence
 from typing import Any, TypeVar, cast
 
 from a11 import _native, timing
-from a11._asyncio import _flush_before_awaiting
+from a11._asyncio import _NativeFuture, _flush_node_before_awaiting
 from a11._native_protocol import attach_protocol
 from a11.data import types
 from a11.data.serialization import (
+    _NEEDS_THREAD,
     SerializationRegistry,
     get_global_serialization_registry,
 )
@@ -76,16 +77,23 @@ _native_node_writer = AsyncNode.writer
 _native_reader_options = AsyncNode.__dict__["reader_options"]
 _native_writer_options = AsyncNode.__dict__["writer_options"]
 _native_reset_reader = AsyncNode.reset_reader
+_native_reader_is_ordered = AsyncNode._reader_is_ordered
+_native_node_enqueue_chunk = AsyncNode._enqueue_chunk
 _native_finalize = AsyncNode.finalize
+_native_finalize_fast = AsyncNode._finalize_fast
 _native_put_reference = AsyncNode.put_reference
 _native_finalize_reference = AsyncNode.finalize_reference
 _native_next_logical_fragment = AsyncNode.next_logical_fragment
+_native_next_logical_fragment_fast = AsyncNode._next_logical_fragment_fast
 _native_next_logical_fragments = AsyncNode.next_logical_fragments
+_native_next_logical_fragments_fast = AsyncNode._next_logical_fragments_fast
 _native_next_fragment = AsyncNode.next_fragment
+_native_next_fragment_fast = AsyncNode._next_fragment_fast
 _native_next_chunk = AsyncNode.next_chunk
+_native_next_chunk_fast = AsyncNode._next_chunk_fast
 _native_logical_saw_final = AsyncNode.logical_saw_final
 _native_close = AsyncNode.close
-_native_writer_enqueue = _native.ChunkStoreWriter.enqueue_chunk
+_native_close_fast = AsyncNode._close_fast
 
 
 # --- Internal helpers (not part of the public class; never attached) ---------
@@ -125,7 +133,7 @@ def _read_timeout(timeout: timing.Duration | None) -> timing.Duration:
 async def _next_value_fragment(
     node: AsyncNode,
     converted_timeout: timing.Duration,
-    started_at: timing.Time,
+    started_at: timing.Time | None,
     *,
     raw: bool = False,
 ) -> types.NodeFragment | None:
@@ -136,13 +144,20 @@ async def _next_value_fragment(
     reader asked for, so both are skipped here rather than surfaced as a value
     or rejected — which is what lets a node be closed with nothing in it.
     """
+    infinite = started_at is None
     while True:
-        remaining = _remaining_timeout(converted_timeout, started_at)
-        fragment = await (
-            node.next_fragment(remaining)
-            if raw
-            else _native_next_logical_fragment(node, remaining)
+        remaining = (
+            converted_timeout
+            if infinite
+            else _remaining_timeout(converted_timeout, started_at)
         )
+        fragment = (
+            _native_next_fragment_fast(node, remaining)
+            if raw
+            else _native_next_logical_fragment_fast(node, remaining)
+        )
+        if type(fragment) is _NativeFuture:
+            fragment = await fragment
         if fragment is None:
             return None
         if raw and isinstance(fragment.data, types.NodeRef):
@@ -164,7 +179,7 @@ async def _consume_logical_fragment(
             message="consume() requires an ordered reader.",
         ).to_exception()
     converted = _read_timeout(timeout)
-    started = timing.now()
+    started = None if converted.is_infinite() else timing.now()
     first = await _next_value_fragment(node, converted, started)
     if first is None:
         if allow_none:
@@ -188,15 +203,8 @@ async def _consume_logical_fragment(
 
 
 def _reader_is_ordered(node: AsyncNode) -> bool:
-    """Whether ``node``'s reader is ordered, without copying its options.
-
-    `get_reader_options` promises a copy, and a copy is a `model_dump` plus a
-    `deepcopy` plus a construction -- 3.80us against 0.377us for reading the
-    flag off the live object. That is charged once per `consume`, so a 16-port
-    action spent 55us deep-copying options to read sixteen booleans. Nothing is
-    mutated here, so reading the live object is safe.
-    """
-    return _native_reader_options.__get__(node, type(node)).ordered
+    """Whether ``node``'s reader is ordered, without copying its options."""
+    return _native_reader_is_ordered(node)
 
 
 def _ensure_python_state(node: AsyncNode) -> None:
@@ -275,9 +283,9 @@ def _resolve_expected_types(
 
 
 def _remaining_timeout(
-    timeout: timing.Duration, started_at: timing.Time
+    timeout: timing.Duration, started_at: timing.Time | None
 ) -> timing.Duration:
-    if timeout.is_infinite():
+    if started_at is None or timeout.is_infinite():
         return timeout
     remaining = timeout - (timing.now() - started_at)
     if remaining <= timing.zero_duration():
@@ -296,9 +304,13 @@ async def _deserialize_fragment(
     mimetype_patterns: str | Sequence[str],
     obj_type: type[T] | None,
 ) -> T | Any:
-    return await node.__dict__["_serialization_registry"].from_chunk_async(
-        fragment.get_chunk(), mimetype_patterns, obj_type
-    )
+    registry = node.__dict__["_serialization_registry"]
+    chunk = fragment.get_chunk()
+    if type(registry) is SerializationRegistry:
+        fast = registry._from_chunk_fast(chunk, mimetype_patterns, obj_type)
+        if fast is not _NEEDS_THREAD:
+            return fast
+    return await registry.from_chunk_async(chunk, mimetype_patterns, obj_type)
 
 
 # --- The Python protocol attached onto the native AsyncNode ------------------
@@ -545,11 +557,10 @@ class _AsyncNodeProtocol:
         flush: its write goes out on the writer's own pump, which is the point
         of the two being separate.
         """
-        writer = self.writer
-        confirmation, admission = _native_writer_enqueue(
-            writer, chunk, seq=seq, final=final
+        confirmation, admission = _native_node_enqueue_chunk(
+            self, chunk, seq, final
         )
-        _flush_before_awaiting(confirmation, writer.flush)
+        _flush_node_before_awaiting(confirmation, self)
         if admission is not None:
             try:
                 await admission
@@ -635,10 +646,24 @@ class _AsyncNodeProtocol:
                 _native_put_reference(self, value, seq, final),
             )
 
-        chunk = await _get_serialization_registry(self).to_local_chunk_async(
-            value, mimetype
+        registry = _get_serialization_registry(self)
+        if type(registry) is SerializationRegistry:
+            chunk = registry._to_local_chunk_fast(value, mimetype)
+            if chunk is _NEEDS_THREAD:
+                chunk = await registry.to_local_chunk_async(value, mimetype)
+        else:
+            chunk = await registry.to_local_chunk_async(value, mimetype)
+        confirmation, admission = _native_node_enqueue_chunk(
+            self, chunk, seq, final
         )
-        return await self.put_chunk(chunk, seq=seq, final=final)
+        _flush_node_before_awaiting(confirmation, self)
+        if admission is not None:
+            try:
+                await admission
+            except BaseException:
+                confirmation.cancel()
+                raise
+        return cast(asyncio.Future[int], confirmation)
 
     async def finalize(
         self,
@@ -726,10 +751,20 @@ class _AsyncNodeProtocol:
             )
             return
         else:
-            chunk = await _get_serialization_registry(
-                self
-            ).to_local_chunk_async(value, mimetype)
-        await _native_finalize(self, chunk, seq=seq, wait=wait, close=close)
+            registry = _get_serialization_registry(self)
+            if type(registry) is SerializationRegistry:
+                chunk = registry._to_local_chunk_fast(value, mimetype)
+                if chunk is _NEEDS_THREAD:
+                    chunk = await registry.to_local_chunk_async(
+                        value, mimetype
+                    )
+            else:
+                chunk = await registry.to_local_chunk_async(value, mimetype)
+        pending = _native_finalize_fast(
+            self, chunk, seq=seq, wait=wait, close=close
+        )
+        if pending is not None:
+            await pending
 
     async def close(self) -> None:
         """Flush buffered writes and close the writer, marking nothing final.
@@ -739,7 +774,9 @@ class _AsyncNodeProtocol:
         but can say that no more are coming. Closing always drains, so this
         resolves once the backing store is closed.
         """
-        await _native_close(self)
+        pending = _native_close_fast(self)
+        if pending is not None:
+            await pending
 
     # --- Reading -------------------------------------------------------------
 
@@ -747,13 +784,19 @@ class _AsyncNodeProtocol:
         self, timeout: timing.Duration | None = None
     ) -> types.NodeFragment | None:
         """Read the next raw fragment, or ``None`` at end of stream."""
-        return await _native_next_fragment(self, _read_timeout(timeout))
+        res = _native_next_fragment_fast(self, _read_timeout(timeout))
+        if type(res) is _NativeFuture:
+            return await res
+        return res
 
     async def next_chunk(
         self, timeout: timing.Duration | None = None
     ) -> types.Chunk | None:
         """Read the next raw chunk, or ``None`` at end of stream."""
-        return await _native_next_chunk(self, _read_timeout(timeout))
+        res = _native_next_chunk_fast(self, _read_timeout(timeout))
+        if type(res) is _NativeFuture:
+            return await res
+        return res
 
     async def next_object(
         self,
@@ -762,16 +805,22 @@ class _AsyncNodeProtocol:
         mimetype_patterns: str | Sequence[str] = "",
     ) -> T | Any | None:
         """Read and deserialize the next value, or ``None`` at end of stream."""
-        fragment = await _next_value_fragment(
-            self, _read_timeout(timeout), timing.now()
-        )
+        converted = _read_timeout(timeout)
+        started = None if converted.is_infinite() else timing.now()
+        fragment = await _next_value_fragment(self, converted, started)
         if fragment is None:
             return None
         mimetype_patterns, obj_type = _resolve_expected_types(
             self, mimetype_patterns, obj_type
         )
-        return await _deserialize_fragment(
-            self, fragment, mimetype_patterns, obj_type
+        registry = self.__dict__["_serialization_registry"]
+        chunk = fragment.get_chunk()
+        if type(registry) is SerializationRegistry:
+            fast = registry._from_chunk_fast(chunk, mimetype_patterns, obj_type)
+            if fast is not _NEEDS_THREAD:
+                return fast
+        return await registry.from_chunk_async(
+            chunk, mimetype_patterns, obj_type
         )
 
     async def next(
@@ -814,7 +863,7 @@ class _AsyncNodeProtocol:
             ).to_exception()
 
         converted_timeout = _read_timeout(timeout)
-        started_at = timing.now()
+        started_at = None if converted_timeout.is_infinite() else timing.now()
         fragment = await _next_value_fragment(
             self, converted_timeout, started_at, raw=True
         )
@@ -897,8 +946,14 @@ class _AsyncNodeProtocol:
             return fragment
         if obj_type is types.Chunk:
             return fragment.get_chunk()
-        return await _deserialize_fragment(
-            self, fragment, mimetype_patterns, obj_type
+        registry = self.__dict__["_serialization_registry"]
+        chunk = fragment.get_chunk()
+        if type(registry) is SerializationRegistry:
+            fast = registry._from_chunk_fast(chunk, mimetype_patterns, obj_type)
+            if fast is not _NEEDS_THREAD:
+                return fast
+        return await registry.from_chunk_async(
+            chunk, mimetype_patterns, obj_type
         )
 
     #: Buffered fragments requested per iteration await.
@@ -940,14 +995,17 @@ class _AsyncNodeProtocol:
         patterns, resolved_type = _resolve_expected_types(
             self, mimetype_patterns, obj_type
         )
+        registry = self.__dict__["_serialization_registry"]
+        is_std_registry = type(registry) is SerializationRegistry
         while True:
-            batch = await (
-                self.next_fragments(self.ITER_BATCH, timeout)
-                if resolved_type is types.NodeFragment
-                else _native_next_logical_fragments(
+            if resolved_type is types.NodeFragment:
+                batch = await self.next_fragments(self.ITER_BATCH, timeout)
+            else:
+                batch = _native_next_logical_fragments_fast(
                     self, self.ITER_BATCH, _read_timeout(timeout)
                 )
-            )
+                if type(batch) is _NativeFuture:
+                    batch = await batch
             for fragment in batch:
                 if fragment is None:
                     return
@@ -955,15 +1013,26 @@ class _AsyncNodeProtocol:
                     yield fragment
                     continue
                 # A null chunk marks stream closure; a final one ends the read.
-                if fragment.get_chunk().is_null():
+                chunk = fragment.get_chunk()
+                if chunk.is_null():
                     if not fragment.continued:
                         return
                     continue
                 if resolved_type is types.Chunk:
-                    yield fragment.get_chunk()
+                    yield chunk
+                elif is_std_registry:
+                    fast = registry._from_chunk_fast(
+                        chunk, patterns, resolved_type
+                    )
+                    if fast is _NEEDS_THREAD:
+                        yield await registry.from_chunk_async(
+                            chunk, patterns, resolved_type
+                        )
+                    else:
+                        yield fast
                 else:
-                    yield await _deserialize_fragment(
-                        self, fragment, patterns, resolved_type
+                    yield await registry.from_chunk_async(
+                        chunk, patterns, resolved_type
                     )
 
     async def iter_chunks(
@@ -990,18 +1059,21 @@ class _AsyncNodeProtocol:
         return self
 
     async def __anext__(self, timeout: timing.Duration | None = None) -> Any:
-        fragment = await _next_value_fragment(
-            self, _read_timeout(timeout), timing.now()
-        )
+        converted = _read_timeout(timeout)
+        started = None if converted.is_infinite() else timing.now()
+        fragment = await _next_value_fragment(self, converted, started)
         if fragment is None:
             raise StopAsyncIteration
         _ensure_python_state(self)
-        return await _deserialize_fragment(
-            self,
-            fragment,
-            self.__dict__["_expected_mimetype_patterns"],
-            self.__dict__["_expected_obj_type"],
-        )
+        registry = self.__dict__["_serialization_registry"]
+        chunk = fragment.get_chunk()
+        patterns = self.__dict__["_expected_mimetype_patterns"]
+        expected_type = self.__dict__["_expected_obj_type"]
+        if type(registry) is SerializationRegistry:
+            fast = registry._from_chunk_fast(chunk, patterns, expected_type)
+            if fast is not _NEEDS_THREAD:
+                return fast
+        return await registry.from_chunk_async(chunk, patterns, expected_type)
 
 
 attach_protocol(AsyncNode, _AsyncNodeProtocol)

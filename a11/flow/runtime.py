@@ -48,6 +48,7 @@ from typing import Any
 from a11 import timing
 from a11._native import flow as _flow
 from a11.actions.action import Action
+from a11.data import types
 from a11.flow.plan import FlowPlan
 from a11.nodes.async_node import AsyncNode
 from a11.status import Status, StatusCode
@@ -112,7 +113,14 @@ class Running:
     ``inputs`` for whoever wants to fill it while the flow runs.
     """
 
-    __slots__ = ("action", "outputs", "inputs", "flow", "_timeout")
+    __slots__ = (
+        "action",
+        "outputs",
+        "inputs",
+        "flow",
+        "_timeout",
+        "_output_unary",
+    )
 
     def __init__(
         self,
@@ -121,6 +129,8 @@ class Running:
         outputs: Mapping[str, AsyncNode],
         timeout: timing.Duration | None,
         inputs: Mapping[str, AsyncNode] | None = None,
+        *,
+        _output_unary: dict[str, bool] | None = None,
     ) -> None:
         self.flow = flow
         #: The action the flow is running as.
@@ -132,6 +142,7 @@ class Running:
         #: flow reading a port nobody closes waits for it.
         self.inputs = dict(inputs or {})
         self._timeout = timeout
+        self._output_unary = _output_unary
 
     def __getitem__(self, name: str) -> AsyncNode:
         return self.outputs[name]
@@ -162,8 +173,9 @@ class Running:
         before the wait, because an output nobody reads stalls the flow filling
         it -- the same rule that applies to any action's ports.
         """
+        loop = asyncio.get_running_loop()
         collectors = {
-            name: asyncio.ensure_future(_collect(node))
+            name: loop.create_task(_collect(node))
             for name, node in self.outputs.items()
         }
         try:
@@ -172,13 +184,17 @@ class Running:
             for collector in collectors.values():
                 collector.cancel()
             raise
-        declared = self.flow.outputs
+        output_unary = self._output_unary
+        if output_unary is None:
+            declared = self.flow.outputs
+            output_unary = {name: declared[name].unary for name in declared}
+            self._output_unary = output_unary
         gathered: dict[str, Any] = {}
         for name, collector in collectors.items():
             values = await collector
             gathered[name] = (
                 (values[0] if values else None)
-                if declared[name].unary
+                if output_unary[name]
                 else values
             )
         return gathered
@@ -224,8 +240,9 @@ async def start(
     ``dispatch_stream``.
     """
     inputs = {**(inputs or {}), **keyword_inputs}
+    schema = flow.schema
     action = Action(
-        flow.schema,
+        schema,
         handler=make_handler(
             flow,
             dispatch_stream=dispatch_stream,
@@ -242,7 +259,8 @@ async def start(
     for name, value in (headers or {}).items():
         action.set_header(name, _header_bytes(value))
 
-    declared_inputs = flow.inputs
+    declared_inputs = schema.inputs
+    declared_outputs = schema.outputs
     left_open = frozenset(open_inputs)
     for name in (*inputs, *sorted(left_open)):
         if name not in declared_inputs:
@@ -259,16 +277,24 @@ async def start(
         )
 
     # Create outputs before execution so later readers see the full stream.
-    outputs = {
-        name: action.get_output(name, bind_stream=False)
-        for name in flow.outputs
-    }
+    outputs: dict[str, AsyncNode] = {}
+    output_unary: dict[str, bool] = {}
+    for name in declared_outputs:
+        outputs[name] = action.get_output(name, bind_stream=False)
+        output_unary[name] = declared_outputs[name].unary
     # Create open inputs before execution so early writes are retained.
     opened = {
         name: action.get_input(name, bind_stream=False)
         for name in sorted(left_open)
     }
-    running = Running(flow, action, outputs, timeout, inputs=opened)
+    running = Running(
+        flow,
+        action,
+        outputs,
+        timeout,
+        inputs=opened,
+        _output_unary=output_unary,
+    )
     if publish_to is not None:
         # Attach before execution so the stream receives every output.
         running.publish(publish_to)
@@ -276,6 +302,14 @@ async def start(
     action.run()
     for name, value in inputs.items():
         node = action.get_input(name, bind_stream=False)
+        items = value if isinstance(value, (list, tuple)) else (value,)
+        if (
+            len(items) == 1
+            and items[0] is not None
+            and not isinstance(items[0], (types.NodeFragment, types.NodeRef))
+        ):
+            await node.finalize(items[0], wait=True)
+            continue
         # Enqueue every value first, then collect the confirmations.
         #
         # `await (await node.put(one))` charged two event-loop turns per value:
@@ -285,10 +319,7 @@ async def start(
         # answers inline has already answered, which makes the second await
         # free rather than a turn. Failures are still reported, and still
         # before the flow is allowed to proceed.
-        confirmations = [
-            await node.put(one)
-            for one in (value if isinstance(value, (list, tuple)) else [value])
-        ]
+        confirmations = [await node.put(one) for one in items]
         for confirmation in confirmations:
             await confirmation
         await node.finalize()

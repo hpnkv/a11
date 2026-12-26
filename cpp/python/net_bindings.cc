@@ -195,9 +195,10 @@ class PyWireStream : public net::WireStream,
     try {
       py::object self = py::cast(const_cast<PyWireStream*>(this),
                                  py::return_value_policy::reference);
+      static PyObject* get_override_attr = nullptr;
       py::object value =
-          py::module_::import("a11._asyncio")
-              .attr("_get_python_override_attribute")(self, "deadline");
+          CachedImportAttr(&get_override_attr, "a11._asyncio",
+                           "_get_python_override_attribute")(self, "deadline");
       absl::StatusOr<absl::Time> converted = TimeFromPython(value, false);
       if (!converted.ok()) {
         SetOverrideStatus(converted.status());
@@ -377,8 +378,9 @@ class PyWireStream : public net::WireStream,
           py::cpp_function([callback = std::move(on_done)]() mutable {
             return FutureToPython(callback());
           });
-      py::object wrap =
-          py::module_::import("a11._asyncio").attr("_wrap_async_callback");
+      static PyObject* wrap_async_cb = nullptr;
+      py::object wrap = CachedImportAttr(&wrap_async_cb, "a11._asyncio",
+                                         "_wrap_async_callback");
       py::object py_on_message = wrap(std::move(native_on_message));
       py::object py_on_done = wrap(std::move(native_on_done));
       return CallPythonAsync<a11::Unit>(

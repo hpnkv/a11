@@ -17,9 +17,20 @@
 #ifndef A11_PYTHON_BINDINGS_H_
 #define A11_PYTHON_BINDINGS_H_
 
+#include <memory>
+
 #include <pybind11/pybind11.h>
 
+namespace a11::stores {
+class ChunkStoreWriter;
+}  // namespace a11::stores
+
 namespace a11::python {
+
+void ScheduleWriterEnsureStarted(
+    pybind11::handle owner_obj,
+    const std::shared_ptr<stores::ChunkStoreWriter>& writer,
+    pybind11::handle loop);
 
 void BindLlmContext(pybind11::module_& module);
 void BindCore(pybind11::module_& module);

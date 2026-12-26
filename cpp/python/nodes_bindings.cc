@@ -502,6 +502,151 @@ void BindNodes(py::module_& module) {
           "can currently accept writes. Await it before producing chunks to "
           "respect backpressure rather than blocking a busy stream.")
       .def(
+          "_reader_is_ordered",
+          [](const nodes::AsyncNode& self) {
+            return WithoutGil([&] { return self.GetReaderOptions().ordered; });
+          },
+          "Internal helper: whether the reader options are ordered.")
+      .def(
+          "_enqueue_chunk",
+          [](py::handle py_self, data::Chunk chunk,
+             std::optional<std::uint32_t> seq, bool final) {
+            auto self = py_self.cast<std::shared_ptr<nodes::AsyncNode>>();
+            absl::StatusOr<std::shared_ptr<stores::ChunkStoreWriter>> writer;
+            stores::ChunkStoreWrite write;
+            std::optional<absl::StatusOr<a11::Unit>> admitted_result;
+            WithoutGil([&] {
+              writer = self->writer();
+              if (!writer.ok()) {
+                return;
+              }
+              write =
+                  (*writer)->EnqueueChunk(std::move(chunk), seq, final, false);
+              if (write.admitted.IsReady()) {
+                admitted_result.emplace(write.admitted.Await());
+                if (!admitted_result->ok()) {
+                  write.confirmation.Cancel().IgnoreError();
+                }
+              }
+            });
+            if (!writer.ok()) {
+              ThrowStatus(writer.status());
+            }
+            if (admitted_result.has_value() && !admitted_result->ok()) {
+              ThrowStatus(admitted_result->status());
+            }
+            py::object loop = GetRunningLoop();
+            py::object confirmation =
+                write.confirmation.TryGetReady() != nullptr
+                    ? FutureToPython(std::move(write.confirmation))
+                    : future_internal::FutureToPythonPendingConverted(
+                          loop, std::move(write.confirmation),
+                          [](const std::uint32_t& value) -> py::object {
+                            return py::cast(value);
+                          });
+            py::object admission = py::none();
+            if (admitted_result.has_value()) {
+              ScheduleWriterEnsureStarted(py_self, *writer, loop);
+            } else {
+              admission = FutureToPython(std::move(write.admitted));
+            }
+            return py::make_tuple(std::move(confirmation),
+                                  std::move(admission));
+          },
+          "Internal helper: enqueue a chunk onto this node's writer.",
+          py::arg("chunk"), py::arg("seq") = std::nullopt,
+          py::arg("final") = false)
+      .def(
+          "_flush_writer",
+          [](nodes::AsyncNode& self) {
+            WithoutGil([&] {
+              absl::StatusOr<std::shared_ptr<stores::ChunkStoreWriter>> writer =
+                  self.writer();
+              if (writer.ok()) {
+                (*writer)->Flush();
+              }
+            });
+          },
+          "Internal helper: flush this node's writer on the calling thread.")
+      .def(
+          "_finalize_fast",
+          [](const std::shared_ptr<nodes::AsyncNode>& self,
+             const std::optional<data::Chunk>& chunk,
+             std::optional<std::uint32_t> seq, bool wait, bool close) {
+            const nodes::FinalizeOptions options{
+                .wait = wait, .close = close, .seq = seq};
+            return FutureOrValueToPython(WithoutGil([&] {
+              return chunk.has_value() ? self->Finalize(*chunk, options)
+                                       : self->Finalize(options);
+            }));
+          },
+          "Internal helper: finalize returning None directly when ready.",
+          py::arg("chunk") = std::nullopt, py::arg("seq") = std::nullopt,
+          py::arg("wait") = false, py::arg("close") = true)
+      .def(
+          "_close_fast",
+          [](const std::shared_ptr<nodes::AsyncNode>& self) {
+            return FutureOrValueToPython(
+                WithoutGil([&] { return self->Close(); }));
+          },
+          "Internal helper: close returning None directly when ready.")
+      .def(
+          "_next_fragment_fast",
+          [](const std::shared_ptr<nodes::AsyncNode>& self,
+             const py::typing::Optional<NativeDuration>& timeout) {
+            absl::StatusOr<absl::Duration> converted =
+                DurationFromPython(timeout);
+            if (!converted.ok()) {
+              ThrowStatus(converted.status());
+            }
+            return FutureOrValueToPython(
+                WithoutGil([&] { return self->NextFragment(*converted); }));
+          },
+          "Internal helper: next_fragment returning value directly when ready.",
+          py::arg("timeout") = py::none())
+      .def(
+          "_next_chunk_fast",
+          [](const std::shared_ptr<nodes::AsyncNode>& self,
+             const py::typing::Optional<NativeDuration>& timeout) {
+            absl::StatusOr<absl::Duration> converted =
+                DurationFromPython(timeout);
+            if (!converted.ok()) {
+              ThrowStatus(converted.status());
+            }
+            return FutureOrValueToPython(
+                WithoutGil([&] { return self->NextChunk(*converted); }));
+          },
+          "Internal helper: next_chunk returning value directly when ready.",
+          py::arg("timeout") = py::none())
+      .def(
+          "_next_logical_fragment_fast",
+          [](const std::shared_ptr<nodes::AsyncNode>& self,
+             const py::typing::Optional<NativeDuration>& timeout) {
+            absl::StatusOr<absl::Duration> converted =
+                DurationFromPython(timeout);
+            if (!converted.ok()) {
+              ThrowStatus(converted.status());
+            }
+            return FutureOrValueToPython(WithoutGil(
+                [&] { return self->NextLogicalFragment(*converted); }));
+          },
+          "Internal helper: next_logical_fragment returning value when ready.",
+          py::arg("timeout") = py::none())
+      .def(
+          "_next_logical_fragments_fast",
+          [](const std::shared_ptr<nodes::AsyncNode>& self, size_t limit,
+             const py::typing::Optional<NativeDuration>& timeout) {
+            absl::StatusOr<absl::Duration> converted =
+                DurationFromPython(timeout);
+            if (!converted.ok()) {
+              ThrowStatus(converted.status());
+            }
+            return FutureOrValueToPython(WithoutGil(
+                [&] { return self->NextLogicalFragments(limit, *converted); }));
+          },
+          "Internal helper: next_logical_fragments returning list when ready.",
+          py::arg("limit"), py::arg("timeout") = py::none())
+      .def(
           "put_chunk",
           [](const std::shared_ptr<nodes::AsyncNode>& self, data::Chunk chunk,
              std::optional<std::uint32_t> seq, bool final) {

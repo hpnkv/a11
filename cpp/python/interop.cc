@@ -59,6 +59,18 @@ std::shared_ptr<PythonLoop>& RememberedLoop() {
   return *loop;
 }
 
+struct LastRunningLoopCache {
+  PyObject* absl_nullable raw_loop = nullptr;
+  std::thread::id thread_id;
+  std::shared_ptr<PythonLoop> loop;
+};
+
+// Accessed only while holding the GIL.
+LastRunningLoopCache& LastRunningLoop() {
+  static absl::NoDestructor<LastRunningLoopCache> cache;
+  return *cache;
+}
+
 struct CachedAsyncio {
   PyObject* absl_nullable get_running_loop = nullptr;
   PyObject* absl_nullable create_native_future = nullptr;
@@ -68,8 +80,36 @@ struct CachedAsyncio {
   PyObject* absl_nullable run_call_direct = nullptr;
   PyObject* absl_nullable run_awaitable_direct = nullptr;
   PyObject* absl_nullable asyncio_future_type = nullptr;
+  PyObject* absl_nullable base_create_future = nullptr;
+  PyObject* absl_nullable futures_module = nullptr;
+  PyObject* absl_nullable name_Future = nullptr;
+  PyObject* absl_nullable kwnames_loop = nullptr;
+  PyObject* absl_nullable future_set_result = nullptr;
+  PyObject* absl_nullable future_set_exception = nullptr;
+  PyObject* absl_nullable future_done = nullptr;
+  PyObject* absl_nullable native_future_type = nullptr;
+  PyObject* absl_nullable flushing_future_type = nullptr;
+  PyObject* absl_nullable writer_flushing_future_type = nullptr;
+  PyObject* absl_nullable node_flushing_future_type = nullptr;
+  PyObject* absl_nullable name_on_cancel = nullptr;
+  PyObject* absl_nullable standard_loop_type = nullptr;
+  unsigned int standard_loop_type_version = 0;
+  bool fast_future_init_attempted = false;
+  bool fast_future_ready = false;
+
   PyObject* absl_nullable cancelled_error = nullptr;
   PyObject* absl_nullable status_exception = nullptr;
+  PyObject* absl_nullable ground_status = nullptr;
+  PyObject* absl_nullable json_dumps = nullptr;
+  PyObject* absl_nullable timing_module = nullptr;
+  PyObject* absl_nullable timing_time = nullptr;
+  PyObject* absl_nullable timing_infinite_future = nullptr;
+  PyObject* absl_nullable timing_infinite_past = nullptr;
+  PyObject* absl_nullable timing_duration = nullptr;
+  PyObject* absl_nullable timing_infinite_duration = nullptr;
+  PyObject* absl_nullable get_event_loop_policy = nullptr;
+  PyObject* absl_nullable resolve_event_loop = nullptr;
+  PyObject* absl_nullable data_types_module = nullptr;
 
   PyObject* absl_nullable name_create_future = nullptr;
   PyObject* absl_nullable name_set_result = nullptr;
@@ -82,12 +122,34 @@ struct CachedAsyncio {
   PyObject* absl_nullable name_cancel = nullptr;
   PyObject* absl_nullable name_close = nullptr;
 
+  std::vector<PyObject**> external_slots;
+
   bool atexit_registered = false;
   bool shutdown = false;
 
   void ClearWithGilHeld() {
     shutdown = true;
+    fast_future_ready = false;
     LoopCompletionQueue::ClearRegistryWithGilHeld();
+    {
+      LastRunningLoopCache& fast = LastRunningLoop();
+      fast.raw_loop = nullptr;
+      fast.loop.reset();
+    }
+    {
+      std::shared_ptr<PythonLoop> dropped;
+      {
+        absl::MutexLock lock(RememberedLoopMutex());
+        dropped.swap(RememberedLoop());
+      }
+      dropped.reset();
+    }
+    for (PyObject** slot : external_slots) {
+      if (slot != nullptr) {
+        Py_CLEAR(*slot);
+      }
+    }
+    external_slots.clear();
     Py_CLEAR(get_running_loop);
     Py_CLEAR(create_native_future);
     Py_CLEAR(complete_future);
@@ -96,8 +158,33 @@ struct CachedAsyncio {
     Py_CLEAR(run_call_direct);
     Py_CLEAR(run_awaitable_direct);
     Py_CLEAR(asyncio_future_type);
+    Py_CLEAR(base_create_future);
+    Py_CLEAR(futures_module);
+    Py_CLEAR(name_Future);
+    Py_CLEAR(kwnames_loop);
+    Py_CLEAR(future_set_result);
+    Py_CLEAR(future_set_exception);
+    Py_CLEAR(future_done);
+    Py_CLEAR(native_future_type);
+    Py_CLEAR(flushing_future_type);
+    Py_CLEAR(writer_flushing_future_type);
+    Py_CLEAR(node_flushing_future_type);
+    Py_CLEAR(name_on_cancel);
+    Py_CLEAR(standard_loop_type);
+    standard_loop_type_version = 0;
     Py_CLEAR(cancelled_error);
     Py_CLEAR(status_exception);
+    Py_CLEAR(ground_status);
+    Py_CLEAR(json_dumps);
+    Py_CLEAR(timing_module);
+    Py_CLEAR(timing_time);
+    Py_CLEAR(timing_infinite_future);
+    Py_CLEAR(timing_infinite_past);
+    Py_CLEAR(timing_duration);
+    Py_CLEAR(timing_infinite_duration);
+    Py_CLEAR(get_event_loop_policy);
+    Py_CLEAR(resolve_event_loop);
+    Py_CLEAR(data_types_module);
     Py_CLEAR(name_create_future);
     Py_CLEAR(name_set_result);
     Py_CLEAR(name_set_exception);
@@ -130,6 +217,87 @@ void EnsureAsyncioAtexit(CachedAsyncio* absl_nonnull cache) {
   }
 }
 
+bool EnsureFastFutureSupport(CachedAsyncio* absl_nonnull cache) {
+  if (cache->fast_future_ready) {
+    return true;
+  }
+  if (cache->fast_future_init_attempted || cache->shutdown ||
+      InterpreterIsGoingAway()) {
+    return false;
+  }
+  cache->fast_future_init_attempted = true;
+  try {
+    py::module_ asyncio_mod = py::module_::import("asyncio");
+    py::module_ futures_mod = py::module_::import("asyncio.futures");
+    py::module_ private_mod = py::module_::import("a11._asyncio");
+    py::object future_cls = asyncio_mod.attr("Future");
+    py::object base_create =
+        asyncio_mod.attr("BaseEventLoop").attr("create_future");
+    py::object set_result = future_cls.attr("set_result");
+    py::object set_exception = future_cls.attr("set_exception");
+    py::object done = future_cls.attr("done");
+    py::object native_cls = private_mod.attr("_NativeFuture");
+    py::object flushing_cls = private_mod.attr("_FlushingNativeFuture");
+    py::object writer_flushing_cls =
+        private_mod.attr("_WriterFlushingNativeFuture");
+    py::object node_flushing_cls =
+        private_mod.attr("_NodeFlushingNativeFuture");
+
+    EnsureAsyncioAtexit(cache);
+    if (cache->shutdown) {
+      return false;
+    }
+    if (cache->asyncio_future_type == nullptr) {
+      cache->asyncio_future_type = future_cls.inc_ref().ptr();
+    }
+    cache->base_create_future = base_create.inc_ref().ptr();
+    cache->futures_module = futures_mod.inc_ref().ptr();
+    cache->name_Future = PyUnicode_InternFromString("Future");
+    cache->name_on_cancel = PyUnicode_InternFromString("_on_cancel");
+    if (cache->name_create_future == nullptr) {
+      cache->name_create_future = PyUnicode_InternFromString("create_future");
+    }
+    PyObject* kw = PyTuple_New(1);
+    if (kw != nullptr) {
+      PyTuple_SET_ITEM(kw, 0, PyUnicode_InternFromString("loop"));
+      cache->kwnames_loop = kw;
+    }
+    cache->future_set_result = set_result.inc_ref().ptr();
+    cache->future_set_exception = set_exception.inc_ref().ptr();
+    cache->future_done = done.inc_ref().ptr();
+    cache->native_future_type = native_cls.inc_ref().ptr();
+    cache->flushing_future_type = flushing_cls.inc_ref().ptr();
+    cache->writer_flushing_future_type = writer_flushing_cls.inc_ref().ptr();
+    cache->node_flushing_future_type = node_flushing_cls.inc_ref().ptr();
+
+    cache->fast_future_ready =
+        cache->asyncio_future_type != nullptr &&
+        cache->base_create_future != nullptr &&
+        cache->futures_module != nullptr && cache->name_Future != nullptr &&
+        cache->name_on_cancel != nullptr &&
+        cache->name_create_future != nullptr &&
+        cache->kwnames_loop != nullptr && cache->future_set_result != nullptr &&
+        cache->future_set_exception != nullptr &&
+        cache->future_done != nullptr && cache->native_future_type != nullptr &&
+        cache->flushing_future_type != nullptr &&
+        cache->writer_flushing_future_type != nullptr &&
+        cache->node_flushing_future_type != nullptr;
+  } catch (const py::error_already_set&) {
+    PyErr_Clear();
+    cache->fast_future_ready = false;
+  }
+  return cache->fast_future_ready;
+}
+
+bool IsKnownNativeFutureType(const PyTypeObject* absl_nonnull tp,
+                             const CachedAsyncio& cache) {
+  const auto* as_obj = reinterpret_cast<const PyObject*>(tp);
+  return as_obj == cache.native_future_type ||
+         as_obj == cache.flushing_future_type ||
+         as_obj == cache.writer_flushing_future_type ||
+         as_obj == cache.node_flushing_future_type;
+}
+
 py::object CachedAttr(PyObject* absl_nullable* absl_nonnull slot,
                       const char* absl_nonnull module_name,
                       const char* absl_nonnull attr_name) {
@@ -146,6 +314,23 @@ py::object CachedAttr(PyObject* absl_nullable* absl_nonnull slot,
     return loaded;
   }
   return py::module_::import(module_name).attr(attr_name);
+}
+
+py::object CachedMod(PyObject* absl_nullable* absl_nonnull slot,
+                     const char* absl_nonnull module_name) {
+  CachedAsyncio& cache = AsyncioCache();
+  if (!InterpreterIsGoingAway() && !cache.shutdown) {
+    if (*slot != nullptr) {
+      return py::reinterpret_borrow<py::object>(*slot);
+    }
+    py::object loaded = py::module_::import(module_name);
+    EnsureAsyncioAtexit(&cache);
+    if (!cache.shutdown && *slot == nullptr) {
+      *slot = loaded.inc_ref().ptr();
+    }
+    return loaded;
+  }
+  return py::module_::import(module_name);
 }
 
 PyObject* absl_nullable GetOrInternName(
@@ -335,62 +520,98 @@ absl::StatusCode CanonicalStatusCode(int value) {
 
 }  // namespace
 
-struct PythonLoop::Cancellation::State {
-  State(std::shared_ptr<LoopCompletionQueue> loop_queue,
-        std::optional<std::thread::id> thread_id)
-      : queue(std::move(loop_queue)), loop_thread_id(thread_id) {}
-
-  ~State() {
-    DeferredPythonRefs::Retire(std::exchange(cancel_flag, nullptr));
-    DeferredPythonRefs::Retire(std::exchange(task, nullptr));
-    DeferredPythonRefs::Retire(std::exchange(loop, nullptr));
+void RegisterAtexitCacheSlot(PyObject* absl_nullable* absl_nonnull slot) {
+  CachedAsyncio& cache = AsyncioCache();
+  if (InterpreterIsGoingAway() || cache.shutdown) {
+    return;
   }
-
-  [[nodiscard]] bool OnLoopThread() const noexcept {
-    return loop_thread_id.has_value() &&
-           *loop_thread_id == std::this_thread::get_id();
+  EnsureAsyncioAtexit(&cache);
+  if (cache.shutdown) {
+    return;
   }
+  cache.external_slots.push_back(slot);
+}
 
-  void ClearWithGilHeld() {
-    PyObject* old_flag = nullptr;
-    PyObject* old_task = nullptr;
-    PyObject* old_loop = nullptr;
-    {
-      absl::MutexLock lock(mu);
-      old_flag = std::exchange(cancel_flag, nullptr);
-      old_task = std::exchange(task, nullptr);
-      old_loop = std::exchange(loop, nullptr);
+py::object CachedImportAttr(PyObject* absl_nullable* absl_nonnull slot,
+                            const char* absl_nonnull module_name,
+                            const char* absl_nonnull attr_name) {
+  CachedAsyncio& cache = AsyncioCache();
+  if (!InterpreterIsGoingAway() && !cache.shutdown) {
+    if (*slot != nullptr) {
+      return py::reinterpret_borrow<py::object>(*slot);
     }
-    Py_XDECREF(old_flag);
-    Py_XDECREF(old_task);
-    Py_XDECREF(old_loop);
-  }
-
-  void InstallWithGilHeld(PyObject* absl_nonnull new_loop,
-                          PyObject* absl_nonnull new_task,
-                          PyObject* absl_nonnull new_flag) {
-    PyObject* old_flag = nullptr;
-    PyObject* old_task = nullptr;
-    PyObject* old_loop = nullptr;
-    {
-      absl::MutexLock lock(mu);
-      old_loop = std::exchange(loop, Py_NewRef(new_loop));
-      old_task = std::exchange(task, Py_NewRef(new_task));
-      old_flag = std::exchange(cancel_flag, Py_NewRef(new_flag));
+    py::object loaded = py::module_::import(module_name).attr(attr_name);
+    EnsureAsyncioAtexit(&cache);
+    if (!cache.shutdown && *slot == nullptr) {
+      *slot = loaded.inc_ref().ptr();
+      cache.external_slots.push_back(slot);
     }
-    Py_XDECREF(old_flag);
-    Py_XDECREF(old_task);
-    Py_XDECREF(old_loop);
+    return loaded;
   }
+  return py::module_::import(module_name).attr(attr_name);
+}
 
-  std::atomic<bool> cancelled{false};
-  absl::Mutex mu;
-  PyObject* absl_nullable cancel_flag ABSL_GUARDED_BY(mu) = nullptr;
-  PyObject* absl_nullable task ABSL_GUARDED_BY(mu) = nullptr;
-  PyObject* absl_nullable loop ABSL_GUARDED_BY(mu) = nullptr;
-  std::shared_ptr<LoopCompletionQueue> queue;
-  std::optional<std::thread::id> loop_thread_id;
-};
+py::object CachedImportModule(PyObject* absl_nullable* absl_nonnull slot,
+                              const char* absl_nonnull module_name) {
+  CachedAsyncio& cache = AsyncioCache();
+  if (!InterpreterIsGoingAway() && !cache.shutdown) {
+    if (*slot != nullptr) {
+      return py::reinterpret_borrow<py::object>(*slot);
+    }
+    py::object loaded = py::module_::import(module_name);
+    EnsureAsyncioAtexit(&cache);
+    if (!cache.shutdown && *slot == nullptr) {
+      *slot = loaded.inc_ref().ptr();
+      cache.external_slots.push_back(slot);
+    }
+    return loaded;
+  }
+  return py::module_::import(module_name);
+}
+
+PyObject* absl_nullable GetOrInternNameCached(
+    PyObject* absl_nullable* absl_nonnull slot, const char* absl_nonnull name,
+    bool* absl_nonnull owned_out) {
+  CachedAsyncio& cache = AsyncioCache();
+  if (!InterpreterIsGoingAway() && !cache.shutdown) {
+    if (*slot == nullptr) {
+      EnsureAsyncioAtexit(&cache);
+      if (!cache.shutdown) {
+        *slot = PyUnicode_InternFromString(name);
+        if (*slot != nullptr) {
+          cache.external_slots.push_back(slot);
+        }
+      }
+    }
+    if (*slot != nullptr) {
+      *owned_out = false;
+      return *slot;
+    }
+  }
+  *owned_out = true;
+  return PyUnicode_FromString(name);
+}
+
+PyObject* absl_nullable CallMethodTwoArgsCached(
+    PyObject* absl_nonnull obj, PyObject* absl_nullable* absl_nonnull slot,
+    const char* absl_nonnull name, PyObject* absl_nonnull arg1,
+    PyObject* absl_nonnull arg2) {
+  bool owned = false;
+  PyObject* attr_name = GetOrInternNameCached(slot, name, &owned);
+  if (attr_name == nullptr) {
+    return nullptr;
+  }
+  PyObject* args[3] = {obj, arg1, arg2};
+  PyObject* result = PyObject_VectorcallMethod(attr_name, args, 3, nullptr);
+  if (owned) {
+    Py_DECREF(attr_name);
+  }
+  return result;
+}
+
+py::object DataTypesModule() {
+  return CachedMod(&AsyncioCache().data_types_module, "a11.data.types");
+}
 
 namespace {
 
@@ -400,7 +621,7 @@ namespace {
 bool StartDirectCallOnLoopThread(
     PyObject* absl_nonnull loop, PyObject* absl_nonnull function,
     PyObject* absl_nonnull args, PyObject* absl_nonnull completion,
-    const std::shared_ptr<PythonLoop::Cancellation::State>& cancel_state,
+    const std::shared_ptr<PythonLoop::Cancellation>& cancel_state,
     bool direct_cancel_on_race) {
   PyObject* cancel_flag = MakeCancelFlagList();
   if (cancel_flag == nullptr) {
@@ -438,7 +659,7 @@ bool StartDirectCallOnLoopThread(
 
   if (cancel_state != nullptr) {
     cancel_state->InstallWithGilHeld(loop, task, cancel_flag);
-    if (cancel_state->cancelled.load(std::memory_order_acquire)) {
+    if (cancel_state->IsCancelled()) {
       PyList_SetItem(cancel_flag, 0, Py_NewRef(Py_True));
       if (direct_cancel_on_race) {
         PyObject* res =
@@ -474,7 +695,7 @@ bool StartDirectCallOnLoopThread(
 bool StartDirectAwaitableOnLoopThread(
     PyObject* absl_nonnull loop, PyObject* absl_nonnull awaitable,
     PyObject* absl_nonnull completion,
-    const std::shared_ptr<PythonLoop::Cancellation::State>& cancel_state,
+    const std::shared_ptr<PythonLoop::Cancellation>& cancel_state,
     bool direct_cancel_on_race) {
   PyObject* cancel_flag = MakeCancelFlagList();
   if (cancel_flag == nullptr) {
@@ -512,7 +733,7 @@ bool StartDirectAwaitableOnLoopThread(
 
   if (cancel_state != nullptr) {
     cancel_state->InstallWithGilHeld(loop, task, cancel_flag);
-    if (cancel_state->cancelled.load(std::memory_order_acquire)) {
+    if (cancel_state->IsCancelled()) {
       PyList_SetItem(cancel_flag, 0, Py_NewRef(Py_True));
       if (direct_cancel_on_race) {
         PyObject* res =
@@ -827,14 +1048,62 @@ std::shared_ptr<PythonLoop> PythonLoop::CaptureRunning() {
   } catch (...) {
     return nullptr;
   }
-  std::shared_ptr<PythonLoop> loop =
-      Adopt(std::move(running), std::this_thread::get_id());
+  const std::thread::id tid = std::this_thread::get_id();
+  CachedAsyncio& cache = AsyncioCache();
+  if (!InterpreterIsGoingAway() && !cache.shutdown) {
+    LastRunningLoopCache& fast = LastRunningLoop();
+    if (fast.raw_loop == running.ptr() && fast.thread_id == tid &&
+        fast.loop != nullptr) {
+      return fast.loop;
+    }
+  }
+  PyObject* raw_loop = running.ptr();
+  std::shared_ptr<PythonLoop> loop = Adopt(std::move(running), tid);
   Remember(loop);
+  if (!InterpreterIsGoingAway() && !cache.shutdown) {
+    EnsureAsyncioAtexit(&cache);
+    if (!cache.shutdown) {
+      LastRunningLoopCache& fast = LastRunningLoop();
+      fast.raw_loop = raw_loop;
+      fast.thread_id = tid;
+      fast.loop = loop;
+    }
+  }
   return loop;
 }
 
 void PythonLoop::NoteRunningLoop() {
-  (void)CaptureRunning();
+  py::gil_scoped_acquire acquire;
+  py::object running;
+  try {
+    running = GetRunningLoop();
+  } catch (const py::error_already_set&) {
+    PyErr_Clear();
+    return;
+  } catch (...) {
+    return;
+  }
+  const std::thread::id tid = std::this_thread::get_id();
+  CachedAsyncio& cache = AsyncioCache();
+  if (!InterpreterIsGoingAway() && !cache.shutdown) {
+    LastRunningLoopCache& fast = LastRunningLoop();
+    if (fast.raw_loop == running.ptr() && fast.thread_id == tid &&
+        fast.loop != nullptr) {
+      return;
+    }
+  }
+  PyObject* raw_loop = running.ptr();
+  std::shared_ptr<PythonLoop> loop = Adopt(std::move(running), tid);
+  Remember(loop);
+  if (!InterpreterIsGoingAway() && !cache.shutdown) {
+    EnsureAsyncioAtexit(&cache);
+    if (!cache.shutdown) {
+      LastRunningLoopCache& fast = LastRunningLoop();
+      fast.raw_loop = raw_loop;
+      fast.thread_id = tid;
+      fast.loop = std::move(loop);
+    }
+  }
 }
 
 absl::StatusOr<std::shared_ptr<PythonLoop>> PythonLoop::Capture() {
@@ -844,9 +1113,9 @@ absl::StatusOr<std::shared_ptr<PythonLoop>> PythonLoop::Capture() {
   }
   py::gil_scoped_acquire acquire;
   try {
-    return Adopt(
-        py::module_::import("asyncio").attr("get_event_loop_policy")().attr(
-            "get_event_loop")());
+    return Adopt(CachedAttr(&AsyncioCache().get_event_loop_policy, "asyncio",
+                            "get_event_loop_policy")()
+                     .attr("get_event_loop")());
   } catch (py::error_already_set& error) {
     return StatusFromPythonException(error);
   } catch (const std::exception& error) {
@@ -868,8 +1137,8 @@ absl::StatusOr<std::shared_ptr<PythonLoop>> PythonLoop::Resolve() {
   }
   py::gil_scoped_acquire acquire;
   try {
-    py::object probed =
-        py::module_::import("a11._asyncio").attr("_resolve_event_loop")();
+    py::object probed = CachedAttr(&AsyncioCache().resolve_event_loop,
+                                   "a11._asyncio", "_resolve_event_loop")();
     if (probed.is_none()) {
       return absl::FailedPreconditionError(
           "No asyncio event loop to run this Python callback on. A11 posts a "
@@ -905,20 +1174,17 @@ PythonLoop::~PythonLoop() {
 }
 
 std::shared_ptr<PythonLoop::Cancellation> PythonLoop::MakeCancellation() const {
-  return std::make_shared<Cancellation>(
-      std::make_shared<Cancellation::State>(queue_, loop_thread_id_));
+  return std::make_shared<Cancellation>(queue_, loop_thread_id_);
 }
 
 absl::Status PythonLoop::ScheduleCall(
     const py::function& function, const py::tuple& args,
     const py::object& completion,
     const std::shared_ptr<Cancellation>& cancellation) const {
-  const std::shared_ptr<Cancellation::State> cancel_state =
-      cancellation != nullptr ? cancellation->state_ : nullptr;
   try {
     if (OnLoopThread()) {
       if (!StartDirectCallOnLoopThread(loop_, function.ptr(), args.ptr(),
-                                       completion.ptr(), cancel_state,
+                                       completion.ptr(), cancellation,
                                        /*direct_cancel_on_race=*/false)) {
         throw py::error_already_set();
       }
@@ -937,9 +1203,8 @@ absl::Status PythonLoop::ScheduleCall(
       queue_->Enqueue([loop_ref = std::move(loop_ref),
                        fn_ref = std::move(fn_ref),
                        args_ref = std::move(args_ref),
-                       comp_ref = std::move(comp_ref), cancel_state]() mutable {
-        if (cancel_state != nullptr &&
-            cancel_state->cancelled.load(std::memory_order_acquire)) {
+                       comp_ref = std::move(comp_ref), cancellation]() mutable {
+        if (cancellation != nullptr && cancellation->IsCancelled()) {
           InvokeCompletionCancelled(comp_ref.get());
           loop_ref.ClearWithGilHeld();
           fn_ref.ClearWithGilHeld();
@@ -949,7 +1214,7 @@ absl::Status PythonLoop::ScheduleCall(
         }
         if (!StartDirectCallOnLoopThread(loop_ref.get(), fn_ref.get(),
                                          args_ref.get(), comp_ref.get(),
-                                         cancel_state,
+                                         cancellation,
                                          /*direct_cancel_on_race=*/true)) {
           try {
             throw py::error_already_set();
@@ -1014,9 +1279,9 @@ absl::StatusOr<std::shared_ptr<PythonLoop::Cancellation>> PythonLoop::Schedule(
 
     if (OnLoopThread()) {
       std::shared_ptr<Cancellation> cancellation = MakeCancellation();
-      if (!StartDirectAwaitableOnLoopThread(
-              loop_, awaitable.ptr(), completion.ptr(), cancellation->state_,
-              /*direct_cancel_on_race=*/false)) {
+      if (!StartDirectAwaitableOnLoopThread(loop_, awaitable.ptr(),
+                                            completion.ptr(), cancellation,
+                                            /*direct_cancel_on_race=*/false)) {
         throw py::error_already_set();
       }
       return cancellation;
@@ -1028,16 +1293,13 @@ absl::StatusOr<std::shared_ptr<PythonLoop::Cancellation>> PythonLoop::Schedule(
 
     if (queue_ != nullptr) {
       std::shared_ptr<Cancellation> cancellation = MakeCancellation();
-      std::shared_ptr<Cancellation::State> cancel_state = cancellation->state_;
       DeferredPyRef loop_ref = DeferredPyRef::Borrow(loop_);
       DeferredPyRef awaitable_ref = DeferredPyRef::Borrow(awaitable);
       DeferredPyRef comp_ref = DeferredPyRef::Borrow(completion);
       queue_->Enqueue([loop_ref = std::move(loop_ref),
                        awaitable_ref = std::move(awaitable_ref),
-                       comp_ref = std::move(comp_ref),
-                       cancel_state = std::move(cancel_state)]() mutable {
-        if (cancel_state != nullptr &&
-            cancel_state->cancelled.load(std::memory_order_acquire)) {
+                       comp_ref = std::move(comp_ref), cancellation]() mutable {
+        if (cancellation != nullptr && cancellation->IsCancelled()) {
           CloseCoroutineQuietly(awaitable_ref.get());
           try {
             py::object failed =
@@ -1060,7 +1322,7 @@ absl::StatusOr<std::shared_ptr<PythonLoop::Cancellation>> PythonLoop::Schedule(
         }
         if (!StartDirectAwaitableOnLoopThread(
                 loop_ref.get(), awaitable_ref.get(), comp_ref.get(),
-                cancel_state, /*direct_cancel_on_race=*/true)) {
+                cancellation, /*direct_cancel_on_race=*/true)) {
           try {
             throw py::error_already_set();
           } catch (py::error_already_set& error) {
@@ -1102,18 +1364,50 @@ absl::StatusOr<std::shared_ptr<PythonLoop::Cancellation>> PythonLoop::Schedule(
 PythonLoop::Cancellation::Cancellation(py::handle callback)
     : fallback_callback_(DeferredPyRef::Borrow(callback)) {}
 
-PythonLoop::Cancellation::Cancellation(std::shared_ptr<State> state)
-    : state_(std::move(state)) {}
+PythonLoop::Cancellation::Cancellation(
+    std::shared_ptr<LoopCompletionQueue> loop_queue,
+    std::optional<std::thread::id> thread_id)
+    : queue_(std::move(loop_queue)), loop_thread_id_(thread_id) {}
 
-PythonLoop::Cancellation::~Cancellation() = default;
-
-void PythonLoop::Cancellation::ClearWithGilHeld() const {
-  if (state_ != nullptr) {
-    state_->ClearWithGilHeld();
-  }
+PythonLoop::Cancellation::~Cancellation() {
+  DeferredPythonRefs::Retire(std::exchange(cancel_flag_, nullptr));
+  DeferredPythonRefs::Retire(std::exchange(task_, nullptr));
+  DeferredPythonRefs::Retire(std::exchange(loop_, nullptr));
 }
 
-void PythonLoop::Cancellation::Cancel() const {
+void PythonLoop::Cancellation::InstallWithGilHeld(
+    PyObject* absl_nonnull new_loop, PyObject* absl_nonnull new_task,
+    PyObject* absl_nonnull new_flag) {
+  PyObject* old_flag = nullptr;
+  PyObject* old_task = nullptr;
+  PyObject* old_loop = nullptr;
+  {
+    absl::MutexLock lock(mu_);
+    old_loop = std::exchange(loop_, Py_NewRef(new_loop));
+    old_task = std::exchange(task_, Py_NewRef(new_task));
+    old_flag = std::exchange(cancel_flag_, Py_NewRef(new_flag));
+  }
+  Py_XDECREF(old_flag);
+  Py_XDECREF(old_task);
+  Py_XDECREF(old_loop);
+}
+
+void PythonLoop::Cancellation::ClearWithGilHeld() {
+  PyObject* old_flag = nullptr;
+  PyObject* old_task = nullptr;
+  PyObject* old_loop = nullptr;
+  {
+    absl::MutexLock lock(mu_);
+    old_flag = std::exchange(cancel_flag_, nullptr);
+    old_task = std::exchange(task_, nullptr);
+    old_loop = std::exchange(loop_, nullptr);
+  }
+  Py_XDECREF(old_flag);
+  Py_XDECREF(old_task);
+  Py_XDECREF(old_loop);
+}
+
+void PythonLoop::Cancellation::Cancel() {
   if (fallback_callback_.get() != nullptr) {
     if (InterpreterIsGoingAway()) {
       return;
@@ -1126,16 +1420,13 @@ void PythonLoop::Cancellation::Cancel() const {
     }
     return;
   }
-  if (state_ == nullptr) {
-    return;
-  }
-  if (state_->cancelled.exchange(true, std::memory_order_acq_rel)) {
+  if (cancelled_.exchange(true, std::memory_order_acq_rel)) {
     return;
   }
   if (InterpreterIsGoingAway()) {
     return;
   }
-  if (state_->OnLoopThread()) {
+  if (OnLoopThread()) {
     py::gil_scoped_acquire acquire;
     if (InterpreterIsGoingAway()) {
       return;
@@ -1144,10 +1435,10 @@ void PythonLoop::Cancellation::Cancel() const {
     PyObject* task = nullptr;
     PyObject* loop = nullptr;
     {
-      absl::MutexLock lock(state_->mu);
-      flag = state_->cancel_flag;
-      task = state_->task;
-      loop = state_->loop;
+      absl::MutexLock lock(mu_);
+      flag = cancel_flag_;
+      task = task_;
+      loop = loop_;
       Py_XINCREF(flag);
       Py_XINCREF(task);
       Py_XINCREF(loop);
@@ -1177,14 +1468,14 @@ void PythonLoop::Cancellation::Cancel() const {
     return;
   }
 
-  if (state_->queue != nullptr) {
-    state_->queue->Enqueue([state = state_]() {
+  if (queue_ != nullptr) {
+    queue_->Enqueue([self = shared_from_this()]() {
       PyObject* flag = nullptr;
       PyObject* task = nullptr;
       {
-        absl::MutexLock lock(state->mu);
-        flag = state->cancel_flag;
-        task = state->task;
+        absl::MutexLock lock(self->mu_);
+        flag = self->cancel_flag_;
+        task = self->task_;
         Py_XINCREF(flag);
         Py_XINCREF(task);
       }
@@ -1234,13 +1525,14 @@ absl::Status StatusFromPython(const py::handle& value) {
     if (py::isinstance<NativeStatus>(value)) {
       return value.cast<const NativeStatus&>().value();
     }
-    py::object ground_status = py::module_::import("a11.status").attr("Status");
+    py::object ground_status =
+        CachedAttr(&AsyncioCache().ground_status, "a11.status", "Status");
     if (py::isinstance(value, ground_status)) {
       const int code = value.attr("code").cast<int>();
       const auto message = value.attr("message").cast<std::string>();
       py::object details_object = value.attr("details");
-      auto details_json = py::module_::import("json")
-                              .attr("dumps")(details_object)
+      auto details_json = CachedAttr(&AsyncioCache().json_dumps, "json",
+                                     "dumps")(details_object)
                               .cast<std::string>();
       nlohmann::json details = nlohmann::json::parse(details_json);
       return MakeStatus(CanonicalStatusCode(code), message, details);
@@ -1328,12 +1620,17 @@ absl::StatusOr<absl::Time> TimeFromPython(const py::handle& value,
     if (py::isinstance<NativeTime>(value)) {
       return value.cast<const NativeTime&>().value();
     }
-    py::module_ timing = py::module_::import("a11.timing");
-    if (py::isinstance(value, timing.attr("Time"))) {
-      if (value.equal(timing.attr("infinite_future")())) {
+    py::object time_cls =
+        CachedAttr(&AsyncioCache().timing_time, "a11.timing", "Time");
+    if (py::isinstance(value, time_cls)) {
+      py::object inf_future = CachedAttr(&AsyncioCache().timing_infinite_future,
+                                         "a11.timing", "infinite_future")();
+      if (value.equal(inf_future)) {
         return absl::InfiniteFuture();
       }
-      if (value.equal(timing.attr("infinite_past")())) {
+      py::object inf_past = CachedAttr(&AsyncioCache().timing_infinite_past,
+                                       "a11.timing", "infinite_past")();
+      if (value.equal(inf_past)) {
         return absl::InfinitePast();
       }
       return absl::FromUnixNanos(
@@ -1366,12 +1663,15 @@ absl::StatusOr<absl::Duration> DurationFromPython(const py::handle& value,
     if (py::isinstance<NativeDuration>(value)) {
       return value.cast<const NativeDuration&>().value();
     }
-    py::module_ timing = py::module_::import("a11.timing");
-    if (py::isinstance(value, timing.attr("Duration"))) {
-      if (value.equal(timing.attr("infinite_duration")())) {
+    py::object duration_cls =
+        CachedAttr(&AsyncioCache().timing_duration, "a11.timing", "Duration");
+    if (py::isinstance(value, duration_cls)) {
+      py::object inf_dur = CachedAttr(&AsyncioCache().timing_infinite_duration,
+                                      "a11.timing", "infinite_duration")();
+      if (value.equal(inf_dur)) {
         return absl::InfiniteDuration();
       }
-      if (value.equal(-timing.attr("infinite_duration")())) {
+      if (value.equal(-inf_dur)) {
         return -absl::InfiniteDuration();
       }
       return absl::Nanoseconds(
@@ -1457,7 +1757,7 @@ py::object StatusException(const absl::Status& status) {
 
 PythonReferences::PythonReferences(py::handle loop, py::handle future,
                                    std::shared_ptr<LoopCompletionQueue> queue)
-    : loop_(loop.inc_ref().ptr()),
+    : loop_(queue == nullptr ? loop.inc_ref().ptr() : nullptr),
       future_(future.inc_ref().ptr()),
       queue_(std::move(queue)),
       // Recorded here rather than asked of the loop later: this runs on the
@@ -1505,14 +1805,132 @@ py::object GetRunningLoop() {
 
 namespace future_internal {
 
+namespace {
+
+void NativeCancelDealloc(PyObject* raw) {
+  auto* self = reinterpret_cast<NativeCancelObject*>(raw);
+  if (self->destroy_fn != nullptr) {
+    self->destroy_fn(self->storage);
+    self->destroy_fn = nullptr;
+    self->cancel_fn = nullptr;
+  }
+  PyObject_Del(raw);
+}
+
+PyObject* NativeCancelCall(PyObject* raw, PyObject* /*args*/,
+                           PyObject* /*kwargs*/) {
+  auto* self = reinterpret_cast<NativeCancelObject*>(raw);
+  if (self->cancel_fn != nullptr) {
+    WithoutGil([self] { self->cancel_fn(self->storage); });
+  }
+  Py_RETURN_NONE;
+}
+
+PyTypeObject* NativeCancelType() {
+  static PyTypeObject type = [] {
+    PyTypeObject t{};
+    t.ob_base = PyVarObject_HEAD_INIT(nullptr, 0) t.tp_name =
+        "a11._native._NativeFutureCancel";
+    t.tp_basicsize = sizeof(NativeCancelObject);
+    t.tp_dealloc = NativeCancelDealloc;
+    t.tp_call = NativeCancelCall;
+    t.tp_flags = Py_TPFLAGS_DEFAULT;
+    return t;
+  }();
+  static bool ready = false;
+  if (!ready) {
+    if (PyType_Ready(&type) < 0) {
+      throw py::error_already_set();
+    }
+    ready = true;
+  }
+  return &type;
+}
+
+void NativeCallCompletionDealloc(PyObject* raw) {
+  auto* self = reinterpret_cast<NativeCallCompletionObject*>(raw);
+  if (self->destroy_fn != nullptr) {
+    self->destroy_fn(self->storage);
+    self->destroy_fn = nullptr;
+    self->invoke_fn = nullptr;
+  }
+  PyObject_Del(raw);
+}
+
+PyObject* NativeCallCompletionVectorcall(PyObject* raw, PyObject* const* args,
+                                         size_t nargsf, PyObject* kwnames) {
+  const Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
+  if (kwnames != nullptr || nargs != 2) {
+    PyErr_SetString(PyExc_TypeError,
+                    "_NativeCallCompletion expects exactly 2 positional args");
+    return nullptr;
+  }
+  auto* self = reinterpret_cast<NativeCallCompletionObject*>(raw);
+  if (self->invoke_fn != nullptr) {
+    self->invoke_fn(self->storage, args[0], args[1]);
+  }
+  Py_RETURN_NONE;
+}
+
+PyTypeObject* NativeCallCompletionType() {
+  static PyTypeObject type = [] {
+    PyTypeObject t{};
+    t.ob_base = PyVarObject_HEAD_INIT(nullptr, 0) t.tp_name =
+        "a11._native._NativeCallCompletion";
+    t.tp_basicsize = sizeof(NativeCallCompletionObject);
+    t.tp_dealloc = NativeCallCompletionDealloc;
+    t.tp_vectorcall_offset = offsetof(NativeCallCompletionObject, vectorcall);
+    t.tp_call = PyVectorcall_Call;
+    t.tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_VECTORCALL;
+    return t;
+  }();
+  static bool ready = false;
+  if (!ready) {
+    if (PyType_Ready(&type) < 0) {
+      throw py::error_already_set();
+    }
+    ready = true;
+  }
+  return &type;
+}
+
+}  // namespace
+
+NativeCancelObject* absl_nonnull AllocNativeCancelObject() {
+  NativeCancelObject* obj =
+      PyObject_New(NativeCancelObject, NativeCancelType());
+  if (obj == nullptr) {
+    throw py::error_already_set();
+  }
+  obj->cancel_fn = nullptr;
+  obj->destroy_fn = nullptr;
+  return obj;
+}
+
+NativeCallCompletionObject* absl_nonnull AllocNativeCallCompletionObject() {
+  NativeCallCompletionObject* obj =
+      PyObject_New(NativeCallCompletionObject, NativeCallCompletionType());
+  if (obj == nullptr) {
+    throw py::error_already_set();
+  }
+  obj->vectorcall = NativeCallCompletionVectorcall;
+  obj->invoke_fn = nullptr;
+  obj->destroy_fn = nullptr;
+  return obj;
+}
+
 py::object CreateNativeFuture(py::handle loop, py::handle on_cancel) {
   CachedAsyncio& cache = AsyncioCache();
   PyObject* fn = nullptr;
   py::object holder;
-  if (!InterpreterIsGoingAway() && !cache.shutdown &&
-      cache.create_native_future != nullptr) {
-    fn = cache.create_native_future;
-  } else {
+  if (!InterpreterIsGoingAway() && !cache.shutdown) {
+    if (EnsureFastFutureSupport(&cache)) {
+      fn = cache.native_future_type;
+    } else if (cache.create_native_future != nullptr) {
+      fn = cache.create_native_future;
+    }
+  }
+  if (fn == nullptr) {
     holder = CachedAttr(&AsyncioCache().create_native_future, "a11._asyncio",
                         "_create_native_future");
     fn = holder.ptr();
@@ -1526,17 +1944,136 @@ py::object CreateNativeFuture(py::handle loop, py::handle on_cancel) {
 }
 
 py::object CreatePlainFuture(py::handle loop) {
+  CachedAsyncio& cache = AsyncioCache();
+  PyObject* raw_loop = loop.ptr();
+  if (!InterpreterIsGoingAway() && !cache.shutdown &&
+      EnsureFastFutureSupport(&cache)) {
+    PyTypeObject* loop_tp = Py_TYPE(raw_loop);
+    bool is_standard = false;
+    if (reinterpret_cast<PyObject*>(loop_tp) == cache.standard_loop_type &&
+        PyType_HasFeature(loop_tp, Py_TPFLAGS_VALID_VERSION_TAG) &&
+        loop_tp->tp_version_tag == cache.standard_loop_type_version) {
+      is_standard = true;
+    } else if (PyType_HasFeature(loop_tp, Py_TPFLAGS_VALID_VERSION_TAG) &&
+               loop_tp->tp_version_tag != 0) {
+      PyObject* type_method = PyObject_GetAttr(
+          reinterpret_cast<PyObject*>(loop_tp), cache.name_create_future);
+      if (type_method != nullptr) {
+        const bool matches = (type_method == cache.base_create_future);
+        Py_DECREF(type_method);
+        if (matches) {
+          Py_XDECREF(cache.standard_loop_type);
+          cache.standard_loop_type =
+              Py_NewRef(reinterpret_cast<PyObject*>(loop_tp));
+          cache.standard_loop_type_version = loop_tp->tp_version_tag;
+          is_standard = true;
+        }
+      } else {
+        PyErr_Clear();
+      }
+    }
+    if (is_standard) {
+      PyObject* mod_dict = PyModule_GetDict(cache.futures_module);
+      PyObject* current_future_cls =
+          PyDict_GetItem(mod_dict, cache.name_Future);
+      if (current_future_cls == cache.asyncio_future_type) {
+        PyObject** dict_ptr = _PyObject_GetDictPtr(raw_loop);
+        if (dict_ptr == nullptr || *dict_ptr == nullptr ||
+            PyDict_GetItem(*dict_ptr, cache.name_create_future) == nullptr) {
+          PyObject* args[1] = {raw_loop};
+          PyObject* res = PyObject_Vectorcall(cache.asyncio_future_type, args,
+                                              0, cache.kwnames_loop);
+          if (res == nullptr) {
+            throw py::error_already_set();
+          }
+          return py::reinterpret_steal<py::object>(res);
+        }
+      }
+    }
+  }
   PyObject* res = CallMethodNoArgsCached(
-      loop.ptr(), &AsyncioCache().name_create_future, "create_future");
+      raw_loop, &AsyncioCache().name_create_future, "create_future");
   if (res == nullptr) {
     throw py::error_already_set();
   }
   return py::reinterpret_steal<py::object>(res);
 }
 
+py::object CreateResolvedFutureOnRunningLoop(py::handle value) {
+  CachedAsyncio& cache = AsyncioCache();
+  if (!cache.shutdown && cache.fast_future_ready &&
+      cache.get_running_loop != nullptr) {
+    PyObject* raw_loop = PyObject_CallNoArgs(cache.get_running_loop);
+    if (raw_loop == nullptr) {
+      throw py::error_already_set();
+    }
+    PyTypeObject* loop_tp = Py_TYPE(raw_loop);
+    if (reinterpret_cast<PyObject*>(loop_tp) == cache.standard_loop_type &&
+        PyType_HasFeature(loop_tp, Py_TPFLAGS_VALID_VERSION_TAG) &&
+        loop_tp->tp_version_tag == cache.standard_loop_type_version) {
+      PyObject* mod_dict = PyModule_GetDict(cache.futures_module);
+      if (PyDict_GetItem(mod_dict, cache.name_Future) ==
+          cache.asyncio_future_type) {
+        PyObject** dict_ptr = _PyObject_GetDictPtr(raw_loop);
+        if (dict_ptr == nullptr || *dict_ptr == nullptr ||
+            PyDict_GetItem(*dict_ptr, cache.name_create_future) == nullptr) {
+          PyObject* ctor_args[1] = {raw_loop};
+          PyObject* resolved = PyObject_Vectorcall(
+              cache.asyncio_future_type, ctor_args, 0, cache.kwnames_loop);
+          Py_DECREF(raw_loop);
+          if (resolved == nullptr) {
+            throw py::error_already_set();
+          }
+          PyObject* set_args[2] = {resolved, value.ptr()};
+          PyObject* set_res = PyObject_Vectorcall(cache.future_set_result,
+                                                  set_args, 2, nullptr);
+          if (set_res == nullptr) {
+            PyErr_Clear();
+          } else {
+            Py_DECREF(set_res);
+          }
+          return py::reinterpret_steal<py::object>(resolved);
+        }
+      }
+    }
+    py::object loop = py::reinterpret_steal<py::object>(raw_loop);
+    py::object resolved = CreatePlainFuture(loop);
+    SetFutureResult(resolved, value);
+    return resolved;
+  }
+  py::object loop = GetRunningLoop();
+  py::object resolved = CreatePlainFuture(loop);
+  SetFutureResult(resolved, value);
+  return resolved;
+}
+
+py::object CreateFailedFutureOnRunningLoop(const absl::Status& status) {
+  py::object loop = GetRunningLoop();
+  py::object resolved = CreatePlainFuture(loop);
+  try {
+    py::object exception = StatusException(status);
+    SetFutureException(resolved, exception);
+  } catch (const py::error_already_set&) {
+    PyErr_Clear();
+  }
+  return resolved;
+}
+
 bool IsFutureDone(py::handle future) {
-  PyObject* res =
-      CallMethodNoArgsCached(future.ptr(), &AsyncioCache().name_done, "done");
+  CachedAsyncio& cache = AsyncioCache();
+  PyObject* raw = future.ptr();
+  PyObject* res = nullptr;
+  if (!InterpreterIsGoingAway() && !cache.shutdown && cache.fast_future_ready) {
+    PyTypeObject* tp = Py_TYPE(raw);
+    if (reinterpret_cast<PyObject*>(tp) == cache.asyncio_future_type ||
+        IsKnownNativeFutureType(tp, cache)) {
+      PyObject* args[1] = {raw};
+      res = PyObject_Vectorcall(cache.future_done, args, 1, nullptr);
+    }
+  }
+  if (res == nullptr && PyErr_Occurred() == nullptr) {
+    res = CallMethodNoArgsCached(raw, &AsyncioCache().name_done, "done");
+  }
   if (res == nullptr) {
     PyErr_Clear();
     return true;
@@ -1551,8 +2088,32 @@ bool IsFutureDone(py::handle future) {
 }
 
 void SetFutureResult(py::handle future, py::handle value) {
-  PyObject* res = CallMethodOneArgCached(
-      future.ptr(), &AsyncioCache().name_set_result, "set_result", value.ptr());
+  CachedAsyncio& cache = AsyncioCache();
+  PyObject* raw = future.ptr();
+  if (!InterpreterIsGoingAway() && !cache.shutdown && cache.fast_future_ready) {
+    PyTypeObject* tp = Py_TYPE(raw);
+    const bool is_plain =
+        reinterpret_cast<PyObject*>(tp) == cache.asyncio_future_type;
+    const bool is_native = !is_plain && IsKnownNativeFutureType(tp, cache);
+    if (is_plain || is_native) {
+      if (is_native) {
+        if (PyObject_SetAttr(raw, cache.name_on_cancel, Py_None) < 0) {
+          PyErr_Clear();
+        }
+      }
+      PyObject* args[2] = {raw, value.ptr()};
+      PyObject* res =
+          PyObject_Vectorcall(cache.future_set_result, args, 2, nullptr);
+      if (res == nullptr) {
+        PyErr_Clear();
+        return;
+      }
+      Py_DECREF(res);
+      return;
+    }
+  }
+  PyObject* res = CallMethodOneArgCached(raw, &AsyncioCache().name_set_result,
+                                         "set_result", value.ptr());
   if (res == nullptr) {
     PyErr_Clear();
     return;
@@ -1561,8 +2122,32 @@ void SetFutureResult(py::handle future, py::handle value) {
 }
 
 void SetFutureException(py::handle future, py::handle exception) {
+  CachedAsyncio& cache = AsyncioCache();
+  PyObject* raw = future.ptr();
+  if (!InterpreterIsGoingAway() && !cache.shutdown && cache.fast_future_ready) {
+    PyTypeObject* tp = Py_TYPE(raw);
+    const bool is_plain =
+        reinterpret_cast<PyObject*>(tp) == cache.asyncio_future_type;
+    const bool is_native = !is_plain && IsKnownNativeFutureType(tp, cache);
+    if (is_plain || is_native) {
+      if (is_native) {
+        if (PyObject_SetAttr(raw, cache.name_on_cancel, Py_None) < 0) {
+          PyErr_Clear();
+        }
+      }
+      PyObject* args[2] = {raw, exception.ptr()};
+      PyObject* res =
+          PyObject_Vectorcall(cache.future_set_exception, args, 2, nullptr);
+      if (res == nullptr) {
+        PyErr_Clear();
+        return;
+      }
+      Py_DECREF(res);
+      return;
+    }
+  }
   PyObject* res =
-      CallMethodOneArgCached(future.ptr(), &AsyncioCache().name_set_exception,
+      CallMethodOneArgCached(raw, &AsyncioCache().name_set_exception,
                              "set_exception", exception.ptr());
   if (res == nullptr) {
     PyErr_Clear();

@@ -237,8 +237,9 @@ absl::StatusOr<std::shared_ptr<service::Session>> CreateSession(
     std::shared_ptr<actions::ActionRegistry> registry) {
   py::object resolved_message = on_message;
   if (resolved_message.is_none()) {
-    resolved_message =
-        py::module_::import("a11._asyncio").attr("_dispatch_session_message");
+    static PyObject* dispatch_fn = nullptr;
+    resolved_message = CachedImportAttr(&dispatch_fn, "a11._asyncio",
+                                        "_dispatch_session_message");
   }
   absl::StatusOr<SessionCallbacks> callbacks =
       MakeSessionCallbacks(resolved_message, on_done);

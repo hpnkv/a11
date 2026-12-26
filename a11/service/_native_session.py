@@ -119,7 +119,7 @@ class _SessionProtocol:
             if inspect.isawaitable(result):
                 await result
 
-        return asyncio.ensure_future(_run())
+        return asyncio.get_running_loop().create_task(_run())
 
 
 class _SessionWithRecvProtocol:

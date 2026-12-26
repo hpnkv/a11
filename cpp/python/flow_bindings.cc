@@ -287,11 +287,13 @@ class PythonObject : public flow::HostObject {
       if (py::hasattr(object_, "value") && py::hasattr(object_, "name")) {
         return flow::AsText(ValueFromPython(object_.attr("value")));
       }
-      const py::module_ json = py::module_::import("json");
+      static PyObject* json_dumps = nullptr;
+      static PyObject* builtins_str = nullptr;
       py::dict options;
-      options["default"] = py::module_::import("builtins").attr("str");
+      options["default"] = CachedImportAttr(&builtins_str, "builtins", "str");
       options["sort_keys"] = true;
-      return json.attr("dumps")(object_, **options).cast<std::string>();
+      return CachedImportAttr(&json_dumps, "json", "dumps")(object_, **options)
+          .cast<std::string>();
     } catch (py::error_already_set& error) {
       error.discard_as_unraisable(__func__);
       return py::str(object_).cast<std::string>();
@@ -502,8 +504,11 @@ py::object ValueToPython(const flow::Value& value) {
       return py::bool_(value.boolean());
     case flow::Value::Kind::kInteger:
       return py::int_(value.integer());
-    case flow::Value::Kind::kTypedInteger:
-      return py::module_::import("builtins").attr("int")(flow::AsText(value));
+    case flow::Value::Kind::kTypedInteger: {
+      static PyObject* builtins_int = nullptr;
+      return CachedImportAttr(&builtins_int, "builtins",
+                              "int")(flow::AsText(value));
+    }
     case flow::Value::Kind::kDouble:
     case flow::Value::Kind::kTypedFloat:
       return py::float_(value.number());
@@ -567,9 +572,10 @@ class PythonBridge : public flow::HostBridge {
     }
     const py::gil_scoped_acquire acquire;
     try {
+      static PyObject* get_registry_fn = nullptr;
       const py::object registry =
-          py::module_::import("a11.data.serialization")
-              .attr("get_global_serialization_registry")();
+          CachedImportAttr(&get_registry_fn, "a11.data.serialization",
+                           "get_global_serialization_registry")();
       return registry
           .attr("_can_pass_local_chunk")(py::cast(chunk),
                                          std::string(declared_type))
@@ -756,10 +762,10 @@ class PythonBridge : public flow::HostBridge {
                                     const flow::Value& value) override {
     const py::gil_scoped_acquire acquire;
     try {
+      static PyObject* model_for_dto = nullptr;
       const py::object model =
-          py::module_::import("a11.flow.plan")
-              .attr("_model_for_dto")(
-                  flow::DtoToJsonValue(shape, &program).dump());
+          CachedImportAttr(&model_for_dto, "a11.flow.plan", "_model_for_dto")(
+              flow::DtoToJsonValue(shape, &program).dump());
       if (model.is_none()) {
         return value;
       }
@@ -779,17 +785,10 @@ class PythonBridge : public flow::HostBridge {
   ///
   /// REQUIRES: the GIL is held.
   py::object Registry() {
-    if (!getter_.has_value()) {
-      getter_ = py::module_::import("a11.data.serialization")
-                    .attr("get_global_serialization_registry");
-    }
-    return (*getter_)();
+    static PyObject* getter = nullptr;
+    return CachedImportAttr(&getter, "a11.data.serialization",
+                            "get_global_serialization_registry")();
   }
-
-  // The leaked HostBridgeForPython singleton owns this reference beyond
-  // interpreter teardown, avoiding release without the GIL. DeferredPythonRefs
-  // handles objects with shorter lifetimes.
-  std::optional<py::object> getter_;
 };
 
 std::shared_ptr<flow::HostBridge> HostBridgeForPython() {

@@ -121,8 +121,8 @@ std::string BytesFromPython(const py::handle& value, std::string_view field) {
     }
     if (py::isinstance<py::bytearray>(value) ||
         py::isinstance<py::memoryview>(value)) {
-      return py::module_::import("builtins")
-          .attr("bytes")(value)
+      static PyObject* builtins_bytes = nullptr;
+      return CachedImportAttr(&builtins_bytes, "builtins", "bytes")(value)
           .cast<std::string>();
     }
   } catch (py::error_already_set& error) {
@@ -241,7 +241,9 @@ std::optional<absl::Time> TimestampFromPython(const py::handle& value) {
     return value.cast<const NativeTime&>().value();
   }
   try {
-    py::object datetime = py::module_::import("datetime").attr("datetime");
+    static PyObject* datetime_cls = nullptr;
+    py::object datetime =
+        CachedImportAttr(&datetime_cls, "datetime", "datetime");
     if (!py::isinstance(value, datetime)) {
       ThrowStatus(absl::InvalidArgumentError(
           "timestamp must be a datetime, timing.Time, or None"));
@@ -267,12 +269,26 @@ py::object TimestampToPython(const std::optional<absl::Time>& value) {
   if (!value.has_value()) {
     return py::none();
   }
-  py::module_ datetime = py::module_::import("datetime");
-  py::object epoch = datetime.attr("datetime")(
-      1970, 1, 1, 0, 0, 0,
-      py::arg("tzinfo") = datetime.attr("timezone").attr("utc"));
-  return epoch + datetime.attr("timedelta")(py::arg("microseconds") =
-                                                absl::ToUnixMicros(*value));
+  static PyObject* utc_epoch = nullptr;
+  static PyObject* timedelta_cls = nullptr;
+  py::object epoch;
+  if (!InterpreterIsGoingAway() && utc_epoch != nullptr) {
+    epoch = py::reinterpret_borrow<py::object>(utc_epoch);
+  } else {
+    static PyObject* datetime_mod = nullptr;
+    py::object datetime = CachedImportModule(&datetime_mod, "datetime");
+    epoch = datetime.attr("datetime")(
+        1970, 1, 1, 0, 0, 0,
+        py::arg("tzinfo") = datetime.attr("timezone").attr("utc"));
+    if (!InterpreterIsGoingAway() && utc_epoch == nullptr) {
+      utc_epoch = epoch.inc_ref().ptr();
+      RegisterAtexitCacheSlot(&utc_epoch);
+    }
+  }
+  py::object timedelta =
+      CachedImportAttr(&timedelta_cls, "datetime", "timedelta");
+  return epoch +
+         timedelta(py::arg("microseconds") = absl::ToUnixMicros(*value));
 }
 
 template <typename T>

@@ -74,6 +74,16 @@ TYPE_NAMES: dict[str, type | str] = {
 _native_describe = FlowPlan.describe
 _native_schema = FlowPlan.action_schema
 
+_HOST_TYPES: dict[str, type] = {
+    "str": str,
+    "int": int,
+    "float": float,
+    "bool": bool,
+    "dict": dict,
+    "list": list,
+    "bytes": bytes,
+}
+
 #: The Python type each Flow field type gives a generated model's field.
 #:
 #: Only the scalars: a list says what it holds and a shape is another model, and
@@ -229,20 +239,11 @@ class _FlowPlanProtocol:
         the corresponding builtin ``typeinfo`` handles.
         """
         schema = _native_schema(self)
-        host_types = {
-            "str": str,
-            "int": int,
-            "float": float,
-            "bool": bool,
-            "dict": dict,
-            "list": list,
-            "bytes": bytes,
-        }
         for ports in (schema.inputs, schema.outputs):
             for name in ports:
                 port = ports[name]
-                if port.typeinfo is None and port.type in host_types:
-                    port.typeinfo = host_types[port.type]
+                if port.typeinfo is None and port.type in _HOST_TYPES:
+                    port.typeinfo = _HOST_TYPES[port.type]
         return schema
 
     @property

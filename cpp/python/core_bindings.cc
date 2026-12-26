@@ -49,8 +49,9 @@ absl::StatusCode CanonicalStatusCode(int value) {
 
 nlohmann::json JsonFromPython(const py::handle& value) {
   try {
-    const auto encoded =
-        py::module_::import("json").attr("dumps")(value).cast<std::string>();
+    static PyObject* json_dumps = nullptr;
+    const auto encoded = CachedImportAttr(&json_dumps, "json", "dumps")(value)
+                             .cast<std::string>();
     return nlohmann::json::parse(encoded);
   } catch (py::error_already_set& error) {
     ThrowStatus(StatusFromPythonException(error));
@@ -60,7 +61,13 @@ nlohmann::json JsonFromPython(const py::handle& value) {
 }
 
 py::object JsonToPython(const nlohmann::json& value) {
-  return py::module_::import("json").attr("loads")(value.dump());
+  static PyObject* json_loads = nullptr;
+  return CachedImportAttr(&json_loads, "json", "loads")(value.dump());
+}
+
+py::object StatusCodeCls() {
+  static PyObject* status_code = nullptr;
+  return CachedImportAttr(&status_code, "a11.status", "StatusCode");
 }
 
 absl::Status MakeNativeStatus(int code, std::string_view message,
@@ -138,8 +145,7 @@ void BindCore(py::module_& module) {
       .def_property(
           "code",
           [](const NativeStatus& status) -> PyStatusCode {
-            return py::module_::import("a11.status")
-                .attr("StatusCode")(static_cast<int>(status.value().code()));
+            return StatusCodeCls()(static_cast<int>(status.value().code()));
           },
           &SetStatusCode, "The canonical status code.")
       .def_property(
@@ -178,9 +184,8 @@ void BindCore(py::module_& module) {
       .def(
           "__str__",
           [](const NativeStatus& status) -> py::str {
-            py::object code = py::module_::import("a11.status")
-                                  .attr("StatusCode")(
-                                      static_cast<int>(status.value().code()));
+            py::object code =
+                StatusCodeCls()(static_cast<int>(status.value().code()));
             return py::str("{}: {}").attr("format")(
                 code, std::string(status.value().message()));
           },

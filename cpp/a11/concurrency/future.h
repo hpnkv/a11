@@ -171,6 +171,23 @@ struct FutureState {
     }
     return absl::OkStatus();
   }
+
+  absl::Status Cancel() {
+    std::function<void()> on_cancel;
+    {
+      thread::MutexLock lock(&mu);
+      if (result.has_value()) {
+        return absl::OkStatus();
+      }
+      on_cancel = cancel;
+    }
+    if (on_cancel == nullptr) {
+      return absl::UnimplementedError(
+          "This Future does not have a cancellation source");
+    }
+    return exception_guard::Attempt([&] { on_cancel(); },
+                                    "Future cancellation");
+  }
 };
 
 }  // namespace internal
@@ -310,6 +327,14 @@ class Future {
     return (*state)->event->OnEvent();
   }
 
+  /// Returns the shared pending state when this Future is backed by one, or
+  /// nullptr when inline-ready or empty.
+  [[nodiscard]] std::shared_ptr<internal::FutureState<T>> PendingState()
+      const noexcept {
+    const auto* state = std::get_if<kPending>(&state_);
+    return state != nullptr ? *state : nullptr;
+  }
+
   /**
    * @brief Request cancellation from the operation producing this result.
    * @return OK when the request was delivered, or Unimplemented when the
@@ -323,21 +348,7 @@ class Future {
     if (state == nullptr || *state == nullptr) {
       return absl::FailedPreconditionError("Future is not valid");
     }
-    std::function<void()> cancel;
-    {
-      thread::MutexLock lock(&(*state)->mu);
-      if ((*state)->result.has_value()) {
-        return absl::OkStatus();
-      }
-      cancel = (*state)->cancel;
-    }
-
-    if (cancel == nullptr) {
-      return absl::UnimplementedError(
-          "This Future does not have a cancellation source");
-    }
-
-    return exception_guard::Attempt([&] { cancel(); }, "Future cancellation");
+    return (*state)->Cancel();
   }
 
   /**

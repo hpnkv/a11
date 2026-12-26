@@ -33,7 +33,7 @@ import asyncio
 from typing import Any
 
 from a11 import _native
-from a11._asyncio import _flush_before_awaiting
+from a11._asyncio import _flush_writer_before_awaiting
 from a11._native_options import install_native_options
 from a11._native_protocol import attach_protocol
 from a11.data import types
@@ -137,7 +137,7 @@ class _ChunkStoreWriterProtocol:
         confirmation, admission = _native_enqueue_chunk(
             self, chunk, seq=seq, final=final
         )
-        _flush_before_awaiting(confirmation, self.flush)
+        _flush_writer_before_awaiting(confirmation, self)
         if admission is not None:
             try:
                 await admission

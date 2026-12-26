@@ -39,6 +39,7 @@
 
 #include <absl/status/status_macros.h>
 
+#include "a11/factory.h"
 #include "a11/search/index_budget.h"
 #include "a11/search/query.h"
 
@@ -224,13 +225,10 @@ class TrigramExtractor {
 /// A document transaction can receive arbitrary segments, including empty ones.
 /// Failed/abandoned transactions leave the previous revision intact. Finish
 /// publishes an immutable snapshot; applications synchronize snapshot handles.
-class TrigramBuilder {
+class TrigramBuilder final : public a11::Factory<TrigramBuilder> {
+  friend class a11::Factory<TrigramBuilder>;
+
  public:
-  explicit TrigramBuilder(IndexLimits limits = {});
-  /// Checks storage and reserves directory-copy work before copying metadata.
-  /// An insufficient allowance leaves a failed builder whose status-returning
-  /// operations report the quota failure. Construct again after replenishment.
-  explicit TrigramBuilder(const TrigramSnapshot& base, IndexLimits limits = {});
   ~TrigramBuilder();
   TrigramBuilder(TrigramBuilder&&) noexcept;
   TrigramBuilder& operator=(TrigramBuilder&&) noexcept;
@@ -294,6 +292,11 @@ class TrigramBuilder {
   }
 
  private:
+  explicit TrigramBuilder(IndexLimits limits = {});
+  /// Checks storage and reserves directory-copy work before copying metadata.
+  explicit TrigramBuilder(const TrigramSnapshot& base, IndexLimits limits = {});
+  absl::Status Initialize();
+
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

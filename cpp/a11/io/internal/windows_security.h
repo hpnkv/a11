@@ -22,18 +22,25 @@
 #include <absl/status/status_macros.h>
 #include <windows.h>
 
+#include "a11/factory.h"
 #include "a11/internal/windows_error.h"
 
 namespace a11::io::internal {
 // The protected DACL applies at creation, including temporary-file creation.
 // Owner, primary group and Everyone receive the corresponding mode rights.
-class CreationSecurity {
+class CreationSecurity final : public a11::Factory<CreationSecurity> {
+  friend class a11::Factory<CreationSecurity>;
+
  public:
-  CreationSecurity() = default;
   CreationSecurity(const CreationSecurity&) = delete;
   CreationSecurity& operator=(const CreationSecurity&) = delete;
 
-  absl::Status Initialize(unsigned permissions) {
+  SECURITY_ATTRIBUTES* absl_nonnull get() { return &attributes_; }
+
+ private:
+  explicit CreationSecurity(unsigned permissions) : permissions_(permissions) {}
+
+  absl::Status Initialize() {
     HANDLE token = nullptr;
     if (!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &token)) {
       if (GetLastError() != ERROR_NO_TOKEN ||
@@ -61,17 +68,17 @@ class CreationSecurity {
     if (!InitializeAcl(acl, acl_size, ACL_REVISION) ||
         !AddAccessAllowedAce(
             acl, ACL_REVISION,
-            Rights((permissions >> 6U) & 7U) | READ_CONTROL | WRITE_DAC,
+            Rights((permissions_ >> 6U) & 7U) | READ_CONTROL | WRITE_DAC,
             owner)) {
       return a11::internal::WindowsError("Set file owner permissions");
     }
-    if (((permissions >> 3U) & 7U) != 0 &&
+    if (((permissions_ >> 3U) & 7U) != 0 &&
         !AddAccessAllowedAce(acl, ACL_REVISION,
-                             Rights((permissions >> 3U) & 7U), group)) {
+                             Rights((permissions_ >> 3U) & 7U), group)) {
       return a11::internal::WindowsError("Set file group permissions");
     }
-    if ((permissions & 7U) != 0 &&
-        !AddAccessAllowedAce(acl, ACL_REVISION, Rights(permissions & 7U),
+    if ((permissions_ & 7U) != 0 &&
+        !AddAccessAllowedAce(acl, ACL_REVISION, Rights(permissions_ & 7U),
                              world_.data())) {
       return a11::internal::WindowsError("Set public file permissions");
     }
@@ -89,9 +96,6 @@ class CreationSecurity {
     return absl::OkStatus();
   }
 
-  SECURITY_ATTRIBUTES* absl_nonnull get() { return &attributes_; }
-
- private:
   static DWORD Rights(unsigned mode) {
     DWORD rights = 0;
     if ((mode & 4U) != 0) {
@@ -120,6 +124,7 @@ class CreationSecurity {
     return absl::OkStatus();
   }
 
+  unsigned permissions_ = 0;
   std::vector<std::byte> user_;
   std::vector<std::byte> group_;
   std::vector<std::byte> acl_;

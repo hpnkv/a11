@@ -47,7 +47,6 @@
 #endif
 
 #include <exception>
-#include <string>
 #include <string_view>
 #include <utility>
 
@@ -65,8 +64,7 @@ std::function<Result(Args...)> Wrap(std::function<Result(Args...)> callable,
   if (!callable) {
     return callable;
   }
-  return [callable = std::move(callable),
-          what = std::string(what)](Args... args) -> Result {
+  return [callable = std::move(callable), what](Args... args) -> Result {
     try {
       return callable(std::forward<Args>(args)...);
     } catch (const std::exception& error) {
@@ -83,10 +81,16 @@ absl::AnyInvocable<Result(Args...) const noexcept> WrapNoexcept(
   if (!callable) {
     return {};
   }
-  return [guarded = Wrap(std::move(callable), what)](
-             Args... args) noexcept -> Result {
-    return guarded(std::forward<Args>(args)...);
-  };
+  return
+      [callable = std::move(callable), what](Args... args) noexcept -> Result {
+        try {
+          return callable(std::forward<Args>(args)...);
+        } catch (const std::exception& error) {
+          return internal::Failure<Result>::From(internal::Raised(error, what));
+        } catch (...) {
+          return internal::Failure<Result>::From(internal::RaisedUnknown(what));
+        }
+      };
 }
 
 template <typename Result, typename... Args>
@@ -95,16 +99,16 @@ absl::AnyInvocable<Result(Args...)> WrapOnce(
   if (!callable) {
     return callable;
   }
-  return [callable = std::move(callable),
-          what = std::string(what)](Args... args) mutable -> Result {
-    try {
-      return callable(std::forward<Args>(args)...);
-    } catch (const std::exception& error) {
-      return internal::Failure<Result>::From(internal::Raised(error, what));
-    } catch (...) {
-      return internal::Failure<Result>::From(internal::RaisedUnknown(what));
-    }
-  };
+  return
+      [callable = std::move(callable), what](Args... args) mutable -> Result {
+        try {
+          return callable(std::forward<Args>(args)...);
+        } catch (const std::exception& error) {
+          return internal::Failure<Result>::From(internal::Raised(error, what));
+        } catch (...) {
+          return internal::Failure<Result>::From(internal::RaisedUnknown(what));
+        }
+      };
 }
 
 template <typename Result, typename... Args>
@@ -113,16 +117,16 @@ absl::AnyInvocable<Result(Args...) &&> WrapConsuming(
   if (!callable) {
     return callable;
   }
-  return [callable = std::move(callable),
-          what = std::string(what)](Args... args) mutable -> Result {
-    try {
-      return std::move(callable)(std::forward<Args>(args)...);
-    } catch (const std::exception& error) {
-      return internal::Failure<Result>::From(internal::Raised(error, what));
-    } catch (...) {
-      return internal::Failure<Result>::From(internal::RaisedUnknown(what));
-    }
-  };
+  return
+      [callable = std::move(callable), what](Args... args) mutable -> Result {
+        try {
+          return std::move(callable)(std::forward<Args>(args)...);
+        } catch (const std::exception& error) {
+          return internal::Failure<Result>::From(internal::Raised(error, what));
+        } catch (...) {
+          return internal::Failure<Result>::From(internal::RaisedUnknown(what));
+        }
+      };
 }
 
 }  // namespace a11::exception_guard

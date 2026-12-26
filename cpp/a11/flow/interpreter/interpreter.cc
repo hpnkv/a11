@@ -254,7 +254,7 @@ absl::StatusOr<RunOutcome> Run(const Source& source,
     node_map = options.session->GetNodeMap();
   }
   if (node_map == nullptr) {
-    ABSL_ASSIGN_OR_RETURN(node_map, nodes::NodeMap::Create());
+    ABSL_ASSIGN_OR_RETURN(node_map, nodes::NodeMap::CreateShared());
   }
   // The action itself is bound to the session but *not* to the stream: it is
   // run here, and an action that holds a stream ends it on finishing. Its

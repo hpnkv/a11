@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -31,6 +32,7 @@
 
 #include "a11/actions/action.h"
 #include "a11/actions/schema.h"
+#include "a11/factory.h"
 #include "a11/flow/graph.h"
 #include "a11/flow/module.h"
 #include "a11/flow/parser.h"
@@ -61,8 +63,12 @@ struct RuntimeAccess;
 /// owner and one lifetime. Held by `shared_ptr` because a registered flow's
 /// handler outlives whatever compiled it -- register the flows and drop the
 /// program, and the handlers still work.
-class CompiledProgram {
+class CompiledProgram final : public a11::Factory<CompiledProgram> {
+  friend class a11::Factory<CompiledProgram>;
+
  public:
+  enum class Mode { kSource, kBound, kCell };
+
   /// Compile source, or fail with the first error the way `flow.loads` does.
   ///
   /// The strict door: the parser and the resolver both recover and report
@@ -110,7 +116,38 @@ class CompiledProgram {
 
  private:
   friend struct RuntimeAccess;
-  CompiledProgram() = default;
+
+  struct PendingCompile {
+    const ModuleSources* absl_nullable modules = nullptr;
+    ModuleResolver resolver;
+    CompilationLimits limits;
+    absl::Span<const Symbol> bindings;
+    const Program* absl_nullable context = nullptr;
+    const ModuleImports* absl_nullable imports = nullptr;
+    const ModuleEnvironment* absl_nullable environment = nullptr;
+  };
+
+  CompiledProgram(a11::InitTag<Mode::kSource>, std::string source,
+                  std::string source_name = {},
+                  const ModuleSources& modules = {},
+                  ModuleResolver resolver = {}, CompilationLimits limits = {},
+                  bool single_item_slots = true,
+                  const ModuleImports& imports = {});
+  CompiledProgram(a11::InitTag<Mode::kBound>, std::string source,
+                  std::string source_name, const ModuleSources& modules,
+                  ModuleResolver resolver, CompilationLimits limits,
+                  bool single_item_slots, absl::Span<const Symbol> bindings,
+                  bool retain_bindings,
+                  const Program* absl_nullable context = nullptr,
+                  const ModuleImports& imports = {},
+                  const ModuleEnvironment* absl_nullable environment = nullptr);
+  CompiledProgram(a11::InitTag<Mode::kCell>, std::string source,
+                  std::string source_name, absl::Span<const Symbol> bindings,
+                  const ModuleEnvironment& modules = {},
+                  CompilationLimits limits = {},
+                  const Program* absl_nullable context = nullptr);
+  absl::Status Initialize();
+
   static absl::StatusOr<std::shared_ptr<CompiledProgram>> CompileBound(
       std::string source, std::string source_name, const ModuleSources& modules,
       ModuleResolver resolver, CompilationLimits limits, bool single_item_slots,
@@ -119,6 +156,7 @@ class CompiledProgram {
       const ModuleImports& imports = {},
       const ModuleEnvironment* absl_nullable environment = nullptr);
 
+  std::optional<PendingCompile> pending_;
   std::shared_ptr<const RuntimeLayouts> layouts_;
 
   std::string source_;

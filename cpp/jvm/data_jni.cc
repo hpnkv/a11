@@ -12,7 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <type_traits>
+#include <utility>
+#include <variant>
+#include <vector>
+
 #include <absl/hash/hash.h>
+#include <absl/log/check.h>
 
 #include "a11/data/json.h"
 #include "a11/data/msgpack.h"
@@ -20,8 +29,11 @@
 #include "a11/service/session.h"
 #include "a11/stores/chunk_store.h"
 #include "a11/time.h"
+#include "jvm/bridge.h"
 #include "jvm/interop.h"
 #include "jvm/net.h"
+#include "jvm/value_reference.h"
+#include "jvm/values.h"
 
 using namespace a11::jvm;
 
@@ -70,12 +82,15 @@ Java_a11_internal_NativeData_nodeRefStorage(JNIEnv* env, jobject,
   if (!value.ok()) {
     return Status(env, value.status());
   }
-  a11::data::MsgpackWriter writer;
-  auto encoded = writer.Pack(*value);
+  auto writer = a11::data::MsgpackWriter::Create();
+  if (!writer.ok()) {
+    return Status(env, writer.status());
+  }
+  auto encoded = writer->Pack(*value);
   if (!encoded.ok()) {
     return Status(env, encoded);
   }
-  return Ok(env, Bytes(env, writer.bytes()));
+  return Ok(env, Bytes(env, writer->bytes()));
 }
 
 extern "C" JNIEXPORT jobject JNICALL

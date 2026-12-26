@@ -71,7 +71,7 @@ TEST(RedisChunkStoreTest, ImplementsOrderingAtomicityAndMetadata) {
   options.key_prefix =
       "a11:test:" + std::to_string(absl::ToUnixNanos(absl::Now())) + ":";
   options.inline_data_threshold = 32;
-  auto created = RedisChunkStore::Create("redis-store", client, options);
+  auto created = RedisChunkStore::CreateShared("redis-store", client, options);
   ASSERT_TRUE(created.ok()) << created.status();
   const std::shared_ptr<RedisChunkStore>& store = *created;
 
@@ -133,7 +133,7 @@ TEST(RedisChunkStoreTest, PersistsTypedNodeReferences) {
   RedisChunkStoreOptions options;
   options.key_prefix =
       "a11:ref:" + std::to_string(absl::ToUnixNanos(absl::Now())) + ":";
-  auto store = *RedisChunkStore::Create("refs", *connected, options);
+  auto store = *RedisChunkStore::CreateShared("refs", *connected, options);
   ASSERT_TRUE(store->Initialize().Await().ok());
   data::NodeRef reference{.id = "target",
                           .offset = 2,
@@ -161,7 +161,7 @@ TEST(RedisChunkStoreTest, WaitsForWritesAndPropagatesCloseStatus) {
   RedisChunkStoreOptions options;
   options.key_prefix =
       "a11:test:" + std::to_string(absl::ToUnixNanos(absl::Now())) + ":";
-  auto store = *RedisChunkStore::Create("redis-wait", client, options);
+  auto store = *RedisChunkStore::CreateShared("redis-wait", client, options);
 
   a11::Future<data::NodeFragment> waiting =
       store->Get(1, absl::Now() + absl::Seconds(2));
@@ -200,7 +200,7 @@ TEST(RedisChunkStoreTest, ClearDataPreservesMetadataAndRemovesLargePayload) {
   options.key_prefix =
       "a11:test:" + std::to_string(absl::ToUnixNanos(absl::Now())) + ":";
   options.inline_data_threshold = 16;
-  auto store = *RedisChunkStore::Create("redis-clear", client, options);
+  auto store = *RedisChunkStore::CreateShared("redis-clear", client, options);
   data::ChunkMetadata metadata{
       .mimetype = "text/plain",
       .timestamp = std::nullopt,
@@ -242,7 +242,8 @@ TEST(RedisChunkStoreTest, UsesRawDataSizeForInlineThreshold) {
   options.key_prefix =
       "a11:test:" + std::to_string(absl::ToUnixNanos(absl::Now())) + ":";
   options.inline_data_threshold = 16;
-  auto store = *RedisChunkStore::Create("redis-threshold", client, options);
+  auto store =
+      *RedisChunkStore::CreateShared("redis-threshold", client, options);
 
   ASSERT_TRUE(store->Put(Fragment(0, std::string(16, 'a'))).Await().ok());
   ASSERT_TRUE(store->Put(Fragment(1, std::string(17, 'b'), true)).Await().ok());
@@ -264,7 +265,8 @@ TEST(RedisChunkStoreTest, MetadataRemainsReadableWhenChunkDataIsMissing) {
   options.key_prefix =
       "a11:test:" + std::to_string(absl::ToUnixNanos(absl::Now())) + ":";
   options.inline_data_threshold = 1;
-  auto store = *RedisChunkStore::Create("redis-metadata", client, options);
+  auto store =
+      *RedisChunkStore::CreateShared("redis-metadata", client, options);
   ASSERT_TRUE(store->Put(Fragment(0, "payload", true)).Await().ok());
   ASSERT_TRUE(client->Command({"HDEL", store->keys().blobs, "0"}).Await().ok());
 
@@ -287,7 +289,7 @@ TEST(RedisChunkStoreTest, ReservesS3ReferencesWithoutPretendingToReadThem) {
   RedisChunkStoreOptions options;
   options.key_prefix =
       "a11:test:" + std::to_string(absl::ToUnixNanos(absl::Now())) + ":";
-  auto store = *RedisChunkStore::Create("redis-s3", client, options);
+  auto store = *RedisChunkStore::CreateShared("redis-s3", client, options);
   ASSERT_TRUE(store->Put(Fragment(0, "placeholder")).Await().ok());
 
   absl::StatusOr<redis::Reply> old_id =
@@ -334,7 +336,7 @@ TEST(RedisChunkStoreTest, RejectsCorruptMetadataBeforeWritingAnything) {
   RedisChunkStoreOptions options;
   options.key_prefix =
       "a11:test:" + std::to_string(absl::ToUnixNanos(absl::Now())) + ":";
-  auto store = *RedisChunkStore::Create("redis-corrupt", client, options);
+  auto store = *RedisChunkStore::CreateShared("redis-corrupt", client, options);
   ASSERT_TRUE(store->Initialize().Await().ok());
   ASSERT_TRUE(client->Command({"HSET", store->keys().metadata, "size", "-1"})
                   .Await()
@@ -365,7 +367,7 @@ TEST(RedisChunkStoreTest, PreflightsRevisionAndStreamIdExhaustion) {
       "a11:test:" + std::to_string(absl::ToUnixNanos(absl::Now())) + ":";
 
   auto revision_store =
-      *RedisChunkStore::Create("redis-revision", client, options);
+      *RedisChunkStore::CreateShared("redis-revision", client, options);
   ASSERT_TRUE(revision_store->Initialize().Await().ok());
   ASSERT_TRUE(client
                   ->Command({"HSET", revision_store->keys().metadata,
@@ -389,7 +391,7 @@ TEST(RedisChunkStoreTest, PreflightsRevisionAndStreamIdExhaustion) {
 
   options.key_prefix += "stream:";
   auto stream_store =
-      *RedisChunkStore::Create("redis-stream-id", client, options);
+      *RedisChunkStore::CreateShared("redis-stream-id", client, options);
   ASSERT_TRUE(stream_store->Put(Fragment(0, "payload")).Await().ok());
   absl::StatusOr<redis::Reply> set_id =
       client
@@ -414,7 +416,7 @@ TEST(RedisChunkStoreTest, ConcurrentBatchesAndCloseCommitWholeBatches) {
   RedisChunkStoreOptions options;
   options.key_prefix =
       "a11:test:" + std::to_string(absl::ToUnixNanos(absl::Now())) + ":";
-  auto store = *RedisChunkStore::Create("redis-race", client, options);
+  auto store = *RedisChunkStore::CreateShared("redis-race", client, options);
 
   constexpr size_t kBatchCount = 24;
   constexpr size_t kBatchSize = 4;
@@ -484,7 +486,7 @@ TEST(RedisChunkStoreTest, CancellingAWaitDoesNotConsumeFutureData) {
   RedisChunkStoreOptions options;
   options.key_prefix =
       "a11:test:" + std::to_string(absl::ToUnixNanos(absl::Now())) + ":";
-  auto store = *RedisChunkStore::Create("redis-cancel", client, options);
+  auto store = *RedisChunkStore::CreateShared("redis-cancel", client, options);
 
   a11::Future<data::NodeFragment> waiting = store->Get(0);
   ASSERT_TRUE(waiting.Cancel().ok());

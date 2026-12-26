@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -72,6 +73,7 @@ struct SubscriptionState {
 struct CaptureContext {
   thread::Mutex mu;
   std::vector<std::shared_ptr<SubscriptionState>> subs ABSL_GUARDED_BY(mu);
+  std::uint64_t subs_generation ABSL_GUARDED_BY(mu) = 0;
   std::vector<std::shared_ptr<SubscriptionState>> to_close ABSL_GUARDED_BY(mu);
   std::unique_ptr<SampleRing> ring ABSL_GUARDED_BY(mu);
 
@@ -154,13 +156,20 @@ void DistributeBlock(
 // of departed subscriptions, and exit cleanly on cancellation.
 absl::Status PumpBody(const std::shared_ptr<CaptureContext>& context,
                       SampleRing* ring) {
+  std::vector<std::shared_ptr<SubscriptionState>> active;
+  std::vector<std::shared_ptr<SubscriptionState>> closing;
+  std::uint64_t seen_generation = std::numeric_limits<std::uint64_t>::max();
   while (true) {
-    std::vector<std::shared_ptr<SubscriptionState>> closing;
-    std::vector<std::shared_ptr<SubscriptionState>> active;
+    closing.clear();
     {
       thread::MutexLock lock(&context->mu);
-      closing.swap(context->to_close);
-      active = context->subs;
+      if (!context->to_close.empty()) {
+        closing.swap(context->to_close);
+      }
+      if (context->subs_generation != seen_generation) {
+        active = context->subs;
+        seen_generation = context->subs_generation;
+      }
     }
     for (const std::shared_ptr<SubscriptionState>& state : closing) {
       state->channel.writer()->Close();
@@ -189,6 +198,7 @@ absl::Status PumpBody(const std::shared_ptr<CaptureContext>& context,
       remaining.push_back(std::move(state));
     }
     context->subs.clear();
+    ++context->subs_generation;
   }
   for (const std::shared_ptr<SubscriptionState>& state : remaining) {
     state->channel.writer()->Close();
@@ -220,16 +230,8 @@ absl::Status AudioInputOptions::Validate() const {
   return absl::OkStatus();
 }
 
-AudioInput::AudioInput(DeviceInfo device, double sample_rate, int channels,
-                       AudioInputOptions options,
-                       std::shared_ptr<internal::PortAudioSession> session,
-                       std::shared_ptr<internal::CaptureContext> context)
-    : device_(std::move(device)),
-      sample_rate_(sample_rate),
-      channels_(channels),
-      options_(std::move(options)),
-      session_(std::move(session)),
-      context_(std::move(context)) {}
+AudioInput::AudioInput(AudioInputOptions options)
+    : options_(std::move(options)) {}
 
 AudioInput::~AudioInput() {
   StopCapture();
@@ -237,18 +239,21 @@ AudioInput::~AudioInput() {
 
 absl::StatusOr<std::shared_ptr<AudioInput>> AudioInput::Open(
     const AudioInputOptions& options) {
-  ABSL_RETURN_IF_ERROR(options.Validate());
+  return CreateShared(options);
+}
 
-  ABSL_ASSIGN_OR_RETURN(std::shared_ptr<internal::PortAudioSession> session,
-                        internal::PortAudioSession::Acquire());
+absl::Status AudioInput::Initialize() {
+  ABSL_RETURN_IF_ERROR(options_.Validate());
 
-  int index = options.device_index;
-  if (!options.device_name.empty()) {
+  ABSL_ASSIGN_OR_RETURN(session_, internal::PortAudioSession::Acquire());
+
+  int index = options_.device_index;
+  if (!options_.device_name.empty()) {
     // A requested name takes precedence and is resolved to an input device.
     ABSL_ASSIGN_OR_RETURN(std::vector<DeviceInfo> devices, ListDevices());
     index = -1;
     for (const DeviceInfo& candidate : devices) {
-      if (candidate.name == options.device_name &&
+      if (candidate.name == options_.device_name &&
           candidate.max_input_channels > 0) {
         index = candidate.index;
         break;
@@ -256,50 +261,46 @@ absl::StatusOr<std::shared_ptr<AudioInput>> AudioInput::Open(
     }
     if (index < 0) {
       return absl::NotFoundError(
-          absl::StrCat("No input device named '", options.device_name, "'"));
+          absl::StrCat("No input device named '", options_.device_name, "'"));
     }
   } else if (index < 0) {
     ABSL_ASSIGN_OR_RETURN(DeviceInfo default_input, DefaultInputDevice());
     index = default_input.index;
   }
 
-  ABSL_ASSIGN_OR_RETURN(DeviceInfo device, DeviceInfoAt(index));
-  if (device.max_input_channels <= 0) {
+  ABSL_ASSIGN_OR_RETURN(device_, DeviceInfoAt(index));
+  if (device_.max_input_channels <= 0) {
     return absl::FailedPreconditionError(
-        absl::StrCat("Device '", device.name, "' has no input channels"));
+        absl::StrCat("Device '", device_.name, "' has no input channels"));
   }
 
-  const double sample_rate = options.sample_rate > 0.0
-                                 ? options.sample_rate
-                                 : device.default_sample_rate;
-  if (sample_rate <= 0.0) {
+  sample_rate_ = options_.sample_rate > 0.0 ? options_.sample_rate
+                                            : device_.default_sample_rate;
+  if (sample_rate_ <= 0.0) {
     return absl::InvalidArgumentError(
         "Could not determine a sample rate for the device");
   }
 
-  const int channels =
-      options.channels > 0 ? options.channels : device.max_input_channels;
-  if (channels > device.max_input_channels) {
+  channels_ =
+      options_.channels > 0 ? options_.channels : device_.max_input_channels;
+  if (channels_ > device_.max_input_channels) {
     return absl::InvalidArgumentError(absl::StrCat(
-        "Requested ", channels, " channels but device '", device.name,
-        "' offers at most ", device.max_input_channels));
+        "Requested ", channels_, " channels but device '", device_.name,
+        "' offers at most ", device_.max_input_channels));
   }
 
-  auto context = std::make_shared<internal::CaptureContext>();
-  context->channels = static_cast<size_t>(channels);
-  context->sample_rate = sample_rate;
-  context->block_frames = options.block_frames;
+  context_ = std::make_shared<internal::CaptureContext>();
+  context_->channels = static_cast<size_t>(channels_);
+  context_->sample_rate = sample_rate_;
+  context_->block_frames = options_.block_frames;
   // Poll near the callback cadence, clamped so a tiny block does not spin and a
   // huge one does not add noticeable latency to short subscription buffers.
   absl::Duration cadence =
-      absl::Seconds(static_cast<double>(options.block_frames) / sample_rate);
+      absl::Seconds(static_cast<double>(options_.block_frames) / sample_rate_);
   cadence = std::max(cadence, absl::Milliseconds(1));
   cadence = std::min(cadence, absl::Milliseconds(20));
-  context->poll_interval = cadence;
-
-  return std::shared_ptr<AudioInput>(
-      new AudioInput(std::move(device), sample_rate, channels, options,
-                     std::move(session), std::move(context)));
+  context_->poll_interval = cadence;
+  return absl::OkStatus();
 }
 
 bool AudioInput::capturing() const {
@@ -324,6 +325,7 @@ absl::StatusOr<std::shared_ptr<AudioSubscription>> AudioInput::Subscribe(
   {
     thread::MutexLock lock(&context_->mu);
     context_->subs.push_back(state);
+    ++context_->subs_generation;
   }
 
   if (absl::Status started = StartCaptureLocked(); !started.ok()) {
@@ -331,6 +333,7 @@ absl::StatusOr<std::shared_ptr<AudioSubscription>> AudioInput::Subscribe(
     for (auto it = context_->subs.begin(); it != context_->subs.end(); ++it) {
       if (*it == state) {
         context_->subs.erase(it);
+        ++context_->subs_generation;
         break;
       }
     }
@@ -435,6 +438,7 @@ void AudioInput::Unsubscribe(
     for (auto it = context_->subs.begin(); it != context_->subs.end(); ++it) {
       if (*it == state) {
         context_->subs.erase(it);
+        ++context_->subs_generation;
         break;
       }
     }

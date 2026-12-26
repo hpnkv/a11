@@ -674,17 +674,17 @@ void ExerciseSseTls(bool automatic) {
   client_options.http2_options.tls.enabled = true;
   client_options.http2_options.tls.ca_certificate_pem_file =
       Http3Options(true).tls.certificate_pem_file;
-  auto raw_client = HttpSseClientWireStream::Create(
+  auto raw_client = HttpSseClientWireStream::CreateShared(
       "https://127.0.0.1:" + std::to_string((*server)->port()), client_options);
   ASSERT_TRUE(raw_client.ok()) << raw_client.status();
-  auto client = WireStreamWithRecv::Create(*raw_client);
+  auto client = WireStreamWithRecv::CreateShared(*raw_client);
   ASSERT_TRUE(client.ok()) << client.status();
 
   a11::Task client_started = (*client)->Start();
   auto raw_accepted =
       (*server)->WaitForStream().Await(absl::Now() + absl::Seconds(5));
   ASSERT_TRUE(raw_accepted.ok()) << raw_accepted.status();
-  auto accepted = WireStreamWithRecv::Create(*raw_accepted);
+  auto accepted = WireStreamWithRecv::CreateShared(*raw_accepted);
   ASSERT_TRUE(accepted.ok()) << accepted.status();
   ASSERT_TRUE((*accepted)->Accept().Await(absl::Now() + absl::Seconds(5)).ok());
   ASSERT_TRUE(client_started.Await(absl::Now() + absl::Seconds(5)).ok());
@@ -863,9 +863,9 @@ TEST_P(Http3OutboundDeliveryTest, DeliversEveryMessageBeforeTheHalfClose) {
   server_options.http2_options = Http3Options(true);
   auto server = HttpSseServer::Create("127.0.0.1", 0, {}, server_options);
   ASSERT_TRUE(server.ok()) << server.status();
-  auto client = HttpSseClientWireStream::Create(
+  auto client = HttpSseClientWireStream::CreateShared(
       "https://127.0.0.1:" + std::to_string((*server)->port()), client_options,
-      nullptr, {{"X-Client", "native"}});
+      nullptr, HttpHeaders{{"X-Client", "native"}});
   ASSERT_TRUE(client.ok()) << client.status();
 
   auto client_recorder = std::make_shared<SseRecorder>();

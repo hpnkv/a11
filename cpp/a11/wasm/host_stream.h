@@ -18,18 +18,31 @@
 #include <memory>
 #include <string>
 
+#include <absl/status/status.h>
 #include <absl/status/statusor.h>
 
+#include "a11/factory.h"
 #include "a11/net/in_process_wire_stream.h"
 
 namespace a11::wasm {
 
-struct HostStreamPair {
+struct HostStreamPair final
+    : public std::enable_shared_from_this<HostStreamPair>,
+      public a11::Factory<HostStreamPair> {
+  friend class a11::Factory<HostStreamPair>;
+
+  using a11::Factory<HostStreamPair>::CreateShared;
+
   std::string id;
   std::shared_ptr<net::InProcessWireStream> session_side;
   std::shared_ptr<net::InProcessWireStream> host_side;
 
   static absl::StatusOr<std::shared_ptr<HostStreamPair>> Create(std::string id);
+
+ private:
+  explicit HostStreamPair(std::string pair_id) : id(std::move(pair_id)) {}
+
+  absl::Status Initialize();
 };
 
 absl::Status HostStreamEvent(const std::string& id, const char* kind,

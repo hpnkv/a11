@@ -24,14 +24,18 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #include <absl/base/nullability.h>
 #include <absl/functional/function_ref.h>
 #include <absl/status/status.h>
 #include <absl/status/statusor.h>
 #include <nlohmann/json.hpp>
+
+#include "a11/factory.h"
 
 namespace a11::data {
 
@@ -41,8 +45,10 @@ namespace a11::data {
  * A11 records are sequences of MessagePack objects, not one enclosing array;
  * the matching MsgpackReader therefore also rejects trailing fields.
  */
-class MsgpackWriter {
- public:
+class MsgpackWriter final : public a11::Factory<MsgpackWriter> {
+  friend class a11::Factory<MsgpackWriter>;
+
+ private:
   /// Encode into a buffer of this writer's own.
   MsgpackWriter() : bytes_(&owned_) {}
 
@@ -54,6 +60,7 @@ class MsgpackWriter {
    */
   explicit MsgpackWriter(std::string* absl_nonnull target) : bytes_(target) {}
 
+ public:
   // Copying or moving would invalidate bytes_ when it points to owned_.
   MsgpackWriter(const MsgpackWriter&) = delete;
   MsgpackWriter& operator=(const MsgpackWriter&) = delete;
@@ -121,6 +128,28 @@ class MsgpackReader {
 
   /**
    * @brief
+   *   Read the next field as a MessagePack string without copying its payload.
+   *
+   * The returned view points into the buffer this reader was constructed over,
+   * which must outlive it.
+   */
+  absl::StatusOr<std::string_view> ReadStringView();
+
+  /// Read the next field as a non-negative MessagePack integer.
+  absl::StatusOr<std::uint64_t> ReadUint();
+
+  /// Read the next field as a signed 64-bit MessagePack integer.
+  absl::StatusOr<std::int64_t> ReadInt();
+
+  /// Read the next field as a MessagePack boolean.
+  absl::StatusOr<bool> ReadBool();
+
+  /// Consume a MessagePack nil if present at the cursor; return whether one was
+  /// read.
+  bool TryReadNil();
+
+  /**
+   * @brief
    *   Read the next field as MessagePack binary without copying its payload.
    *
    * The returned view points into the buffer this reader was constructed over,
@@ -136,6 +165,9 @@ class MsgpackReader {
    * instead of materialising the whole array as JSON first.
    */
   absl::StatusOr<size_t> ReadArrayLength();
+
+  /// Read the next field as a MessagePack map header, returning its pair count.
+  absl::StatusOr<size_t> ReadMapLength();
   /// Return an error if unread trailing bytes remain in the record.
   absl::Status EnsureFullyConsumed() const;
 

@@ -69,46 +69,23 @@ bool WantsClose(std::string_view version, const HttpHeaders& headers) {
 
 }  // namespace
 
-absl::StatusOr<std::shared_ptr<Http1Connection>> Http1Connection::Create(
-    std::shared_ptr<uvw::tcp_handle> tcp, bool server,
-    Http2RequestHandler handler, Http2Options options,
-    internal::SslContext tls_context, std::string tls_server_name,
-    std::function<void(HttpTransport*)> on_closed, std::string prebuffered) {
-  if (tcp == nullptr) {
-    return absl::InvalidArgumentError("TCP handle must not be null");
-  }
-
-  struct MakeSharedEnabler final : Http1Connection {
-    MakeSharedEnabler(std::shared_ptr<uvw::tcp_handle> tcp, bool server,
-                      Http2RequestHandler handler, Http2Options options,
-                      internal::SslContext tls_context,
-                      std::string tls_server_name,
-                      std::function<void(HttpTransport*)> on_closed,
-                      std::string prebuffered)
-        : Http1Connection(std::move(tcp), server, std::move(handler),
-                          std::move(options), std::move(tls_context),
-                          std::move(tls_server_name), std::move(on_closed),
-                          std::move(prebuffered)) {}
-  };
-
-  auto connection = std::make_shared<MakeSharedEnabler>(
-      std::move(tcp), server, std::move(handler), std::move(options),
-      std::move(tls_context), std::move(tls_server_name), std::move(on_closed),
-      std::move(prebuffered));
-  ABSL_RETURN_IF_ERROR(connection->Initialize());
-  return connection;
-}
-
-Http1Connection::Http1Connection(std::shared_ptr<uvw::tcp_handle> tcp,
-                                 bool server, Http2RequestHandler handler,
-                                 Http2Options options,
-                                 internal::SslContext tls_context,
-                                 std::string tls_server_name,
-                                 std::function<void(HttpTransport*)> on_closed,
-                                 std::string prebuffered)
-    : HttpTransport(std::move(tcp), server, std::move(options),
+Http1Connection::Http1Connection(
+    InitTag<Role::kClient> tag, std::shared_ptr<uvw::tcp_handle> tcp,
+    Http2Options options, internal::SslContext tls_context,
+    std::string tls_server_name,
+    std::function<void(HttpTransport* absl_nonnull)> on_closed)
+    : HttpTransport(tag, std::move(tcp), std::move(options),
                     std::move(tls_context), std::move(tls_server_name),
-                    std::move(on_closed)),
+                    std::move(on_closed)) {}
+
+Http1Connection::Http1Connection(
+    InitTag<Role::kServer> tag, std::shared_ptr<uvw::tcp_handle> tcp,
+    Http2RequestHandler handler, Http2Options options,
+    internal::SslContext tls_context,
+    std::function<void(HttpTransport* absl_nonnull)> on_closed,
+    std::string prebuffered)
+    : HttpTransport(tag, std::move(tcp), std::move(options),
+                    std::move(tls_context), std::move(on_closed)),
       // The handler is the server owner's; guarded on the way in for the same
       // reason as in Http2Connection. See
       // net/internal/exception_guarded_callbacks.h.
@@ -119,8 +96,12 @@ std::shared_ptr<Http1Connection> Http1Connection::Self() {
   return std::static_pointer_cast<Http1Connection>(shared_from_this());
 }
 
-absl::Status Http1Connection::Initialize() {
-  return InitializeTransport(std::move(prebuffered_));
+absl::Status Http1Connection::Initialize(InitTag<Role::kClient> tag) {
+  return InitializeTransport(tag);
+}
+
+absl::Status Http1Connection::Initialize(InitTag<Role::kServer> tag) {
+  return InitializeTransport(tag, std::move(prebuffered_));
 }
 
 std::vector<unsigned char> Http1Connection::ClientAlpnWire() const {
@@ -173,7 +154,8 @@ absl::Status Http1Connection::ServerParse() {
       request_head_ = std::move(*head);
       keep_alive_ = !WantsClose(request_head_.version, request_head_.headers);
       stream_id_ = next_stream_id_++;
-      writer_state_ = std::make_shared<Http2ResponseWriter::State>();
+      writer_state_ = std::make_shared<Http2ResponseWriter::State>(
+          std::weak_ptr<HttpConnection>(Self()), stream_id_);
       response_headers_sent_ = false;
       response_finished_ = false;
       response_chunked_ = false;
@@ -298,20 +280,6 @@ absl::Status Http1Connection::ServerParse() {
 absl::Status Http1Connection::DispatchRequest() {
   state_ = ParseState::kAwaitingResponse;
 
-  struct MakeWriterEnabler final : Http2ResponseWriter {
-    MakeWriterEnabler(std::weak_ptr<HttpConnection> connection,
-                      HttpStreamId stream_id,
-                      std::shared_ptr<Http2ResponseWriter::State> state)
-        : Http2ResponseWriter(std::move(connection), stream_id,
-                              std::move(state)) {}
-  };
-
-  struct MakeRequestBodyEnabler final : Http2RequestBodyStream {
-    explicit MakeRequestBodyEnabler(
-        std::shared_ptr<Http2RequestBodyStream::State> state)
-        : Http2RequestBodyStream(std::move(state)) {}
-  };
-
   HttpRequest request;
   request.scheme = secure() ? "https" : "http";
   request.authority = GetHttpHeader(request_head_.headers, "host").value_or("");
@@ -322,21 +290,18 @@ absl::Status Http1Connection::DispatchRequest() {
     // (which matches CONNECT + protocol "websocket") fires unchanged.
     request.method = "CONNECT";
     request.protocol = "websocket";
-    request.body_stream =
-        std::make_shared<MakeRequestBodyEnabler>(request_body_state_);
+    request.body_stream = request_body_state_;
   } else {
     request.method = request_head_.method;
     if (streaming_request_body_) {
-      request.body_stream =
-          std::make_shared<MakeRequestBodyEnabler>(request_body_state_);
+      request.body_stream = request_body_state_;
     } else {
       request.body = std::move(request_body_);
       request_body_.clear();
     }
   }
 
-  auto writer = std::make_shared<MakeWriterEnabler>(
-      std::weak_ptr<HttpConnection>(Self()), stream_id_, writer_state_);
+  std::shared_ptr<Http2ResponseWriter> writer = writer_state_;
   Http2RequestHandler handler = handler_;
   a11::Schedule([handler = std::move(handler), request = std::move(request),
                  writer = std::move(writer)]() mutable {
@@ -395,14 +360,8 @@ Http1Connection::SubmitRequest(std::string method, std::string /*scheme*/,
         self->client_request_finished_ = true;
         self->client_method_ = method;
         self->PrepareClientResponseState();
-
-        struct MakeResponseEnabler final : Http2ResponseStream {
-          explicit MakeResponseEnabler(
-              std::shared_ptr<Http2ResponseStream::State> state)
-              : Http2ResponseStream(std::move(state)) {}
-        };
         return std::static_pointer_cast<Http2ResponseStream>(
-            std::make_shared<MakeResponseEnabler>(self->response_state_));
+            self->response_state_);
       });
 }
 
@@ -472,21 +431,14 @@ Http1Connection::SubmitStreamingRequest(std::string method,
         self->client_method_ = method;
         self->PrepareClientResponseState();
 
-        struct MakeResponseEnabler final : Http2ResponseStream {
-          explicit MakeResponseEnabler(
-              std::shared_ptr<Http2ResponseStream::State> state)
-              : Http2ResponseStream(std::move(state)) {}
-        };
         struct MakeDuplexEnabler final : Http2DuplexStream {
           MakeDuplexEnabler(std::weak_ptr<HttpConnection> connection,
                             std::shared_ptr<Http2ResponseStream> response)
               : Http2DuplexStream(std::move(connection), std::move(response)) {}
         };
-        auto response =
-            std::make_shared<MakeResponseEnabler>(self->response_state_);
         return std::static_pointer_cast<Http2DuplexStream>(
             std::make_shared<MakeDuplexEnabler>(
-                std::weak_ptr<HttpConnection>(self), std::move(response)));
+                std::weak_ptr<HttpConnection>(self), self->response_state_));
       });
 }
 
@@ -551,21 +503,14 @@ Http1Connection::SubmitDuplex(std::string protocol, std::string /*scheme*/,
           };
         }
 
-        struct MakeResponseEnabler final : Http2ResponseStream {
-          explicit MakeResponseEnabler(
-              std::shared_ptr<Http2ResponseStream::State> state)
-              : Http2ResponseStream(std::move(state)) {}
-        };
         struct MakeDuplexEnabler final : Http2DuplexStream {
           MakeDuplexEnabler(std::weak_ptr<HttpConnection> connection,
                             std::shared_ptr<Http2ResponseStream> response)
               : Http2DuplexStream(std::move(connection), std::move(response)) {}
         };
-        auto response =
-            std::make_shared<MakeResponseEnabler>(self->response_state_);
         return std::static_pointer_cast<Http2DuplexStream>(
             std::make_shared<MakeDuplexEnabler>(
-                std::weak_ptr<HttpConnection>(self), std::move(response)));
+                std::weak_ptr<HttpConnection>(self), self->response_state_));
       });
 }
 

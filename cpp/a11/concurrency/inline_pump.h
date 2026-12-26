@@ -38,7 +38,6 @@
 #include <utility>
 
 #include <absl/log/log.h>
-#include <absl/strings/str_cat.h>
 
 #include "a11/exception_guard.h"
 #include "thread/boost_primitives.h"
@@ -104,8 +103,7 @@ void DriveInline(thread::Mutex* absl_nonnull mu,
   while (true) {
     // Every pump body is A11's own -- the store writers and the session pump --
     // so inside A11 this is a plain call.
-    const absl::Status raised =
-        exception_guard::Attempt([&] { once(); }, absl::StrCat(name, " pump"));
+    const absl::Status raised = exception_guard::Attempt([&] { once(); }, name);
     if (!raised.ok()) {
       LOG(ERROR) << raised.message();
     }

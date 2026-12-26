@@ -482,65 +482,86 @@ absl::Status SpeechRecognizerOptions::Validate() const {
   return absl::OkStatus();
 }
 
+SpeechRecognizer::SpeechRecognizer(std::string model,
+                                   SpeechRecognizerOptions options)
+    : pending_(PendingInit{
+          .kind = SourceKind::kDefaultInput,
+          .model = std::move(model),
+          .options = std::move(options),
+      }) {}
+
+SpeechRecognizer::SpeechRecognizer(std::string model,
+                                   std::shared_ptr<AudioInput> input,
+                                   SpeechRecognizerOptions options)
+    : pending_(PendingInit{
+          .kind = SourceKind::kInput,
+          .model = std::move(model),
+          .options = std::move(options),
+          .input = std::move(input),
+      }) {}
+
 SpeechRecognizer::SpeechRecognizer(
-    std::shared_ptr<internal::SpeechRecognizerState> state)
-    : state_(std::move(state)) {}
+    std::string model, std::shared_ptr<AudioSubscription> subscription,
+    SpeechRecognizerOptions options)
+    : pending_(PendingInit{
+          .kind = SourceKind::kSubscription,
+          .model = std::move(model),
+          .options = std::move(options),
+          .subscription = std::move(subscription),
+      }) {}
+
+SpeechRecognizer::SpeechRecognizer(InitTag<Mode::kStream>, std::string model,
+                                   SpeechRecognizerOptions options)
+    : pending_(PendingInit{
+          .kind = SourceKind::kStream,
+          .model = std::move(model),
+          .options = std::move(options),
+      }) {}
 
 SpeechRecognizer::~SpeechRecognizer() {
+  if (state_ == nullptr) {
+    return;
+  }
   a11::Task stopped = Stop();
   if (stopped.valid()) {
     (void)stopped.Await();
   }
 }
 
-absl::StatusOr<std::shared_ptr<SpeechRecognizer>> SpeechRecognizer::Create(
-    std::string model, SpeechRecognizerOptions options) {
-  AudioInputOptions input_options{
-      .device_index = -1,
-      .sample_rate = 0.0,
-      .channels = 1,
-      .block_frames = 256,
-      .ring_blocks = 32,
-  };
-  ABSL_ASSIGN_OR_RETURN(std::shared_ptr<AudioInput> input,
-                        AudioInput::Open(input_options));
-  return Create(std::move(model), std::move(input), std::move(options));
-}
-
-absl::StatusOr<std::shared_ptr<SpeechRecognizer>> SpeechRecognizer::Create(
-    std::string model, std::shared_ptr<AudioInput> input,
-    SpeechRecognizerOptions options) {
-  if (input == nullptr) {
-    return absl::InvalidArgumentError("input must not be null");
+absl::Status SpeechRecognizer::Initialize() {
+  PendingInit init = std::move(*pending_);
+  pending_.reset();
+  if (init.kind == SourceKind::kDefaultInput) {
+    AudioInputOptions input_options{
+        .device_index = -1,
+        .sample_rate = 0.0,
+        .channels = 1,
+        .block_frames = 256,
+        .ring_blocks = 32,
+    };
+    ABSL_ASSIGN_OR_RETURN(init.input, AudioInput::Open(input_options));
+  } else if (init.kind == SourceKind::kInput) {
+    if (init.input == nullptr) {
+      return absl::InvalidArgumentError("input must not be null");
+    }
+  } else if (init.kind == SourceKind::kSubscription) {
+    if (init.subscription == nullptr) {
+      return absl::InvalidArgumentError("subscription must not be null");
+    }
   }
-  ABSL_ASSIGN_OR_RETURN(std::shared_ptr<internal::SpeechRecognizerState> state,
-                        LoadState(std::move(model), std::move(options),
-                                  std::move(input), nullptr));
-  return std::shared_ptr<SpeechRecognizer>(
-      new SpeechRecognizer(std::move(state)));
-}
-
-absl::StatusOr<std::shared_ptr<SpeechRecognizer>> SpeechRecognizer::Create(
-    std::string model, std::shared_ptr<AudioSubscription> subscription,
-    SpeechRecognizerOptions options) {
-  if (subscription == nullptr) {
-    return absl::InvalidArgumentError("subscription must not be null");
-  }
-  ABSL_ASSIGN_OR_RETURN(std::shared_ptr<internal::SpeechRecognizerState> state,
-                        LoadState(std::move(model), std::move(options), nullptr,
-                                  std::move(subscription)));
-  return std::shared_ptr<SpeechRecognizer>(
-      new SpeechRecognizer(std::move(state)));
-}
-
-absl::StatusOr<std::shared_ptr<SpeechRecognizer>>
-SpeechRecognizer::CreateForStream(std::string model,
-                                  SpeechRecognizerOptions options) {
   ABSL_ASSIGN_OR_RETURN(
-      std::shared_ptr<internal::SpeechRecognizerState> state,
-      LoadState(std::move(model), std::move(options), nullptr, nullptr));
-  return std::shared_ptr<SpeechRecognizer>(
-      new SpeechRecognizer(std::move(state)));
+      state_, LoadState(std::move(init.model), std::move(init.options),
+                        std::move(init.input), std::move(init.subscription)));
+  return absl::OkStatus();
+}
+
+absl::Status SpeechRecognizer::Initialize(InitTag<Mode::kStream>) {
+  PendingInit init = std::move(*pending_);
+  pending_.reset();
+  ABSL_ASSIGN_OR_RETURN(
+      state_, LoadState(std::move(init.model), std::move(init.options), nullptr,
+                        nullptr));
+  return absl::OkStatus();
 }
 
 a11::Task SpeechRecognizer::Start(OnTranscription on_transcription,
@@ -627,14 +648,16 @@ a11::Task SpeechRecognizer::StartWithReaderLocked(
   state_->status = absl::OkStatus();
   state_->running = true;
   state_->active_close = close_source;
-  std::shared_ptr<SpeechRecognizer> self = shared_from_this();
+  std::shared_ptr<SpeechRecognizer> self = weak_from_this().lock();
+  std::shared_ptr<internal::SpeechRecognizerState> state = state_;
   state_->worker = a11::SubmitTask(
-      [self = std::move(self), reader = std::move(reader), pause_after,
+      [self = std::move(self), state = std::move(state),
+       reader = std::move(reader), pause_after,
        close_source = std::move(close_source),
        on_transcription = std::move(on_transcription),
        on_done = std::move(on_done)]() mutable {
-        return self->Run(reader, pause_after, close_source,
-                         std::move(on_transcription), std::move(on_done));
+        return Run(state.get(), reader, pause_after, close_source,
+                   std::move(on_transcription), std::move(on_done));
       },
       {.stack_size = 64 * 1024});
   return a11::ReadyTask();
@@ -686,15 +709,15 @@ const SpeechRecognizerOptions& SpeechRecognizer::options() const {
   return state_->options;
 }
 
-absl::Status SpeechRecognizer::Run(const AudioBufferReader& reader,
+absl::Status SpeechRecognizer::Run(internal::SpeechRecognizerState* state,
+                                   const AudioBufferReader& reader,
                                    absl::Duration pause_after,
                                    const std::function<void()>& close_source,
                                    OnTranscription on_transcription,
                                    OnRecognitionDone on_done) {
   absl::Status status;
   try {
-    status =
-        RecognitionLoop(state_.get(), reader, pause_after, &on_transcription);
+    status = RecognitionLoop(state, reader, pause_after, &on_transcription);
   } catch (const std::exception& error) {
     status = absl::UnknownError(error.what());
   } catch (...) {
@@ -710,8 +733,8 @@ absl::Status SpeechRecognizer::Run(const AudioBufferReader& reader,
     status = terminal;
   }
   {
-    thread::MutexLock lock(&state_->mu);
-    state_->status = status;
+    thread::MutexLock lock(&state->mu);
+    state->status = status;
   }
 
   const absl::Status done = CallbackStatus(on_done);
@@ -719,11 +742,11 @@ absl::Status SpeechRecognizer::Run(const AudioBufferReader& reader,
     status = done;
   }
   {
-    thread::MutexLock lock(&state_->mu);
-    state_->status = status;
-    state_->pending_read = a11::Future<AudioBuffer>();
-    state_->active_close = nullptr;
-    state_->running = false;
+    thread::MutexLock lock(&state->mu);
+    state->status = status;
+    state->pending_read = a11::Future<AudioBuffer>();
+    state->active_close = nullptr;
+    state->running = false;
   }
   return status;
 }

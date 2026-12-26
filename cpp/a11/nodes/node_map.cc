@@ -38,31 +38,30 @@ namespace a11::nodes {
 
 NodeMap::NodeMap(ChunkStoreFactory factory,
                  std::optional<data::StorageIdentity> storage)
-    // A factory may cross a language boundary, so it is guarded once here
-    // rather than at every call. See
-    // nodes/internal/exception_guarded_factory.h.
-    : factory_(internal::GuardFactory(std::move(factory))),
+    // A custom factory may cross a language boundary, so it is guarded once
+    // here rather than at every call. Leave factory_ empty when using the
+    // default LocalChunkStore path to avoid nested std::function allocations.
+    : factory_(factory ? internal::GuardFactory(std::move(factory))
+                       : ChunkStoreFactory{}),
       storage_(std::move(storage)) {}
 
-absl::StatusOr<std::shared_ptr<NodeMap>> NodeMap::Create(
+absl::Status NodeMap::Initialize() {
+  if (storage_.has_value()) {
+    ABSL_RETURN_IF_ERROR(storage_->Validate());
+  }
+  return absl::OkStatus();
+}
+
+absl::StatusOr<std::shared_ptr<NodeMap>> NodeMap::CreateShared(
     ChunkStoreFactory factory, std::optional<data::StorageIdentity> storage) {
   if (storage.has_value()) {
     ABSL_RETURN_IF_ERROR(storage->Validate());
   }
-  if (!factory) {
-    factory = [](std::string node_id)
-        -> absl::StatusOr<std::shared_ptr<stores::ChunkStore>> {
-      ABSL_ASSIGN_OR_RETURN(
-          std::shared_ptr<stores::LocalChunkStore> store,
-          stores::LocalChunkStore::Create(std::move(node_id)));
-      return std::static_pointer_cast<stores::ChunkStore>(store);
-    };
-  }
 
   struct MakeSharedEnabler final : NodeMap {
-    explicit MakeSharedEnabler(ChunkStoreFactory factory,
-                               std::optional<data::StorageIdentity> storage)
-        : NodeMap(std::move(factory), std::move(storage)) {}
+    MakeSharedEnabler(ChunkStoreFactory store_factory,
+                      std::optional<data::StorageIdentity> storage_identity)
+        : NodeMap(std::move(store_factory), std::move(storage_identity)) {}
   };
 
   return std::make_shared<MakeSharedEnabler>(std::move(factory),
@@ -76,35 +75,56 @@ absl::StatusOr<std::shared_ptr<AsyncNode>> NodeMap::Get(std::string node_id) {
     thread::MutexLock lock(&mu_);
     const auto found = nodes_.find(node_id);
     if (found != nodes_.end()) {
-      return found->second;
+      return found->second.node;
     }
-    const auto retained = retained_refs_.find(node_id);
-    if (retained != retained_refs_.end()) {
-      return retained->second;
+    if (!retained_refs_.empty()) {
+      const auto retained = retained_refs_.find(node_id);
+      if (retained != retained_refs_.end()) {
+        return retained->second;
+      }
     }
   }
 
   // A factory may cross a language boundary. Never invoke it while holding
   // the map mutex: Python callbacks in particular may re-enter this NodeMap.
   // The factory was guarded when this NodeMap adopted it; see the constructor.
-  const absl::StatusOr<std::shared_ptr<stores::ChunkStore>> store =
-      factory_(node_id);
-  if (!store.ok()) {
-    return store.status();
-  }
-  if (*store == nullptr) {
-    return absl::InternalError("chunk-store factory returned null");
+  std::unique_ptr<std::string> owned_key;
+  std::string_view key_view;
+  std::shared_ptr<stores::ChunkStore> store;
+  if (factory_) {
+    absl::StatusOr<std::shared_ptr<stores::ChunkStore>> created =
+        factory_(node_id);
+    if (!created.ok()) {
+      return created.status();
+    }
+    if (*created == nullptr) {
+      return absl::InternalError("chunk-store factory returned null");
+    }
+    store = std::move(*created);
+    owned_key = std::make_unique<std::string>(std::move(node_id));
+    key_view = *owned_key;
+  } else {
+    // Move node_id once into LocalChunkStore and borrow its immutable view as
+    // the map key (kept alive by the entry's shared_ptr<AsyncNode>).
+    std::shared_ptr<stores::LocalChunkStore> local =
+        stores::LocalChunkStore::CreateSharedValidated(std::move(node_id));
+    key_view = local->id_view();
+    store = std::move(local);
   }
   ABSL_ASSIGN_OR_RETURN(std::shared_ptr<AsyncNode> node,
-                        AsyncNode::Create(*store));
+                        AsyncNode::CreateShared(std::move(store)));
   node->SetOwner(shared_from_this());
   {
     thread::MutexLock lock(&mu_);
-    const auto iterator = nodes_.emplace(std::move(node_id), node).first;
+    const auto iterator =
+        nodes_
+            .emplace(key_view, NodeEntry{.owned_key = std::move(owned_key),
+                                         .node = std::move(node)})
+            .first;
     // Two callers may race through the factory. The first published node is
     // authoritative; the unused store remains privately owned and is safely
     // destroyed after this call.
-    return iterator->second;
+    return iterator->second.node;
   }
 }
 
@@ -114,9 +134,12 @@ absl::StatusOr<std::shared_ptr<AsyncNode>> NodeMap::GetIfExists(
   thread::MutexLock lock(&mu_);
   const auto found = nodes_.find(node_id);
   if (found != nodes_.end()) {
-    return found->second;
+    return found->second.node;
   }
-  const auto retained = retained_refs_.find(std::string(node_id));
+  if (retained_refs_.empty()) {
+    return std::shared_ptr<AsyncNode>();
+  }
+  const auto retained = retained_refs_.find(node_id);
   return retained == retained_refs_.end() ? std::shared_ptr<AsyncNode>()
                                           : retained->second;
 }
@@ -347,13 +370,16 @@ absl::Status NodeMap::Insert(const std::shared_ptr<AsyncNode>& node) {
     return absl::InvalidArgumentError("node must not be null");
   }
   ABSL_ASSIGN_OR_RETURN(std::string id, node->GetId());
+  auto owned_key = std::make_unique<std::string>(std::move(id));
+  const std::string_view key_view = *owned_key;
   thread::MutexLock lock(&mu_);
-  const auto retained = retained_refs_.find(id);
+  const auto retained = retained_refs_.find(key_view);
   if (retained != retained_refs_.end() && retained->second != node) {
     return absl::AlreadyExistsError("A different node has this referenced id");
   }
-  const auto [found, inserted] = nodes_.emplace(std::move(id), node);
-  if (!inserted && found->second != node) {
+  const auto [found, inserted] = nodes_.emplace(
+      key_view, NodeEntry{.owned_key = std::move(owned_key), .node = node});
+  if (!inserted && found->second.node != node) {
     return absl::AlreadyExistsError("A different node has this id");
   }
   return absl::OkStatus();
@@ -365,11 +391,13 @@ absl::StatusOr<std::shared_ptr<AsyncNode>> NodeMap::Discard(
   thread::MutexLock lock(&mu_);
   const auto found = nodes_.find(node_id);
   if (found == nodes_.end() ||
-      (expected != nullptr && found->second != expected)) {
+      (expected != nullptr && found->second.node != expected)) {
     return std::shared_ptr<AsyncNode>();
   }
-  std::shared_ptr<AsyncNode> result = std::move(found->second);
+  std::shared_ptr<AsyncNode> result = std::move(found->second.node);
+  std::unique_ptr<std::string> keep_key = std::move(found->second.owned_key);
   nodes_.erase(found);
+  (void)keep_key;
   return result;
 }
 
@@ -384,7 +412,16 @@ a11::Task NodeMap::Retire(std::string_view node_id, absl::Time deadline) {
     return a11::FailedFuture<a11::Unit>(found.status());
   }
   if (*found == nullptr) {
-    return a11::CompletedFuture<a11::Unit>(a11::Unit{});
+    return a11::ReadyTask();
+  }
+  if (std::optional<std::optional<absl::Status>> write_status =
+          (*found)->GetChunkStore()->TryGetWriteStatusSync();
+      write_status.has_value() && write_status->has_value()) {
+    const auto removed = Discard(node_id, *found);
+    if (!removed.ok()) {
+      return a11::FailedFuture<a11::Unit>(removed.status());
+    }
+    return a11::ReadyTask();
   }
   // Sequence identities are uint32_t, so this arrival rank cannot exist.
   // Its non-consuming read settles only at write closure or the deadline.
@@ -459,8 +496,9 @@ std::vector<std::string> NodeMap::Ids() const {
   {
     thread::MutexLock lock(&mu_);
     ids.reserve(nodes_.size());
-    for (const auto& [id, node] : nodes_) {
-      ids.push_back(id);
+    for (const auto& [id, entry] : nodes_) {
+      (void)entry;
+      ids.emplace_back(id);
     }
   }
   std::sort(ids.begin(), ids.end());

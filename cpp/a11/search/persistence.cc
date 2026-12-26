@@ -16,13 +16,23 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <limits>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 #include <absl/crc/crc32c.h>
 #include <absl/status/status_macros.h>
+#include <absl/status/statusor.h>
 
 #include "a11/io/atomic_file.h"
+#include "a11/io/buffer.h"
+#include "a11/io/source.h"
 #include "a11/search/index.h"
+#include "a11/search/index_budget.h"
 #include "a11/search/internal/index_budget.h"
 #include "a11/search/internal/index_state.h"
 
@@ -345,7 +355,7 @@ absl::StatusOr<TrigramSnapshot> TrigramSnapshot::Read(
 absl::Status TrigramSnapshot::Checkpoint(std::string path,
                                          const io::Control& control,
                                          bool durable) const {
-  ABSL_ASSIGN_OR_RETURN(auto output, io::AtomicFile::Create(std::move(path)));
+  A11_CREATE_OR_RETURN(auto output, io::AtomicFile::Create(std::move(path)));
   ABSL_RETURN_IF_ERROR(Write(*output, control));
   ABSL_RETURN_IF_ERROR(control.Check());
   return output->Commit(durable);

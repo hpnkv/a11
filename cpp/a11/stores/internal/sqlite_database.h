@@ -38,6 +38,7 @@
 #include <absl/status/statusor.h>
 #include <absl/time/time.h>
 
+#include "a11/factory.h"
 #include "thread/boost_primitives.h"
 #include "thread/selectables.h"
 
@@ -107,7 +108,10 @@ class SqliteDatabase;
 
 /** A SQLite connection and prepared-statement cache owned by one worker.
  * Reset statements after transactions to release pinned WAL snapshots. */
-class SqliteConnection {
+class SqliteConnection final : public a11::Factory<SqliteConnection> {
+  friend class a11::Factory<SqliteConnection>;
+  friend class SqliteDatabase;
+
  public:
   SqliteConnection(const SqliteConnection&) = delete;
   SqliteConnection& operator=(const SqliteConnection&) = delete;
@@ -137,13 +141,16 @@ class SqliteConnection {
   [[nodiscard]] sqlite3* handle() const { return handle_; }
 
  private:
-  friend class SqliteDatabase;
-
-  explicit SqliteConnection(sqlite3* handle) : handle_(handle) {}
+  SqliteConnection(std::filesystem::path file, SqliteSynchronous synchronous,
+                   bool read_only);
+  absl::Status Initialize();
 
   /** Reset every cached statement so no WAL snapshot stays pinned. */
   void ResetAll();
 
+  std::filesystem::path file_;
+  SqliteSynchronous synchronous_ = SqliteSynchronous::kNormal;
+  bool read_only_ = false;
   sqlite3* handle_ = nullptr;
   absl::flat_hash_map<std::string, sqlite3_stmt*> statements_;
 };
@@ -153,9 +160,9 @@ class SqliteConnection {
  * worker owns the write connection; each reader owns a read connection.
  * Calling fibers await results through `a11::Future`.
  */
-class SqliteDatabase : public std::enable_shared_from_this<SqliteDatabase> {
- private:
-  struct ConstructorToken {};
+class SqliteDatabase : public std::enable_shared_from_this<SqliteDatabase>,
+                       public a11::Factory<SqliteDatabase> {
+  friend class a11::Factory<SqliteDatabase>;
 
  public:
   /**
@@ -173,8 +180,6 @@ class SqliteDatabase : public std::enable_shared_from_this<SqliteDatabase> {
   static absl::StatusOr<std::shared_ptr<SqliteDatabase>> Open(
       const std::filesystem::path& root, const SqliteDatabaseOptions& options);
 
-  SqliteDatabase(ConstructorToken, std::filesystem::path root,
-                 SqliteDatabaseOptions options);
   SqliteDatabase(const SqliteDatabase&) = delete;
   SqliteDatabase& operator=(const SqliteDatabase&) = delete;
   ~SqliteDatabase();
@@ -288,6 +293,8 @@ class SqliteDatabase : public std::enable_shared_from_this<SqliteDatabase> {
 
  private:
   class Workers;
+
+  SqliteDatabase(std::filesystem::path root, SqliteDatabaseOptions options);
 
   /** Per-node wakeup generation, mirroring LocalChunkStore's event swap. */
   struct NodeWaitState {

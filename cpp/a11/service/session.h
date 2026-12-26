@@ -50,6 +50,7 @@
 #include "a11/actions/registry.h"
 #include "a11/concurrency/future.h"
 #include "a11/data/types.h"
+#include "a11/factory.h"
 #include "a11/net/wire_stream.h"
 #include "a11/nodes/node_map.h"
 
@@ -122,10 +123,17 @@ enum class StreamMode { kStart, kAccept };
  * `nodes::NodeMap`. It tracks every stream and action so the connection
  * can drain and close cleanly. Streams may deliver messages to the
  * optional message/done callbacks. Instances are heap-allocated and shared
- * via `Create`.
+ * via `CreateShared`.
  */
-class Session : public std::enable_shared_from_this<Session> {
+class Session : public std::enable_shared_from_this<Session>,
+                public a11::Factory<Session> {
+  friend class a11::Factory<Session>;
+
  public:
+  using a11::Factory<Session>::Create;
+  using a11::Factory<Session>::CreateUnique;
+  using a11::Factory<Session>::CreateShared;
+
   /**
    * @brief Create a session.
    * @param session_id Unique identifier; generated when empty.
@@ -141,7 +149,7 @@ class Session : public std::enable_shared_from_this<Session> {
    *   be null.
    * @return The new session, or an error status on failure.
    */
-  static absl::StatusOr<std::shared_ptr<Session>> Create(
+  static absl::StatusOr<std::shared_ptr<Session>> CreateShared(
       std::string session_id = {},
       OnSessionStreamMessage on_stream_message = {},
       OnSessionStreamDone on_stream_done = {}, data::ByteMap headers = {},
@@ -392,17 +400,35 @@ class Session : public std::enable_shared_from_this<Session> {
   absl::Status SetDeadline(absl::Time deadline = absl::InfiniteFuture());
 
  protected:
-  Session() = default;
-  absl::Status Initialize(
-      const std::shared_ptr<Session>& self, std::string session_id,
-      OnSessionStreamMessage on_stream_message,
+  absl::Status InitializeSession(
+      std::string session_id, OnSessionStreamMessage on_stream_message,
       OnSessionStreamDone on_stream_done, data::ByteMap headers,
       SessionOptions options, std::shared_ptr<nodes::NodeMap> node_map,
       std::shared_ptr<actions::ActionRegistry> action_registry);
 
  private:
+  friend class SessionWithRecv;
+  Session() = default;
+
+  struct InitParams {
+    std::string session_id;
+    OnSessionStreamMessage on_stream_message;
+    OnSessionStreamDone on_stream_done;
+    data::ByteMap headers;
+    SessionOptions options;
+    std::shared_ptr<nodes::NodeMap> node_map;
+    std::shared_ptr<actions::ActionRegistry> action_registry;
+  };
   struct State;
   struct StreamState;
+
+  Session(std::string session_id, OnSessionStreamMessage on_stream_message,
+          OnSessionStreamDone on_stream_done, data::ByteMap headers,
+          SessionOptions options, std::shared_ptr<nodes::NodeMap> node_map,
+          std::shared_ptr<actions::ActionRegistry> action_registry);
+  absl::Status Initialize();
+
+  std::optional<InitParams> init_params_;
   std::shared_ptr<State> state_;
 
   a11::Task HandleStreamMessage(
@@ -437,8 +463,17 @@ struct ReceivedSessionMessage {
  * `ReceiveWithStreamId()`. Suits agents that consume messages in their own
  * loop.
  */
-class SessionWithRecv final : public Session {
+class SessionWithRecv final : public Session,
+                              public a11::Factory<SessionWithRecv> {
+  friend class a11::Factory<SessionWithRecv>;
+
  public:
+  using a11::Factory<SessionWithRecv>::CreationResult;
+  using a11::Factory<SessionWithRecv>::InlineResult;
+  using a11::Factory<SessionWithRecv>::Create;
+  using a11::Factory<SessionWithRecv>::CreateUnique;
+  using a11::Factory<SessionWithRecv>::CreateShared;
+
   /**
    * @brief Create a pull-style session.
    * @param session_id Unique identifier; generated when empty.
@@ -450,7 +485,7 @@ class SessionWithRecv final : public Session {
    *   be null.
    * @return The new session, or an error status on failure.
    */
-  static absl::StatusOr<std::shared_ptr<SessionWithRecv>> Create(
+  static absl::StatusOr<std::shared_ptr<SessionWithRecv>> CreateShared(
       std::string session_id = {}, data::ByteMap headers = {},
       SessionOptions options = {},
       std::shared_ptr<nodes::NodeMap> node_map = nullptr,
@@ -482,7 +517,22 @@ class SessionWithRecv final : public Session {
   absl::Status Abort(absl::Status status) override;
 
  private:
+  struct RecvInitParams {
+    std::string session_id;
+    data::ByteMap headers;
+    SessionOptions options;
+    std::shared_ptr<nodes::NodeMap> node_map;
+    std::shared_ptr<actions::ActionRegistry> action_registry;
+  };
   struct ReceiveState;
+
+  SessionWithRecv(std::string session_id, data::ByteMap headers,
+                  SessionOptions options,
+                  std::shared_ptr<nodes::NodeMap> node_map,
+                  std::shared_ptr<actions::ActionRegistry> action_registry);
+  absl::Status Initialize();
+
+  std::optional<RecvInitParams> recv_init_params_;
   std::shared_ptr<ReceiveState> receive_state_;
 
   a11::Task OnMessage(std::optional<data::WireMessage> message,

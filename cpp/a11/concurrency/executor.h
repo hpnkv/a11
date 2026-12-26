@@ -104,14 +104,16 @@ Future<T> SubmitWithCancellationHook(
       std::move(tree_options));
   // The promise has moved into the task, but both handles share its state.
   // Install cancellation through a temporary handle recovered from Future.
-  future.SetCancellationCallbackForExecutor(
-      [cancel = std::move(cancel),
-       cancellation_hook = std::move(cancellation_hook)]() {
-        if (cancellation_hook != nullptr) {
+  if (cancellation_hook == nullptr) {
+    future.SetCancellationCallbackForExecutor(std::move(cancel));
+  } else {
+    future.SetCancellationCallbackForExecutor(
+        [cancel = std::move(cancel),
+         cancellation_hook = std::move(cancellation_hook)]() {
           cancellation_hook();
-        }
-        cancel();
-      });
+          cancel();
+        });
+  }
   return future;
 }
 
@@ -125,13 +127,35 @@ Future<T> Submit(absl::AnyInvocable<absl::StatusOr<T>() &&> work,
 
 /// Run an operation that returns only a completion status.
 inline Task SubmitTask(absl::AnyInvocable<absl::Status() &&> work,
-                       thread::TreeOptions tree_options = {}) {
-  return Submit<Unit>(
-      [work = std::move(work)]() mutable -> absl::StatusOr<Unit> {
-        ABSL_RETURN_IF_ERROR(std::move(work)());
-        return Unit{};
+                       thread::TreeOptions tree_options) {
+  Promise<Unit> promise;
+  Task future = promise.future();
+  std::function<void()> cancel = ScheduleCancelable(
+      [promise = std::move(promise), work = std::move(work)]() mutable {
+        absl::StatusOr<Unit> result = Unit{};
+        if (thread::Cancelled()) {
+          result = absl::CancelledError("Task cancelled before it started");
+        } else {
+          absl::Status status;
+          // The work is the caller's, and so is this instantiation; see
+          // a11/exception_guard.h for why the guard belongs here rather than at
+          // the call.
+          const absl::Status raised = exception_guard::Attempt(
+              [&] { status = std::move(work)(); }, "task");
+          if (!raised.ok()) {
+            result = raised;
+          } else if (!status.ok()) {
+            result = std::move(status);
+          }
+        }
+        // Callable captures are released before completion becomes observable.
+        work = nullptr;
+        const absl::Status completion = promise.SetResult(std::move(result));
+        (void)completion;
       },
-      tree_options);
+      std::move(tree_options));
+  future.SetCancellationCallbackForExecutor(std::move(cancel));
+  return future;
 }
 
 }  // namespace a11

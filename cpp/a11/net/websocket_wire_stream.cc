@@ -121,8 +121,7 @@ WebSocketWireStream::CreateClient(std::string_view url,
                         MakeState(std::move(channel), NewWebSocketId(),
                                   ChannelEndpointRole::kClient, {}, options,
                                   websocket_options.framing));
-  return std::make_shared<WebSocketWireStream>(ConstructorToken{},
-                                               std::move(state));
+  return CreateShared(std::move(state));
 }
 
 absl::StatusOr<std::shared_ptr<WebSocketWireStream>>
@@ -145,11 +144,8 @@ WebSocketWireStream::CreateAccepted(
       std::shared_ptr<State> state,
       MakeState(std::move(channel), NewWebSocketId(),
                 ChannelEndpointRole::kServer, {}, options, framing));
-  auto stream = std::make_shared<WebSocketWireStream>(ConstructorToken{},
-                                                      std::move(state));
-  stream->request_path_ = std::move(request_path);
-  stream->request_headers_ = std::move(request_headers);
-  return stream;
+  return CreateShared(std::move(state), std::move(request_path),
+                      std::move(request_headers));
 }
 
 absl::Status WebSocketServerOptions::Validate() const {
@@ -171,16 +167,101 @@ absl::Status WebSocketServerOptions::Validate() const {
   return http2_options.Validate();
 }
 
-struct WebSocketWireServer::State {
-  State(OnWebSocketStream stream_callback, WebSocketServerOptions value_options)
-      : on_stream(std::move(stream_callback)),
-        options(std::move(value_options)) {}
+struct WebSocketWireServer::State final
+    : public WebSocketWireServer,
+      public a11::Factory<WebSocketWireServer::State> {
+  friend class a11::Factory<WebSocketWireServer::State>;
+
+  ~State() { (void)Stop(); }
+
+  std::shared_ptr<State> SharedSelf() {
+    return std::static_pointer_cast<State>(shared_from_this());
+  }
 
   mutable thread::Mutex mu;
   const OnWebSocketStream on_stream;
   const WebSocketServerOptions options;
   std::shared_ptr<Http2Server> server ABSL_GUARDED_BY(mu);
+
+ private:
+  State(OnWebSocketStream stream_callback, WebSocketServerOptions value_options)
+      : on_stream(std::move(stream_callback)),
+        options(std::move(value_options)) {}
+
+  absl::Status Initialize() {
+    std::weak_ptr<State> weak = SharedSelf();
+    ABSL_ASSIGN_OR_RETURN(
+        std::shared_ptr<Http2Server> created_server,
+        Http2Server::Create(
+            options.bind_address, options.port,
+            [weak](HttpRequest request,
+                   std::shared_ptr<Http2ResponseWriter> response) -> a11::Task {
+              std::shared_ptr<State> active = weak.lock();
+              if (active == nullptr) {
+                return a11::FailedTask(absl::CancelledError(
+                    "WebSocket server is no longer available"));
+              }
+              if (request.method != "CONNECT" ||
+                  request.protocol != "websocket" ||
+                  !MatchesEndpoint(request.path, active->options)) {
+                // A cross-origin preflight, for the routes below. A page that
+                // cannot preflight cannot read the answer either.
+                if (IsPreflight(active->options.headers.cors, request.method)) {
+                  HttpHeaders preflight;
+                  ApplyServerHeaders(active->options.headers,
+                                     CachePolicy::kUnset, &preflight);
+                  absl::Status status =
+                      response->SendResponse(204, std::move(preflight));
+                  return status.ok() ? a11::ReadyTask()
+                                     : a11::FailedTask(status);
+                }
+                // Discovery over plain HTTP, before the 404: whoever has the
+                // port number can ask what is on it without speaking A11 first.
+                HttpHeaders described;
+                ApplyServerHeaders(active->options.headers,
+                                   CachePolicy::kVolatile, &described);
+                if (std::optional<a11::Task> answered =
+                        TryDescribeOverHttp(active->options.describe, request,
+                                            response, std::move(described));
+                    answered.has_value()) {
+                  return std::move(*answered);
+                }
+                HttpHeaders headers{
+                    {"content-type", "text/plain; charset=utf-8"}};
+                ApplyServerHeaders(active->options.headers, CachePolicy::kUnset,
+                                   &headers);
+                absl::Status status = response->SendResponse(
+                    404, std::move(headers), "WebSocket endpoint not found");
+                return status.ok() ? a11::ReadyTask() : a11::FailedTask(status);
+              }
+              absl::StatusOr<std::shared_ptr<WebSocketWireStream>> stream =
+                  WebSocketWireStream::CreateAccepted(
+                      std::move(request), std::move(response),
+                      active->options.stream_options, active->options.framing);
+              if (!stream.ok()) {
+                return a11::FailedTask(stream.status());
+              }
+              // Guarded where the server adopted it; see
+              // WebSocketWireServer::Create.
+              return active->on_stream(std::move(*stream));
+            },
+            options.http2_options));
+    {
+      thread::MutexLock lock(&mu);
+      server = std::move(created_server);
+    }
+    return absl::OkStatus();
+  }
 };
+
+WebSocketWireServer::State* absl_nonnull WebSocketWireServer::state() {
+  return static_cast<State*>(this);
+}
+
+const WebSocketWireServer::State* absl_nonnull WebSocketWireServer::state()
+    const {
+  return static_cast<const State*>(this);
+}
 
 absl::StatusOr<std::shared_ptr<WebSocketWireServer>>
 WebSocketWireServer::Create(OnWebSocketStream on_stream,
@@ -192,107 +273,38 @@ WebSocketWireServer::Create(OnWebSocketStream on_stream,
   // on_stream is the caller's, and every invocation happens on a connection
   // fiber of A11's, so it is guarded once here. See
   // net/internal/exception_guarded_callbacks.h.
-  auto state = std::make_shared<State>(
-      internal::GuardOnWebSocketStream(std::move(on_stream)),
-      std::move(options));
-  std::weak_ptr<State> weak = state;
-  ABSL_ASSIGN_OR_RETURN(
-      std::shared_ptr<Http2Server> server,
-      Http2Server::Create(
-          state->options.bind_address, state->options.port,
-          [weak](HttpRequest request,
-                 std::shared_ptr<Http2ResponseWriter> response) -> a11::Task {
-            std::shared_ptr<State> active = weak.lock();
-            if (active == nullptr) {
-              return a11::FailedTask(absl::CancelledError(
-                  "WebSocket server is no longer available"));
-            }
-            if (request.method != "CONNECT" ||
-                request.protocol != "websocket" ||
-                !MatchesEndpoint(request.path, active->options)) {
-              // A cross-origin preflight, for the routes below. A page that
-              // cannot preflight cannot read the answer either.
-              if (IsPreflight(active->options.headers.cors, request.method)) {
-                HttpHeaders preflight;
-                ApplyServerHeaders(active->options.headers, CachePolicy::kUnset,
-                                   &preflight);
-                absl::Status status =
-                    response->SendResponse(204, std::move(preflight));
-                return status.ok() ? a11::ReadyTask() : a11::FailedTask(status);
-              }
-              // Discovery over plain HTTP, before the 404: whoever has the port
-              // number can ask what is on it without speaking A11 first.
-              HttpHeaders described;
-              ApplyServerHeaders(active->options.headers,
-                                 CachePolicy::kVolatile, &described);
-              if (std::optional<a11::Task> answered =
-                      TryDescribeOverHttp(active->options.describe, request,
-                                          response, std::move(described));
-                  answered.has_value()) {
-                return std::move(*answered);
-              }
-              HttpHeaders headers{
-                  {"content-type", "text/plain; charset=utf-8"}};
-              ApplyServerHeaders(active->options.headers, CachePolicy::kUnset,
-                                 &headers);
-              absl::Status status = response->SendResponse(
-                  404, std::move(headers), "WebSocket endpoint not found");
-              return status.ok() ? a11::ReadyTask() : a11::FailedTask(status);
-            }
-            absl::StatusOr<std::shared_ptr<WebSocketWireStream>> stream =
-                WebSocketWireStream::CreateAccepted(
-                    std::move(request), std::move(response),
-                    active->options.stream_options, active->options.framing);
-            if (!stream.ok()) {
-              return a11::FailedTask(stream.status());
-            }
-            // Guarded where the server adopted it; see
-            // WebSocketWireServer::Create.
-            return active->on_stream(std::move(*stream));
-          },
-          state->options.http2_options));
-  {
-    thread::MutexLock lock(&state->mu);
-    state->server = std::move(server);
-  }
-
-  struct MakeSharedEnabler final : WebSocketWireServer {
-    explicit MakeSharedEnabler(std::shared_ptr<State> state)
-        : WebSocketWireServer(std::move(state)) {}
-  };
-
-  return std::make_shared<MakeSharedEnabler>(std::move(state));
-}
-
-WebSocketWireServer::~WebSocketWireServer() {
-  (void)Stop();
+  ABSL_ASSIGN_OR_RETURN(std::shared_ptr<State> server,
+                        State::CreateShared(internal::GuardOnWebSocketStream(
+                                                std::move(on_stream)),
+                                            std::move(options)));
+  return std::static_pointer_cast<WebSocketWireServer>(std::move(server));
 }
 
 absl::Status WebSocketWireServer::Stop() {
   std::shared_ptr<Http2Server> server;
   {
-    thread::MutexLock lock(&state_->mu);
-    server = std::move(state_->server);
+    thread::MutexLock lock(&state()->mu);
+    server = std::move(state()->server);
   }
   return server == nullptr ? absl::OkStatus() : server->Stop();
 }
 
 absl::StatusOr<std::uint16_t> WebSocketWireServer::port() const {
-  thread::MutexLock lock(&state_->mu);
-  if (state_->server == nullptr) {
+  thread::MutexLock lock(&state()->mu);
+  if (state()->server == nullptr) {
     return absl::FailedPreconditionError("WebSocket server is stopped");
   }
-  return state_->server->port();
+  return state()->server->port();
 }
 
 bool WebSocketWireServer::running() const {
-  thread::MutexLock lock(&state_->mu);
-  return state_->server != nullptr && state_->server->running();
+  thread::MutexLock lock(&state()->mu);
+  return state()->server != nullptr && state()->server->running();
 }
 
 void* absl_nullable WebSocketWireServer::GetImpl() const {
-  thread::MutexLock lock(&state_->mu);
-  return state_->server == nullptr ? nullptr : state_->server->GetImpl();
+  thread::MutexLock lock(&state()->mu);
+  return state()->server == nullptr ? nullptr : state()->server->GetImpl();
 }
 
 }  // namespace a11::net

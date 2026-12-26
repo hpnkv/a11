@@ -260,14 +260,16 @@ void BindRedis(py::module_& module) {
       module, "RedisClient",
       "An asynchronous, binary-safe hiredis/libuv client using A11 futures.")
       .def(py::init([](redis::ClientOptions options) {
-             return ValueOrThrow(redis::Client::Create(std::move(options)));
+             return ValueOrThrow(
+                 redis::Client::CreateShared(std::move(options)));
            }),
            "Create a client and begin connecting without blocking.",
            py::arg("options") = redis::ClientOptions{})
       .def_static(
           "create",
           [](redis::ClientOptions options) {
-            return ValueOrThrow(redis::Client::Create(std::move(options)));
+            return ValueOrThrow(
+                redis::Client::CreateShared(std::move(options)));
           },
           "Create a client and begin connecting without blocking.",
           py::arg("options") = redis::ClientOptions{})

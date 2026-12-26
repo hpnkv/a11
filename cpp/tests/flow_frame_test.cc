@@ -245,5 +245,60 @@ TEST(FlowFrameTest, ObjectKeysLiveInTheSharedLayout) {
   pool.Return(*std::move(block));
 }
 
+TEST(FlowFrameTest, SingleCoAllocatedBlockHandlesOverAlignedLayouts) {
+  struct alignas(256) OverAligned {
+    int value = 99;
+  };
+
+  FrameLayout layout;
+  auto slots = layout.Add<OverAligned>(2);
+  ASSERT_TRUE(slots.ok());
+  layout.Seal();
+
+  static size_t calls = 0;
+  static size_t last_size = 0;
+  static size_t last_align = 0;
+  calls = 0;
+  last_size = 0;
+  last_align = 0;
+  const FramePool::Allocate track_allocate =
+      [](size_t size, std::align_val_t align,
+         const std::nothrow_t& tag) -> void* absl_nullable {
+    ++calls;
+    last_size = size;
+    last_align = static_cast<size_t>(align);
+    return ::operator new(size, align, tag);
+  };
+
+  auto stats = std::make_shared<FrameStats>();
+  auto budget = std::make_shared<FrameBudget>(
+      FrameOptions{.cache_limit_bytes = 0, .stats = stats});
+  {
+    FramePool pool(budget, track_allocate);
+    auto block = pool.Acquire(layout);
+    ASSERT_TRUE(block.ok());
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(last_align, alignof(OverAligned));
+    EXPECT_EQ((*block)->capacity(), last_size);
+    EXPECT_EQ(stats->reserved_bytes, last_size);
+    EXPECT_EQ(stats->live_bytes, last_size);
+    (*block)->Initialize();
+    auto* data = (*block)->Get(*slots).data();
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(data) % alignof(OverAligned), 0);
+    EXPECT_EQ(data[0].value, 99);
+    EXPECT_EQ(data[1].value, 99);
+    // Co-allocated payload sits inside the single allocation starting at block.
+    const auto base = reinterpret_cast<uintptr_t>(block->get());
+    const auto payload = reinterpret_cast<uintptr_t>(data);
+    EXPECT_GE(payload, base + sizeof(FrameBlock));
+    EXPECT_LT(payload, base + (*block)->capacity());
+    (*block)->Reset();
+    pool.Return(*std::move(block));
+  }
+  EXPECT_EQ(stats->reserved_bytes, 0);
+  EXPECT_EQ(stats->live_bytes, 0);
+  EXPECT_EQ(stats->cached_bytes, 0);
+}
+
 }  // namespace
 }  // namespace a11::flow::internal

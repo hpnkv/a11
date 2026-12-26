@@ -94,7 +94,7 @@ std::shared_ptr<service::Session> SessionWithOneActionSlot() {
   service::SessionOptions options;
   options.max_concurrent_root_actions = 1;
   options.no_stream_timeout = absl::InfiniteDuration();
-  return *service::Session::Create("limited", {}, {}, {}, options);
+  return *service::Session::CreateShared("limited", {}, {}, {}, options);
 }
 
 TEST(ActionLimiterTest, TryAcquireReportsImmediateCapacity) {
@@ -388,7 +388,7 @@ TEST(ActionTest, AuthorizationEnvelopeAndActionHelpersAreNative) {
   EXPECT_EQ(**GetAuthorizationReference(*action), reference);
   EXPECT_FALSE(action->GetHeader(kAuthorizationHeader)->has_value());
 
-  auto session = *service::Session::Create();
+  auto session = *service::Session::CreateShared();
   auto pair = *net::InProcessWireStream::CreatePair();
   ASSERT_TRUE(action->BindSession(session).ok());
   ASSERT_TRUE(action->BindStream(pair.first).ok());
@@ -467,9 +467,9 @@ TEST(ActionTest, CancellingAnAcceptedCallPreservesItsDispatchResult) {
                                return release->future();
                              })
                   .ok());
-  auto client = *service::Session::Create();
+  auto client = *service::Session::CreateShared();
   auto server =
-      *service::Session::Create({}, {}, {}, {}, {}, nullptr, registry);
+      *service::Session::CreateShared({}, {}, {}, {}, {}, nullptr, registry);
   auto pair = *net::InProcessWireStream::CreatePair();
   const absl::Cleanup cleanup = [&] {
     release->SetValue(Unit{}).IgnoreError();
@@ -500,9 +500,9 @@ TEST(ActionTest, RemoteCallHasSymmetricInputOutputAndStatus) {
   ASSERT_TRUE(registry->Register("echo", EchoSchema(), EchoHandler()).ok());
   service::SessionOptions options;
   options.no_stream_timeout = absl::InfiniteDuration();
-  auto client = *service::Session::Create("client", {}, {}, {}, options);
-  auto server = *service::Session::Create("server", {}, {}, {}, options,
-                                          nullptr, registry);
+  auto client = *service::Session::CreateShared("client", {}, {}, {}, options);
+  auto server = *service::Session::CreateShared("server", {}, {}, {}, options,
+                                                nullptr, registry);
   auto pair = *net::InProcessWireStream::CreatePair();
   ASSERT_TRUE(
       client->AddStream(pair.first, service::StreamMode::kStart)->Await().ok());
@@ -564,9 +564,9 @@ TEST(ActionTest, RemoteReferenceReplaysEarlierAndLaterFragments) {
           .ok());
   service::SessionOptions options;
   options.no_stream_timeout = absl::InfiniteDuration();
-  auto client = *service::Session::Create("client", {}, {}, {}, options);
-  auto server = *service::Session::Create("server", {}, {}, {}, options,
-                                          nullptr, registry);
+  auto client = *service::Session::CreateShared("client", {}, {}, {}, options);
+  auto server = *service::Session::CreateShared("server", {}, {}, {}, options,
+                                                nullptr, registry);
   auto pair = *net::InProcessWireStream::CreatePair();
   ASSERT_TRUE(
       client->AddStream(pair.first, service::StreamMode::kStart)->Await().ok());
@@ -594,10 +594,10 @@ TEST(ActionTest, RemoteReferenceReplaysEarlierAndLaterFragments) {
 
 TEST(ActionTest, MirrorReuseChecksEachReferenceWithTheHostResolver) {
   auto backend =
-      *nodes::NodeMap::Create({}, data::StorageIdentity{.id = "secured"});
+      *nodes::NodeMap::CreateShared({}, data::StorageIdentity{.id = "secured"});
   auto target = *backend->Get("target");
   ASSERT_TRUE(target->Finalize(data::Chunk{.data = "value"}).Await().ok());
-  auto host = *nodes::NodeMap::Create();
+  auto host = *nodes::NodeMap::CreateShared();
   ASSERT_TRUE(host->SetStorageResolver(
                       [backend](data::StorageIdentity identity)
                           -> absl::StatusOr<std::shared_ptr<nodes::NodeMap>> {
@@ -660,9 +660,9 @@ TEST(ActionTest, RemoteReferenceWindowsReuseOneMirror) {
           .ok());
   service::SessionOptions options;
   options.no_stream_timeout = absl::InfiniteDuration();
-  auto client = *service::Session::Create("client", {}, {}, {}, options);
-  auto server = *service::Session::Create("server", {}, {}, {}, options,
-                                          nullptr, registry);
+  auto client = *service::Session::CreateShared("client", {}, {}, {}, options);
+  auto server = *service::Session::CreateShared("server", {}, {}, {}, options,
+                                                nullptr, registry);
   auto pair = *net::InProcessWireStream::CreatePair();
   ASSERT_TRUE(
       client->AddStream(pair.first, service::StreamMode::kStart)->Await().ok());
@@ -727,9 +727,9 @@ TEST(ActionTest, RemoteNestedReferencesStartDescendantMirrors) {
           .ok());
   service::SessionOptions options;
   options.no_stream_timeout = absl::InfiniteDuration();
-  auto client = *service::Session::Create("client", {}, {}, {}, options);
-  auto server = *service::Session::Create("server", {}, {}, {}, options,
-                                          nullptr, registry);
+  auto client = *service::Session::CreateShared("client", {}, {}, {}, options);
+  auto server = *service::Session::CreateShared("server", {}, {}, {}, options,
+                                                nullptr, registry);
   auto pair = *net::InProcessWireStream::CreatePair();
   ASSERT_TRUE(
       client->AddStream(pair.first, service::StreamMode::kStart)->Await().ok());
@@ -851,9 +851,9 @@ TEST(ActionStreamsTest, RemoteReferencesExposeReadableProducerNodes) {
           .ok());
   service::SessionOptions options;
   options.no_stream_timeout = absl::InfiniteDuration();
-  auto client = *service::Session::Create("client", {}, {}, {}, options);
-  auto server = *service::Session::Create("server", {}, {}, {}, options,
-                                          nullptr, registry);
+  auto client = *service::Session::CreateShared("client", {}, {}, {}, options);
+  auto server = *service::Session::CreateShared("server", {}, {}, {}, options,
+                                                nullptr, registry);
   auto pair = *net::InProcessWireStream::CreatePair();
   ASSERT_TRUE(
       client->AddStream(pair.first, service::StreamMode::kStart)->Await().ok());
@@ -882,9 +882,9 @@ TEST(ActionStreamsTest, RemoteReferencesExposeReadableProducerNodes) {
 
 TEST(ActionStreamsTest, ReferencesAndPayloadCrossTwoSessionHops) {
   for (const bool direct : {false, true}) {
-    auto storage = *nodes::NodeMap::Create(
+    auto storage = *nodes::NodeMap::CreateShared(
         {}, data::StorageIdentity{.id = "shared", .services = {}});
-    auto client_nodes = *nodes::NodeMap::Create();
+    auto client_nodes = *nodes::NodeMap::CreateShared();
     if (direct) {
       ASSERT_TRUE(client_nodes->RegisterStorage("shared", storage).ok());
     }
@@ -934,12 +934,12 @@ TEST(ActionStreamsTest, ReferencesAndPayloadCrossTwoSessionHops) {
             .ok());
     service::SessionOptions options;
     options.no_stream_timeout = absl::InfiniteDuration();
-    auto client =
-        *service::Session::Create("client", {}, {}, {}, options, client_nodes);
-    auto middle = *service::Session::Create("middle", {}, {}, {}, options,
-                                            nullptr, middle_registry);
-    auto leaf = *service::Session::Create("leaf", {}, {}, {}, options, storage,
-                                          leaf_registry);
+    auto client = *service::Session::CreateShared("client", {}, {}, {}, options,
+                                                  client_nodes);
+    auto middle = *service::Session::CreateShared("middle", {}, {}, {}, options,
+                                                  nullptr, middle_registry);
+    auto leaf = *service::Session::CreateShared("leaf", {}, {}, {}, options,
+                                                storage, leaf_registry);
     auto upstream = *net::InProcessWireStream::CreatePair();
     ASSERT_TRUE(client->AddStream(upstream.first, service::StreamMode::kStart)
                     ->Await()
@@ -993,6 +993,113 @@ TEST(ActionStreamsTest, ReferenceCodecValidatesUntrustedFields) {
   chunk.data.assign(16385, 'x');
   EXPECT_EQ(StreamReferenceFromChunk(chunk).status().code(),
             absl::StatusCode::kResourceExhausted);
+}
+
+TEST(ActionTest, RegistrySharesImmutableSchemaAcrossMakeActionAndMakeNested) {
+  auto registry = std::make_shared<ActionRegistry>();
+  ASSERT_TRUE(
+      registry
+          ->Register("echo", EchoSchema(),
+                     [](std::shared_ptr<Action>) { return a11::ReadyTask(); })
+          .ok());
+
+  auto shared_schema = *registry->GetSharedSchema("echo");
+  auto first = *registry->MakeAction("echo", "first");
+  auto second = *registry->MakeAction("echo", "second");
+  auto nested = *first->MakeNested("echo");
+
+  EXPECT_EQ(first->GetSharedSchema().get(), shared_schema.get());
+  EXPECT_EQ(second->GetSharedSchema().get(), shared_schema.get());
+  EXPECT_EQ(nested->GetSharedSchema().get(), shared_schema.get());
+
+  // SetId rejects ids whose derived reserved port exceeds 255 characters
+  // without corrupting the existing id or port overrides.
+  const std::string too_long(240, 'a');
+  EXPECT_EQ(first->SetId(too_long).code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_EQ(first->GetId(), "first");
+}
+
+TEST(ActionTest, LocalReadyActionFinishesInlineWithoutSpawningAFiber) {
+  (void)thread::Fiber::Current();
+  auto registry = std::make_shared<ActionRegistry>();
+  ASSERT_TRUE(
+      registry
+          ->Register("noop", EmptySchema("noop"),
+                     [](std::shared_ptr<Action>) { return a11::ReadyTask(); })
+          .ok());
+  auto nodes = *nodes::NodeMap::CreateShared();
+  auto action = *registry->MakeAction("noop", "inline-noop", nodes);
+
+  const size_t created_before = thread::internal::CreatedFiberCountForTesting();
+  ASSERT_TRUE(action->Run().ok());
+  ASSERT_TRUE(action->Wait().Await().ok());
+  EXPECT_EQ(thread::internal::CreatedFiberCountForTesting(), created_before);
+  EXPECT_TRUE(action->IsDone());
+  EXPECT_TRUE(action->GetStatus().ok());
+
+  auto status_node =
+      *action->GetOutput(std::string(kActionStatusOutput), false);
+  auto status_chunk = status_node->NextChunk().Await();
+  ASSERT_TRUE(status_chunk.ok()) << status_chunk.status();
+  ASSERT_TRUE(status_chunk->has_value());
+  auto decoded = StatusFromChunk(**status_chunk);
+  ASSERT_TRUE(decoded.ok()) << decoded.status();
+  EXPECT_TRUE(decoded->ok());
+}
+
+TEST(ActionTest, MakeNestedSharedReusesSchemaAndHandlerWithoutCopying) {
+  auto nodes = *nodes::NodeMap::CreateShared();
+  auto parent = *Action::Create(
+      EmptySchema("parent"), "parent-id",
+      [](std::shared_ptr<Action>) { return a11::ReadyTask(); }, nodes);
+  auto shared_schema = std::make_shared<const ActionSchema>(EchoSchema());
+  bool ran = false;
+  auto shared_handler = std::make_shared<const ActionHandler>(
+      [&ran](std::shared_ptr<Action> action) -> a11::Task {
+        ran = true;
+        auto out = action->GetOutput("output");
+        if (!out.ok()) {
+          return a11::FailedTask(out.status());
+        }
+        return (*out)->Finalize(data::Chunk{.data = "nested-ok"},
+                                {.wait = true, .close = true});
+      });
+
+  auto child =
+      *parent->MakeNestedShared(shared_schema, shared_handler, true, true);
+  EXPECT_EQ(child->GetSharedSchema().get(), shared_schema.get());
+  EXPECT_TRUE(child->HasHandler());
+  EXPECT_EQ(child->GetParent().get(), parent.get());
+
+  ASSERT_TRUE(child->Run().ok());
+  ASSERT_TRUE(child->Wait().Await().ok());
+  EXPECT_TRUE(ran);
+
+  auto out = *child->GetOutput("output");
+  auto chunk = out->NextChunk().Await();
+  ASSERT_TRUE(chunk.ok()) << chunk.status();
+  ASSERT_TRUE(chunk->has_value());
+  EXPECT_EQ((*chunk)->data, "nested-ok");
+}
+
+TEST(ActionTest, GetHandlerPreservesCallableTargetType) {
+  struct TaggedHandler {
+    int tag = 42;
+
+    a11::Task operator()(std::shared_ptr<Action>) const {
+      return a11::ReadyTask();
+    }
+  };
+
+  auto registry = std::make_shared<ActionRegistry>();
+  ASSERT_TRUE(
+      registry->Register("tagged", EmptySchema("tagged"), TaggedHandler{99})
+          .ok());
+  auto handler = registry->GetHandler("tagged");
+  ASSERT_TRUE(handler.ok()) << handler.status();
+  const auto* target = handler->target<TaggedHandler>();
+  ASSERT_NE(target, nullptr);
+  EXPECT_EQ(target->tag, 99);
 }
 
 }  // namespace

@@ -269,6 +269,13 @@ HttpSseWireStream::HttpSseWireStream(Role role, InProcessWireStream::Pair pair,
       bridge_(std::move(pair.second)),
       state_(std::move(state)) {}
 
+void HttpSseWireStream::InitializeBase(InProcessWireStream::Pair pair,
+                                       std::shared_ptr<State> state) {
+  application_ = std::move(pair.first);
+  bridge_ = std::move(pair.second);
+  state_ = std::move(state);
+}
+
 absl::Status HttpSseWireStream::Send(data::WireMessage message) {
   return application_->Send(std::move(message));
 }
@@ -608,67 +615,80 @@ struct HttpSseClientWireStream::ClientState {
   thread::CondVar posts_changed;
 };
 
-HttpSseClientWireStream::HttpSseClientWireStream(
-    ConstructorToken, InProcessWireStream::Pair pair,
-    std::shared_ptr<State> state, std::shared_ptr<ClientState> client_state)
-    : HttpSseWireStream(Role::kClient, std::move(pair), std::move(state)),
-      client_state_(std::move(client_state)) {}
+HttpSseClientWireStream::~HttpSseClientWireStream() = default;
 
-absl::StatusOr<std::shared_ptr<HttpSseClientWireStream>>
-HttpSseClientWireStream::Create(std::string_view url, HttpSseOptions options,
-                                std::shared_ptr<Http2Client> client,
-                                HttpHeaders request_headers) {
-  ABSL_ASSIGN_OR_RETURN(ParsedUrl parsed, ParseUrl(url));
+HttpSseClientWireStream::HttpSseClientWireStream(
+    std::string_view url, HttpSseOptions options,
+    std::shared_ptr<Http2Client> client, HttpHeaders request_headers)
+    : HttpSseWireStream(Role::kClient),
+      init_params_(InitParams{
+          .url = std::string(url),
+          .options = std::move(options),
+          .client = std::move(client),
+          .request_headers = std::move(request_headers),
+      }) {}
+
+absl::Status HttpSseClientWireStream::Initialize() {
+  if (!init_params_.has_value()) {
+    return absl::FailedPreconditionError(
+        "HTTP SSE client stream is already initialized");
+  }
+  InitParams params = std::move(*init_params_);
+  init_params_.reset();
+  ABSL_ASSIGN_OR_RETURN(ParsedUrl parsed, ParseUrl(params.url));
   if (parsed.scheme != "http" && parsed.scheme != "https") {
     return absl::InvalidArgumentError(
         "SSE service URL must start with http:// or https://");
   }
   const std::string base_path = BasePathOf(parsed);
   const bool secure = parsed.scheme == "https";
-  if (!secure && options.http2_options.tls.enabled) {
+  if (!secure && params.options.http2_options.tls.enabled) {
     return absl::InvalidArgumentError(
         "A TLS HTTP/2 client requires an https:// SSE URL");
   }
   if (secure) {
-    options.http2_options.tls.enabled = true;
+    params.options.http2_options.tls.enabled = true;
   }
-  if (client != nullptr && client->secure() != secure) {
+  if (params.client != nullptr && params.client->secure() != secure) {
     return absl::InvalidArgumentError(
         "The supplied HTTP/2 client security does not match the SSE URL");
   }
-  ABSL_RETURN_IF_ERROR(options.Validate());
-  NormalizeHttpHeaders(&request_headers);
-  ABSL_RETURN_IF_ERROR(ValidateHttpHeaders(request_headers));
-  ABSL_ASSIGN_OR_RETURN(std::string connect_path,
-                        ResolveEndpoint(base_path, options.connect_endpoint));
-  ABSL_ASSIGN_OR_RETURN(std::string message_endpoint,
-                        ResolveEndpoint(base_path, options.message_endpoint));
+  ABSL_RETURN_IF_ERROR(params.options.Validate());
+  NormalizeHttpHeaders(&params.request_headers);
+  ABSL_RETURN_IF_ERROR(ValidateHttpHeaders(params.request_headers));
+  ABSL_ASSIGN_OR_RETURN(
+      std::string connect_path,
+      ResolveEndpoint(base_path, params.options.connect_endpoint));
+  ABSL_ASSIGN_OR_RETURN(
+      std::string message_endpoint,
+      ResolveEndpoint(base_path, params.options.message_endpoint));
   ABSL_RETURN_IF_ERROR(
       FormatMessageEndpoint(message_endpoint, "validation").status());
   ABSL_ASSIGN_OR_RETURN(
       InProcessWireStream::Pair pair,
-      InProcessWireStream::CreatePair(options.stream_options));
-  if (options.http2_options.deadline == absl::InfiniteFuture()) {
-    options.http2_options.deadline = options.stream_options.deadline;
+      InProcessWireStream::CreatePair(params.options.stream_options));
+  if (params.options.http2_options.deadline == absl::InfiniteFuture()) {
+    params.options.http2_options.deadline =
+        params.options.stream_options.deadline;
   }
-  auto state = std::make_shared<State>(NewSseId(), options);
+  auto state = std::make_shared<State>(NewSseId(), params.options);
   {
     thread::MutexLock lock(&state->mu);
-    state->request_headers = std::move(request_headers);
+    state->request_headers = std::move(params.request_headers);
   }
   auto client_state = std::make_shared<ClientState>(
       std::move(parsed), std::move(connect_path), std::move(message_endpoint),
-      std::move(client));
+      std::move(params.client));
   {
     thread::MutexLock lock(&client_state->mu);
     // Delivery starts at POST whatever was asked for: kStream is only in force
     // once the connect response has advertised it. See OpenOutboundStream.
     client_state->outbound = SseOutboundDelivery::kPost;
-    client_state->max_posts_in_flight = options.max_concurrent_posts;
+    client_state->max_posts_in_flight = params.options.max_concurrent_posts;
   }
-  return std::make_shared<HttpSseClientWireStream>(
-      ConstructorToken{}, std::move(pair), std::move(state),
-      std::move(client_state));
+  InitializeBase(std::move(pair), std::move(state));
+  client_state_ = std::move(client_state);
+  return absl::OkStatus();
 }
 
 std::shared_ptr<Http2Client> HttpSseClientWireStream::client() const {
@@ -1136,8 +1156,7 @@ struct HttpSseServerWireStream::ServerStreamState {
 };
 
 HttpSseServerWireStream::HttpSseServerWireStream(
-    ConstructorToken, InProcessWireStream::Pair pair,
-    std::shared_ptr<State> state,
+    InProcessWireStream::Pair pair, std::shared_ptr<State> state,
     std::shared_ptr<ServerStreamState> server_state)
     : HttpSseWireStream(Role::kServer, std::move(pair), std::move(state)),
       server_state_(std::move(server_state)) {}
@@ -1219,14 +1238,15 @@ void HttpSseServerWireStream::TransportDone() {
   }
 }
 
-struct HttpSseServer::State {
-  State(HttpSseOptions value_options, OnHttpSseConnect connect_callback)
-      : options(std::move(value_options)),
-        // Guarded on the way in: it runs on a connection fiber of A11's, so
-        // net/internal/exception_guarded_callbacks.h is where a raised
-        // exception becomes the failed Task the caller below awaits.
-        on_connect(
-            internal::GuardOnHttpSseConnect(std::move(connect_callback))) {}
+struct HttpSseServer::State final : public HttpSseServer,
+                                    public a11::Factory<HttpSseServer::State> {
+  friend class a11::Factory<HttpSseServer::State>;
+
+  ~State() { (void)Stop(); }
+
+  std::shared_ptr<State> SharedSelf() {
+    return std::static_pointer_cast<State>(shared_from_this());
+  }
 
   mutable thread::Mutex mu;
   const HttpSseOptions options;
@@ -1240,7 +1260,32 @@ struct HttpSseServer::State {
   std::deque<
       std::shared_ptr<a11::Promise<std::shared_ptr<HttpSseServerWireStream>>>>
       waiters ABSL_GUARDED_BY(mu);
+
+ private:
+  State(std::string bind_address, std::uint16_t port,
+        HttpSseOptions value_options, OnHttpSseConnect connect_callback)
+      : options(std::move(value_options)),
+        // Guarded on the way in: it runs on a connection fiber of A11's, so
+        // net/internal/exception_guarded_callbacks.h is where a raised
+        // exception becomes the failed Task the caller below awaits.
+        on_connect(
+            internal::GuardOnHttpSseConnect(std::move(connect_callback))),
+        pending_bind_address_(std::move(bind_address)),
+        pending_port_(port) {}
+
+  absl::Status Initialize();
+
+  std::string pending_bind_address_;
+  std::uint16_t pending_port_ = 0;
 };
+
+HttpSseServer::State* absl_nonnull HttpSseServer::state() {
+  return static_cast<State*>(this);
+}
+
+const HttpSseServer::State* absl_nonnull HttpSseServer::state() const {
+  return static_cast<const State*>(this);
+}
 
 namespace {
 
@@ -1290,6 +1335,32 @@ absl::StatusOr<std::string> MatchMessagePath(std::string_view path,
 
 }  // namespace
 
+absl::Status HttpSseServer::State::Initialize() {
+  std::string bind_address = std::move(pending_bind_address_);
+  const std::uint16_t port = pending_port_;
+  std::weak_ptr<State> weak = SharedSelf();
+  ABSL_ASSIGN_OR_RETURN(
+      std::shared_ptr<Http2Server> server,
+      Http2Server::Create(
+          std::move(bind_address), port,
+          [weak](HttpRequest request,
+                 std::shared_ptr<Http2ResponseWriter> response) {
+            std::shared_ptr<State> held_state = weak.lock();
+            if (held_state == nullptr) {
+              return SendHttpStatus(
+                  response, absl::UnavailableError("SSE server stopped"));
+            }
+            return HandleRequest(held_state, std::move(request),
+                                 std::move(response));
+          },
+          options.http2_options));
+  {
+    thread::MutexLock lock(&mu);
+    http2_server = std::move(server);
+  }
+  return absl::OkStatus();
+}
+
 absl::StatusOr<std::shared_ptr<HttpSseServer>> HttpSseServer::Create(
     std::string bind_address, std::uint16_t port, OnHttpSseConnect on_connect,
     HttpSseOptions options) {
@@ -1315,39 +1386,11 @@ absl::StatusOr<std::shared_ptr<HttpSseServer>> HttpSseServer::Create(
                                           kSseWireStreamContentType) &&
                MatchMessagePath(PathWithoutQuery(path), pattern).ok();
       };
-  auto state =
-      std::make_shared<State>(std::move(options), std::move(on_connect));
-  std::weak_ptr<State> weak = state;
   ABSL_ASSIGN_OR_RETURN(
-      std::shared_ptr<Http2Server> server,
-      Http2Server::Create(
-          std::move(bind_address), port,
-          [weak](HttpRequest request,
-                 std::shared_ptr<Http2ResponseWriter> response) {
-            std::shared_ptr<State> held_state = weak.lock();
-            if (held_state == nullptr) {
-              return SendHttpStatus(
-                  response, absl::UnavailableError("SSE server stopped"));
-            }
-            return HandleRequest(held_state, std::move(request),
-                                 std::move(response));
-          },
-          state->options.http2_options));
-  {
-    thread::MutexLock lock(&state->mu);
-    state->http2_server = std::move(server);
-  }
-
-  struct MakeSharedEnabler final : HttpSseServer {
-    explicit MakeSharedEnabler(std::shared_ptr<State> state)
-        : HttpSseServer(std::move(state)) {}
-  };
-
-  return std::make_shared<MakeSharedEnabler>(std::move(state));
-}
-
-HttpSseServer::~HttpSseServer() {
-  (void)Stop();
+      std::shared_ptr<State> server,
+      State::CreateShared(std::move(bind_address), port, std::move(options),
+                          std::move(on_connect)));
+  return std::static_pointer_cast<HttpSseServer>(std::move(server));
 }
 
 a11::Task HttpSseServer::HandleRequest(
@@ -1396,7 +1439,8 @@ a11::Task HttpSseServer::HandleRequest(
 a11::Task HttpSseServer::HandleConnect(
     const std::shared_ptr<State>& state, HttpRequest request,
     std::shared_ptr<Http2ResponseWriter> response) {
-  return a11::SubmitTask([state, request = std::move(request),
+  return a11::SubmitTask([state = std::shared_ptr<State>(state),
+                          request = std::move(request),
                           response =
                               std::move(response)]() mutable -> absl::Status {
     absl::StatusOr<InProcessWireStream::Pair> pair =
@@ -1427,9 +1471,16 @@ a11::Task HttpSseServer::HandleConnect(
     auto stream_state =
         std::make_shared<HttpSseServerWireStream::ServerStreamState>(
             response, std::move(remove));
-    auto stream = std::make_shared<HttpSseServerWireStream>(
-        HttpSseServerWireStream::ConstructorToken{}, std::move(*pair),
-        std::move(base_state), std::move(stream_state));
+    absl::StatusOr<std::shared_ptr<HttpSseServerWireStream>> created =
+        HttpSseServerWireStream::CreateShared(
+            std::move(*pair), std::move(base_state), std::move(stream_state));
+    if (!created.ok()) {
+      return SendHttpStatus(response, created.status(),
+                            ServerHeaders(state->options))
+          .Await()
+          .status();
+    }
+    std::shared_ptr<HttpSseServerWireStream> stream = std::move(*created);
     std::shared_ptr<a11::Promise<std::shared_ptr<HttpSseServerWireStream>>>
         waiter;
     OnHttpSseConnect on_connect;
@@ -1453,10 +1504,13 @@ a11::Task HttpSseServer::HandleConnect(
     // Refused outside the lock. Deciding under the lock and acting outside it
     // is the shape every other close and send in this file follows, for the
     // same reason.
+    const HttpHeaders error_headers = ServerHeaders(state->options);
+    const absl::Time deadline = state->options.stream_options.deadline;
+    state.reset();
     if (stopped) {
       return SendHttpStatus(response,
                             absl::UnavailableError("SSE server stopped"),
-                            ServerHeaders(state->options))
+                            error_headers)
           .Await()
           .status();
     }
@@ -1466,23 +1520,19 @@ a11::Task HttpSseServer::HandleConnect(
         stream->FailTransport(callback_status);
         return response->headers_sent()
                    ? callback_status
-                   : SendHttpStatus(response, callback_status,
-                                    ServerHeaders(state->options))
+                   : SendHttpStatus(response, callback_status, error_headers)
                          .Await()
                          .status();
       }
     } else if (waiter != nullptr) {
       (void)waiter->SetValue(stream);
     }
-    absl::Status accepted = stream->Accepted()
-                                .Await(state->options.stream_options.deadline)
-                                .status();
+    absl::Status accepted = stream->Accepted().Await(deadline).status();
     if (!accepted.ok()) {
       stream->FailTransport(accepted);
       return response->headers_sent()
                  ? accepted
-                 : SendHttpStatus(response, accepted,
-                                  ServerHeaders(state->options))
+                 : SendHttpStatus(response, accepted, error_headers)
                        .Await()
                        .status();
     }
@@ -1559,7 +1609,8 @@ a11::Task HttpSseServer::HandleMessageStream(
     const std::shared_ptr<State>& state, std::string stream_id,
     HttpRequest request, std::shared_ptr<Http2ResponseWriter> response) {
   return a11::SubmitTask(
-      [state, stream_id = std::move(stream_id), request = std::move(request),
+      [state = std::shared_ptr<State>(state), stream_id = std::move(stream_id),
+       request = std::move(request),
        response = std::move(response)]() mutable -> absl::Status {
         std::shared_ptr<HttpSseServerWireStream> stream;
         {
@@ -1597,6 +1648,7 @@ a11::Task HttpSseServer::HandleMessageStream(
         const size_t message_limit =
             state->options.stream_options.max_single_message_size;
         const absl::Time deadline = state->options.stream_options.deadline;
+        state.reset();
         const std::shared_ptr<Http2RequestBodyStream>& body =
             request.body_stream;
         std::string buffer;
@@ -1676,22 +1728,22 @@ a11::Task HttpSseServer::HandleMessageStream(
 
 a11::Future<std::shared_ptr<HttpSseServerWireStream>>
 HttpSseServer::WaitForStream() {
-  thread::MutexLock lock(&state_->mu);
-  if (state_->stopped) {
+  thread::MutexLock lock(&state()->mu);
+  if (state()->stopped) {
     return a11::FailedFuture<std::shared_ptr<HttpSseServerWireStream>>(
         absl::CancelledError("SSE server is stopped"));
   }
-  if (!state_->incoming.empty()) {
+  if (!state()->incoming.empty()) {
     std::shared_ptr<HttpSseServerWireStream> stream =
-        std::move(state_->incoming.front());
-    state_->incoming.pop_front();
+        std::move(state()->incoming.front());
+    state()->incoming.pop_front();
     return a11::ReadyFuture(std::move(stream));
   }
   auto promise = std::make_shared<
       a11::Promise<std::shared_ptr<HttpSseServerWireStream>>>();
   a11::Future<std::shared_ptr<HttpSseServerWireStream>> future =
       promise->future();
-  state_->waiters.push_back(std::move(promise));
+  state()->waiters.push_back(std::move(promise));
   return future;
 }
 
@@ -1702,19 +1754,19 @@ absl::Status HttpSseServer::Stop() {
       waiters;
   std::shared_ptr<Http2Server> server;
   {
-    thread::MutexLock lock(&state_->mu);
-    if (state_->stopped) {
+    thread::MutexLock lock(&state()->mu);
+    if (state()->stopped) {
       return absl::OkStatus();
     }
-    state_->stopped = true;
-    for (auto& [id, stream] : state_->streams) {
+    state()->stopped = true;
+    for (auto& [id, stream] : state()->streams) {
       (void)id;
       streams.push_back(std::move(stream));
     }
-    state_->streams.clear();
-    state_->incoming.clear();
-    waiters.swap(state_->waiters);
-    server = state_->http2_server;
+    state()->streams.clear();
+    state()->incoming.clear();
+    waiters.swap(state()->waiters);
+    server = state()->http2_server;
   }
   const absl::Status stopped = absl::CancelledError("SSE server stopped");
   for (const auto& stream : streams) {
@@ -1727,19 +1779,19 @@ absl::Status HttpSseServer::Stop() {
 }
 
 std::uint16_t HttpSseServer::port() const {
-  thread::MutexLock lock(&state_->mu);
-  return state_->http2_server != nullptr ? state_->http2_server->port() : 0;
+  thread::MutexLock lock(&state()->mu);
+  return state()->http2_server != nullptr ? state()->http2_server->port() : 0;
 }
 
 bool HttpSseServer::running() const {
-  thread::MutexLock lock(&state_->mu);
-  return !state_->stopped && state_->http2_server != nullptr &&
-         state_->http2_server->running();
+  thread::MutexLock lock(&state()->mu);
+  return !state()->stopped && state()->http2_server != nullptr &&
+         state()->http2_server->running();
 }
 
 std::shared_ptr<Http2Server> HttpSseServer::http2_server() const {
-  thread::MutexLock lock(&state_->mu);
-  return state_->http2_server;
+  thread::MutexLock lock(&state()->mu);
+  return state()->http2_server;
 }
 
 }  // namespace a11::net

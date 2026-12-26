@@ -32,13 +32,16 @@
 #define A11_SDK_FLOW_ACTIONS_SANDBOX_H_
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include <absl/base/nullability.h>
 #include <absl/status/status.h>
 #include <absl/status/statusor.h>
 
+#include "a11/factory.h"
 #include "sdk/flow/actions/policy.h"
 
 namespace a11::process {
@@ -86,7 +89,9 @@ const SandboxAvailability& Availability();
  * Prepare() allocates in the parent. Apply() runs between fork and exec without
  * allocating. WrapCommand() supplies the macOS `sandbox-exec` command.
  */
-class Sandbox {
+class Sandbox final : public a11::Factory<Sandbox> {
+  friend class a11::Factory<Sandbox>;
+
  public:
   /**
    * @brief Prepares confinement of a child under @p capabilities.
@@ -145,8 +150,15 @@ class Sandbox {
   }
 
  private:
-  Sandbox() = default;
+  struct PendingPrepare {
+    const Capabilities* absl_nonnull capabilities;
+    std::string_view program;
+  };
 
+  Sandbox(const Capabilities& capabilities, std::string_view program);
+  absl::Status Initialize();
+
+  std::optional<PendingPrepare> pending_;
   SandboxKind kind_ = SandboxKind::kNone;
   /// Landlock: the ruleset descriptor, created and populated before the fork.
   int ruleset_fd_ = -1;

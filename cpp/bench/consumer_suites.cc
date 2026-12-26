@@ -52,8 +52,9 @@ void NumericMsgpackSuite(Recorder& recorder, double scale) {
     for (const std::string_view kind :
          {"uint32", "uint64", "float32", "float64", "mixed_late", "fixint"}) {
       std::string encoded;
-      data::MsgpackWriter header(&encoded);
-      CHECK_OK(header.PackArrayHeader(count));
+      auto header = data::MsgpackWriter::Create(&encoded);
+      CHECK_OK(header.status());
+      CHECK_OK(header->PackArrayHeader(count));
       for (size_t index = 0; index < count; ++index) {
         if (kind == "fixint") {
           encoded.push_back(static_cast<char>(index % 128));
@@ -154,21 +155,22 @@ void ConsumerSuite(Recorder& recorder, double scale) {
                       count * 20, 100),
                   .params = {{"level", level}}});
   }
-  recorder.Add({.suite = "consumers",
-                .name = "msgpack_typed_fields",
-                .metrics = Throughput(
-                    [&](std::int64_t) {
-                      data::MsgpackWriter writer;
-                      for (unsigned i = 0; i < 100; ++i) {
-                        writer.PackUint(0x123456789abcdef0ULL + i);
-                        CHECK_OK(
-                            writer.PackBinary("a representative binary field"));
-                      }
-                      consumed.fetch_add(writer.bytes().size(),
-                                         std::memory_order_relaxed);
-                    },
-                    count, 10, 100),
-                .params = {{"fields_per_record", "200"}}});
+  recorder.Add(
+      {.suite = "consumers",
+       .name = "msgpack_typed_fields",
+       .metrics = Throughput(
+           [&](std::int64_t) {
+             auto writer = data::MsgpackWriter::Create();
+             CHECK_OK(writer.status());
+             for (unsigned i = 0; i < 100; ++i) {
+               writer->PackUint(0x123456789abcdef0ULL + i);
+               CHECK_OK(writer->PackBinary("a representative binary field"));
+             }
+             consumed.fetch_add(writer->bytes().size(),
+                                std::memory_order_relaxed);
+           },
+           count, 10, 100),
+       .params = {{"fields_per_record", "200"}}});
   for (size_t length : {size_t{64}, size_t{4 * 1024 * 1024}}) {
     const std::string bytes(length, 'x');
     auto packets = net::SplitBytesIntoPackets(bytes, 1, 16384);

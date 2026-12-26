@@ -71,7 +71,7 @@ net::InProcessWireStream::Pair Pair() {
 }
 
 TEST(ServiceTest, CreatesAnEmptyRegistryWhenGivenNone) {
-  const auto service = Service::Create();
+  const auto service = Service::CreateShared();
   ASSERT_TRUE(service.ok()) << service.status();
   EXPECT_NE((*service)->GetActionRegistry(), nullptr);
   EXPECT_TRUE((*service)->accepting());
@@ -79,7 +79,7 @@ TEST(ServiceTest, CreatesAnEmptyRegistryWhenGivenNone) {
 }
 
 TEST(ServiceTest, ServesAStreamThatCameFromNowhereInParticular) {
-  const auto service = Service::Create(EchoRegistry());
+  const auto service = Service::CreateShared(EchoRegistry());
   ASSERT_TRUE(service.ok()) << service.status();
 
   auto [server, client] = Pair();
@@ -98,7 +98,7 @@ TEST(ServiceTest, ServesAStreamThatCameFromNowhereInParticular) {
 TEST(ServiceTest, TheConnectionHookRunsBeforeTheSessionStartsPumping) {
   std::vector<std::string> prepared;
   auto registry = EchoRegistry();
-  const auto service = Service::Create(
+  const auto service = Service::CreateShared(
       /*action_registry=*/nullptr,
       [&prepared, registry](
           const std::shared_ptr<Session>& session,
@@ -123,7 +123,7 @@ TEST(ServiceTest, TheConnectionHookRunsBeforeTheSessionStartsPumping) {
 }
 
 TEST(ServiceTest, ARejectingHookRefusesTheConnectionAndLeavesNothingBehind) {
-  const auto service = Service::Create(
+  const auto service = Service::CreateShared(
       EchoRegistry(), [](const std::shared_ptr<Session>&,
                          const std::shared_ptr<net::WireStream>&) {
         return a11::FailedTask(absl::PermissionDeniedError("not for you"));
@@ -140,7 +140,7 @@ TEST(ServiceTest, ARejectingHookRefusesTheConnectionAndLeavesNothingBehind) {
 }
 
 TEST(ServiceTest, StopAcceptingRefusesNewConnections) {
-  const auto service = Service::Create(EchoRegistry());
+  const auto service = Service::CreateShared(EchoRegistry());
   ASSERT_TRUE(service.ok()) << service.status();
   ASSERT_TRUE((*service)->StopAccepting().ok());
   EXPECT_FALSE((*service)->accepting());
@@ -152,14 +152,14 @@ TEST(ServiceTest, StopAcceptingRefusesNewConnections) {
 }
 
 TEST(ServiceTest, DrainReturnsImmediatelyWithNothingInFlight) {
-  const auto service = Service::Create(EchoRegistry());
+  const auto service = Service::CreateShared(EchoRegistry());
   ASSERT_TRUE(service.ok()) << service.status();
   ASSERT_TRUE((*service)->StopAccepting().ok());
   EXPECT_TRUE((*service)->Drain(absl::Seconds(5)).Await().ok());
 }
 
 TEST(ServiceTest, DrainReportsWhatItCouldNotWaitOut) {
-  const auto service = Service::Create(EchoRegistry());
+  const auto service = Service::CreateShared(EchoRegistry());
   ASSERT_TRUE(service.ok()) << service.status();
   auto [server, client] = Pair();
   ASSERT_TRUE((*service)->StartStreamHandler(server).ok());
@@ -175,7 +175,7 @@ TEST(ServiceTest, DrainReportsWhatItCouldNotWaitOut) {
 }
 
 TEST(ServiceTest, AbortEndsEverySession) {
-  const auto service = Service::Create(EchoRegistry());
+  const auto service = Service::CreateShared(EchoRegistry());
   ASSERT_TRUE(service.ok()) << service.status();
   auto [first_server, first_client] = Pair();
   auto [second_server, second_client] = Pair();
@@ -194,7 +194,7 @@ TEST(ServiceTest, EachConnectionGetsItsOwnRegistryCopyWhenAsked) {
   ServiceOptions options;
   options.copy_registry_per_connection = true;
   const auto service =
-      Service::Create(EchoRegistry(), /*on_connection=*/{}, options);
+      Service::CreateShared(EchoRegistry(), /*on_connection=*/{}, options);
   ASSERT_TRUE(service.ok()) << service.status();
 
   auto [first_server, first_client] = Pair();
@@ -218,7 +218,7 @@ TEST(ServiceTest, EachConnectionGetsItsOwnRegistryCopyWhenAsked) {
 }
 
 TEST(ServiceTest, ReplacingTheRegistryDoesNotDisturbLiveSessions) {
-  const auto service = Service::Create(EchoRegistry());
+  const auto service = Service::CreateShared(EchoRegistry());
   ASSERT_TRUE(service.ok()) << service.status();
   auto [server, client] = Pair();
   const auto session = (*service)->StartStreamHandler(server);
@@ -236,7 +236,7 @@ TEST(ServiceTest, ReplacingTheRegistryDoesNotDisturbLiveSessions) {
 }
 
 TEST(ServiceTest, RejectsANullStreamAndAnUnknownSession) {
-  const auto service = Service::Create(EchoRegistry());
+  const auto service = Service::CreateShared(EchoRegistry());
   ASSERT_TRUE(service.ok()) << service.status();
   EXPECT_EQ((*service)->StartStreamHandler(nullptr).status().code(),
             absl::StatusCode::kInvalidArgument);
@@ -253,7 +253,7 @@ TEST(ServiceTest, DestructionWithALiveSessionDoesNotBlock) {
   auto [server, client] = Pair();
   const absl::Time started = absl::Now();
   {
-    const auto service = Service::Create(EchoRegistry());
+    const auto service = Service::CreateShared(EchoRegistry());
     ASSERT_TRUE(service.ok()) << service.status();
     ASSERT_TRUE((*service)->StartStreamHandler(server).ok());
   }
@@ -263,7 +263,7 @@ TEST(ServiceTest, DestructionWithALiveSessionDoesNotBlock) {
 TEST(ServiceTest, AcceptIntoNoOpsOnceItsServiceIsGone) {
   std::function<a11::Task(std::shared_ptr<net::InProcessWireStream>)> accept;
   {
-    const auto service = Service::Create(EchoRegistry());
+    const auto service = Service::CreateShared(EchoRegistry());
     ASSERT_TRUE(service.ok()) << service.status();
     accept = AcceptInto<net::InProcessWireStream>(*service);
   }

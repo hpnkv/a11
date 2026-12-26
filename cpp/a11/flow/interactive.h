@@ -15,6 +15,7 @@
 #ifndef A11_FLOW_INTERACTIVE_H_
 #define A11_FLOW_INTERACTIVE_H_
 
+#include "a11/factory.h"
 #include "a11/flow/complete.h"
 #include "a11/flow/runtime.h"
 
@@ -45,13 +46,13 @@ struct InteractiveValue {
 /// A persistent lexical closure backed by the native Flow resolver and runtime.
 /// Each submission executes once. Rebinding affects subsequent submissions;
 /// actions and streams already started retain their original bindings.
-class InteractiveSession {
+/// Construct via Create/CreateUnique/CreateShared(owner, options, limits,
+/// modules). The owner supplies the registry, Session, node map and
+/// cancellation tree; retain it until this closure is closed.
+class InteractiveSession final : public a11::Factory<InteractiveSession> {
+  friend class a11::Factory<InteractiveSession>;
+
  public:
-  /// The owner supplies the registry, Session, node map and cancellation tree.
-  /// Retain it until this closure is closed. Each cell owns nested resources.
-  static absl::StatusOr<std::unique_ptr<InteractiveSession>> Create(
-      std::shared_ptr<actions::Action> owner, RunOptions options = {},
-      InteractiveLimits limits = {}, ModuleEnvironment modules = {});
   ~InteractiveSession();
   InteractiveSession(const InteractiveSession&) = delete;
   InteractiveSession& operator=(const InteractiveSession&) = delete;
@@ -71,7 +72,11 @@ class InteractiveSession {
 
  private:
   struct Impl;
-  explicit InteractiveSession(std::unique_ptr<Impl> impl);
+  explicit InteractiveSession(std::shared_ptr<actions::Action> owner,
+                              RunOptions options = {},
+                              InteractiveLimits limits = {},
+                              ModuleEnvironment modules = {});
+  absl::Status Initialize();
   std::unique_ptr<Impl> impl_;
 };
 

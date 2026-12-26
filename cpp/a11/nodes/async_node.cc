@@ -17,11 +17,13 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <absl/base/no_destructor.h>
@@ -187,34 +189,67 @@ data::Chunk NullChunk() {
       .metadata = data::ChunkMetadata{.mimetype = "application/octet-stream"}};
 }
 
+void MaybeLogWriteFailure(const absl::Status& status, std::string_view what,
+                          const stores::ChunkStore& store, bool was_cancelled,
+                          const std::optional<absl::Status>& aborted) {
+  if (status.ok() || absl::IsCancelled(status)) {
+    return;
+  }
+  // A competing close after intentional cancellation is not a new failure.
+  if (absl::IsFailedPrecondition(status) || absl::IsAborted(status)) {
+    if (was_cancelled || (aborted && absl::IsCancelled(*aborted))) {
+      return;
+    }
+  }
+  LOG(WARNING) << "AsyncNode " << store.GetId().value_or("<unknown>") << " "
+               << what << " failed: " << status;
+}
+
+void MaybeLogWriteFailure(const absl::Status& status, std::string_view what,
+                          const stores::ChunkStore& store,
+                          const stores::ChunkStoreWriter& writer) {
+  MaybeLogWriteFailure(status, what, store, writer.WasCancelled(),
+                       writer.GetAbortStatus());
+}
+
 // A producer that does not wait is not a producer that does not care. Nobody
 // holds the awaitable, so a rejected write or a store that refuses to close
 // would otherwise be visible only to whoever thinks to read GetWriterStatus().
 template <typename T>
 void LogIfFailed(const a11::Future<T>& pending, std::string_view what,
-                 std::string id,
+                 const std::shared_ptr<stores::ChunkStore>& store,
                  std::shared_ptr<stores::ChunkStoreWriter> writer) {
-  pending.OnReady([what, id = std::move(id), writer = std::move(writer)](
+  if (pending.IsReady()) {
+    const absl::Status status = pending.Await().status();
+    if (!status.ok()) {
+      MaybeLogWriteFailure(status, what, *store, *writer);
+    }
+    return;
+  }
+  pending.OnReady([what, store, writer = std::move(writer)](
                       const absl::StatusOr<T>& result) {
-    if (result.ok() || absl::IsCancelled(result.status())) {
-      return;
+    if (!result.ok()) {
+      MaybeLogWriteFailure(result.status(), what, *store, *writer);
     }
-    const auto aborted = writer->GetAbortStatus();
-    // A competing close after intentional cancellation is not a new failure.
-    if (absl::IsFailedPrecondition(result.status()) ||
-        absl::IsAborted(result.status())) {
-      if (writer->WasCancelled() || (aborted && absl::IsCancelled(*aborted))) {
-        return;
-      }
-    }
-    LOG(WARNING) << "AsyncNode " << id << " " << what
-                 << " failed: " << result.status();
   });
 }
 
 }  // namespace
 
-absl::StatusOr<std::shared_ptr<AsyncNode>> AsyncNode::Create(
+absl::Status AsyncNode::Initialize() {
+  if (store_ == nullptr) {
+    return absl::InvalidArgumentError("store must not be null");
+  }
+  thread::MutexLock lock(&mu_);
+  ABSL_RETURN_IF_ERROR(reader_options_.Validate());
+  ABSL_RETURN_IF_ERROR(writer_options_.Validate());
+  if (serialization_registry_ == nullptr) {
+    serialization_registry_ = GlobalRegistryPointer();
+  }
+  return absl::OkStatus();
+}
+
+absl::StatusOr<std::shared_ptr<AsyncNode>> AsyncNode::CreateShared(
     std::shared_ptr<stores::ChunkStore> store,
     std::shared_ptr<data::SerializationRegistry> serialization_registry,
     stores::ChunkStoreReaderOptions reader_options,
@@ -229,13 +264,12 @@ absl::StatusOr<std::shared_ptr<AsyncNode>> AsyncNode::Create(
   }
 
   struct MakeSharedEnabler final : AsyncNode {
-    MakeSharedEnabler(
-        std::shared_ptr<stores::ChunkStore> store,
-        std::shared_ptr<data::SerializationRegistry> serialization_registry,
-        stores::ChunkStoreReaderOptions reader_options,
-        stores::ChunkStoreWriterOptions writer_options)
-        : AsyncNode(std::move(store), std::move(serialization_registry),
-                    reader_options, writer_options) {}
+    MakeSharedEnabler(std::shared_ptr<stores::ChunkStore> backing_store,
+                      std::shared_ptr<data::SerializationRegistry> registry,
+                      stores::ChunkStoreReaderOptions read_opts,
+                      stores::ChunkStoreWriterOptions write_opts)
+        : AsyncNode(std::move(backing_store), std::move(registry), read_opts,
+                    write_opts) {}
   };
 
   return std::make_shared<MakeSharedEnabler>(std::move(store),
@@ -359,15 +393,122 @@ AsyncNode::logical_reader() {
   thread::MutexLock lock(&mu_);
   if (logical_reader_ == nullptr) {
     ABSL_RETURN_IF_ERROR(reader_options_.Validate());
-    auto created = stores::LogicalChunkStoreReader::Create(
-        store_, reader_options_,
-        std::make_shared<NodeMapReferenceResolver>(owner_));
+    stores::ChunkStoreReaderOptions options = reader_options_;
+    stores::LogicalReaderResumeState resume;
+    if (logical_started_) {
+      if (!logical_status_.ok()) {
+        return logical_status_;
+      }
+      if (logical_position_ > std::numeric_limits<std::uint32_t>::max()) {
+        logical_status_ = absl::OutOfRangeError(
+            "ChunkStoreReader position exceeds the sequence range");
+        return logical_status_;
+      }
+      options.offset = static_cast<std::uint32_t>(logical_position_);
+      if (options.max_chunks_to_read.has_value()) {
+        *options.max_chunks_to_read =
+            logical_emitted_ >= *options.max_chunks_to_read
+                ? 0
+                : *options.max_chunks_to_read - logical_emitted_;
+      }
+      resume.mimetype = logical_mimetype_;
+      resume.root_final = logical_saw_final_;
+    }
+    auto created = stores::LogicalChunkStoreReader::CreateWithResumeState(
+        store_, options, std::make_shared<NodeMapReferenceResolver>(owner_),
+        std::move(resume));
     if (!created.ok()) {
       return created.status();
     }
     logical_reader_ = std::move(*created);
   }
   return logical_reader_;
+}
+
+std::optional<absl::StatusOr<std::optional<data::NodeFragment>>>
+AsyncNode::TryNextLogicalFragmentSync() {
+  thread::MutexLock lock(&mu_);
+  if (logical_reader_ != nullptr) {
+    return std::nullopt;
+  }
+  if (!logical_status_.ok()) {
+    return absl::StatusOr<std::optional<data::NodeFragment>>(logical_status_);
+  }
+  if (logical_ended_) {
+    return absl::StatusOr<std::optional<data::NodeFragment>>(std::nullopt);
+  }
+  if (!store_->SupportsSyncFastPath() || !reader_options_.ordered ||
+      reader_options_.pop_chunks) {
+    return std::nullopt;
+  }
+  if (!logical_started_) {
+    logical_position_ = reader_options_.offset;
+    logical_started_ = true;
+  }
+  if (reader_options_.max_chunks_to_read == 0) {
+    logical_ended_ = true;
+    return absl::StatusOr<std::optional<data::NodeFragment>>(std::nullopt);
+  }
+
+  while (true) {
+    if (logical_position_ > std::numeric_limits<std::uint32_t>::max()) {
+      logical_status_ = absl::OutOfRangeError(
+          "ChunkStoreReader position exceeds the sequence range");
+      return absl::StatusOr<std::optional<data::NodeFragment>>(logical_status_);
+    }
+    std::optional<absl::StatusOr<data::NodeFragment>> fetched =
+        store_->TryGetSync(static_cast<std::uint32_t>(logical_position_));
+    if (!fetched.has_value()) {
+      return std::nullopt;
+    }
+    if (!fetched->ok()) {
+      if (absl::IsNotFound(fetched->status())) {
+        logical_ended_ = true;
+        return absl::StatusOr<std::optional<data::NodeFragment>>(std::nullopt);
+      }
+      logical_status_ = fetched->status();
+      return absl::StatusOr<std::optional<data::NodeFragment>>(logical_status_);
+    }
+    data::NodeFragment& fragment = **fetched;
+    if (!fragment.seq.has_value()) {
+      logical_status_ = absl::DataLossError(
+          "ChunkStore returned a fragment without a sequence number");
+      return absl::StatusOr<std::optional<data::NodeFragment>>(logical_status_);
+    }
+    if (std::holds_alternative<data::NodeRef>(fragment.data)) {
+      return std::nullopt;
+    }
+    ++logical_position_;
+    if (!fragment.continued) {
+      logical_saw_final_ = true;
+    }
+    auto& chunk = std::get<data::Chunk>(fragment.data);
+    if (chunk.IsNull()) {
+      if (!fragment.continued) {
+        logical_ended_ = true;
+        return absl::StatusOr<std::optional<data::NodeFragment>>(std::nullopt);
+      }
+      continue;
+    }
+    if (reader_options_.sticky_mimetype) {
+      if (chunk.metadata.has_value() && !chunk.metadata->mimetype.empty()) {
+        logical_mimetype_ = chunk.metadata->mimetype;
+      } else if (!logical_mimetype_.empty()) {
+        if (!chunk.metadata.has_value()) {
+          chunk.metadata.emplace();
+        }
+        chunk.metadata->mimetype = logical_mimetype_;
+      }
+    }
+    ++logical_emitted_;
+    if (!fragment.continued ||
+        (reader_options_.max_chunks_to_read.has_value() &&
+         logical_emitted_ >= *reader_options_.max_chunks_to_read)) {
+      logical_ended_ = true;
+    }
+    return absl::StatusOr<std::optional<data::NodeFragment>>(
+        std::move(fragment));
+  }
 }
 
 absl::StatusOr<std::shared_ptr<stores::ChunkStoreReader>> AsyncNode::OpenReader(
@@ -382,11 +523,88 @@ absl::StatusOr<std::shared_ptr<stores::ChunkStoreReader>> AsyncNode::OpenReader(
       store_, options, std::make_shared<NodeMapReferenceResolver>(owner));
 }
 
+bool AsyncNode::CanUseDirectWriteLocked() const {
+  return writer_ == nullptr && store_->SupportsSyncFastPath() &&
+         !writer_options_.sticky_mimetype && writer_options_.offset == 0 &&
+         !writer_options_.num_chunks_to_buffer.has_value();
+}
+
+absl::StatusOr<std::uint32_t> AsyncNode::RunDirectPutSync(
+    data::Chunk* absl_nonnull chunk, std::optional<std::uint32_t> seq,
+    bool final, bool release_in_flight) {
+  absl::StatusOr<std::uint32_t> result = std::uint32_t{0};
+  if (!store_->HoldsObjects() && chunk->HasObject()) {
+    const absl::Status materialized = chunk->Materialize();
+    if (!materialized.ok()) {
+      result = materialized;
+    }
+  }
+  if (result.ok()) {
+    data::NodeFragment fragment{
+        .id = {},
+        .data = std::move(*chunk),
+        .seq = seq,
+        .continued = !final,
+    };
+    std::optional<absl::StatusOr<std::uint32_t>> sync =
+        store_->TryPutSync(&fragment);
+    if (!sync.has_value()) {
+      result =
+          absl::InternalError("Sync chunk store did not complete TryPutSync");
+    } else if (sync->ok() && seq.has_value() && **sync != *seq) {
+      result =
+          absl::DataLossError("ChunkStore changed an explicit sequence number");
+    } else {
+      result = std::move(*sync);
+    }
+  }
+
+  thread::MutexLock lock(&mu_);
+  if (release_in_flight) {
+    --direct_writes_in_flight_;
+  }
+  if (direct_writer_abort_status_.has_value()) {
+    direct_writer_status_ = *direct_writer_abort_status_;
+    return *direct_writer_abort_status_;
+  }
+  if (!result.ok()) {
+    direct_writer_status_ = result.status();
+  }
+  return result;
+}
+
+absl::Status AsyncNode::RunDirectCloseSync() {
+  std::optional<absl::StatusOr<absl::Status>> result =
+      store_->TryCloseWritesWithStatusSync(absl::OkStatus(), false);
+  absl::Status operation_status =
+      result.has_value()
+          ? result->status()
+          : absl::InternalError(
+                "Sync chunk store did not complete TryCloseWritesWithStatus");
+  if (result.has_value() && result->ok() && !(*result)->ok()) {
+    operation_status = absl::DataLossError(
+        "ChunkStore closed with a different status than requested");
+  }
+  {
+    thread::MutexLock lock(&mu_);
+    if (!direct_writer_status_.has_value()) {
+      direct_writer_status_ = operation_status;
+    }
+    --direct_writes_in_flight_;
+  }
+  return operation_status;
+}
+
 absl::StatusOr<std::shared_ptr<stores::ChunkStoreWriter>> AsyncNode::writer() {
   thread::MutexLock lock(&mu_);
   if (writer_ == nullptr) {
     absl::StatusOr<std::shared_ptr<stores::ChunkStoreWriter>> created =
-        stores::ChunkStoreWriter::Create(store_, writer_options_);
+        direct_writer_status_.has_value()
+            ? stores::ChunkStoreWriter::CreateSettled(
+                  store_, writer_options_, *direct_writer_status_,
+                  direct_writer_abort_status_, direct_writer_closed_,
+                  direct_writer_cancelled_)
+            : stores::ChunkStoreWriter::Create(store_, writer_options_);
     if (!created.ok()) {
       return created.status();
     }
@@ -408,7 +626,7 @@ absl::Status AsyncNode::SetReaderOptions(
     return absl::FailedPreconditionError(
         "Reader options cannot change after reader creation");
   }
-  if (logical_reader_ != nullptr) {
+  if (logical_reader_ != nullptr || logical_started_) {
     return absl::FailedPreconditionError(
         "Reader options cannot change after reader creation");
   }
@@ -427,6 +645,13 @@ absl::Status AsyncNode::ResetReader(
     thread::MutexLock lock(&mu_);
     reader = std::move(reader_);
     logical = std::move(logical_reader_);
+    logical_started_ = false;
+    logical_ended_ = false;
+    logical_saw_final_ = false;
+    logical_position_ = 0;
+    logical_emitted_ = 0;
+    logical_mimetype_.clear();
+    logical_status_ = absl::OkStatus();
     if (options.has_value()) {
       reader_options_ = *options;
     }
@@ -449,7 +674,7 @@ absl::Status AsyncNode::SetWriterOptions(
     stores::ChunkStoreWriterOptions options) {
   ABSL_RETURN_IF_ERROR(options.Validate());
   thread::MutexLock lock(&mu_);
-  if (writer_ != nullptr) {
+  if (writer_ != nullptr || direct_writer_started_) {
     return absl::FailedPreconditionError(
         "Writer options cannot change after writer creation");
   }
@@ -460,25 +685,32 @@ absl::Status AsyncNode::SetWriterOptions(
 absl::Status AsyncNode::GetReaderStatus() const {
   std::shared_ptr<stores::ChunkStoreReader> reader;
   std::shared_ptr<stores::LogicalChunkStoreReader> logical;
+  absl::Status logical_status;
   {
     thread::MutexLock lock(&mu_);
     reader = reader_;
     logical = logical_reader_;
+    logical_status = logical_status_;
   }
   if (logical != nullptr && !logical->GetStatus().ok()) {
     return logical->GetStatus();
+  }
+  if (!logical_status.ok()) {
+    return logical_status;
   }
   return reader != nullptr ? reader->GetStatus() : absl::OkStatus();
 }
 
 absl::Status AsyncNode::GetWriterStatus() const {
   std::shared_ptr<stores::ChunkStoreWriter> writer;
+  std::optional<absl::Status> direct_status;
   {
     thread::MutexLock lock(&mu_);
     writer = writer_;
+    direct_status = direct_writer_status_;
   }
   if (writer == nullptr) {
-    return absl::OkStatus();
+    return direct_status.value_or(absl::OkStatus());
   }
   const std::optional<absl::Status> status = writer->GetStatus();
   return status.value_or(absl::OkStatus());
@@ -500,33 +732,52 @@ a11::Task AsyncNode::ObserveCompletion() {
 
 std::optional<absl::Status> AsyncNode::GetWriterAbortStatus() const {
   std::shared_ptr<stores::ChunkStoreWriter> writer;
+  std::optional<absl::Status> direct_abort;
   {
     thread::MutexLock lock(&mu_);
     writer = writer_;
+    direct_abort = direct_writer_abort_status_;
   }
-  return writer != nullptr ? writer->GetAbortStatus() : std::nullopt;
+  return writer != nullptr ? writer->GetAbortStatus() : direct_abort;
 }
 
 bool AsyncNode::WasWriterCancelled() const {
   std::shared_ptr<stores::ChunkStoreWriter> writer;
+  bool direct_cancelled = false;
   {
     thread::MutexLock lock(&mu_);
     writer = writer_;
+    direct_cancelled = direct_writer_cancelled_;
   }
-  return writer != nullptr && writer->WasCancelled();
+  return writer != nullptr ? writer->WasCancelled() : direct_cancelled;
 }
 
 a11::Future<bool> AsyncNode::IsWritable() {
   // The writer is snapshotted *here*, on the caller's thread, rather than
   // inside the continuation.
   std::shared_ptr<stores::ChunkStoreWriter> writer;
+  bool direct_writable = true;
   {
     thread::MutexLock lock(&mu_);
     writer = writer_;
+    direct_writable =
+        !direct_writer_status_.has_value() && !direct_writer_closed_;
+  }
+  if (std::optional<absl::StatusOr<std::optional<std::uint32_t>>> final_seq =
+          store_->TryGetFinalSeqSync();
+      final_seq.has_value()) {
+    if (!final_seq->ok()) {
+      return a11::FailedFuture<bool>(final_seq->status());
+    }
+    if ((*final_seq)->has_value()) {
+      return a11::ReadyFuture<bool>(false);
+    }
+    return a11::ReadyFuture<bool>(writer != nullptr ? writer->IsWritable()
+                                                    : direct_writable);
   }
   return a11::Then(
       store_->GetFinalSeq(),
-      [writer = std::move(writer)](
+      [writer = std::move(writer), direct_writable](
           const absl::StatusOr<std::optional<std::uint32_t>>& final)
           -> absl::StatusOr<bool> {
         if (!final.ok()) {
@@ -535,13 +786,40 @@ a11::Future<bool> AsyncNode::IsWritable() {
         if (final->has_value()) {
           return false;
         }
-        return writer == nullptr || writer->IsWritable();
+        return writer != nullptr ? writer->IsWritable() : direct_writable;
       });
 }
 
 a11::Future<std::uint32_t> AsyncNode::PutChunk(data::Chunk chunk,
                                                std::optional<std::uint32_t> seq,
                                                bool final) {
+  bool use_direct = false;
+  std::optional<absl::Status> already_stopped;
+  {
+    thread::MutexLock lock(&mu_);
+    if (CanUseDirectWriteLocked() && direct_writes_in_flight_ == 0) {
+      if (direct_writer_status_.has_value()) {
+        already_stopped = direct_writer_status_->ok()
+                              ? absl::FailedPreconditionError(
+                                    "ChunkStoreWriter has already stopped")
+                              : *direct_writer_status_;
+      } else if (direct_writer_closed_) {
+        already_stopped = direct_writer_abort_status_.value_or(
+            absl::FailedPreconditionError("ChunkStoreWriter is closing"));
+      } else {
+        direct_writer_started_ = true;
+        ++direct_writes_in_flight_;
+        use_direct = true;
+      }
+    }
+  }
+  if (already_stopped.has_value()) {
+    return a11::FailedFuture<std::uint32_t>(*std::move(already_stopped));
+  }
+  if (use_direct) {
+    return a11::CompletedFuture<std::uint32_t>(
+        RunDirectPutSync(&chunk, seq, final, /*release_in_flight=*/true));
+  }
   absl::StatusOr<std::shared_ptr<stores::ChunkStoreWriter>> output = writer();
   if (!output.ok()) {
     return a11::FailedFuture<std::uint32_t>(output.status());
@@ -572,9 +850,148 @@ a11::Task AsyncNode::Finalize(FinalizeOptions options) {
 }
 
 a11::Task AsyncNode::Finalize(data::Chunk chunk, FinalizeOptions options) {
+  bool use_direct = false;
+  std::optional<absl::Status> already_stopped;
+  bool already_closed = false;
+  bool already_cancelled = false;
+  std::optional<absl::Status> abort_status;
+  std::optional<absl::Status> closed_status;
+  {
+    thread::MutexLock lock(&mu_);
+    if (CanUseDirectWriteLocked() && direct_writes_in_flight_ == 0) {
+      if (direct_writer_status_.has_value()) {
+        already_stopped = direct_writer_status_->ok()
+                              ? absl::FailedPreconditionError(
+                                    "ChunkStoreWriter has already stopped")
+                              : *direct_writer_status_;
+        already_closed = direct_writer_closed_;
+        already_cancelled = direct_writer_cancelled_;
+        abort_status = direct_writer_abort_status_;
+        closed_status = direct_writer_status_;
+      } else if (direct_writer_closed_) {
+        already_stopped = direct_writer_abort_status_.value_or(
+            absl::FailedPreconditionError("ChunkStoreWriter is closing"));
+        already_closed = true;
+        already_cancelled = direct_writer_cancelled_;
+        abort_status = direct_writer_abort_status_;
+      } else {
+        direct_writer_started_ = true;
+        ++direct_writes_in_flight_;
+        if (options.close) {
+          direct_writer_closed_ = true;
+        }
+        use_direct = true;
+      }
+    }
+  }
+  if (already_stopped.has_value()) {
+    absl::Status close_status = absl::OkStatus();
+    if (options.close) {
+      if (already_closed && !already_cancelled && !abort_status.has_value()) {
+        close_status = closed_status.value_or(absl::OkStatus());
+      } else if (already_cancelled || abort_status.has_value()) {
+        close_status = absl::FailedPreconditionError(
+            "ChunkStoreWriter is already being aborted");
+      } else {
+        close_status = *already_stopped;
+      }
+    }
+    if (!options.wait) {
+      MaybeLogWriteFailure(*already_stopped, "final write", *store_,
+                           already_cancelled, abort_status);
+      if (options.close && !close_status.ok()) {
+        MaybeLogWriteFailure(close_status, "close", *store_, already_cancelled,
+                             abort_status);
+      }
+      return a11::ReadyTask();
+    }
+    if (options.close) {
+      return close_status.ok() ? a11::ReadyTask()
+                               : a11::FailedTask(std::move(close_status));
+    }
+    return a11::FailedTask(*std::move(already_stopped));
+  }
+  if (use_direct) {
+    absl::StatusOr<std::uint32_t> put_result =
+        RunDirectPutSync(&chunk, options.seq, /*final=*/true,
+                         /*release_in_flight=*/!options.close);
+    if (!options.close) {
+      if (!options.wait) {
+        if (!put_result.ok()) {
+          bool cancelled = false;
+          std::optional<absl::Status> aborted;
+          {
+            thread::MutexLock lock(&mu_);
+            cancelled = direct_writer_cancelled_;
+            aborted = direct_writer_abort_status_;
+          }
+          MaybeLogWriteFailure(put_result.status(), "final write", *store_,
+                               cancelled, aborted);
+        }
+        return a11::ReadyTask();
+      }
+      return put_result.ok() ? a11::ReadyTask()
+                             : a11::FailedTask(put_result.status());
+    }
+    absl::Status close_status;
+    if (!put_result.ok()) {
+      {
+        thread::MutexLock lock(&mu_);
+        if (!direct_writer_cancelled_ &&
+            !direct_writer_abort_status_.has_value()) {
+          direct_writer_closed_ = false;
+        }
+        --direct_writes_in_flight_;
+      }
+      close_status = put_result.status();
+    } else {
+      close_status = RunDirectCloseSync();
+    }
+    if (!options.wait) {
+      bool cancelled = false;
+      std::optional<absl::Status> aborted;
+      {
+        thread::MutexLock lock(&mu_);
+        cancelled = direct_writer_cancelled_;
+        aborted = direct_writer_abort_status_;
+      }
+      if (!put_result.ok()) {
+        MaybeLogWriteFailure(put_result.status(), "final write", *store_,
+                             cancelled, aborted);
+      }
+      if (!close_status.ok()) {
+        MaybeLogWriteFailure(close_status, "close", *store_, cancelled,
+                             aborted);
+      }
+      return a11::ReadyTask();
+    }
+    return close_status.ok() ? a11::ReadyTask()
+                             : a11::FailedTask(std::move(close_status));
+  }
+
   absl::StatusOr<std::shared_ptr<stores::ChunkStoreWriter>> output = writer();
   if (!output.ok()) {
     return a11::FailedTask(output.status());
+  }
+
+  if (std::optional<absl::StatusOr<std::uint32_t>> sync =
+          (*output)->TryPutChunkSync(&chunk, options.seq, /*final=*/true);
+      sync.has_value()) {
+    a11::Task closed =
+        options.close ? (*output)->DrainAndClose() : a11::ReadyTask();
+    if (!options.wait) {
+      if (!sync->ok()) {
+        MaybeLogWriteFailure(sync->status(), "final write", *store_, **output);
+      }
+      if (options.close) {
+        LogIfFailed(closed, "close", store_, *output);
+      }
+      return a11::ReadyTask();
+    }
+    if (options.close) {
+      return closed;
+    }
+    return sync->ok() ? a11::ReadyTask() : a11::FailedTask(sync->status());
   }
 
   // The final chunk is enqueued before closure is asked for, and that order is
@@ -588,10 +1005,9 @@ a11::Task AsyncNode::Finalize(data::Chunk chunk, FinalizeOptions options) {
       options.close ? (*output)->DrainAndClose() : a11::ReadyTask();
 
   if (!options.wait) {
-    LogIfFailed(write.confirmation, "final write",
-                GetId().value_or("<unknown>"), *output);
+    LogIfFailed(write.confirmation, "final write", store_, *output);
     if (options.close) {
-      LogIfFailed(closed, "close", GetId().value_or("<unknown>"), *output);
+      LogIfFailed(closed, "close", store_, *output);
     }
     return a11::ReadyTask();
   }
@@ -617,6 +1033,27 @@ a11::Task AsyncNode::Finalize(data::NodeRef reference,
   if (!output.ok()) {
     return a11::FailedTask(output.status());
   }
+  if (std::optional<absl::StatusOr<std::uint32_t>> sync =
+          (*output)->TryPutReferenceSync(&reference, options.seq,
+                                         /*final=*/true);
+      sync.has_value()) {
+    a11::Task closed =
+        options.close ? (*output)->DrainAndClose() : a11::ReadyTask();
+    if (!options.wait) {
+      if (!sync->ok()) {
+        MaybeLogWriteFailure(sync->status(), "final reference write", *store_,
+                             **output);
+      }
+      if (options.close) {
+        LogIfFailed(closed, "close", store_, *output);
+      }
+      return a11::ReadyTask();
+    }
+    if (options.close) {
+      return closed;
+    }
+    return sync->ok() ? a11::ReadyTask() : a11::FailedTask(sync->status());
+  }
   stores::ChunkStoreWrite write = (*output)->EnqueueReference(
       std::move(reference), options.seq, /*final=*/true,
       /*ensure_started=*/false);
@@ -624,10 +1061,9 @@ a11::Task AsyncNode::Finalize(data::NodeRef reference,
   a11::Task closed =
       options.close ? (*output)->DrainAndClose() : a11::ReadyTask();
   if (!options.wait) {
-    LogIfFailed(write.confirmation, "final reference write",
-                GetId().value_or("<unknown>"), *output);
+    LogIfFailed(write.confirmation, "final reference write", store_, *output);
     if (options.close) {
-      LogIfFailed(closed, "close", GetId().value_or("<unknown>"), *output);
+      LogIfFailed(closed, "close", store_, *output);
     }
     return a11::ReadyTask();
   }
@@ -665,6 +1101,16 @@ a11::Future<std::optional<data::NodeFragment>> AsyncNode::NextFragmentRaw(
 
 a11::Future<std::optional<data::NodeFragment>> AsyncNode::NextLogicalFragment(
     absl::Duration timeout) {
+  if (timeout < absl::ZeroDuration() && timeout != absl::InfiniteDuration()) {
+    return a11::FailedFuture<std::optional<data::NodeFragment>>(
+        absl::InvalidArgumentError("timeout must be non-negative or infinite"));
+  }
+  if (std::optional<absl::StatusOr<std::optional<data::NodeFragment>>> ready =
+          TryNextLogicalFragmentSync();
+      ready.has_value()) {
+    return a11::CompletedFuture<std::optional<data::NodeFragment>>(
+        std::move(*ready));
+  }
   auto input = logical_reader();
   if (!input.ok()) {
     return a11::FailedFuture<std::optional<data::NodeFragment>>(input.status());
@@ -675,6 +1121,40 @@ a11::Future<std::optional<data::NodeFragment>> AsyncNode::NextLogicalFragment(
 a11::Future<std::vector<std::optional<data::NodeFragment>>>
 AsyncNode::NextLogicalFragments(size_t limit, absl::Duration timeout) {
   using Batch = std::vector<std::optional<data::NodeFragment>>;
+  if (limit == 0) {
+    return a11::FailedFuture<Batch>(
+        absl::InvalidArgumentError("Logical read limit must be positive"));
+  }
+  if (timeout < absl::ZeroDuration() && timeout != absl::InfiniteDuration()) {
+    return a11::FailedFuture<Batch>(
+        absl::InvalidArgumentError("timeout must be non-negative or infinite"));
+  }
+  if (store_->SupportsSyncFastPath()) {
+    Batch result;
+    for (size_t index = 0; index < limit; ++index) {
+      std::optional<absl::StatusOr<std::optional<data::NodeFragment>>> ready =
+          TryNextLogicalFragmentSync();
+      if (!ready.has_value()) {
+        break;
+      }
+      if (!ready->ok()) {
+        if (!result.empty()) {
+          break;
+        }
+        return a11::FailedFuture<Batch>(ready->status());
+      }
+      if (result.empty()) {
+        result.reserve(std::min(limit, size_t{32}));
+      }
+      result.push_back(std::move(**ready));
+      if (!result.back().has_value()) {
+        break;
+      }
+    }
+    if (!result.empty()) {
+      return a11::CompletedFuture<Batch>(std::move(result));
+    }
+  }
   auto input = logical_reader();
   if (!input.ok()) {
     return a11::FailedFuture<Batch>(input.status());
@@ -684,11 +1164,13 @@ AsyncNode::NextLogicalFragments(size_t limit, absl::Duration timeout) {
 
 bool AsyncNode::LogicalSawFinal() const {
   std::shared_ptr<stores::LogicalChunkStoreReader> logical;
+  bool saw_final = false;
   {
     thread::MutexLock lock(&mu_);
     logical = logical_reader_;
+    saw_final = logical_saw_final_;
   }
-  return logical != nullptr && logical->SawFinal();
+  return saw_final || (logical != nullptr && logical->SawFinal());
 }
 
 a11::Future<std::optional<data::NodeFragment>> AsyncNode::NextFragment(
@@ -715,6 +1197,26 @@ a11::Future<std::optional<data::NodeFragment>> AsyncNode::NextFragment(
 
 a11::Future<std::optional<data::Chunk>> AsyncNode::NextChunk(
     absl::Duration timeout) {
+  if (timeout < absl::ZeroDuration() && timeout != absl::InfiniteDuration()) {
+    return a11::FailedFuture<std::optional<data::Chunk>>(
+        absl::InvalidArgumentError("timeout must be non-negative or infinite"));
+  }
+  if (std::optional<absl::StatusOr<std::optional<data::NodeFragment>>> ready =
+          TryNextLogicalFragmentSync();
+      ready.has_value()) {
+    if (!ready->ok()) {
+      return a11::FailedFuture<std::optional<data::Chunk>>(ready->status());
+    }
+    if (!(*ready)->has_value()) {
+      return a11::CompletedFuture<std::optional<data::Chunk>>(std::nullopt);
+    }
+    data::Chunk value = std::get<data::Chunk>(std::move((**ready)->data));
+    const absl::Status materialized = value.Materialize();
+    if (!materialized.ok()) {
+      return a11::FailedFuture<std::optional<data::Chunk>>(materialized);
+    }
+    return a11::CompletedFuture<std::optional<data::Chunk>>(std::move(value));
+  }
   // `Then`, not `Submit`: this only reshapes what NextFragment produces, and a
   // fiber whose whole life is "await one future, unwrap it" is a fiber spent
   // on nothing.
@@ -748,6 +1250,42 @@ a11::Task AsyncNode::WaitForBufferToDrain() {
 }
 
 a11::Task AsyncNode::Close() {
+  bool use_direct = false;
+  std::optional<a11::Task> immediate;
+  {
+    thread::MutexLock lock(&mu_);
+    if (CanUseDirectWriteLocked() && direct_writes_in_flight_ == 0) {
+      if (direct_writer_closed_) {
+        if (direct_writer_cancelled_ ||
+            direct_writer_abort_status_.has_value()) {
+          immediate = a11::FailedTask(absl::FailedPreconditionError(
+              "ChunkStoreWriter is already being aborted"));
+        } else {
+          const absl::Status status =
+              direct_writer_status_.value_or(absl::OkStatus());
+          immediate = status.ok() ? a11::ReadyTask() : a11::FailedTask(status);
+        }
+      } else if (direct_writer_status_.has_value()) {
+        immediate =
+            a11::FailedTask(direct_writer_status_->ok()
+                                ? absl::FailedPreconditionError(
+                                      "ChunkStoreWriter has already stopped")
+                                : *direct_writer_status_);
+      } else {
+        direct_writer_started_ = true;
+        direct_writer_closed_ = true;
+        ++direct_writes_in_flight_;
+        use_direct = true;
+      }
+    }
+  }
+  if (immediate.has_value()) {
+    return *std::move(immediate);
+  }
+  if (use_direct) {
+    const absl::Status status = RunDirectCloseSync();
+    return status.ok() ? a11::ReadyTask() : a11::FailedTask(status);
+  }
   absl::StatusOr<std::shared_ptr<stores::ChunkStoreWriter>> output = writer();
   return output.ok() ? (*output)->DrainAndClose()
                      : a11::FailedTask(output.status());
@@ -789,6 +1327,10 @@ void AsyncNode::CancelReader() {
     thread::MutexLock lock(&mu_);
     reader = reader_;
     logical = logical_reader_;
+    if (logical_started_ && logical_reader_ == nullptr &&
+        logical_status_.ok() && !logical_ended_) {
+      logical_status_ = absl::CancelledError("Logical reader cancelled");
+    }
   }
   if (reader != nullptr) {
     reader->Cancel();
@@ -803,6 +1345,14 @@ void AsyncNode::CancelWriter() {
   {
     thread::MutexLock lock(&mu_);
     writer = writer_;
+    if (writer == nullptr && direct_writer_started_ &&
+        !direct_writer_status_.has_value() && !direct_writer_closed_) {
+      direct_writer_cancelled_ = true;
+      direct_writer_closed_ = true;
+      direct_writer_abort_status_ =
+          absl::AbortedError("ChunkStoreWriter was cancelled");
+      direct_writer_status_ = *direct_writer_abort_status_;
+    }
   }
   if (writer != nullptr) {
     writer->Cancel();

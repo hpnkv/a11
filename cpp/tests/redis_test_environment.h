@@ -36,7 +36,7 @@ inline absl::StatusOr<std::shared_ptr<redis::Client>> ConnectRedisForTest(
     options.connect_timeout = absl::Milliseconds(250);
     options.command_timeout = command_timeout;
     ABSL_ASSIGN_OR_RETURN(auto client,
-                          redis::Client::Create(std::move(options)));
+                          redis::Client::CreateShared(std::move(options)));
     ABSL_RETURN_IF_ERROR(
         client->Ready().Await(absl::Now() + absl::Seconds(2)).status());
     return client;

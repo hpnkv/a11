@@ -55,6 +55,7 @@
 #include "a11/data/serializable.h"
 #include "a11/data/serialization.h"
 #include "a11/data/types.h"
+#include "a11/factory.h"
 #include "a11/stores/chunk_store.h"
 #include "a11/stores/chunk_store_reader.h"
 #include "a11/stores/chunk_store_writer.h"
@@ -108,11 +109,18 @@ struct FinalizeOptions {
  * requests the other in the order readers expect. Close() is the rarer half on
  * its own, for a producer that cannot say which chunk was last.
  *
- * Instances are always heap-allocated and shared via `Create`; the class
+ * Instances are always heap-allocated and shared via `CreateShared`; the class
  * is non-copyable and derives from `enable_shared_from_this`.
  */
-class AsyncNode : public std::enable_shared_from_this<AsyncNode> {
+class AsyncNode : public std::enable_shared_from_this<AsyncNode>,
+                  public a11::Factory<AsyncNode> {
+  friend class a11::Factory<AsyncNode>;
+
  public:
+  using a11::Factory<AsyncNode>::Create;
+  using a11::Factory<AsyncNode>::CreateUnique;
+  using a11::Factory<AsyncNode>::CreateShared;
+
   /**
    * @brief Create a node over an existing chunk store.
    *
@@ -126,7 +134,7 @@ class AsyncNode : public std::enable_shared_from_this<AsyncNode> {
    *   chunks.
    * @return The new node, or an error status on failure.
    */
-  static absl::StatusOr<std::shared_ptr<AsyncNode>> Create(
+  static absl::StatusOr<std::shared_ptr<AsyncNode>> CreateShared(
       std::shared_ptr<stores::ChunkStore> store,
       std::shared_ptr<data::SerializationRegistry> serialization_registry =
           nullptr,
@@ -454,16 +462,56 @@ class AsyncNode : public std::enable_shared_from_this<AsyncNode> {
   a11::Future<std::optional<T>> NextObject(
       absl::Duration timeout = absl::InfiniteDuration(),
       std::vector<std::string> mimetype_patterns = {}) {
+    std::optional<data::NodeFragment> ready_fragment;
+    if (timeout >= absl::ZeroDuration() ||
+        timeout == absl::InfiniteDuration()) {
+      if (std::optional<absl::StatusOr<std::optional<data::NodeFragment>>>
+              ready = TryNextLogicalFragmentSync();
+          ready.has_value()) {
+        if (!ready->ok()) {
+          return a11::FailedFuture<std::optional<T>>(ready->status());
+        }
+        if (!(*ready)->has_value()) {
+          return a11::CompletedFuture<std::optional<T>>(std::nullopt);
+        }
+        absl::StatusOr<const data::Chunk*> chunk = (**ready)->GetChunk();
+        if (!chunk.ok()) {
+          return a11::FailedFuture<std::optional<T>>(chunk.status());
+        }
+        if ((*chunk)->HasObject()) {
+          if constexpr (data::HasSerialTypeTag<T>) {
+            if (std::optional<T> taken =
+                    data::TryTakeObject<T>(**chunk, data::SerialTypeTag<T>());
+                taken.has_value()) {
+              return a11::CompletedFuture<std::optional<T>>(std::move(taken));
+            }
+          }
+        } else if ((*chunk)->IsNull()) {
+          if ((**ready)->continued) {
+            return a11::FailedFuture<std::optional<T>>(
+                absl::FailedPreconditionError(
+                    "A null stream marker must be final"));
+          }
+          return a11::CompletedFuture<std::optional<T>>(std::nullopt);
+        }
+        ready_fragment = std::move(**ready);
+      }
+    }
+
     std::shared_ptr<AsyncNode> self = shared_from_this();
     return a11::Submit<std::optional<T>>(
         [self = std::move(self), timeout,
-         mimetype_patterns = std::move(
-             mimetype_patterns)]() mutable -> absl::StatusOr<std::optional<T>> {
+         mimetype_patterns = std::move(mimetype_patterns),
+         ready_fragment = std::move(
+             ready_fragment)]() mutable -> absl::StatusOr<std::optional<T>> {
           // Raw, so a chunk carrying a value still is one when it gets here.
           // NextFragment() would have materialised it, which is right for every
           // caller that wants bytes and is exactly what this one does not.
           absl::StatusOr<std::optional<data::NodeFragment>> fragment =
-              self->NextLogicalFragment(timeout).Await();
+              ready_fragment.has_value()
+                  ? absl::StatusOr<std::optional<data::NodeFragment>>(
+                        std::move(ready_fragment))
+                  : self->NextLogicalFragment(timeout).Await();
           if (!fragment.ok()) {
             return fragment.status();
           }
@@ -616,6 +664,14 @@ class AsyncNode : public std::enable_shared_from_this<AsyncNode> {
  private:
   absl::StatusOr<std::shared_ptr<stores::LogicalChunkStoreReader>>
   logical_reader();
+  std::optional<absl::StatusOr<std::optional<data::NodeFragment>>>
+  TryNextLogicalFragmentSync();
+  [[nodiscard]] bool CanUseDirectWriteLocked() const
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  absl::StatusOr<std::uint32_t> RunDirectPutSync(
+      data::Chunk* absl_nonnull chunk, std::optional<std::uint32_t> seq,
+      bool final, bool release_in_flight);
+  absl::Status RunDirectCloseSync();
 
   AsyncNode(std::shared_ptr<stores::ChunkStore> store,
             std::shared_ptr<data::SerializationRegistry> registry,
@@ -625,6 +681,8 @@ class AsyncNode : public std::enable_shared_from_this<AsyncNode> {
         serialization_registry_(std::move(registry)),
         reader_options_(reader_options),
         writer_options_(writer_options) {}
+
+  absl::Status Initialize();
 
   const std::shared_ptr<stores::ChunkStore> store_;
   mutable thread::Mutex mu_;
@@ -637,6 +695,19 @@ class AsyncNode : public std::enable_shared_from_this<AsyncNode> {
       ABSL_GUARDED_BY(mu_);
   std::shared_ptr<stores::ChunkStoreWriter> writer_ ABSL_GUARDED_BY(mu_);
   std::weak_ptr<NodeMap> owner_ ABSL_GUARDED_BY(mu_);
+  bool logical_started_ ABSL_GUARDED_BY(mu_) = false;
+  bool logical_ended_ ABSL_GUARDED_BY(mu_) = false;
+  bool logical_saw_final_ ABSL_GUARDED_BY(mu_) = false;
+  std::uint64_t logical_position_ ABSL_GUARDED_BY(mu_) = 0;
+  std::uint64_t logical_emitted_ ABSL_GUARDED_BY(mu_) = 0;
+  std::string logical_mimetype_ ABSL_GUARDED_BY(mu_);
+  absl::Status logical_status_ ABSL_GUARDED_BY(mu_) = absl::OkStatus();
+  bool direct_writer_started_ ABSL_GUARDED_BY(mu_) = false;
+  bool direct_writer_closed_ ABSL_GUARDED_BY(mu_) = false;
+  bool direct_writer_cancelled_ ABSL_GUARDED_BY(mu_) = false;
+  size_t direct_writes_in_flight_ ABSL_GUARDED_BY(mu_) = 0;
+  std::optional<absl::Status> direct_writer_status_ ABSL_GUARDED_BY(mu_);
+  std::optional<absl::Status> direct_writer_abort_status_ ABSL_GUARDED_BY(mu_);
 };
 
 }  // namespace a11::nodes

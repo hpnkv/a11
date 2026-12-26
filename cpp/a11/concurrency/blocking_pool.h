@@ -28,6 +28,7 @@
 #include <absl/status/status.h>
 #include <absl/status/statusor.h>
 
+#include "a11/factory.h"
 #include "thread/boost_primitives.h"
 
 namespace a11 {
@@ -38,10 +39,10 @@ namespace a11 {
 /// Destruction drains and joins work and must run outside the pool's workers.
 /// Callers serialize destruction against public calls and retain callback
 /// resources.
-class BlockingPool {
+class BlockingPool final : public a11::Factory<BlockingPool> {
+  friend class a11::Factory<BlockingPool>;
+
  public:
-  static absl::StatusOr<std::unique_ptr<BlockingPool>> Create(
-      size_t workers, size_t queue_capacity = 64);
   ~BlockingPool();
   BlockingPool(const BlockingPool&) = delete;
   BlockingPool& operator=(const BlockingPool&) = delete;
@@ -60,9 +61,12 @@ class BlockingPool {
   bool IsWorker() const;
 
  private:
-  explicit BlockingPool(size_t queue_capacity) : capacity_(queue_capacity) {}
+  explicit BlockingPool(size_t workers, size_t queue_capacity = 64)
+      : requested_workers_(workers), capacity_(queue_capacity) {}
 
+  absl::Status Initialize();
   void Run();
+  const size_t requested_workers_;
   const size_t capacity_;
   thread::Mutex mu_;
   thread::CondVar cv_;

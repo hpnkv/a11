@@ -429,9 +429,10 @@ ActionHandler MakeCaptureTranscriptionHandler() {
       ABSL_ASSIGN_OR_RETURN(std::shared_ptr<AudioInput> input,
                             AudioInput::Open(capture_options));
       std::string model = asr_options.model;
-      ABSL_ASSIGN_OR_RETURN(std::shared_ptr<SpeechRecognizer> recognizer,
-                            SpeechRecognizer::Create(std::move(model), input,
-                                                     std::move(asr_options)));
+      ABSL_ASSIGN_OR_RETURN(
+          std::shared_ptr<SpeechRecognizer> recognizer,
+          SpeechRecognizer::CreateShared(std::move(model), input,
+                                         std::move(asr_options)));
 
       // Bridge recognizer callbacks onto the output ports.
       OnTranscription on_piece =
@@ -522,9 +523,10 @@ ActionHandler MakeTranscribeAudioHandler() {
       // silence bound so genuine in-content pauses still endpoint via the VAD.
       const absl::Duration pause_after =
           absl::Milliseconds(asr_options.min_silence_millis + 500);
-      ABSL_ASSIGN_OR_RETURN(std::shared_ptr<SpeechRecognizer> recognizer,
-                            SpeechRecognizer::CreateForStream(
-                                std::move(model), std::move(asr_options)));
+      ABSL_ASSIGN_OR_RETURN(
+          std::shared_ptr<SpeechRecognizer> recognizer,
+          SpeechRecognizer::CreateShared<SpeechRecognizer::Mode::kStream>(
+              std::move(model), std::move(asr_options)));
 
       OnTranscription on_piece =
           [pieces_out](std::optional<std::string> piece) -> a11::Task {

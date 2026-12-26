@@ -295,7 +295,7 @@ void BindNet(absl::flat_hash_map<std::string, Operation>* operations) {
          const nlohmann::json& args) -> absl::StatusOr<nlohmann::json> {
     ABSL_ASSIGN_OR_RETURN(auto id, DefaultArg<std::string>(args, "id", ""));
     ABSL_ASSIGN_OR_RETURN(auto headers, BytesMap(args, "headers"));
-    ABSL_ASSIGN_OR_RETURN(auto session, service::SessionWithRecv::Create(
+    ABSL_ASSIGN_OR_RETURN(auto session, service::SessionWithRecv::CreateShared(
                                             std::move(id), std::move(headers)));
     return Save(std::move(session));
   };

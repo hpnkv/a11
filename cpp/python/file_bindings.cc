@@ -45,9 +45,9 @@ absl::Status WriteAll(io::Sink* absl_nonnull sink, std::string_view bytes) {
 }
 
 absl::Status WritePrivateFile(std::string path, std::string_view bytes) {
-  ABSL_ASSIGN_OR_RETURN(auto file,
-                        io::AtomicFile::Create(std::move(path), 0600));
-  ABSL_RETURN_IF_ERROR(WriteAll(file.get(), bytes));
+  A11_CREATE_OR_RETURN(auto file,
+                       io::AtomicFile::Create(std::move(path), 0600U));
+  ABSL_RETURN_IF_ERROR(WriteAll(&*file, bytes));
   return file->Commit();
 }
 

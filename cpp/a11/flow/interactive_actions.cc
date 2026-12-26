@@ -86,10 +86,9 @@ actions::ActionHandler MakeInteractiveActionHandler(RunOptions options,
        modules = std::move(modules)](const auto& action) -> absl::Status {
         ABSL_ASSIGN_OR_RETURN(auto input, action->GetInput("source"));
         ABSL_ASSIGN_OR_RETURN(auto output, action->GetOutput("events"));
-        ABSL_ASSIGN_OR_RETURN(auto made, InteractiveSession::Create(
-                                             action, options, limits, modules));
-        const auto console =
-            std::shared_ptr<InteractiveSession>(std::move(made));
+        ABSL_ASSIGN_OR_RETURN(
+            const auto console,
+            InteractiveSession::CreateShared(action, options, limits, modules));
         ABSL_RETURN_IF_ERROR(action->SetOnCancelled([input](const auto&) {
           input->CancelReader();
           return absl::OkStatus();

@@ -133,20 +133,27 @@ absl::StatusOr<File> File::Open(std::string_view path, OpenMode mode,
     return WinError("Set file-open error mode");
   }
   ABSL_ASSIGN_OR_RETURN(auto wide, internal::WindowsPathFromBytes(path));
-  internal::CreationSecurity security;
-  if (mode == OpenMode::kCreateExclusive) {
-    ABSL_RETURN_IF_ERROR(security.Initialize(permissions));
-  }
   const DWORD access =
       mode == OpenMode::kRead ? GENERIC_READ : GENERIC_READ | GENERIC_WRITE;
-  HANDLE handle = CreateFileW(
-      wide.c_str(), access,
-      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-      mode == OpenMode::kCreateExclusive ? security.get() : nullptr,
-      mode == OpenMode::kCreateExclusive ? CREATE_NEW : OPEN_EXISTING,
-      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED |
-          FILE_FLAG_OPEN_REPARSE_POINT,
-      nullptr);
+  const auto open_handle =
+      [&](SECURITY_ATTRIBUTES* absl_nullable security_attributes) {
+        return CreateFileW(
+            wide.c_str(), access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            security_attributes,
+            mode == OpenMode::kCreateExclusive ? CREATE_NEW : OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED |
+                FILE_FLAG_OPEN_REPARSE_POINT,
+            nullptr);
+      };
+  HANDLE handle = INVALID_HANDLE_VALUE;
+  if (mode == OpenMode::kCreateExclusive) {
+    A11_CREATE_OR_RETURN(auto security,
+                         internal::CreationSecurity::Create(permissions));
+    handle = open_handle(security->get());
+  } else {
+    handle = open_handle(nullptr);
+  }
   if (handle == INVALID_HANDLE_VALUE) {
     return WinError("CreateFileW");
   }

@@ -52,6 +52,7 @@ struct RuntimeLayouts {
     absl::flat_hash_map<size_t, size_t> capture_slots;
     internal::FrameObjectLayout<internal::CallHandle> calls;
     internal::FrameObjectLayout<internal::Lazy> lazies;
+    internal::FrameObjectLayout<internal::SingleSlot> single_slots;
     internal::FrameObjectLayout<internal::Bus> buses;
     internal::FrameObjectLayout<internal::Buffer> buffers;
     internal::FrameObjectLayout<internal::Destination> destinations;
@@ -59,8 +60,14 @@ struct RuntimeLayouts {
     internal::FrameObjectLayout<internal::ValueCursor> cursors;
   };
 
+  struct CallPortUsage {
+    absl::flat_hash_set<std::string> written_inputs;
+    absl::flat_hash_set<std::string> read_outputs;
+  };
+
   struct Flow {
     std::vector<std::unique_ptr<Body>> bodies;
+    std::vector<CallPortUsage> call_ports;
     std::vector<size_t> step_slots;
     std::vector<size_t> step_outcomes;
     std::vector<size_t> step_winners;
@@ -81,10 +88,9 @@ struct RuntimeAccess {
       absl::Span<const Symbol> bindings, const ModuleEnvironment& modules = {},
       CompilationLimits limits = {},
       const Program* absl_nullable context = nullptr) {
-    return CompiledProgram::CompileBound(
-        std::move(source), std::move(source_name), modules.sources,
-        modules.resolver, limits, false, bindings, true, context,
-        modules.imports, &modules);
+    return CompiledProgram::CreateShared<CompiledProgram::Mode::kCell>(
+        std::move(source), std::move(source_name), bindings, modules, limits,
+        context);
   }
 
   static bool RetainsBindings(const CompiledProgram& program) {

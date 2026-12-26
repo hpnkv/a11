@@ -247,7 +247,9 @@ TEST(IoRecordBuffer, ExplicitResetReleasesLargeRetainedCapacity) {
 }
 
 TEST(SearchPersistence, RoundtripBoundsAndCorruption) {
-  search::TrigramBuilder builder;
+  auto builder_result = search::TrigramBuilder::Create();
+  ASSERT_TRUE(builder_result.ok()) << builder_result.status();
+  auto& builder = *builder_result;
   for (auto id :
        {0ULL, 12ULL, std::numeric_limits<unsigned long long>::max()}) {
     ASSERT_TRUE(builder.Begin(id, "revision").ok());
@@ -319,7 +321,7 @@ TEST(IoAtomicFile, ReplaceAndAbandon) {
   {
     auto temporary = io::AtomicFile::Create(path);
     ASSERT_TRUE(temporary.ok());
-    ASSERT_TRUE(io::WriteAll(**temporary, "abandoned").ok());
+    ASSERT_TRUE(io::WriteAll(*temporary, "abandoned").ok());
   }
   {
     std::ifstream file(path);
@@ -330,9 +332,9 @@ TEST(IoAtomicFile, ReplaceAndAbandon) {
   {
     auto temporary = io::AtomicFile::Create(path);
     ASSERT_TRUE(temporary.ok());
-    ASSERT_TRUE(io::WriteAll(**temporary, "replacement").ok());
-    ASSERT_TRUE((*temporary)->Commit().ok());
-    EXPECT_FALSE((*temporary)->Commit().ok());
+    ASSERT_TRUE(io::WriteAll(*temporary, "replacement").ok());
+    ASSERT_TRUE(temporary->Commit().ok());
+    EXPECT_FALSE(temporary->Commit().ok());
   }
   {
     std::ifstream file(path);
@@ -366,7 +368,7 @@ TEST(IoBatch, BoundedPortableNativeAndCancellation) {
         {&*file, i * 80,
          io::MutableBytes(buffers[i].data(), buffers[i].size())});
   }
-  auto pool = BlockingPool::Create(3);
+  auto pool = BlockingPool::Create(size_t{3});
   ASSERT_TRUE(pool.ok());
   for (auto backend : {io::BatchBackend::kPortable, io::BatchBackend::kAuto}) {
     std::vector<size_t> observed;
@@ -378,7 +380,7 @@ TEST(IoBatch, BoundedPortableNativeAndCancellation) {
           observed.push_back(event.request);
           return absl::OkStatus();
         },
-        {.max_inflight = 3, .backend = backend, .pool = pool->get()});
+        {.max_inflight = 3, .backend = backend, .pool = &*pool});
     ASSERT_TRUE(result.status.ok()) << result.status;
     EXPECT_EQ(result.completed, requests.size());
     EXPECT_EQ(result.failed, 0);
@@ -399,7 +401,7 @@ TEST(IoBatch, BoundedPortableNativeAndCancellation) {
                                           {.control = {.cancel = &cancel},
                                            .max_inflight = 3,
                                            .backend = backend,
-                                           .pool = pool->get()});
+                                           .pool = &*pool});
     EXPECT_TRUE(absl::IsCancelled(cancelled.status));
     EXPECT_EQ(callbacks, cancelled.completed);
     EXPECT_EQ(cancelled.submitted, cancelled.completed);
@@ -413,11 +415,10 @@ TEST(IoBatch, BoundedPortableNativeAndCancellation) {
 }
 
 TEST(IoBatch, FiberYieldsAndDrainsOnCancellation) {
-  auto pool = BlockingPool::Create(1);
+  auto pool = BlockingPool::Create(size_t{1});
   ASSERT_TRUE(pool.ok());
   thread::PermanentEvent entered, release, finished;
-  ASSERT_TRUE((*pool)
-                  ->TryPost([&] {
+  ASSERT_TRUE(pool->TryPost([&] {
                     entered.Notify();
                     thread::Select({release.OnEvent()});
                   })
@@ -425,7 +426,7 @@ TEST(IoBatch, FiberYieldsAndDrainsOnCancellation) {
   thread::Select({entered.OnEvent()});
   io::BatchResult result;
   auto fiber = thread::NewTree({.name = "file-batch-wait"}, [&] {
-    result = io::ExecuteFileBatch({}, {}, {.pool = pool->get()});
+    result = io::ExecuteFileBatch({}, {}, {.pool = &*pool});
     finished.Notify();
   });
   auto peer = thread::NewTree({}, [&] { release.Notify(); });
@@ -438,20 +439,21 @@ TEST(IoBatch, FiberYieldsAndDrainsOnCancellation) {
 TEST(IoCache, RetentionEvictionAndInvalidation) {
   const std::string contents = "abcdefghijklmnop";
   io::MemorySource source(contents);
-  auto cache = io::RangeCache::Create(source, {.page_bytes = 4, .pages = 2});
+  auto cache = io::RangeCache::Create(
+      source, io::RangeCacheOptions{.page_bytes = 4, .pages = 2});
   ASSERT_TRUE(cache.ok());
-  auto retained = (*cache)->Window(1);
+  auto retained = cache->Window(1);
   ASSERT_TRUE(retained.ok());
   EXPECT_EQ(std::string(*retained), "bcd");
   char bytes[10]{};
-  EXPECT_EQ(*(*cache)->ReadAt(3, bytes), 10);
+  EXPECT_EQ(*cache->ReadAt(3, bytes), 10);
   EXPECT_EQ(std::string_view(bytes, 10), "defghijklm");
-  EXPECT_GT((*cache)->statistics().misses, 2);
-  (*cache)->Invalidate();
+  EXPECT_GT(cache->statistics().misses, 2);
+  cache->Invalidate();
   EXPECT_EQ(std::string(*retained), "bcd");
-  EXPECT_EQ(*(*cache)->ReadAt(16, bytes), 0);
+  EXPECT_EQ(*cache->ReadAt(16, bytes), 0);
   EXPECT_FALSE(
-      (*cache)->ReadAt(std::numeric_limits<io::Offset>::max(), bytes).ok());
+      cache->ReadAt(std::numeric_limits<io::Offset>::max(), bytes).ok());
 }
 
 TEST(SearchLiteral, LongRecordStreamingAndChunkBoundaries) {
@@ -564,7 +566,7 @@ TEST(SearchWorkerScratch, FileBoundariesAndFailedRecordsRemainIndependent) {
   ASSERT_TRUE(tree.AddFile("root", "c", "c",
                            std::make_shared<const std::string>("needle"))
                   .ok());
-  auto pool = BlockingPool::Create(2);
+  auto pool = BlockingPool::Create(size_t{2});
   ASSERT_TRUE(pool.ok());
   for (bool parallel : {false, true}) {
     for (auto kind :
@@ -575,7 +577,7 @@ TEST(SearchWorkerScratch, FileBoundariesAndFailedRecordsRemainIndependent) {
       options.scan.mode = search::ResultMode::kCount;
       options.scan.buffer_bytes = 4;
       if (parallel) {
-        options.pool = pool->get();
+        options.pool = &*pool;
         options.ordering = search::Ordering::kUnordered;
       }
       for (int repeat = 0; repeat < 3; ++repeat) {
@@ -869,7 +871,9 @@ TEST(SearchGlob, NamedPosixClasses) {
 }
 
 TEST(SearchIndexPrefab, ByteStreamsTransactionsAndObservedCoverage) {
-  search::TrigramBuilder builder;
+  auto builder_result = search::TrigramBuilder::Create();
+  ASSERT_TRUE(builder_result.ok()) << builder_result.status();
+  auto& builder = *builder_result;
   auto first =
       search::IndexSource(std::string_view("prefix needle"), builder,
                           {7, "v1", search::IndexCoverage::kImmutable});
@@ -920,16 +924,18 @@ TEST(SearchIndexPrefab, ParallelTreesUpdatesRemovalAndBudgets) {
                            std::make_shared<const std::string>("needle beta"),
                            30, "v1")
                   .ok());
-  search::TrigramBuilder builder;
+  auto builder_result = search::TrigramBuilder::Create();
+  ASSERT_TRUE(builder_result.ok()) << builder_result.status();
+  auto& builder = *builder_result;
   ASSERT_TRUE(
       search::IndexSource(std::string_view("stale"), builder,
                           {99, "old", search::IndexCoverage::kImmutable})
           .complete());
   const std::vector<search::DocumentId> previous{99};
-  auto pool = BlockingPool::Create(2);
+  auto pool = BlockingPool::Create(size_t{2});
   ASSERT_TRUE(pool.ok());
   search::IndexTreeOptions options;
-  options.pool = pool->get();
+  options.pool = &*pool;
   options.max_pending_sources = 1;
   options.input.buffer_bytes = 2;
   options.previous_documents = previous;
@@ -948,7 +954,9 @@ TEST(SearchIndexPrefab, ParallelTreesUpdatesRemovalAndBudgets) {
   EXPECT_EQ(snapshot->document_ids(),
             (std::vector<search::DocumentId>{10, 20, 30}));
   EXPECT_FALSE(snapshot->Select("needle").MayContain(20, "v1"));
-  search::TrigramBuilder reused(*snapshot);
+  auto reused_result = search::TrigramBuilder::Create(*snapshot);
+  ASSERT_TRUE(reused_result.ok()) << reused_result.status();
+  auto& reused = *reused_result;
   options.completed = {};
   options.max_total_bytes = 0;
   const auto repeated = search::IndexTree(tree, reused, options);
@@ -956,14 +964,16 @@ TEST(SearchIndexPrefab, ParallelTreesUpdatesRemovalAndBudgets) {
   EXPECT_EQ(repeated.progress.reused, 3);
   EXPECT_EQ(repeated.progress.indexed, 0);
   EXPECT_EQ(repeated.progress.bytes_read, 0);
-  search::TrigramBuilder bounded;
+  auto bounded_result = search::TrigramBuilder::Create();
+  ASSERT_TRUE(bounded_result.ok()) << bounded_result.status();
+  auto& bounded = *bounded_result;
   options.completed = {};
   options.max_total_bytes = 5;
   auto partial = search::IndexTree(tree, bounded, options);
   EXPECT_FALSE(partial.complete());
   EXPECT_EQ(partial.stop, search::StopReason::kByteBudget);
   EXPECT_LE(partial.progress.bytes_read, 5);
-  (*pool)->WaitIdle();
+  pool->WaitIdle();
 }
 
 TEST(SearchIndexPrefab, NativeFilesShareIgnorePolicy) {
@@ -987,7 +997,9 @@ TEST(SearchIndexPrefab, NativeFilesShareIgnorePolicy) {
     std::ofstream file(directory / ".hidden");
     file << "needle";
   }
-  search::TrigramBuilder builder;
+  auto builder_result = search::TrigramBuilder::Create();
+  ASSERT_TRUE(builder_result.ok()) << builder_result.status();
+  auto& builder = *builder_result;
   auto indexed = search::IndexFiles(directory.string(), builder);
   ASSERT_TRUE(indexed.complete()) << indexed.status;
   EXPECT_EQ(indexed.progress.indexed, 1);
@@ -996,7 +1008,9 @@ TEST(SearchIndexPrefab, NativeFilesShareIgnorePolicy) {
   ASSERT_EQ(snapshot->documents(), 1);
   EXPECT_EQ(snapshot->coverage(0), search::IndexCoverage::kObserved);
   EXPECT_TRUE(snapshot->Select("absent").MayContain(0, "any revision"));
-  search::TrigramBuilder file;
+  auto file_result = search::TrigramBuilder::Create();
+  ASSERT_TRUE(file_result.ok()) << file_result.status();
+  auto& file = *file_result;
   auto single = search::IndexFile((directory / "keep.txt").string(), 42, file);
   EXPECT_TRUE(single.complete()) << single.status;
   std::filesystem::remove_all(directory);
@@ -1029,24 +1043,30 @@ TEST(SearchKeys, ProjectionsRangesAndFuzzy) {
 }
 
 TEST(SearchIndexBudget, RollbackStorageWorkspaceAndPersistentLimits) {
-  search::TrigramBuilder original;
+  auto original_result = search::TrigramBuilder::Create();
+  ASSERT_TRUE(original_result.ok()) << original_result.status();
+  auto& original = *original_result;
   ASSERT_TRUE(original.Begin(3, "v1").ok());
   ASSERT_TRUE(original.Append("needle").ok());
   ASSERT_TRUE(original.Commit().ok());
   auto base = original.Finish();
   ASSERT_TRUE(base.ok());
-  search::TrigramBuilder rejected(*base, {.max_memory_bytes = 512});
-  EXPECT_EQ(search::IndexBudgetFailure(rejected.Begin(4, "v1")),
+  auto rejected = search::TrigramBuilder::Create(
+      *base, search::IndexLimits{.max_memory_bytes = 512});
+  EXPECT_FALSE(rejected.ok());
+  EXPECT_EQ(search::IndexBudgetFailure(rejected.status()),
             search::IndexBudgetKind::kMemory);
-  EXPECT_FALSE(rejected.MatchesRevision(3, "v1"));
-  EXPECT_LT(rejected.memory_bytes(), base->memory_bytes());
   search::IndexWorkBudget no_copy_work(0);
-  search::TrigramBuilder unprepared(*base, {.work = &no_copy_work});
-  EXPECT_EQ(search::IndexBudgetFailure(unprepared.Finish().status()),
+  auto unprepared = search::TrigramBuilder::Create(
+      *base, search::IndexLimits{.work = &no_copy_work});
+  EXPECT_FALSE(unprepared.ok());
+  EXPECT_EQ(search::IndexBudgetFailure(unprepared.status()),
             search::IndexBudgetKind::kWork);
   EXPECT_EQ(no_copy_work.usage().consumed, 0);
-  search::TrigramBuilder bounded(*base,
-                                 {.max_memory_bytes = base->memory_bytes()});
+  auto bounded_result = search::TrigramBuilder::Create(
+      *base, search::IndexLimits{.max_memory_bytes = base->memory_bytes()});
+  ASSERT_TRUE(bounded_result.ok()) << bounded_result.status();
+  auto& bounded = *bounded_result;
   ASSERT_TRUE(bounded.Begin(3, "v2").ok());
   ASSERT_TRUE(bounded.Append("many different trigrams and needle").ok());
   EXPECT_EQ(search::IndexBudgetFailure(bounded.Commit()),
@@ -1056,7 +1076,10 @@ TEST(SearchIndexBudget, RollbackStorageWorkspaceAndPersistentLimits) {
   ASSERT_TRUE(unchanged.ok());
   EXPECT_EQ(unchanged->memory_bytes(), base->memory_bytes());
   EXPECT_TRUE(unchanged->Select("needle").MayContain(3, "v1"));
-  search::TrigramBuilder workspace({.max_workspace_bytes = 1088});
+  auto workspace_result = search::TrigramBuilder::Create(
+      search::IndexLimits{.max_workspace_bytes = 1088});
+  ASSERT_TRUE(workspace_result.ok()) << workspace_result.status();
+  auto& workspace = *workspace_result;
   auto failed = search::IndexSource(std::string_view("abcd"), workspace,
                                     {5, {}, search::IndexCoverage::kObserved});
   EXPECT_EQ(failed.stop, search::StopReason::kMemoryBudget);
@@ -1072,7 +1095,9 @@ TEST(SearchIndexBudget, RollbackStorageWorkspaceAndPersistentLimits) {
   io::MemorySource fresh(encoded.bytes);
   auto loaded = search::TrigramSnapshot::Read(fresh);
   ASSERT_TRUE(loaded.ok());
-  search::TrigramBuilder update(*loaded);
+  auto update_result = search::TrigramBuilder::Create(*loaded);
+  ASSERT_TRUE(update_result.ok()) << update_result.status();
+  auto& update = *update_result;
   ASSERT_TRUE(update.Remove(3).ok());
   auto empty = update.Finish();
   ASSERT_TRUE(empty.ok());
@@ -1085,7 +1110,10 @@ TEST(SearchIndexBudget, ReplenishableStreamAndConservativeQueryFallback) {
   search::StreamIndexer stream(source,
                                {1, "v1", search::IndexCoverage::kImmutable},
                                {.input = {.buffer_bytes = 7}}, 1000, 64 * 1024);
-  search::TrigramBuilder builder({.work = &work});
+  auto builder_result =
+      search::TrigramBuilder::Create(search::IndexLimits{.work = &work});
+  ASSERT_TRUE(builder_result.ok()) << builder_result.status();
+  auto& builder = *builder_result;
   auto result = stream.Step(builder, work);
   EXPECT_EQ(result.stop, search::StopReason::kWorkBudget);
   EXPECT_EQ(stream.observed_bytes(), 2);
@@ -1135,11 +1163,14 @@ TEST(SearchIndexBudget, TreeWorkersShareAllowanceAndStopWithoutPublication) {
                            "v1")
                   .ok());
   search::IndexWorkBudget work(2);
-  search::TrigramBuilder builder({.work = &work});
-  auto pool = BlockingPool::Create(2);
+  auto builder_result =
+      search::TrigramBuilder::Create(search::IndexLimits{.work = &work});
+  ASSERT_TRUE(builder_result.ok()) << builder_result.status();
+  auto& builder = *builder_result;
+  auto pool = BlockingPool::Create(size_t{2});
   ASSERT_TRUE(pool.ok());
   search::IndexTreeOptions options;
-  options.pool = pool->get();
+  options.pool = &*pool;
   options.input.buffer_bytes = 2;
   auto result = search::IndexTree(tree, builder, options);
   EXPECT_EQ(result.stop, search::StopReason::kWorkBudget);
@@ -1158,7 +1189,9 @@ TEST(SearchIndexBudget, TreeWorkersShareAllowanceAndStopWithoutPublication) {
 }
 
 TEST(SearchIndexBudget, ShuffledBulkPostingUpdatesPreserveSnapshots) {
-  search::TrigramBuilder builder;
+  auto builder_result = search::TrigramBuilder::Create();
+  ASSERT_TRUE(builder_result.ok()) << builder_result.status();
+  auto& builder = *builder_result;
   std::vector<search::DocumentId> ids(200);
   std::iota(ids.begin(), ids.end(), 0);
   std::mt19937 random(414);

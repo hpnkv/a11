@@ -23,14 +23,13 @@
 #include <utility>
 #include <vector>
 
-#include <emscripten.h>
-
 #include <absl/container/flat_hash_map.h>
 #include <absl/status/status.h>
 #include <absl/status/status_macros.h>
 #include <absl/status/statusor.h>
 #include <absl/time/clock.h>
 #include <absl/time/time.h>
+#include <emscripten.h>
 #include <nlohmann/json.hpp>
 
 #include "a11/actions/action.h"
@@ -43,12 +42,12 @@
 #include "a11/nodes/async_node.h"
 #include "a11/nodes/node_map.h"
 #include "a11/status.h"
-#include "sdk/flow/actions/time_actions.h"
 #include "async_task.h"
 #include "bridge_core.h"
 #include "completion_signal.h"
 #include "host_settings.h"
 #include "native_objects.h"
+#include "sdk/flow/actions/time_actions.h"
 #include "thread/wasm_system_actions.h"
 
 namespace {
@@ -58,47 +57,53 @@ absl::Status HostInvokeCallback(const std::string& callback_id,
                                 bool session_callback,
                                 const std::string& flow_id = "") {
   constexpr size_t kMessageCapacity = 16 * 1024;
-  constexpr int kInternalCode =
-      static_cast<int>(absl::StatusCode::kInternal);
+  constexpr int kInternalCode = static_cast<int>(absl::StatusCode::kInternal);
   constexpr int kResourceExhaustedCode =
       static_cast<int>(absl::StatusCode::kResourceExhausted);
   a11::wasm::CompletionSignal completion;
   std::atomic<int> code{kInternalCode};
   std::array<char, kMessageCapacity> message{};
-  MAIN_THREAD_ASYNC_EM_ASM({
-    const complete = (result) => {
+  MAIN_THREAD_ASYNC_EM_ASM(
+      {
+        const complete = (result) => {
       let code = Number.isInteger(result?.code) ? result.code : $6;
       let encoded;
       try {
         encoded = JSON.stringify(result);
       } catch (error) {
         code = $6;
-        encoded = JSON.stringify({code, message:
-          "Host callback status could not be serialized", details: []});
+        encoded = JSON.stringify({
+          code,
+          message: "Host callback status could not be serialized",
+          details: []
+        });
       }
-      if (typeof encoded !== "string") {
+      if (typeof encoded != = "string") {
         code = $6;
-        encoded = JSON.stringify({code,
-          message: "Host callback returned no status", details: []});
+        encoded = JSON.stringify(
+            {code, message: "Host callback returned no status", details: []});
       }
       if (lengthBytesUTF8(encoded) >= $5) {
         code = $7;
-        encoded = JSON.stringify({code: $7,
+        encoded = JSON.stringify({
+          code: $7,
           message: "Host callback status exceeds the WASM bridge limit",
-          details: []});
+          details: []
+        });
       }
       stringToUTF8(encoded, $4, $5);
       Atomics.store(HEAP32, $3 >> 2, code);
       globalThis.__a11WasmCompletion($2);
-    };
+        };
     Promise.resolve().then(() => ($8
       ? globalThis.__a11WasmInvokeSession
       : globalThis.__a11WasmInvokeAction)(
       UTF8ToString($0), UTF8ToString($1), UTF8ToString($9))).then(complete,
       error => complete({code: $6, message: String(error?.message ?? error)}));
-  }, callback_id.c_str(), payload.c_str(), &completion, &code,
-     message.data(), message.size(), kInternalCode,
-     kResourceExhaustedCode, session_callback, flow_id.c_str());
+      },
+      callback_id.c_str(), payload.c_str(), &completion, &code, message.data(),
+      message.size(), kInternalCode, kResourceExhaustedCode, session_callback,
+      flow_id.c_str());
   completion.Wait();
   const int final_code = code.load(std::memory_order_acquire);
   if (final_code < static_cast<int>(absl::StatusCode::kOk) ||
@@ -130,7 +135,9 @@ class FlowMapGuard {
   }
 
   ~FlowMapGuard() {
-    if (retained_) return;
+    if (retained_) {
+      return;
+    }
     thread::MutexLock lock(&graph_->mu);
     auto& maps = graph_->flow_nodes;
     maps.erase(std::remove(maps.begin(), maps.end(), nodes_), maps.end());
@@ -155,50 +162,47 @@ class FlowMapGuard {
 };
 
 absl::Status RegisterHostActionImpl(
-    a11::actions::ActionRegistry& registry,
-    a11::actions::ActionSchema schema,
+    a11::actions::ActionRegistry& registry, a11::actions::ActionSchema schema,
     const std::shared_ptr<a11::wasm::NativeGraph>& graph,
     std::string flow_id = "") {
   const std::string name = schema.name;
   const auto inputs = schema.inputs;
   const auto outputs = schema.outputs;
-  auto handler = [graph, name, inputs, outputs, flow_id](
-                     std::shared_ptr<a11::actions::Action> called) {
-    return a11::SubmitTask(
-        [graph, name, inputs, outputs, flow_id,
-         called = std::move(called)]() -> absl::Status {
-          for (const auto& [port, unused] : inputs) {
-            ABSL_RETURN_IF_ERROR(called->GetInput(port, false).status());
-          }
-          for (const auto& [port, unused] : outputs) {
-            ABSL_RETURN_IF_ERROR(called->GetOutput(port, false).status());
-          }
-          const std::string id = called->GetId();
-          bool inserted = false;
-          {
-            thread::MutexLock lock(&graph->mu);
-            const auto [found, created] = graph->actions.emplace(id, called);
-            if (!created && found->second != called) {
-              return absl::AlreadyExistsError(
-                  "host action id is already active");
-            }
-            inserted = created;
-          }
-          ABSL_RETURN_IF_ERROR(called->SetOnCancelled(
-              [id](std::shared_ptr<a11::actions::Action>) {
-                MAIN_THREAD_EM_ASM({
-                  globalThis.__a11WasmActionCancelled(UTF8ToString($0));
-                }, id.c_str());
-                return absl::OkStatus();
-              }));
-          const absl::Status status = HostInvokeAction(id, name, flow_id);
-          if (inserted) {
-            thread::MutexLock lock(&graph->mu);
-            graph->action_nodes.erase(id);
-            graph->actions.erase(id);
-          }
-          return status;
-        });
+  auto handler = [graph, name, inputs, outputs,
+                  flow_id](std::shared_ptr<a11::actions::Action> called) {
+    return a11::SubmitTask([graph, name, inputs, outputs, flow_id,
+                            called = std::move(called)]() -> absl::Status {
+      for (const auto& [port, unused] : inputs) {
+        ABSL_RETURN_IF_ERROR(called->GetInput(port, false).status());
+      }
+      for (const auto& [port, unused] : outputs) {
+        ABSL_RETURN_IF_ERROR(called->GetOutput(port, false).status());
+      }
+      const std::string id = called->GetId();
+      bool inserted = false;
+      {
+        thread::MutexLock lock(&graph->mu);
+        const auto [found, created] = graph->actions.emplace(id, called);
+        if (!created && found->second != called) {
+          return absl::AlreadyExistsError("host action id is already active");
+        }
+        inserted = created;
+      }
+      ABSL_RETURN_IF_ERROR(
+          called->SetOnCancelled([id](std::shared_ptr<a11::actions::Action>) {
+            MAIN_THREAD_EM_ASM(
+                { globalThis.__a11WasmActionCancelled(UTF8ToString($0)); },
+                id.c_str());
+            return absl::OkStatus();
+          }));
+      const absl::Status status = HostInvokeAction(id, name, flow_id);
+      if (inserted) {
+        thread::MutexLock lock(&graph->mu);
+        graph->action_nodes.erase(id);
+        graph->actions.erase(id);
+      }
+      return status;
+    });
   };
   return registry.Register(name, std::move(schema), std::move(handler));
 }
@@ -215,8 +219,9 @@ absl::StatusOr<size_t> Limit(const nlohmann::json& request,
   const auto value = found->get<std::uint64_t>();
   if (value == 0 || value > 1'000'000'000) {
     return absl::InvalidArgumentError(std::string(key) + " is out of range");
-  }
-  return static_cast<size_t>(value);
+}
+
+return static_cast<size_t>(value);
 }
 
 absl::StatusOr<nlohmann::json> Run(
@@ -259,8 +264,7 @@ absl::StatusOr<nlohmann::json> Run(
     const auto id = request.find("streamId");
     if (id == request.end() || !id->is_string() ||
         id->get_ref<const std::string&>().empty()) {
-      return absl::InvalidArgumentError(
-          "streamId must be a nonempty string");
+      return absl::InvalidArgumentError("streamId must be a nonempty string");
     }
     stream_id = id->get<std::string>();
   }
@@ -300,7 +304,7 @@ absl::StatusOr<nlohmann::json> Run(
   ABSL_ASSIGN_OR_RETURN(auto handler,
                         a11::flow::MakeHandler(program,
                                                flow_name->get_ref<const std::string&>()));
-  ABSL_ASSIGN_OR_RETURN(auto map, a11::nodes::NodeMap::Create());
+  ABSL_ASSIGN_OR_RETURN(auto map, a11::nodes::NodeMap::CreateShared());
   FlowMapGuard flow_map(state->graph, map);
   auto registry = std::make_shared<a11::actions::ActionRegistry>();
   ABSL_RETURN_IF_ERROR(a11::sdk::flow::RegisterTimeActions(*registry));
@@ -374,54 +378,60 @@ absl::StatusOr<nlohmann::json> Run(
   drains.reserve(outputs.size());
   for (auto& [name, node] : outputs) {
     result[name] = nlohmann::json::array();
-    drains.push_back(a11::SubmitTask(
-        [name, node, action, &result, &output_mu, &total_chunks,
-         &total_bytes, max_chunks, max_bytes, deadline, stream_outputs,
-         stream_id]() -> absl::Status {
-          for (;;) {
-            ABSL_ASSIGN_OR_RETURN(auto chunk, node->NextChunk().Await(deadline));
-            if (!chunk.has_value()) return absl::OkStatus();
-            ABSL_ASSIGN_OR_RETURN(auto json,
-                                  a11::data::ChunkToJsonValue(*chunk));
-            bool exceeded = false;
-            {
-              thread::MutexLock lock(&output_mu);
-              exceeded = total_chunks >= max_chunks ||
-                         chunk->data.size() > max_bytes - total_bytes;
-              if (!exceeded) {
-                ++total_chunks;
-                total_bytes += chunk->data.size();
-                result[name].push_back(json);
-              }
-            }
-            if (exceeded) {
-              (void)action->Cancel();
-              return absl::ResourceExhaustedError("Flow output limit exceeded");
-            }
-            if (stream_outputs) {
-              ABSL_ASSIGN_OR_RETURN(
-                  auto encoded,
-                  a11::DumpJson(json, "Flow output event"));
-              MAIN_THREAD_EM_ASM({
-                globalThis.__a11WasmFlowOutput(
-                    UTF8ToString($0), UTF8ToString($1),
-                    JSON.parse(UTF8ToString($2)));
-              }, stream_id.c_str(), name.c_str(), encoded.c_str());
-            }
+    drains.push_back(a11::SubmitTask([name, node, action, &result, &output_mu,
+                                      &total_chunks, &total_bytes, max_chunks,
+                                      max_bytes, deadline, stream_outputs,
+                                      stream_id]() -> absl::Status {
+      for (;;) {
+        ABSL_ASSIGN_OR_RETURN(auto chunk, node->NextChunk().Await(deadline));
+        if (!chunk.has_value()) {
+          return absl::OkStatus();
+        }
+        ABSL_ASSIGN_OR_RETURN(auto json, a11::data::ChunkToJsonValue(*chunk));
+        bool exceeded = false;
+        {
+          thread::MutexLock lock(&output_mu);
+          exceeded = total_chunks >= max_chunks ||
+                     chunk->data.size() > max_bytes - total_bytes;
+          if (!exceeded) {
+            ++total_chunks;
+            total_bytes += chunk->data.size();
+            result[name].push_back(json);
           }
-        }));
+        }
+        if (exceeded) {
+          (void)action->Cancel();
+          return absl::ResourceExhaustedError("Flow output limit exceeded");
+        }
+        if (stream_outputs) {
+          ABSL_ASSIGN_OR_RETURN(auto encoded,
+                                a11::DumpJson(json, "Flow output event"));
+          MAIN_THREAD_EM_ASM(
+              {
+                globalThis.__a11WasmFlowOutput(UTF8ToString($0),
+                                               UTF8ToString($1),
+                                               JSON.parse(UTF8ToString($2)));
+              },
+              stream_id.c_str(), name.c_str(), encoded.c_str());
+        }
+      }
+    }));
   }
   const absl::Status action_status =
       action->Wait(timeout).Await(deadline).status();
   if (!action_status.ok()) {
     for (const auto& drain : drains) {
-      if (!drain.IsReady()) (void)drain.Cancel();
+      if (!drain.IsReady()) {
+        (void)drain.Cancel();
+      }
     }
   }
   absl::Status output_status;
   for (const auto& drain : drains) {
     const absl::Status status = drain.Await(deadline).status();
-    if (output_status.ok() && !status.ok()) output_status = status;
+    if (output_status.ok() && !status.ok()) {
+      output_status = status;
+    }
   }
   if (output_status.code() == absl::StatusCode::kResourceExhausted) {
     return output_status;
@@ -440,19 +450,20 @@ absl::Status a11::wasm::RegisterHostAction(
   return RegisterHostActionImpl(registry, std::move(schema), graph);
 }
 
-absl::Status a11::wasm::HostInvokeSessionCallback(
-    const std::string& session_id, const std::string& payload) {
+absl::Status a11::wasm::HostInvokeSessionCallback(const std::string& session_id,
+                                                  const std::string& payload) {
   return HostInvokeCallback(session_id, payload, true);
 }
 
 extern "C" std::shared_ptr<a11::wasm::AsyncTask>* a11_wasm_native_flow_start(
     a11::wasm::NativeObjects* state, const std::uint8_t* data, size_t size) {
-  if (state == nullptr) return nullptr;
+  if (state == nullptr) {
+    return nullptr;
+  }
   auto retained = std::make_shared<a11::wasm::NativeObjects>(*state);
   auto task = a11::wasm::AsyncTask::Start(
-      [request_bytes =
-           std::string(View(data, size)), retained]()
-          -> absl::StatusOr<std::string> {
+      [request_bytes = std::string(View(data, size)),
+       retained]() -> absl::StatusOr<std::string> {
         ABSL_ASSIGN_OR_RETURN(
             auto request, a11::ParseJson(request_bytes, "Flow run request"));
         ABSL_ASSIGN_OR_RETURN(auto output, Run(request, retained));
@@ -476,7 +487,9 @@ extern "C" Result* a11_wasm_task_take(
 
 extern "C" void a11_wasm_task_launch(
     std::shared_ptr<a11::wasm::AsyncTask>* task) {
-  if (task != nullptr) (*task)->Launch();
+  if (task != nullptr) {
+    (*task)->Launch();
+  }
 }
 
 extern "C" void a11_wasm_task_cancel(

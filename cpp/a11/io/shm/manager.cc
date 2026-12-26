@@ -330,22 +330,30 @@ std::string_view ManagedRegion::name() const {
   return state_ ? std::string_view(state_->name) : std::string_view{};
 }
 
-SharedMemoryClient::SharedMemoryClient(std::unique_ptr<Impl> impl)
-    : impl_(std::move(impl)) {}
+SharedMemoryClient::SharedMemoryClient(std::string_view endpoint,
+                                       absl::Duration timeout)
+    : pending_(PendingConnect{.endpoint = endpoint, .timeout = timeout}) {}
 
 SharedMemoryClient::~SharedMemoryClient() = default;
 
 absl::StatusOr<std::shared_ptr<SharedMemoryClient>> SharedMemoryClient::Connect(
     std::string_view endpoint, absl::Duration timeout) {
-  if (timeout <= absl::ZeroDuration() || timeout > absl::Hours(1)) {
+  return CreateShared(endpoint, timeout);
+}
+
+absl::Status SharedMemoryClient::Initialize() {
+  const PendingConnect params = *pending_;
+  pending_.reset();
+  if (params.timeout <= absl::ZeroDuration() ||
+      params.timeout > absl::Hours(1)) {
     return absl::InvalidArgumentError(
         "Manager timeout must be positive and at most one hour");
   }
-  ABSL_ASSIGN_OR_RETURN(auto address, Address(endpoint));
+  ABSL_ASSIGN_OR_RETURN(auto address, Address(params.endpoint));
   ABSL_ASSIGN_OR_RETURN(auto socket, Socket());
   timeval value{};
   const auto micros =
-      std::max<std::int64_t>(1, absl::ToInt64Microseconds(timeout));
+      std::max<std::int64_t>(1, absl::ToInt64Microseconds(params.timeout));
   value.tv_sec = static_cast<decltype(value.tv_sec)>(micros / 1000000);
   value.tv_usec = static_cast<decltype(value.tv_usec)>(micros % 1000000);
   if (::setsockopt(socket.descriptor(), SOL_SOCKET, SO_RCVTIMEO, &value,
@@ -362,10 +370,9 @@ absl::StatusOr<std::shared_ptr<SharedMemoryClient>> SharedMemoryClient::Connect(
   if (!SameUser(socket.descriptor())) {
     return absl::PermissionDeniedError("Manager peer has a different user");
   }
-  auto impl = std::make_unique<Impl>();
-  impl->socket = std::move(socket);
-  return std::shared_ptr<SharedMemoryClient>(
-      new SharedMemoryClient(std::move(impl)));
+  impl_ = std::make_unique<Impl>();
+  impl_->socket = std::move(socket);
+  return absl::OkStatus();
 }
 
 absl::StatusOr<ManagedRegion> SharedMemoryClient::Create(size_t bytes) {

@@ -248,8 +248,8 @@ class StdinReadiness {
     if (!stream_) {
       ABSL_ASSIGN_OR_RETURN(const int descriptor,
                             DuplicateStream(STDIN_FILENO));
-      ABSL_ASSIGN_OR_RETURN(stream_,
-                            process::internal::Pipe::Adopt(descriptor, true));
+      ABSL_ASSIGN_OR_RETURN(
+          stream_, process::internal::Pipe::CreateUnique(descriptor, true));
     }
     auto pending = stream_->Read(std::min<size_t>(count, 65536));
     const int selected = thread::Select(
@@ -315,8 +315,8 @@ class StandardWriter {
     }
     if (!stream_) {
       ABSL_ASSIGN_OR_RETURN(const int owned, DuplicateStream(descriptor));
-      ABSL_ASSIGN_OR_RETURN(stream_,
-                            process::internal::Pipe::Adopt(owned, false));
+      ABSL_ASSIGN_OR_RETURN(
+          stream_, process::internal::Pipe::CreateUnique(owned, false));
     }
     const size_t count = std::min<size_t>(65536, bytes.size());
     auto pending = stream_->Write(std::string(bytes.substr(0, count)));

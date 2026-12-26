@@ -1,8 +1,5 @@
 // Copyright 2026 The A11 Authors
 
-#include "a11/actions/authorization.h"
-#include "a11/actions/authorization_codec_internal.h"
-
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
@@ -16,7 +13,10 @@
 #include <absl/strings/str_cat.h>
 #include <nlohmann/json.hpp>
 
+#include "a11/actions/authorization.h"
+#include "a11/actions/authorization_codec_internal.h"
 #include "a11/data/msgpack.h"
+#include "a11/factory.h"
 
 namespace a11::actions {
 namespace {
@@ -60,9 +60,9 @@ absl::StatusOr<std::string> EncodeAuthorization(
   nlohmann::json value = nlohmann::json::array();
   value.push_back(envelope.version);
   value.push_back(envelope.chain);
-  data::MsgpackWriter writer;
-  ABSL_RETURN_IF_ERROR(writer.Pack(value));
-  std::string encoded = writer.TakeBytes();
+  A11_CREATE_OR_RETURN(auto writer, data::MsgpackWriter::Create());
+  ABSL_RETURN_IF_ERROR(writer->Pack(value));
+  std::string encoded = writer->TakeBytes();
   if (encoded.size() > kMaxAuthorizationBytes) {
     return absl::InvalidArgumentError(
         "An authorization value may contain at most 16384 bytes");

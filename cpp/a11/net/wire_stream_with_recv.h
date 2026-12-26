@@ -28,6 +28,7 @@
 
 #include "a11/concurrency/future.h"
 #include "a11/data/types.h"
+#include "a11/factory.h"
 #include "a11/net/wire_stream.h"
 
 namespace a11::net {
@@ -42,17 +43,14 @@ namespace a11::net {
  */
 class WireStreamWithRecv final
     : public WireStream,
-      public std::enable_shared_from_this<WireStreamWithRecv> {
+      public std::enable_shared_from_this<WireStreamWithRecv>,
+      public a11::Factory<WireStreamWithRecv> {
+  friend class a11::Factory<WireStreamWithRecv>;
+
  private:
   struct State;
 
-  struct ConstructorToken {};
-
  public:
-  /// Wrap @p stream, preserving its id, lifecycle, and transport handle.
-  static absl::StatusOr<std::shared_ptr<WireStreamWithRecv>> Create(
-      std::shared_ptr<WireStream> stream);
-
   using WireStream::HalfClose;
   using WireStream::SetDeadline;
 
@@ -90,13 +88,11 @@ class WireStreamWithRecv final
     return stream_;
   }
 
-  WireStreamWithRecv(ConstructorToken, std::shared_ptr<WireStream> stream,
-                     std::string id, std::shared_ptr<State> state)
-      : stream_(std::move(stream)),
-        id_(std::move(id)),
-        state_(std::move(state)) {}
-
  private:
+  /// Wrap @p stream, preserving its id, lifecycle, and transport handle.
+  explicit WireStreamWithRecv(std::shared_ptr<WireStream> stream);
+  absl::Status Initialize();
+
   a11::Task StartImpl(bool accept, OnMessage on_message, OnDone on_done);
   a11::Task HandleMessage(OnMessage observer,
                           std::optional<data::WireMessage> message);

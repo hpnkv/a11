@@ -35,6 +35,7 @@
 
 #include "a11/concurrency/future.h"
 #include "a11/data/types.h"
+#include "a11/factory.h"
 #include "a11/stores/chunk_store.h"
 #include "redis/client.h"
 
@@ -104,22 +105,25 @@ struct RedisChunkStoreMetadata {
  * broadcast generation, eliminating the lookup/notification race without a
  * blocking Redis command or a fiber parked on a foreign lock.
  */
-class RedisChunkStore final : public ChunkStore {
+class RedisChunkStore final : public ChunkStore,
+                              public a11::Factory<RedisChunkStore> {
+  friend class a11::Factory<RedisChunkStore>;
+
  private:
-  struct ConstructorToken {};
+  enum class InitMode { kConstruct };
 
  public:
   /// Create a store with an injected client and explicit storage policy.
-  static absl::StatusOr<std::shared_ptr<RedisChunkStore>> Create(
+  static absl::StatusOr<std::shared_ptr<RedisChunkStore>> CreateShared(
       std::string node_id, std::shared_ptr<redis::Client> client,
       RedisChunkStoreOptions options);
 
   /// Create a store with an injected client and environment/default policy.
-  static absl::StatusOr<std::shared_ptr<RedisChunkStore>> Create(
+  static absl::StatusOr<std::shared_ptr<RedisChunkStore>> CreateShared(
       std::string node_id, std::shared_ptr<redis::Client> client);
 
   /** Create with the process-global, environment-configured Redis client. */
-  static absl::StatusOr<std::shared_ptr<RedisChunkStore>> Create(
+  static absl::StatusOr<std::shared_ptr<RedisChunkStore>> CreateShared(
       std::string node_id);
 
   ~RedisChunkStore() override = default;
@@ -167,15 +171,21 @@ class RedisChunkStore final : public ChunkStore {
   /// Return the sharding-safe key set owned by this node.
   [[nodiscard]] const RedisChunkStoreKeys& keys() const { return keys_; }
 
-  RedisChunkStore(ConstructorToken, std::string node_id,
+ private:
+  RedisChunkStore(InitTag<InitMode::kConstruct>, std::string node_id,
                   std::shared_ptr<redis::Client> client,
                   RedisChunkStoreOptions options, RedisChunkStoreKeys keys)
       : node_id_(std::move(node_id)),
         client_(std::move(client)),
         options_(std::move(options)),
-        keys_(std::move(keys)) {}
+        keys_(std::move(keys)),
+        script_keys_(std::make_shared<const std::vector<std::string>>(
+            keys_.ScriptKeys())) {}
 
- private:
+  absl::Status Initialize(InitTag<InitMode::kConstruct>) {
+    return absl::OkStatus();
+  }
+
   enum class ReadKind { kSequence, kArrivalOrder };
 
   a11::Future<data::NodeFragment> Read(ReadKind kind, std::uint64_t value,
@@ -185,6 +195,7 @@ class RedisChunkStore final : public ChunkStore {
   const std::shared_ptr<redis::Client> client_;
   const RedisChunkStoreOptions options_;
   const RedisChunkStoreKeys keys_;
+  const std::shared_ptr<const std::vector<std::string>> script_keys_;
 };
 
 }  // namespace a11::stores

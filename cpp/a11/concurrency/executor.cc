@@ -50,21 +50,16 @@ void Schedule(absl::AnyInvocable<void() &&> work,
   // A11 and is compiled without exceptions, so a throw has to be stopped inside
   // the wrapper's own frame.
   thread::Detach(tree_options,
-                 [work = exception_guard::WrapConsuming(
-                      std::move(work), "Unobserved scheduled task")]() mutable {
-                   std::move(work)();
-                 });
+                 exception_guard::WrapConsuming(std::move(work),
+                                                "Unobserved scheduled task"));
 }
 
 std::function<void()> ScheduleCancelable(absl::AnyInvocable<void() &&> work,
                                          thread::TreeOptions tree_options) {
   auto control = std::make_shared<FiberControl>();
   std::unique_ptr<thread::Fiber> fiber = thread::NewTree(
-      tree_options,
-      [work = exception_guard::WrapConsuming(
-           std::move(work), "Unobserved cancelable task")]() mutable {
-        std::move(work)();
-      });
+      tree_options, exception_guard::WrapConsuming(
+                        std::move(work), "Unobserved cancelable task"));
   {
     thread::MutexLock lock(&control->mu);
     control->fiber = fiber.get();
@@ -79,7 +74,7 @@ std::function<void()> ScheduleCancelable(absl::AnyInvocable<void() &&> work,
     control->fiber = nullptr;
   });
 
-  return [control]() {
+  return [control = std::move(control)]() {
     control->Cancel();
   };
 }

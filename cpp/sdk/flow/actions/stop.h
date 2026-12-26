@@ -35,6 +35,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string_view>
 
 #include <absl/status/status.h>
@@ -44,6 +45,7 @@
 
 #include "a11/actions/action.h"
 #include "a11/concurrency/future.h"
+#include "a11/factory.h"
 #include "thread/selectables.h"
 
 namespace a11::nodes {
@@ -80,8 +82,15 @@ inline constexpr std::string_view kControlPort = "control_events";
  * Always held by `shared_ptr`, because the cancellation callback outlives the
  * frame that created it.
  */
-class StopSignal {
+class StopSignal final : public a11::Factory<StopSignal> {
+  friend class a11::Factory<StopSignal>;
+
  public:
+  enum class Mode { kAction, kSource };
+
+  using a11::Factory<StopSignal>::CreateUnique;
+  using a11::Factory<StopSignal>::CreateShared;
+
   /**
    * @brief Starts watching for @p action being asked to stop.
    *
@@ -173,11 +182,6 @@ class StopSignal {
   [[nodiscard]] thread::Case OnStop() const;
 
  private:
-  static absl::StatusOr<std::shared_ptr<StopSignal>> CreateImpl(
-      const std::shared_ptr<actions::Action>& action,
-      std::string_view control_port, OnControlCommand on_command,
-      bool is_source);
-
   /**
    * The part the watcher fibers share.
    *
@@ -197,7 +201,22 @@ class StopSignal {
     void Finish();
   };
 
-  StopSignal() = default;
+  struct PendingInit {
+    std::shared_ptr<actions::Action> action;
+    std::string_view control_port;
+    OnControlCommand on_command;
+    bool is_source = false;
+  };
+
+  StopSignal(a11::InitTag<Mode::kAction>,
+             const std::shared_ptr<actions::Action>& action,
+             std::string_view control_port = {},
+             OnControlCommand on_command = {});
+  StopSignal(a11::InitTag<Mode::kSource>,
+             const std::shared_ptr<actions::Action>& action,
+             std::string_view control_port = {},
+             OnControlCommand on_command = {});
+  absl::Status Initialize();
 
   /**
    * Arms a libuv timer when the action has a deadline. The loop callback only
@@ -212,6 +231,7 @@ class StopSignal {
    */
   void DisarmDeadlineTimer();
 
+  std::optional<PendingInit> pending_;
   std::shared_ptr<Shared> shared_ = std::make_shared<Shared>();
   absl::Time deadline_ = absl::InfiniteFuture();
   /// Held so Join() can unblock a watcher parked in a read.

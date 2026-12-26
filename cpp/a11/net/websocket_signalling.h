@@ -40,6 +40,7 @@
 #include <absl/time/time.h>
 
 #include "a11/concurrency/future.h"
+#include "a11/factory.h"
 #include "a11/net/http2.h"
 #include "a11/net/signalling.h"
 
@@ -87,11 +88,12 @@ struct WebSocketSignallingClientOptions {
  */
 class WebSocketSignallingClient final
     : public SignallingTransport,
-      public std::enable_shared_from_this<WebSocketSignallingClient> {
+      public std::enable_shared_from_this<WebSocketSignallingClient>,
+      public a11::Factory<WebSocketSignallingClient> {
+  friend class a11::Factory<WebSocketSignallingClient>;
+
  private:
   struct State;
-
-  struct ConstructorToken {};
 
  public:
   /**
@@ -120,11 +122,10 @@ class WebSocketSignallingClient final
   /** @return An opaque native handle for advanced interop, or nullptr. */
   [[nodiscard]] void* absl_nullable GetImpl() const;
 
-  explicit WebSocketSignallingClient(ConstructorToken,
-                                     std::shared_ptr<State> state)
+ private:
+  explicit WebSocketSignallingClient(std::shared_ptr<State> state)
       : state_(std::move(state)) {}
 
- private:
   static void Pump(const std::shared_ptr<State>& state);
   static void Fail(const std::shared_ptr<State>& state, absl::Status status);
 
@@ -241,7 +242,7 @@ class WebSocketSignallingServer
       std::shared_ptr<SignallingService> service,
       WebSocketSignallingServerOptions options = {});
 
-  ~WebSocketSignallingServer();
+  ~WebSocketSignallingServer() = default;
 
   /** Stops the server and closes all client connections. */
   absl::Status Stop();
@@ -270,8 +271,10 @@ class WebSocketSignallingServer
  private:
   struct State;
 
-  explicit WebSocketSignallingServer(std::shared_ptr<State> state)
-      : state_(std::move(state)) {}
+  WebSocketSignallingServer() = default;
+
+  State* absl_nonnull state();
+  const State* absl_nonnull state() const;
 
   /// Registers an admitted peer: upgrades, connects, and starts pumping.
   /// Separate from the request handler because admission may be asynchronous,
@@ -283,8 +286,6 @@ class WebSocketSignallingServer
   static void Remove(const std::shared_ptr<State>& state,
                      const std::string& identity, std::uint64_t only = 0,
                      bool report = true);
-
-  std::shared_ptr<State> state_;
 };
 
 }  // namespace a11::net

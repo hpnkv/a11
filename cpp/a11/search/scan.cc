@@ -17,7 +17,6 @@
 #include "a11/search/scan.h"
 
 #include <algorithm>
-#include <deque>
 #include <limits>
 #include <string>
 #include <vector>
@@ -454,7 +453,9 @@ class Scanner {
 
   absl::StatusOr<bool> ObserveMatch(const io::Record& record) {
     record_matched_ = true;
-    for (const auto& previous : before_) {
+    for (size_t index = 0; index < before_count_; ++index) {
+      const StoredLine& previous =
+          before_[(before_head_ + index) % before_.size()];
       ABSL_ASSIGN_OR_RETURN(
           bool next, EmitLine({previous.bytes, previous.offset, previous.number,
                                previous.terminated},
@@ -463,7 +464,8 @@ class Scanner {
         return false;
       }
     }
-    before_.clear();
+    before_head_ = 0;
+    before_count_ = 0;
     retained_ = 0;
     after_ = options_.context.after;
     return EmitLine(record, true);
@@ -483,9 +485,10 @@ class Scanner {
       }
     }
     if (options_.context.before != 0) {
-      if (before_.size() == options_.context.before) {
-        retained_ -= before_.front().bytes.size();
-        before_.pop_front();
+      if (before_count_ == options_.context.before) {
+        retained_ -= before_[before_head_].bytes.size();
+        before_head_ = (before_head_ + 1) % before_.size();
+        --before_count_;
       }
       if (retained_ > options_.context.max_retained_bytes ||
           record.bytes.size() >
@@ -494,8 +497,27 @@ class Scanner {
             "Before-context memory limit exceeded");
       }
       retained_ += record.bytes.size();
-      before_.push_back({std::string(record.bytes), record.offset,
-                         record.number, record.terminated});
+      if (before_.size() < options_.context.before) {
+        const size_t slot = before_head_ + before_count_;
+        if (slot < before_.size()) {
+          StoredLine& entry = before_[slot];
+          entry.bytes.assign(record.bytes.data(), record.bytes.size());
+          entry.offset = record.offset;
+          entry.number = record.number;
+          entry.terminated = record.terminated;
+        } else {
+          before_.push_back({std::string(record.bytes), record.offset,
+                             record.number, record.terminated});
+        }
+      } else {
+        const size_t slot = (before_head_ + before_count_) % before_.size();
+        StoredLine& entry = before_[slot];
+        entry.bytes.assign(record.bytes.data(), record.bytes.size());
+        entry.offset = record.offset;
+        entry.number = record.number;
+        entry.terminated = record.terminated;
+      }
+      ++before_count_;
     }
     return true;
   }
@@ -513,9 +535,12 @@ class Scanner {
     bool terminated;
   };
 
-  std::deque<StoredLine> before_;
+  std::vector<StoredLine> before_;
+  size_t before_head_ = 0;
+  size_t before_count_ = 0;
   std::optional<io::Offset> last_line_;
-  size_t after_ = 0, retained_ = 0;
+  size_t after_ = 0;
+  size_t retained_ = 0;
   bool record_matched_ = false;
   const ScanOptions& options_;
   std::string_view identity_;

@@ -103,17 +103,22 @@ struct Pipe::State {
   }
 };
 
-Pipe::Pipe(std::shared_ptr<State> state) : state_(std::move(state)) {}
+Pipe::Pipe(int descriptor, bool readable)
+    : state_(std::make_shared<State>(descriptor)),
+      descriptor_(descriptor),
+      readable_(readable) {}
 
 Pipe::~Pipe() {
-  Close();
+  if (state_) {
+    Close();
+  }
 }
 
-absl::StatusOr<std::unique_ptr<Pipe>> Pipe::Adopt(int descriptor,
-                                                  bool readable) {
-  auto state = std::make_shared<State>(descriptor);
-  auto owner = std::unique_ptr<Pipe>(new Pipe(state));
-  const auto ready = uv::RunStatusOnUv(
+absl::Status Pipe::Initialize() {
+  auto state = state_;
+  const int descriptor = descriptor_;
+  const bool readable = readable_;
+  return uv::RunStatusOnUv(
       [state, descriptor, readable] {
         auto* loop = uv::UvExecutor::Instance().loop()->raw();
         const bool terminal = uv_guess_handle(descriptor) == UV_TTY;
@@ -140,8 +145,6 @@ absl::StatusOr<std::unique_ptr<Pipe>> Pipe::Adopt(int descriptor,
         return absl::OkStatus();
       },
       state.get());
-  ABSL_RETURN_IF_ERROR(ready);
-  return owner;
 }
 
 Future<std::string> Pipe::Read(size_t max_bytes) {

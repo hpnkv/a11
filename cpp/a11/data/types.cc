@@ -28,6 +28,7 @@
 #include <variant>
 #include <vector>
 
+#include <absl/container/inlined_vector.h>
 #include <absl/status/status.h>
 #include <absl/status/status_macros.h>
 #include <absl/status/statusor.h>
@@ -37,6 +38,7 @@
 
 #include "a11/data/json.h"
 #include "a11/data/msgpack.h"
+#include "a11/factory.h"
 
 namespace a11::data {
 namespace {
@@ -66,40 +68,12 @@ constexpr bool IsNameMiddle(char value) {
   return IsNameBoundary(value) || value == '-' || value == '#';
 }
 
-absl::StatusOr<std::uint64_t> JsonUnsigned(const nlohmann::json& value,
-                                           std::string_view field) {
-  // Safe without a guard: each get is preceded by the check that makes it
-  // well-typed, which is the convention in A11's JSON code -- see
-  // a11/json_codec.h for where that convention's boundary is.
-  if (value.is_number_unsigned()) {
-    return value.get<std::uint64_t>();
-  }
-  if (value.is_number_integer()) {
-    const std::int64_t result = value.get<std::int64_t>();
-    if (result >= 0) {
-      return static_cast<std::uint64_t>(result);
-    }
-  }
-  return absl::InvalidArgumentError(
-      absl::StrCat(field, " must be a non-negative integer"));
-}
-
-absl::StatusOr<std::string> JsonString(const nlohmann::json& value,
-                                       std::string_view field) {
-  if (!value.is_string()) {
-    return absl::InvalidArgumentError(absl::StrCat(field, " must be a string"));
-  }
-  // Safe without a guard: the is_string() check above is what makes the get
-  // well-typed, and a get that matches the value's type cannot fail.
-  return value.get<std::string>();
-}
-
 absl::Status PackByteMap(MsgpackWriter* absl_nonnull writer,
                          const ByteMap& values) {
   // Sorted, because nlohmann's object type is ordered and a ByteMap is a hash
   // map: sorting is what keeps these bytes identical to the JSON path's, and
   // also the only thing that makes the encoding deterministic at all.
-  std::vector<const ByteMap::value_type*> entries;
+  absl::InlinedVector<const ByteMap::value_type*, 8> entries;
   entries.reserve(values.size());
   for (const auto& entry : values) {
     entries.push_back(&entry);
@@ -117,26 +91,57 @@ absl::Status PackByteMap(MsgpackWriter* absl_nonnull writer,
   return absl::OkStatus();
 }
 
-absl::StatusOr<ByteMap> DecodeByteMap(const nlohmann::json& value,
+absl::StatusOr<ByteMap> DecodeByteMap(MsgpackReader* absl_nonnull reader,
                                       std::string_view field) {
-  if (!value.is_object()) {
-    return absl::InvalidArgumentError(absl::StrCat(field, " must be a map"));
+  absl::StatusOr<size_t> count = reader->ReadMapLength();
+  if (!count.ok()) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Failed to read ", field, ": ", count.status().message()));
   }
   ByteMap result;
-  for (auto iterator = value.begin(); iterator != value.end(); ++iterator) {
-    absl::Status name_status = ValidateName(iterator.key());
+  result.reserve(*count);
+  for (size_t index = 0; index < *count; ++index) {
+    absl::StatusOr<std::string_view> key = reader->ReadStringView();
+    if (!key.ok()) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Failed to read ", field, " key: ", key.status().message()));
+    }
+    absl::Status name_status = ValidateName(*key);
     if (!name_status.ok()) {
       return absl::InvalidArgumentError(
           absl::StrCat("Invalid key in ", field, ": ", name_status.message()));
     }
-    ABSL_ASSIGN_OR_RETURN(std::string bytes,
-                          GetBinary(iterator.value(), field));
-    result.emplace(iterator.key(), std::move(bytes));
+    absl::StatusOr<std::string_view> value = reader->ReadBinaryView();
+    if (!value.ok()) {
+      return absl::InvalidArgumentError(
+          absl::StrCat(field, " must be MessagePack binary data"));
+    }
+    result.insert_or_assign(std::string(*key), std::string(*value));
   }
   return result;
 }
 
-absl::StatusOr<nlohmann::json> ReadField(MsgpackReader* reader,
+absl::StatusOr<std::string_view> ReadStringField(
+    MsgpackReader* absl_nonnull reader, std::string_view field) {
+  absl::StatusOr<std::string_view> value = reader->ReadStringView();
+  if (!value.ok()) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Failed to read ", field, ": ", value.status().message()));
+  }
+  return value;
+}
+
+absl::StatusOr<std::uint64_t> ReadUintField(MsgpackReader* absl_nonnull reader,
+                                            std::string_view field) {
+  absl::StatusOr<std::uint64_t> value = reader->ReadUint();
+  if (!value.ok()) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Failed to read ", field, ": ", value.status().message()));
+  }
+  return value;
+}
+
+absl::StatusOr<nlohmann::json> ReadField(MsgpackReader* absl_nonnull reader,
                                          std::string_view field) {
   absl::StatusOr<nlohmann::json> value = reader->Read();
   if (!value.ok()) {
@@ -260,9 +265,9 @@ absl::StatusOr<Bytes> ChunkMetadata::ToMsgpack() const {
   // it in ToMsgpackInto() as well re-checked every nested id once per ancestor
   // level. ValidateName was 2.19% of profile, most of it that repetition.
   ABSL_RETURN_IF_ERROR(Validate());
-  MsgpackWriter writer;
-  ABSL_RETURN_IF_ERROR(ToMsgpackInto(&writer));
-  return writer.TakeBytes();
+  A11_CREATE_OR_RETURN(auto writer, MsgpackWriter::Create());
+  ABSL_RETURN_IF_ERROR(ToMsgpackInto(&*writer));
+  return writer->TakeBytes();
 }
 
 absl::Status ChunkMetadata::ToMsgpackInto(
@@ -279,31 +284,23 @@ absl::Status ChunkMetadata::ToMsgpackInto(
 absl::StatusOr<ChunkMetadata> ChunkMetadata::FromMsgpack(
     std::string_view bytes) {
   MsgpackReader reader(bytes);
-  ABSL_ASSIGN_OR_RETURN(nlohmann::json mimetype_value,
-                        ReadField(&reader, "ChunkMetadata.mimetype"));
-  ABSL_ASSIGN_OR_RETURN(std::string mimetype,
-                        JsonString(mimetype_value, "ChunkMetadata.mimetype"));
-  ABSL_ASSIGN_OR_RETURN(nlohmann::json timestamp_value,
-                        ReadField(&reader, "ChunkMetadata.timestamp"));
+  ABSL_ASSIGN_OR_RETURN(std::string_view mimetype_view,
+                        ReadStringField(&reader, "ChunkMetadata.mimetype"));
   std::optional<absl::Time> timestamp;
-  if (!timestamp_value.is_null()) {
-    if (!timestamp_value.is_number_integer()) {
+  if (!reader.TryReadNil()) {
+    absl::StatusOr<std::int64_t> micros = reader.ReadInt();
+    if (!micros.ok()) {
       return absl::InvalidArgumentError(
           "ChunkMetadata.timestamp must be integer microseconds or null");
     }
-    timestamp = absl::FromUnixMicros(timestamp_value.get<std::int64_t>());
+    timestamp = absl::FromUnixMicros(*micros);
   }
-  ABSL_ASSIGN_OR_RETURN(nlohmann::json attributes_value,
-                        ReadField(&reader, "ChunkMetadata.attributes"));
-  ABSL_ASSIGN_OR_RETURN(
-      ByteMap attributes,
-      DecodeByteMap(attributes_value, "ChunkMetadata.attributes"));
+  ABSL_ASSIGN_OR_RETURN(ByteMap attributes,
+                        DecodeByteMap(&reader, "ChunkMetadata.attributes"));
   ABSL_RETURN_IF_ERROR(reader.EnsureFullyConsumed());
-  ChunkMetadata result{.mimetype = std::move(mimetype),
+  return ChunkMetadata{.mimetype = std::string(mimetype_view),
                        .timestamp = timestamp,
                        .attributes = std::move(attributes)};
-  ABSL_RETURN_IF_ERROR(result.Validate());
-  return result;
 }
 
 size_t Chunk::ApproxBytes() const {
@@ -370,9 +367,9 @@ absl::StatusOr<Bytes> Chunk::ToMsgpack() const {
   // it in ToMsgpackInto() as well re-checked every nested id once per ancestor
   // level. ValidateName was 2.19% of profile, most of it that repetition.
   ABSL_RETURN_IF_ERROR(Validate());
-  MsgpackWriter writer;
-  ABSL_RETURN_IF_ERROR(ToMsgpackInto(&writer));
-  return writer.TakeBytes();
+  A11_CREATE_OR_RETURN(auto writer, MsgpackWriter::Create());
+  ABSL_RETURN_IF_ERROR(ToMsgpackInto(&*writer));
+  return writer->TakeBytes();
 }
 
 absl::Status Chunk::ToMsgpackInto(MsgpackWriter* absl_nonnull writer) const {
@@ -391,29 +388,25 @@ absl::Status Chunk::ToMsgpackInto(MsgpackWriter* absl_nonnull writer) const {
 
 absl::StatusOr<Chunk> Chunk::FromMsgpack(std::string_view bytes) {
   MsgpackReader reader(bytes);
-  ABSL_ASSIGN_OR_RETURN(nlohmann::json metadata_value,
-                        ReadField(&reader, "Chunk.metadata"));
   std::optional<ChunkMetadata> metadata;
-  if (!metadata_value.is_null()) {
-    ABSL_ASSIGN_OR_RETURN(Bytes encoded,
-                          GetBinary(metadata_value, "Chunk.metadata"));
+  if (!reader.TryReadNil()) {
+    ABSL_ASSIGN_OR_RETURN(std::string_view encoded, reader.ReadBinaryView());
     ABSL_ASSIGN_OR_RETURN(ChunkMetadata decoded,
                           ChunkMetadata::FromMsgpack(encoded));
     metadata = std::move(decoded);
   }
-  ABSL_ASSIGN_OR_RETURN(nlohmann::json ref_value,
-                        ReadField(&reader, "Chunk.ref"));
-  ABSL_ASSIGN_OR_RETURN(std::string ref, JsonString(ref_value, "Chunk.ref"));
+  ABSL_ASSIGN_OR_RETURN(std::string_view ref_view,
+                        ReadStringField(&reader, "Chunk.ref"));
   // The payload, read straight out of the buffer: this is the one field whose
   // size is unbounded, so it is the copy worth not making.
   ABSL_ASSIGN_OR_RETURN(std::string_view data_view, reader.ReadBinaryView());
-  std::string data(data_view);
   ABSL_RETURN_IF_ERROR(reader.EnsureFullyConsumed());
-  Chunk result{.metadata = std::move(metadata),
-               .ref = std::move(ref),
-               .data = std::move(data)};
-  ABSL_RETURN_IF_ERROR(result.Validate());
-  return result;
+  if (!ref_view.empty() && !data_view.empty()) {
+    return absl::InvalidArgumentError("Only one of ref or data may be set");
+  }
+  return Chunk{.metadata = std::move(metadata),
+               .ref = std::string(ref_view),
+               .data = std::string(data_view)};
 }
 
 absl::StatusOr<Chunk> MakeStatusChunk(const absl::Status& status,
@@ -565,9 +558,9 @@ absl::StatusOr<Bytes> NodeRef::ToMsgpack() const {
   // it in ToMsgpackInto() as well re-checked every nested id once per ancestor
   // level. ValidateName was 2.19% of profile, most of it that repetition.
   ABSL_RETURN_IF_ERROR(Validate());
-  MsgpackWriter writer;
-  ABSL_RETURN_IF_ERROR(ToMsgpackInto(&writer));
-  return writer.TakeBytes();
+  A11_CREATE_OR_RETURN(auto writer, MsgpackWriter::Create());
+  ABSL_RETURN_IF_ERROR(ToMsgpackInto(&*writer));
+  return writer->TakeBytes();
 }
 
 absl::Status NodeRef::ToMsgpackInto(MsgpackWriter* absl_nonnull writer) const {
@@ -589,32 +582,27 @@ absl::Status NodeRef::ToMsgpackInto(MsgpackWriter* absl_nonnull writer) const {
 
 absl::StatusOr<NodeRef> NodeRef::FromMsgpack(std::string_view bytes) {
   MsgpackReader reader(bytes);
-  ABSL_ASSIGN_OR_RETURN(nlohmann::json id_value,
-                        ReadField(&reader, "NodeRef.id"));
-  ABSL_ASSIGN_OR_RETURN(std::string id, JsonString(id_value, "NodeRef.id"));
-  ABSL_ASSIGN_OR_RETURN(nlohmann::json offset_value,
-                        ReadField(&reader, "NodeRef.offset"));
+  ABSL_ASSIGN_OR_RETURN(std::string_view id_view,
+                        ReadStringField(&reader, "NodeRef.id"));
   ABSL_ASSIGN_OR_RETURN(std::uint64_t offset,
-                        JsonUnsigned(offset_value, "NodeRef.offset"));
+                        ReadUintField(&reader, "NodeRef.offset"));
   if (offset > std::numeric_limits<std::uint32_t>::max()) {
     return absl::OutOfRangeError("NodeRef.offset exceeds uint32");
   }
-  ABSL_ASSIGN_OR_RETURN(nlohmann::json length_value,
-                        ReadField(&reader, "NodeRef.length"));
   std::optional<std::uint64_t> length;
-  if (!length_value.is_null()) {
+  if (!reader.TryReadNil()) {
     ABSL_ASSIGN_OR_RETURN(std::uint64_t parsed,
-                          JsonUnsigned(length_value, "NodeRef.length"));
+                          ReadUintField(&reader, "NodeRef.length"));
     length = parsed;
   }
-  ABSL_ASSIGN_OR_RETURN(auto storage_value,
-                        ReadField(&reader, "NodeRef.storage"));
   std::optional<StorageIdentity> storage;
-  if (!storage_value.is_null()) {
+  if (!reader.TryReadNil()) {
+    ABSL_ASSIGN_OR_RETURN(auto storage_value,
+                          ReadField(&reader, "NodeRef.storage"));
     ABSL_ASSIGN_OR_RETURN(storage, StorageIdentityFromJsonValue(storage_value));
   }
   ABSL_RETURN_IF_ERROR(reader.EnsureFullyConsumed());
-  NodeRef result{.id = std::move(id),
+  NodeRef result{.id = std::string(id_view),
                  .offset = static_cast<std::uint32_t>(offset),
                  .length = length,
                  .storage = std::move(storage)};
@@ -681,9 +669,9 @@ absl::StatusOr<Bytes> NodeFragment::ToMsgpack() const {
   // it in ToMsgpackInto() as well re-checked every nested id once per ancestor
   // level. ValidateName was 2.19% of profile, most of it that repetition.
   ABSL_RETURN_IF_ERROR(Validate());
-  MsgpackWriter writer;
-  ABSL_RETURN_IF_ERROR(ToMsgpackInto(&writer));
-  return writer.TakeBytes();
+  A11_CREATE_OR_RETURN(auto writer, MsgpackWriter::Create());
+  ABSL_RETURN_IF_ERROR(ToMsgpackInto(&*writer));
+  return writer->TakeBytes();
 }
 
 absl::Status NodeFragment::ToMsgpackInto(
@@ -707,14 +695,10 @@ absl::Status NodeFragment::ToMsgpackInto(
 
 absl::StatusOr<NodeFragment> NodeFragment::FromMsgpack(std::string_view bytes) {
   MsgpackReader reader(bytes);
-  ABSL_ASSIGN_OR_RETURN(nlohmann::json id_value,
-                        ReadField(&reader, "NodeFragment.id"));
-  ABSL_ASSIGN_OR_RETURN(std::string id,
-                        JsonString(id_value, "NodeFragment.id"));
-  ABSL_ASSIGN_OR_RETURN(nlohmann::json union_value,
-                        ReadField(&reader, "NodeFragment.data index"));
+  ABSL_ASSIGN_OR_RETURN(std::string_view id_view,
+                        ReadStringField(&reader, "NodeFragment.id"));
   ABSL_ASSIGN_OR_RETURN(std::uint64_t union_index,
-                        JsonUnsigned(union_value, "NodeFragment.data index"));
+                        ReadUintField(&reader, "NodeFragment.data index"));
   if (union_index > 1) {
     return absl::FailedPreconditionError(
         "Invalid union index; expected 0 for Chunk or 1 for NodeRef");
@@ -731,30 +715,27 @@ absl::StatusOr<NodeFragment> NodeFragment::FromMsgpack(std::string_view bytes) {
     ABSL_ASSIGN_OR_RETURN(NodeRef node_ref, NodeRef::FromMsgpack(encoded));
     data = std::move(node_ref);
   }
-  ABSL_ASSIGN_OR_RETURN(nlohmann::json seq_value,
-                        ReadField(&reader, "NodeFragment.seq"));
   std::optional<std::uint32_t> seq;
-  if (!seq_value.is_null()) {
+  if (!reader.TryReadNil()) {
     ABSL_ASSIGN_OR_RETURN(std::uint64_t parsed,
-                          JsonUnsigned(seq_value, "NodeFragment.seq"));
+                          ReadUintField(&reader, "NodeFragment.seq"));
     if (parsed > std::numeric_limits<std::uint32_t>::max()) {
       return absl::OutOfRangeError("NodeFragment.seq exceeds uint32");
     }
     seq = static_cast<std::uint32_t>(parsed);
   }
-  ABSL_ASSIGN_OR_RETURN(nlohmann::json continued_value,
-                        ReadField(&reader, "NodeFragment.continued"));
-  if (!continued_value.is_boolean()) {
+  absl::StatusOr<bool> continued = reader.ReadBool();
+  if (!continued.ok()) {
     return absl::InvalidArgumentError("NodeFragment.continued must be bool");
   }
-  const bool continued = continued_value.get<bool>();
   ABSL_RETURN_IF_ERROR(reader.EnsureFullyConsumed());
-  NodeFragment result{.id = std::move(id),
+  if (!id_view.empty()) {
+    ABSL_RETURN_IF_ERROR(ValidateName(id_view));
+  }
+  return NodeFragment{.id = std::string(id_view),
                       .data = std::move(data),
                       .seq = seq,
-                      .continued = continued};
-  ABSL_RETURN_IF_ERROR(result.Validate());
-  return result;
+                      .continued = *continued};
 }
 
 size_t Port::ApproxBytes() const {
@@ -779,9 +760,9 @@ absl::StatusOr<Bytes> Port::ToMsgpack() const {
   // it in ToMsgpackInto() as well re-checked every nested id once per ancestor
   // level. ValidateName was 2.19% of profile, most of it that repetition.
   ABSL_RETURN_IF_ERROR(Validate());
-  MsgpackWriter writer;
-  ABSL_RETURN_IF_ERROR(ToMsgpackInto(&writer));
-  return writer.TakeBytes();
+  A11_CREATE_OR_RETURN(auto writer, MsgpackWriter::Create());
+  ABSL_RETURN_IF_ERROR(ToMsgpackInto(&*writer));
+  return writer->TakeBytes();
 }
 
 absl::Status Port::ToMsgpackInto(MsgpackWriter* absl_nonnull writer) const {
@@ -791,13 +772,12 @@ absl::Status Port::ToMsgpackInto(MsgpackWriter* absl_nonnull writer) const {
 
 absl::StatusOr<Port> Port::FromMsgpack(std::string_view bytes) {
   MsgpackReader reader(bytes);
-  ABSL_ASSIGN_OR_RETURN(nlohmann::json name_value,
-                        ReadField(&reader, "Port.name"));
-  ABSL_ASSIGN_OR_RETURN(std::string name, JsonString(name_value, "Port.name"));
-  ABSL_ASSIGN_OR_RETURN(nlohmann::json id_value, ReadField(&reader, "Port.id"));
-  ABSL_ASSIGN_OR_RETURN(std::string id, JsonString(id_value, "Port.id"));
+  ABSL_ASSIGN_OR_RETURN(std::string_view name_view,
+                        ReadStringField(&reader, "Port.name"));
+  ABSL_ASSIGN_OR_RETURN(std::string_view id_view,
+                        ReadStringField(&reader, "Port.id"));
   ABSL_RETURN_IF_ERROR(reader.EnsureFullyConsumed());
-  Port result{.name = std::move(name), .id = std::move(id)};
+  Port result{.name = std::string(name_view), .id = std::string(id_view)};
   ABSL_RETURN_IF_ERROR(result.Validate());
   return result;
 }
@@ -849,9 +829,9 @@ absl::StatusOr<Bytes> ActionMessage::ToMsgpack() const {
   // it in ToMsgpackInto() as well re-checked every nested id once per ancestor
   // level. ValidateName was 2.19% of profile, most of it that repetition.
   ABSL_RETURN_IF_ERROR(Validate());
-  MsgpackWriter writer;
-  ABSL_RETURN_IF_ERROR(ToMsgpackInto(&writer));
-  return writer.TakeBytes();
+  A11_CREATE_OR_RETURN(auto writer, MsgpackWriter::Create());
+  ABSL_RETURN_IF_ERROR(ToMsgpackInto(&*writer));
+  return writer->TakeBytes();
 }
 
 absl::Status ActionMessage::ToMsgpackInto(
@@ -871,24 +851,20 @@ absl::Status ActionMessage::ToMsgpackInto(
 absl::StatusOr<ActionMessage> ActionMessage::FromMsgpack(
     std::string_view bytes) {
   MsgpackReader reader(bytes);
-  ABSL_ASSIGN_OR_RETURN(nlohmann::json id_value,
-                        ReadField(&reader, "ActionMessage.id"));
-  ABSL_ASSIGN_OR_RETURN(std::string id,
-                        JsonString(id_value, "ActionMessage.id"));
-  ABSL_ASSIGN_OR_RETURN(nlohmann::json name_value,
-                        ReadField(&reader, "ActionMessage.name"));
-  ABSL_ASSIGN_OR_RETURN(std::string name,
-                        JsonString(name_value, "ActionMessage.name"));
+  ABSL_ASSIGN_OR_RETURN(std::string_view id_view,
+                        ReadStringField(&reader, "ActionMessage.id"));
+  ABSL_ASSIGN_OR_RETURN(std::string_view name_view,
+                        ReadStringField(&reader, "ActionMessage.name"));
   auto decode_ports =
       [&reader](std::string_view field) -> absl::StatusOr<std::vector<Port>> {
-    ABSL_ASSIGN_OR_RETURN(nlohmann::json values, ReadField(&reader, field));
-    if (!values.is_array()) {
+    absl::StatusOr<size_t> count = reader.ReadArrayLength();
+    if (!count.ok()) {
       return absl::InvalidArgumentError(absl::StrCat(field, " must be a list"));
     }
     std::vector<Port> result;
-    result.reserve(values.size());
-    for (const nlohmann::json& value : values) {
-      ABSL_ASSIGN_OR_RETURN(Bytes encoded, GetBinary(value, field));
+    result.reserve(*count);
+    for (size_t index = 0; index < *count; ++index) {
+      ABSL_ASSIGN_OR_RETURN(std::string_view encoded, reader.ReadBinaryView());
       ABSL_ASSIGN_OR_RETURN(Port port, Port::FromMsgpack(encoded));
       result.push_back(std::move(port));
     }
@@ -898,18 +874,20 @@ absl::StatusOr<ActionMessage> ActionMessage::FromMsgpack(
                         decode_ports("ActionMessage.inputs"));
   ABSL_ASSIGN_OR_RETURN(std::vector<Port> outputs,
                         decode_ports("ActionMessage.outputs"));
-  ABSL_ASSIGN_OR_RETURN(nlohmann::json headers_value,
-                        ReadField(&reader, "ActionMessage.headers"));
   ABSL_ASSIGN_OR_RETURN(ByteMap headers,
-                        DecodeByteMap(headers_value, "ActionMessage.headers"));
+                        DecodeByteMap(&reader, "ActionMessage.headers"));
   ABSL_RETURN_IF_ERROR(reader.EnsureFullyConsumed());
-  ActionMessage result{.id = std::move(id),
-                       .name = std::move(name),
+  if (!id_view.empty()) {
+    ABSL_RETURN_IF_ERROR(ValidateName(id_view));
+  }
+  if (!name_view.empty()) {
+    ABSL_RETURN_IF_ERROR(ValidateName(name_view));
+  }
+  return ActionMessage{.id = std::string(id_view),
+                       .name = std::string(name_view),
                        .inputs = std::move(inputs),
                        .outputs = std::move(outputs),
                        .headers = std::move(headers)};
-  ABSL_RETURN_IF_ERROR(result.Validate());
-  return result;
 }
 
 size_t WireMessage::ApproxBytes() const {
@@ -1018,9 +996,9 @@ absl::StatusOr<Bytes> WireMessage::ToMsgpack() const {
   // it in ToMsgpackInto() as well re-checked every nested id once per ancestor
   // level. ValidateName was 2.19% of profile, most of it that repetition.
   ABSL_RETURN_IF_ERROR(Validate());
-  MsgpackWriter writer;
-  ABSL_RETURN_IF_ERROR(ToMsgpackInto(&writer));
-  return writer.TakeBytes();
+  A11_CREATE_OR_RETURN(auto writer, MsgpackWriter::Create());
+  ABSL_RETURN_IF_ERROR(ToMsgpackInto(&*writer));
+  return writer->TakeBytes();
 }
 
 absl::Status WireMessage::ToMsgpackInto(
@@ -1043,10 +1021,8 @@ absl::Status WireMessage::ToMsgpackInto(
 
 absl::StatusOr<WireMessage> WireMessage::FromMsgpack(std::string_view bytes) {
   MsgpackReader reader(bytes);
-  ABSL_ASSIGN_OR_RETURN(nlohmann::json version_value,
-                        ReadField(&reader, "WireMessage.version"));
   ABSL_ASSIGN_OR_RETURN(std::uint64_t version,
-                        JsonUnsigned(version_value, "WireMessage.version"));
+                        ReadUintField(&reader, "WireMessage.version"));
   if (version != kVersion) {
     return absl::InvalidArgumentError(
         absl::StrCat("Invalid serialized WireMessage version: ", version));
@@ -1083,16 +1059,12 @@ absl::StatusOr<WireMessage> WireMessage::FromMsgpack(std::string_view bytes) {
   ABSL_ASSIGN_OR_RETURN(
       std::vector<ActionMessage> actions,
       decode_binary_list("WireMessage.actions", ActionMessage::FromMsgpack));
-  ABSL_ASSIGN_OR_RETURN(nlohmann::json headers_value,
-                        ReadField(&reader, "WireMessage.headers"));
   ABSL_ASSIGN_OR_RETURN(ByteMap headers,
-                        DecodeByteMap(headers_value, "WireMessage.headers"));
+                        DecodeByteMap(&reader, "WireMessage.headers"));
   ABSL_RETURN_IF_ERROR(reader.EnsureFullyConsumed());
-  WireMessage result{.node_fragments = std::move(fragments),
+  return WireMessage{.node_fragments = std::move(fragments),
                      .actions = std::move(actions),
                      .headers = std::move(headers)};
-  ABSL_RETURN_IF_ERROR(result.Validate());
-  return result;
 }
 
 bool IsHalfCloseMessage(const WireMessage& message) {

@@ -268,7 +268,7 @@ void StoresSuite(Recorder& recorder, double scale) {
   const std::string payload(256, 'x');
 
   if (Wanted("put")) {
-    auto store = *stores::LocalChunkStore::Create("bench-put");
+    auto store = *stores::LocalChunkStore::CreateShared("bench-put");
     const std::int64_t iterations = Scaled(200000, scale, 1000);
     recorder.Add({.suite = "stores",
                   .name = "put",
@@ -289,8 +289,8 @@ void StoresSuite(Recorder& recorder, double scale) {
     if (!Wanted("put_many")) {
       break;
     }
-    auto store =
-        *stores::LocalChunkStore::Create(absl::StrCat("bench-many-", batch));
+    auto store = *stores::LocalChunkStore::CreateShared(
+        absl::StrCat("bench-many-", batch));
     const std::int64_t calls = Scaled(40000 / batch, scale, 20);
     recorder.Add(
         {.suite = "stores",
@@ -313,7 +313,8 @@ void StoresSuite(Recorder& recorder, double scale) {
   }
 
   if (Wanted("writer_admission")) {
-    auto store = *stores::LocalChunkStore::Create("bench-writer-admission");
+    auto store =
+        *stores::LocalChunkStore::CreateShared("bench-writer-admission");
     auto writer = stores::ChunkStoreWriter::Create(store);
     CHECK_OK(writer.status());
     const auto metrics = Latency(
@@ -337,7 +338,7 @@ void StoresSuite(Recorder& recorder, double scale) {
   // of headroom in.
   const std::int64_t count = Scaled(200000, scale, 1000);
   const auto fill = [&](const std::string& id) {
-    auto store = *stores::LocalChunkStore::Create(id);
+    auto store = *stores::LocalChunkStore::CreateShared(id);
     for (std::int64_t start = 0; start < count; start += 500) {
       const std::int64_t size = std::min<std::int64_t>(500, count - start);
       std::vector<data::NodeFragment> fragments;
@@ -441,8 +442,8 @@ void StoresSuite(Recorder& recorder, double scale) {
     const double slope = MemorySlope(
         [&](std::int64_t n) {
           for (std::int64_t index = 0; index < n; ++index) {
-            auto store =
-                stores::LocalChunkStore::Create(absl::StrCat("empty-", made++));
+            auto store = stores::LocalChunkStore::CreateShared(
+                absl::StrCat("empty-", made++));
             if (store.ok()) {
               held.push_back(*store);
             }
@@ -457,7 +458,7 @@ void StoresSuite(Recorder& recorder, double scale) {
   }
 
   if (Wanted("stored_fragment")) {
-    auto store = *stores::LocalChunkStore::Create("bench-resident");
+    auto store = *stores::LocalChunkStore::CreateShared("bench-resident");
     std::uint32_t written = 0;
     std::string trail;
     const std::int64_t stage = Scaled(20000, scale, 2000);
@@ -500,20 +501,20 @@ void NodesSuite(Recorder& recorder, double scale) {
                   .name = "node_create",
                   .metrics = Throughput(
                       [&](std::int64_t index) {
-                        auto store = stores::LocalChunkStore::Create(
+                        auto store = stores::LocalChunkStore::CreateShared(
                             absl::StrCat("created-", index));
                         if (!store.ok()) {
                           return;
                         }
-                        auto node = nodes::AsyncNode::Create(*store);
+                        auto node = nodes::AsyncNode::CreateShared(*store);
                         (void)node;
                       },
                       iterations, iterations / 10)});
   }
 
   {
-    auto store = *stores::LocalChunkStore::Create("bench-write");
-    auto node = *nodes::AsyncNode::Create(store);
+    auto store = *stores::LocalChunkStore::CreateShared("bench-write");
+    auto node = *nodes::AsyncNode::CreateShared(store);
     const std::int64_t iterations = Scaled(100000, scale, 1000);
     recorder.Add(
         {.suite = "nodes",
@@ -529,9 +530,9 @@ void NodesSuite(Recorder& recorder, double scale) {
   }
 
   for (const bool preserve_object : {false, true}) {
-    auto store = *stores::LocalChunkStore::Create(absl::StrCat(
+    auto store = *stores::LocalChunkStore::CreateShared(absl::StrCat(
         "bench-object-round-trip-", preserve_object ? "preserved" : "encoded"));
-    auto node = *nodes::AsyncNode::Create(store);
+    auto node = *nodes::AsyncNode::CreateShared(store);
     const data::ChunkMetadata value{
         .mimetype = "application/octet-stream",
         .attributes = {{"source", "native-object-control"}}};
@@ -566,8 +567,8 @@ void NodesSuite(Recorder& recorder, double scale) {
 
   {
     const std::int64_t count = Scaled(100000, scale, 1000);
-    auto store = *stores::LocalChunkStore::Create("bench-read");
-    auto node = *nodes::AsyncNode::Create(store);
+    auto store = *stores::LocalChunkStore::CreateShared("bench-read");
+    auto node = *nodes::AsyncNode::CreateShared(store);
     for (std::int64_t index = 0; index < count; ++index) {
       auto seq = node->PutChunk(token, std::nullopt, index == count - 1)
                      .Await(Deadline());
@@ -592,8 +593,8 @@ void NodesSuite(Recorder& recorder, double scale) {
   {
     // Measure batched node reads without Python binding overhead.
     const std::int64_t count = Scaled(100000, scale, 1000);
-    auto store = *stores::LocalChunkStore::Create("bench-read-batched");
-    auto node = *nodes::AsyncNode::Create(store);
+    auto store = *stores::LocalChunkStore::CreateShared("bench-read-batched");
+    auto node = *nodes::AsyncNode::CreateShared(store);
     for (std::int64_t index = 0; index < count; ++index) {
       auto seq = node->PutChunk(token, std::nullopt, index == count - 1)
                      .Await(Deadline());
@@ -647,12 +648,12 @@ void NodesSuite(Recorder& recorder, double scale) {
     const double slope = MemorySlope(
         [&](std::int64_t n) {
           for (std::int64_t index = 0; index < n; ++index) {
-            auto store = stores::LocalChunkStore::Create(
+            auto store = stores::LocalChunkStore::CreateShared(
                 absl::StrCat("resident-", made++));
             if (!store.ok()) {
               continue;
             }
-            auto node = nodes::AsyncNode::Create(*store);
+            auto node = nodes::AsyncNode::CreateShared(*store);
             if (node.ok()) {
               held.push_back(*node);
             }
@@ -902,41 +903,42 @@ void ActionsSuite(Recorder& recorder, double scale) {
   // The same data movement, with no action around it: two nodes, a write and a
   // read each way. The gap against local_action[1in/1out] is what the action
   // layer charges for carrying it.
-  recorder.Add(
-      {.suite = "actions",
-       .name = "node_pair_echo",
-       .metrics = Latency(
-           [&](std::int64_t index) {
-             auto store_a =
-                 stores::LocalChunkStore::Create(absl::StrCat("np-a-", index));
-             auto store_b =
-                 stores::LocalChunkStore::Create(absl::StrCat("np-b-", index));
-             if (!store_a.ok() || !store_b.ok()) {
-               return;
-             }
-             auto first = nodes::AsyncNode::Create(*store_a);
-             auto second = nodes::AsyncNode::Create(*store_b);
-             if (!first.ok() || !second.ok()) {
-               return;
-             }
-             auto wrote = (*first)
+  recorder.Add({.suite = "actions",
+                .name = "node_pair_echo",
+                .metrics = Latency(
+                    [&](std::int64_t index) {
+                      auto store_a = stores::LocalChunkStore::CreateShared(
+                          absl::StrCat("np-a-", index));
+                      auto store_b = stores::LocalChunkStore::CreateShared(
+                          absl::StrCat("np-b-", index));
+                      if (!store_a.ok() || !store_b.ok()) {
+                        return;
+                      }
+                      auto first = nodes::AsyncNode::CreateShared(*store_a);
+                      auto second = nodes::AsyncNode::CreateShared(*store_b);
+                      if (!first.ok() || !second.ok()) {
+                        return;
+                      }
+                      auto wrote =
+                          (*first)
                               ->PutChunk(data::Chunk{.data = "payload"},
                                          std::nullopt, true)
                               .Await(Deadline());
-             (void)wrote;
-             auto read = (*first)->NextChunk().Await(Deadline());
-             if (!read.ok() || !read->has_value()) {
-               return;
-             }
-             auto echoed = (*second)
-                               ->PutChunk(std::move(**read), std::nullopt, true)
-                               .Await(Deadline());
-             (void)echoed;
-             auto back = (*second)->NextChunk().Await(Deadline());
-             (void)back;
-           },
-           iterations, iterations / 10),
-       .params = {}});
+                      (void)wrote;
+                      auto read = (*first)->NextChunk().Await(Deadline());
+                      if (!read.ok() || !read->has_value()) {
+                        return;
+                      }
+                      auto echoed =
+                          (*second)
+                              ->PutChunk(std::move(**read), std::nullopt, true)
+                              .Await(Deadline());
+                      (void)echoed;
+                      auto back = (*second)->NextChunk().Await(Deadline());
+                      (void)back;
+                    },
+                    iterations, iterations / 10),
+                .params = {}});
 }
 
 // ---------------------------------------------------------------------------
@@ -1563,7 +1565,7 @@ std::optional<BenchPair> HttpSseVariantPair(
     return std::nullopt;
   }
   absl::StatusOr<std::shared_ptr<net::HttpSseClientWireStream>> client =
-      net::HttpSseClientWireStream::Create(
+      net::HttpSseClientWireStream::CreateShared(
           absl::StrCat("http://127.0.0.1:", (*server)->port()),
           std::move(client_options));
   if (!client.ok()) {
@@ -2341,7 +2343,7 @@ void ServerSuite(Recorder& recorder, double scale) {
       continue;
     }
     absl::StatusOr<std::shared_ptr<service::Service>> service =
-        service::Service::Create(registry);
+        service::Service::CreateShared(registry);
     if (!service.ok()) {
       std::fprintf(stderr, "  skip server: %s\n",
                    service.status().ToString().c_str());
@@ -2401,7 +2403,7 @@ void ServerSuite(Recorder& recorder, double scale) {
         break;
       }
       absl::StatusOr<std::shared_ptr<service::Session>> session =
-          service::Session::Create();
+          service::Session::CreateShared();
       if (!session.ok()) {
         ready = false;
         break;
@@ -2758,7 +2760,7 @@ FlowRun RunOneFlow(
     return ran;
   }
   absl::StatusOr<std::shared_ptr<nodes::NodeMap>> map =
-      nodes::NodeMap::Create();
+      nodes::NodeMap::CreateShared();
   if (!map.ok()) {
     ran.status = map.status();
     return ran;
@@ -2906,7 +2908,7 @@ FlowRun RunMatchedEcho(const actions::ActionSchema& schema,
                        const std::shared_ptr<actions::ActionRegistry>& registry,
                        std::int64_t index) {
   FlowRun ran;
-  auto map = nodes::NodeMap::Create();
+  auto map = nodes::NodeMap::CreateShared();
   if (!map.ok()) {
     ran.status = map.status();
     return ran;
@@ -3319,7 +3321,7 @@ void FlowSuite(Recorder& recorder, double scale) {
     const double rss_slope = MemorySlope(
         [&](std::int64_t count) {
           for (std::int64_t i = 0; i < count; ++i) {
-            auto map = nodes::NodeMap::Create();
+            auto map = nodes::NodeMap::CreateShared();
             CHECK_OK(map.status());
             auto action = actions::Action::Create(
                 *schema, absl::StrCat("parked", live.size()), *handler, *map,

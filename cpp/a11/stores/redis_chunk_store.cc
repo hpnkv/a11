@@ -15,6 +15,7 @@
 #include "a11/stores/redis_chunk_store.h"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -29,6 +30,7 @@
 #include <variant>
 #include <vector>
 
+#include <absl/base/no_destructor.h>
 #include <absl/container/flat_hash_set.h>
 #include <absl/status/status.h>
 #include <absl/status/status_macros.h>
@@ -36,6 +38,7 @@
 #include <absl/strings/match.h>
 #include <absl/strings/str_cat.h>
 #include <absl/time/time.h>
+#include <openssl/sha.h>
 
 #include "a11/concurrency/executor.h"
 #include "a11/concurrency/future.h"
@@ -52,8 +55,28 @@ namespace {
 constexpr size_t kMaximumLuaNextBatch = 1024;
 constexpr std::string_view kTombstoneReference = "__tombstone__";
 
-std::string ScriptText() {
-  return std::string(internal::kRedisChunkStoreScript);
+const std::shared_ptr<const std::string>& SharedScriptText() {
+  static const absl::NoDestructor<std::shared_ptr<const std::string>> script(
+      std::make_shared<const std::string>(internal::kRedisChunkStoreScript));
+  return *script;
+}
+
+std::string_view ScriptSha1() {
+  static const absl::NoDestructor<std::string> sha1([] {
+    std::array<unsigned char, SHA_DIGEST_LENGTH> digest{};
+    SHA1(reinterpret_cast<const unsigned char*>(
+             internal::kRedisChunkStoreScript.data()),
+         internal::kRedisChunkStoreScript.size(), digest.data());
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string hex;
+    hex.resize(digest.size() * 2);
+    for (size_t index = 0; index < digest.size(); ++index) {
+      hex[index * 2] = kHex[digest[index] >> 4U];
+      hex[index * 2 + 1] = kHex[digest[index] & 0x0fU];
+    }
+    return hex;
+  }());
+  return *sha1;
 }
 
 absl::Status ProtocolError(std::string_view message) {
@@ -353,7 +376,7 @@ std::vector<std::string> RedisChunkStoreKeys::ScriptKeys() const {
   return {metadata, stream, sequence_index, arrival_index, blobs, events};
 }
 
-absl::StatusOr<std::shared_ptr<RedisChunkStore>> RedisChunkStore::Create(
+absl::StatusOr<std::shared_ptr<RedisChunkStore>> RedisChunkStore::CreateShared(
     std::string node_id, std::shared_ptr<redis::Client> client,
     RedisChunkStoreOptions options) {
   ABSL_RETURN_IF_ERROR(data::ValidateName(node_id));
@@ -372,33 +395,35 @@ absl::StatusOr<std::shared_ptr<RedisChunkStore>> RedisChunkStore::Create(
       .blobs = absl::StrCat(base, ":blobs"),
       .events = absl::StrCat(base, ":events"),
   };
-  return std::make_shared<RedisChunkStore>(
-      ConstructorToken{}, std::move(node_id), std::move(client),
-      std::move(options), std::move(keys));
+  return a11::Factory<RedisChunkStore>::CreateShared<InitMode::kConstruct>(
+      std::move(node_id), std::move(client), std::move(options),
+      std::move(keys));
 }
 
-absl::StatusOr<std::shared_ptr<RedisChunkStore>> RedisChunkStore::Create(
+absl::StatusOr<std::shared_ptr<RedisChunkStore>> RedisChunkStore::CreateShared(
     std::string node_id, std::shared_ptr<redis::Client> client) {
   ABSL_ASSIGN_OR_RETURN(RedisChunkStoreOptions options,
                         RedisChunkStoreOptions::FromEnvironment());
-  return Create(std::move(node_id), std::move(client), std::move(options));
+  return CreateShared(std::move(node_id), std::move(client),
+                      std::move(options));
 }
 
-absl::StatusOr<std::shared_ptr<RedisChunkStore>> RedisChunkStore::Create(
+absl::StatusOr<std::shared_ptr<RedisChunkStore>> RedisChunkStore::CreateShared(
     std::string node_id) {
   ABSL_ASSIGN_OR_RETURN(std::shared_ptr<redis::Client> client,
                         redis::DefaultClient());
-  return Create(std::move(node_id), std::move(client));
+  return CreateShared(std::move(node_id), std::move(client));
 }
 
 a11::Future<data::NodeFragment> RedisChunkStore::Read(ReadKind kind,
                                                       std::uint64_t value,
                                                       absl::Time deadline) {
   const std::shared_ptr<redis::Client> client = client_;
-  const RedisChunkStoreKeys keys = keys_;
+  const std::shared_ptr<const std::vector<std::string>> script_keys =
+      script_keys_;
   const std::string node_id = node_id_;
   return a11::Submit<data::NodeFragment>(
-      [client, keys, node_id, kind, value,
+      [client, script_keys, node_id, kind, value,
        deadline]() -> absl::StatusOr<data::NodeFragment> {
         std::shared_ptr<redis::Subscription> subscription;
         const std::string kind_text =
@@ -411,8 +436,9 @@ a11::Future<data::NodeFragment> RedisChunkStore::Read(ReadKind kind,
           ABSL_ASSIGN_OR_RETURN(
               redis::Reply reply,
               client
-                  ->Eval(ScriptText(), keys.ScriptKeys(),
-                         {"lookup", node_id, kind_text, value_text}, deadline)
+                  ->EvalShaWithFallback(
+                      ScriptSha1(), SharedScriptText(), *script_keys,
+                      {"lookup", node_id, kind_text, value_text}, deadline)
                   .Await());
           ABSL_ASSIGN_OR_RETURN(const std::vector<redis::Reply>* elements,
                                 ResultElements(reply));
@@ -456,7 +482,7 @@ a11::Future<data::NodeFragment> RedisChunkStore::Read(ReadKind kind,
           if (subscription == nullptr) {
             ABSL_ASSIGN_OR_RETURN(
                 std::shared_ptr<redis::Subscription> subscribed,
-                client->Subscribe(keys.events, deadline).Await());
+                client->Subscribe((*script_keys)[5], deadline).Await());
             subscription = std::move(subscribed);
             // Re-read after the subscription acknowledgement. A mutation that
             // happened before this listener existed is then visible without
@@ -489,10 +515,11 @@ RedisChunkStore::Next(absl::Time deadline, size_t limit) {
         absl::InvalidArgumentError("limit must be positive"));
   }
   const std::shared_ptr<redis::Client> client = client_;
-  const RedisChunkStoreKeys keys = keys_;
+  const std::shared_ptr<const std::vector<std::string>> script_keys =
+      script_keys_;
   const std::string node_id = node_id_;
   return a11::Submit<std::vector<std::optional<data::NodeFragment>>>(
-      [client, keys, node_id, deadline, limit]()
+      [client, script_keys, node_id, deadline, limit]()
           -> absl::StatusOr<std::vector<std::optional<data::NodeFragment>>> {
         std::shared_ptr<redis::Subscription> subscription;
         std::vector<std::optional<data::NodeFragment>> fragments;
@@ -505,9 +532,9 @@ RedisChunkStore::Next(absl::Time deadline, size_t limit) {
           const size_t page_limit = std::min(remaining, kMaximumLuaNextBatch);
           absl::StatusOr<redis::Reply> reply =
               client
-                  ->Eval(ScriptText(), keys.ScriptKeys(),
-                         {"next", node_id, std::to_string(page_limit)},
-                         deadline)
+                  ->EvalShaWithFallback(
+                      ScriptSha1(), SharedScriptText(), *script_keys,
+                      {"next", node_id, std::to_string(page_limit)}, deadline)
                   .Await();
           if (!reply.ok()) {
             if (!fragments.empty()) {
@@ -546,7 +573,7 @@ RedisChunkStore::Next(absl::Time deadline, size_t limit) {
 
           if (subscription == nullptr) {
             absl::StatusOr<std::shared_ptr<redis::Subscription>> subscribed =
-                client->Subscribe(keys.events, deadline).Await();
+                client->Subscribe((*script_keys)[5], deadline).Await();
             if (!subscribed.ok()) {
               if (!fragments.empty()) {
                 return fragments;
@@ -581,11 +608,12 @@ a11::Future<std::uint32_t> RedisChunkStore::Put(data::NodeFragment fragment) {
 a11::Future<std::vector<std::uint32_t>> RedisChunkStore::PutMany(
     std::vector<data::NodeFragment> fragments) {
   const std::shared_ptr<redis::Client> client = client_;
-  const RedisChunkStoreKeys keys = keys_;
+  const std::shared_ptr<const std::vector<std::string>> script_keys =
+      script_keys_;
   const RedisChunkStoreOptions options = options_;
   const std::string node_id = node_id_;
   return a11::Submit<std::vector<std::uint32_t>>(
-      [client, keys, options, node_id,
+      [client, script_keys, options, node_id,
        fragments = std::move(
            fragments)]() mutable -> absl::StatusOr<std::vector<std::uint32_t>> {
         constexpr size_t kArgumentsPerFragment = 5;
@@ -658,7 +686,9 @@ a11::Future<std::vector<std::uint32_t>> RedisChunkStore::PutMany(
 
         ABSL_ASSIGN_OR_RETURN(
             redis::Reply reply,
-            client->Eval(ScriptText(), keys.ScriptKeys(), std::move(arguments))
+            client
+                ->EvalShaWithFallback(ScriptSha1(), SharedScriptText(),
+                                      *script_keys, std::move(arguments))
                 .Await());
         ABSL_ASSIGN_OR_RETURN(const std::vector<redis::Reply>* elements,
                               ResultElements(reply));
@@ -685,15 +715,18 @@ a11::Future<std::vector<std::uint32_t>> RedisChunkStore::PutMany(
 
 a11::Future<data::NodeFragment> RedisChunkStore::ClearData(std::uint32_t seq) {
   const std::shared_ptr<redis::Client> client = client_;
-  const RedisChunkStoreKeys keys = keys_;
+  const std::shared_ptr<const std::vector<std::string>> script_keys =
+      script_keys_;
   const std::string node_id = node_id_;
   return a11::Submit<data::NodeFragment>(
-      [client, keys, node_id, seq]() -> absl::StatusOr<data::NodeFragment> {
+      [client, script_keys, node_id,
+       seq]() -> absl::StatusOr<data::NodeFragment> {
         ABSL_ASSIGN_OR_RETURN(
             redis::Reply reply,
             client
-                ->Eval(ScriptText(), keys.ScriptKeys(),
-                       {"clear", node_id, std::to_string(seq)})
+                ->EvalShaWithFallback(ScriptSha1(), SharedScriptText(),
+                                      *script_keys,
+                                      {"clear", node_id, std::to_string(seq)})
                 .Await());
         ABSL_ASSIGN_OR_RETURN(const std::vector<redis::Reply>* elements,
                               ResultElements(reply));
@@ -704,16 +737,18 @@ a11::Future<data::NodeFragment> RedisChunkStore::ClearData(std::uint32_t seq) {
 a11::Future<std::uint32_t> RedisChunkStore::GetSeqForArrivalOrder(
     std::uint64_t arrival_order) {
   const std::shared_ptr<redis::Client> client = client_;
-  const RedisChunkStoreKeys keys = keys_;
+  const std::shared_ptr<const std::vector<std::string>> script_keys =
+      script_keys_;
   const std::string node_id = node_id_;
   return a11::Submit<std::uint32_t>(
-      [client, keys, node_id,
+      [client, script_keys, node_id,
        arrival_order]() -> absl::StatusOr<std::uint32_t> {
         ABSL_ASSIGN_OR_RETURN(
             redis::Reply reply,
             client
-                ->Eval(ScriptText(), keys.ScriptKeys(),
-                       {"arrival_seq", node_id, std::to_string(arrival_order)})
+                ->EvalShaWithFallback(
+                    ScriptSha1(), SharedScriptText(), *script_keys,
+                    {"arrival_seq", node_id, std::to_string(arrival_order)})
                 .Await());
         ABSL_ASSIGN_OR_RETURN(const std::vector<redis::Reply>* elements,
                               ResultElements(reply));
@@ -725,14 +760,17 @@ a11::Future<std::uint32_t> RedisChunkStore::GetSeqForArrivalOrder(
 
 a11::Future<std::optional<std::uint32_t>> RedisChunkStore::GetFinalSeq() {
   const std::shared_ptr<redis::Client> client = client_;
-  const RedisChunkStoreKeys keys = keys_;
+  const std::shared_ptr<const std::vector<std::string>> script_keys =
+      script_keys_;
   const std::string node_id = node_id_;
   return a11::Submit<std::optional<std::uint32_t>>(
-      [client, keys,
+      [client, script_keys,
        node_id]() -> absl::StatusOr<std::optional<std::uint32_t>> {
         ABSL_ASSIGN_OR_RETURN(
             redis::Reply reply,
-            client->Eval(ScriptText(), keys.ScriptKeys(), {"final", node_id})
+            client
+                ->EvalShaWithFallback(ScriptSha1(), SharedScriptText(),
+                                      *script_keys, {"final", node_id})
                 .Await());
         ABSL_ASSIGN_OR_RETURN(const std::vector<redis::Reply>* elements,
                               ResultElements(reply));
@@ -745,9 +783,10 @@ a11::Future<std::optional<std::uint32_t>> RedisChunkStore::GetFinalSeq() {
 a11::Future<absl::Status> RedisChunkStore::CloseWritesWithStatus(
     absl::Status status, bool return_status_if_already_closed) {
   const std::shared_ptr<redis::Client> client = client_;
-  const RedisChunkStoreKeys keys = keys_;
+  const std::shared_ptr<const std::vector<std::string>> script_keys =
+      script_keys_;
   const std::string node_id = node_id_;
-  return a11::Submit<absl::Status>([client, keys, node_id,
+  return a11::Submit<absl::Status>([client, script_keys, node_id,
                                     status = std::move(status),
                                     return_status_if_already_closed]() mutable
                                        -> absl::StatusOr<absl::Status> {
@@ -759,9 +798,10 @@ a11::Future<absl::Status> RedisChunkStore::CloseWritesWithStatus(
     }
     absl::StatusOr<redis::Reply> reply =
         client
-            ->Eval(ScriptText(), keys.ScriptKeys(),
-                   {"close", node_id, std::move(*encoded),
-                    return_status_if_already_closed ? "1" : "0"})
+            ->EvalShaWithFallback(ScriptSha1(), SharedScriptText(),
+                                  *script_keys,
+                                  {"close", node_id, std::move(*encoded),
+                                   return_status_if_already_closed ? "1" : "0"})
             .Await();
     if (!reply.ok()) {
       absl::StatusOr<absl::Status> result;
@@ -793,13 +833,16 @@ a11::Future<absl::Status> RedisChunkStore::CloseWritesWithStatus(
 
 a11::Future<size_t> RedisChunkStore::Size() {
   const std::shared_ptr<redis::Client> client = client_;
-  const RedisChunkStoreKeys keys = keys_;
+  const std::shared_ptr<const std::vector<std::string>> script_keys =
+      script_keys_;
   const std::string node_id = node_id_;
   return a11::Submit<size_t>(
-      [client, keys, node_id]() -> absl::StatusOr<size_t> {
+      [client, script_keys, node_id]() -> absl::StatusOr<size_t> {
         ABSL_ASSIGN_OR_RETURN(
             redis::Reply reply,
-            client->Eval(ScriptText(), keys.ScriptKeys(), {"size", node_id})
+            client
+                ->EvalShaWithFallback(ScriptSha1(), SharedScriptText(),
+                                      *script_keys, {"size", node_id})
                 .Await());
         ABSL_ASSIGN_OR_RETURN(const std::vector<redis::Reply>* elements,
                               ResultElements(reply));
@@ -815,31 +858,37 @@ absl::StatusOr<std::string> RedisChunkStore::GetId() const {
 
 a11::Task RedisChunkStore::Initialize() {
   const std::shared_ptr<redis::Client> client = client_;
-  const RedisChunkStoreKeys keys = keys_;
+  const std::shared_ptr<const std::vector<std::string>> script_keys =
+      script_keys_;
   const std::string node_id = node_id_;
-  return a11::Submit<a11::Unit>([client, keys,
-                                 node_id]() -> absl::StatusOr<a11::Unit> {
-    ABSL_ASSIGN_OR_RETURN(
-        redis::Reply reply,
-        client->Eval(ScriptText(), keys.ScriptKeys(), {"initialize", node_id})
-            .Await());
-    ABSL_ASSIGN_OR_RETURN(const std::vector<redis::Reply>* elements,
-                          ResultElements(reply));
-    ABSL_RETURN_IF_ERROR(ExpectTag(*elements, "ok", 1));
-    return a11::Unit{};
-  });
+  return a11::Submit<a11::Unit>(
+      [client, script_keys, node_id]() -> absl::StatusOr<a11::Unit> {
+        ABSL_ASSIGN_OR_RETURN(
+            redis::Reply reply,
+            client
+                ->EvalShaWithFallback(ScriptSha1(), SharedScriptText(),
+                                      *script_keys, {"initialize", node_id})
+                .Await());
+        ABSL_ASSIGN_OR_RETURN(const std::vector<redis::Reply>* elements,
+                              ResultElements(reply));
+        ABSL_RETURN_IF_ERROR(ExpectTag(*elements, "ok", 1));
+        return a11::Unit{};
+      });
 }
 
 a11::Future<RedisChunkStoreMetadata> RedisChunkStore::GetMetadata() {
   const std::shared_ptr<redis::Client> client = client_;
-  const RedisChunkStoreKeys keys = keys_;
+  const std::shared_ptr<const std::vector<std::string>> script_keys =
+      script_keys_;
   const std::string node_id = node_id_;
   return a11::Submit<
-      RedisChunkStoreMetadata>([client, keys, node_id]()
+      RedisChunkStoreMetadata>([client, script_keys, node_id]()
                                    -> absl::StatusOr<RedisChunkStoreMetadata> {
     ABSL_ASSIGN_OR_RETURN(
         redis::Reply reply,
-        client->Eval(ScriptText(), keys.ScriptKeys(), {"metadata", node_id})
+        client
+            ->EvalShaWithFallback(ScriptSha1(), SharedScriptText(),
+                                  *script_keys, {"metadata", node_id})
             .Await());
     ABSL_ASSIGN_OR_RETURN(const std::vector<redis::Reply>* elements,
                           ResultElements(reply));

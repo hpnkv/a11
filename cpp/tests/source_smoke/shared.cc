@@ -16,7 +16,7 @@
 #include "a11/nodes/node_map.h"
 
 int A11SourceSmoke() {
-  const auto map = a11::nodes::NodeMap::Create();
+  const auto map = a11::nodes::NodeMap::CreateShared();
   const auto value = a11::ParseJson("42", "source smoke");
   return map.ok() && value.ok() && *value == 42 ? 0 : 1;
 }

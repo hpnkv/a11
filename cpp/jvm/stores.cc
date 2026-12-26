@@ -12,8 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <utility>
+
+#include <absl/container/flat_hash_map.h>
+#include <absl/status/status.h>
+#include <absl/status/statusor.h>
+#include <absl/time/time.h>
+#include <nlohmann/json_fwd.hpp>
+
 #include "a11/nodes/async_node.h"
 #include "a11/nodes/node_map.h"
+#include "a11/stores/chunk_store.h"
 #include "a11/stores/chunk_store_reader.h"
 #include "a11/stores/chunk_store_writer.h"
 #include "a11/stores/local_chunk_store.h"
@@ -130,7 +142,7 @@ void BindStores(absl::flat_hash_map<std::string, Operation>* operations) {
          const nlohmann::json& args) -> absl::StatusOr<nlohmann::json> {
     ABSL_ASSIGN_OR_RETURN(std::string id, Arg<std::string>(args, "id"));
     ABSL_ASSIGN_OR_RETURN(auto store,
-                          stores::LocalChunkStore::Create(std::move(id)));
+                          stores::LocalChunkStore::CreateShared(std::move(id)));
     return Save(std::static_pointer_cast<stores::ChunkStore>(std::move(store)));
   };
 #ifdef A11_BUILD_SQLITE
@@ -139,7 +151,7 @@ void BindStores(absl::flat_hash_map<std::string, Operation>* operations) {
          const nlohmann::json& args) -> absl::StatusOr<nlohmann::json> {
     ABSL_ASSIGN_OR_RETURN(std::string id, Arg<std::string>(args, "id"));
     ABSL_ASSIGN_OR_RETURN(std::string root, Arg<std::string>(args, "root"));
-    ABSL_ASSIGN_OR_RETURN(auto store, stores::SQLiteChunkStore::Create(
+    ABSL_ASSIGN_OR_RETURN(auto store, stores::SQLiteChunkStore::CreateShared(
                                           std::move(id), std::move(root)));
     return Save(std::static_pointer_cast<stores::ChunkStore>(std::move(store)));
   };
@@ -384,7 +396,7 @@ void BindStores(absl::flat_hash_map<std::string, Operation>* operations) {
          const nlohmann::json& args) -> absl::StatusOr<nlohmann::json> {
     ABSL_ASSIGN_OR_RETURN(auto store,
                           ObjectArg<stores::ChunkStore>(args, "store"));
-    return Saved(nodes::AsyncNode::Create(std::move(store)));
+    return Saved(nodes::AsyncNode::CreateShared(std::move(store)));
   };
   (*operations)["node.putChunk"] =
       [](std::int64_t id,
@@ -502,7 +514,7 @@ void BindStores(absl::flat_hash_map<std::string, Operation>* operations) {
   (*operations)["nodeMap.create"] =
       [](std::int64_t,
          const nlohmann::json&) -> absl::StatusOr<nlohmann::json> {
-    return Saved(nodes::NodeMap::Create());
+    return Saved(nodes::NodeMap::CreateShared());
   };
   (*operations)["nodeMap.get"] =
       [](std::int64_t id,

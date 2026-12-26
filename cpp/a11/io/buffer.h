@@ -79,6 +79,7 @@ class SegmentedView {
 
  private:
   friend class Cursor;
+  SegmentedView() = default;
   std::vector<Bytes> segments_;
   std::vector<Offset> ends_;
   Offset size_ = 0;

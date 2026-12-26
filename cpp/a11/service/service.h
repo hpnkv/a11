@@ -46,6 +46,7 @@
 #define A11_SERVICE_SERVICE_H_
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -57,6 +58,7 @@
 #include "a11/actions/registry.h"
 #include "a11/concurrency/future.h"
 #include "a11/data/types.h"
+#include "a11/factory.h"
 #include "a11/net/describe_endpoint.h"
 #include "a11/net/wire_stream.h"
 #include "a11/service/session.h"
@@ -113,8 +115,15 @@ struct ServiceOptions {
  * finish, so a service can be drained: it stops accepting, waits for what is in
  * flight, and only then lets go.
  */
-class Service : public std::enable_shared_from_this<Service> {
+class Service : public std::enable_shared_from_this<Service>,
+                public a11::Factory<Service> {
+  friend class a11::Factory<Service>;
+
  public:
+  using a11::Factory<Service>::Create;
+  using a11::Factory<Service>::CreateUnique;
+  using a11::Factory<Service>::CreateShared;
+
   /**
    * @brief Create a service.
    * @param action_registry Registry incoming calls resolve against; an empty
@@ -123,7 +132,7 @@ class Service : public std::enable_shared_from_this<Service> {
    * @param options Session limits, registry-copy policy, drain timeout.
    * @return The service, or InvalidArgument when @p options are inconsistent.
    */
-  static absl::StatusOr<std::shared_ptr<Service>> Create(
+  static absl::StatusOr<std::shared_ptr<Service>> CreateShared(
       std::shared_ptr<actions::ActionRegistry> action_registry = nullptr,
       OnServiceConnection on_connection = {}, ServiceOptions options = {});
 
@@ -243,8 +252,17 @@ class Service : public std::enable_shared_from_this<Service> {
   struct State;
 
  private:
-  explicit Service(std::shared_ptr<State> state) : state_(std::move(state)) {}
+  struct InitParams {
+    std::shared_ptr<actions::ActionRegistry> action_registry;
+    OnServiceConnection on_connection;
+    ServiceOptions options;
+  };
 
+  Service(std::shared_ptr<actions::ActionRegistry> action_registry,
+          OnServiceConnection on_connection, ServiceOptions options);
+  absl::Status Initialize();
+
+  std::optional<InitParams> init_params_;
   // A shared_ptr rather than inline pImpl storage: every in-flight connection
   // task captures the state and unregisters itself from it when its session
   // finishes, so the state has to be able to outlive this handle.

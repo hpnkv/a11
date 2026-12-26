@@ -97,7 +97,7 @@ absl::StatusOr<std::shared_ptr<Session>> Admit(
 
   ABSL_ASSIGN_OR_RETURN(
       std::shared_ptr<Session> session,
-      Session::Create(
+      Session::CreateShared(
           /*session_id=*/{}, state->options.on_stream_message,
           state->options.on_stream_done, state->options.session_headers,
           state->options.session_options, /*node_map=*/nullptr, registry));
@@ -153,25 +153,47 @@ absl::Status ServiceOptions::Validate() const {
   return session_options.Validate();
 }
 
-absl::StatusOr<std::shared_ptr<Service>> Service::Create(
-    std::shared_ptr<actions::ActionRegistry> action_registry,
-    OnServiceConnection on_connection, ServiceOptions options) {
-  ABSL_RETURN_IF_ERROR(options.Validate());
+Service::Service(std::shared_ptr<actions::ActionRegistry> action_registry,
+                 OnServiceConnection on_connection, ServiceOptions options)
+    : init_params_(InitParams{
+          .action_registry = std::move(action_registry),
+          .on_connection = std::move(on_connection),
+          .options = std::move(options),
+      }) {}
+
+absl::Status Service::Initialize() {
+  InitParams params;
+  if (init_params_.has_value()) {
+    params = std::move(*init_params_);
+    init_params_.reset();
+  }
+  ABSL_RETURN_IF_ERROR(params.options.Validate());
   auto state = std::make_shared<State>();
   {
     // Nothing else can see `state` yet, but the guarded members are declared
     // guarded unconditionally and the analyser is right to insist.
     thread::MutexLock lock(&state->mu);
-    state->registry = action_registry != nullptr
-                          ? std::move(action_registry)
+    state->registry = params.action_registry != nullptr
+                          ? std::move(params.action_registry)
                           : std::make_shared<actions::ActionRegistry>();
-    state->on_connection = std::move(on_connection);
+    state->on_connection = std::move(params.on_connection);
   }
-  state->options = std::move(options);
-  return std::shared_ptr<Service>(new Service(std::move(state)));
+  state->options = std::move(params.options);
+  state_ = std::move(state);
+  return absl::OkStatus();
+}
+
+absl::StatusOr<std::shared_ptr<Service>> Service::CreateShared(
+    std::shared_ptr<actions::ActionRegistry> action_registry,
+    OnServiceConnection on_connection, ServiceOptions options) {
+  return a11::Factory<Service>::CreateShared(
+      std::move(action_registry), std::move(on_connection), std::move(options));
 }
 
 Service::~Service() {
+  if (state_ == nullptr) {
+    return;
+  }
   // Start serving without blocking the caller.
   (void)StopAccepting();
   (void)Abort(absl::CancelledError("The service was destroyed"));

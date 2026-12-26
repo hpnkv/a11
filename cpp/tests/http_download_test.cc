@@ -161,7 +161,7 @@ TEST_F(HttpDownloadTest, PoolCancellationWakesIdleResponseAndRemovesTemporary) {
         return release.future();
       });
   ASSERT_TRUE(server.ok());
-  auto pool = BlockingPool::Create(1);
+  auto pool = BlockingPool::CreateShared(size_t{1});
   ASSERT_TRUE(pool.ok());
   DownloadOptions options;
   options.destination = root_ / "cancelled";
@@ -185,7 +185,7 @@ TEST_F(HttpDownloadTest, ConcurrentDownloadsUseIndependentTemporaries) {
   DownloadOptions options;
   options.destination = root_ / "shared.bin";
   options.expected_sha1 = std::string(kBodySha1);
-  auto pool = BlockingPool::Create(3);
+  auto pool = BlockingPool::CreateShared(size_t{3});
   ASSERT_TRUE(pool.ok());
   options.io_pool = std::move(*pool);
   std::vector<Future<std::filesystem::path>> downloads;

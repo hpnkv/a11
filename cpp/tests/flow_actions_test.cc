@@ -528,7 +528,7 @@ TEST(ReadFileTest, CallerOwnedBlockingPoolPreservesLongRecords) {
   Workspace workspace;
   const std::string content = std::string(2 * 1024 * 1024, 'x') + "\r\nlast";
   const auto path = workspace.Write("large", content);
-  auto pool = BlockingPool::Create(2);
+  auto pool = BlockingPool::CreateShared(size_t{2});
   ASSERT_TRUE(pool.ok());
   auto capabilities = WorkspaceCapabilities({workspace.root().string()});
   capabilities->filesystem.io_pool = std::move(*pool);

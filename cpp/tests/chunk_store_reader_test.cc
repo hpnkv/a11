@@ -69,7 +69,7 @@ class ReleaseObservedPayload final : public data::ChunkObject {
 
 TEST(ChunkStoreReaderTest,
      ConsumedPendingFetchReleasesPayloadWhileReaderLives) {
-  auto store = *LocalChunkStore::Create("reader-pending-release");
+  auto store = *LocalChunkStore::CreateShared("reader-pending-release");
   auto reader = *ChunkStoreReader::Create(
       store, ChunkStoreReaderOptions{.num_chunks_to_buffer = 0,
                                      .pop_chunks = true,
@@ -99,7 +99,7 @@ TEST(ChunkStoreReaderTest,
 }
 
 TEST(ChunkStoreReaderTest, StopsAfterOrderedFinalFragment) {
-  auto store_result = LocalChunkStore::Create("reader");
+  auto store_result = LocalChunkStore::CreateShared("reader");
   ASSERT_TRUE(store_result.ok());
   const auto& store = *store_result;
   ASSERT_TRUE(store
@@ -123,7 +123,7 @@ TEST(ChunkStoreReaderTest, StopsAfterOrderedFinalFragment) {
 }
 
 TEST(ChunkStoreReaderTest, LogicalReadCompletesBufferedChunksInline) {
-  auto store = *LocalChunkStore::Create("logical-ready");
+  auto store = *LocalChunkStore::CreateShared("logical-ready");
   std::vector<data::NodeFragment> fragments;
   fragments.push_back(data::NodeFragment{
       .data =
@@ -168,7 +168,7 @@ TEST(ChunkStoreReaderTest, LogicalReadCompletesBufferedChunksInline) {
 }
 
 TEST(ChunkStoreReaderTest, ConcurrentLogicalReadsDoNotLoseValues) {
-  auto store = *LocalChunkStore::Create("logical-order");
+  auto store = *LocalChunkStore::CreateShared("logical-order");
   auto reader = *ChunkStoreReader::Create(store);
   auto first = reader->NextLogical();
   auto second = reader->NextLogical();
@@ -203,7 +203,7 @@ TEST(ChunkStoreReaderTest, PendingSimpleReadersShareStacklessStorePumps) {
   std::vector<std::shared_ptr<ChunkStoreReader>> readers;
   std::vector<a11::Future<std::optional<data::NodeFragment>>> pending;
   for (int index = 0; index != 128; ++index) {
-    auto store = *LocalChunkStore::Create("logical-pending-population");
+    auto store = *LocalChunkStore::CreateShared("logical-pending-population");
     auto reader = *ChunkStoreReader::Create(store);
     pending.push_back(reader->NextLogical());
     EXPECT_FALSE(pending.back().IsReady());
@@ -228,7 +228,7 @@ TEST(ChunkStoreReaderTest, PendingSimpleReadersShareStacklessStorePumps) {
 }
 
 TEST(ChunkStoreReaderTest, CancelPendingSimpleReadReleasesItsSourceWait) {
-  auto store = *LocalChunkStore::Create("logical-future-cancel");
+  auto store = *LocalChunkStore::CreateShared("logical-future-cancel");
   auto reader = *LogicalChunkStoreReader::Create(store, {});
   auto pending = reader->Next();
   ASSERT_FALSE(pending.IsReady());
@@ -241,7 +241,7 @@ TEST(ChunkStoreReaderTest, CancelPendingSimpleReadReleasesItsSourceWait) {
 }
 
 TEST(ChunkStoreReaderTest, PendingBatchWaitsForEarlierSimpleRead) {
-  auto store = *LocalChunkStore::Create("logical-pending-batch");
+  auto store = *LocalChunkStore::CreateShared("logical-pending-batch");
   auto reader = *ChunkStoreReader::Create(store);
   auto first = reader->NextLogical();
   auto batch = reader->NextLogicalMany(8);
@@ -282,7 +282,7 @@ TEST(ChunkStoreReaderTest, PendingBatchWaitsForEarlierSimpleRead) {
 }
 
 TEST(ChunkStoreReaderTest, LogicalBatchesPreserveObjectsAndBoundReservations) {
-  auto store = *LocalChunkStore::Create("logical-batch");
+  auto store = *LocalChunkStore::CreateShared("logical-batch");
   auto released = std::make_shared<a11::Promise<a11::Unit>>();
   auto payload = std::make_shared<const ReleaseObservedPayload>(released);
   for (std::uint32_t index = 0; index < 32; ++index) {
@@ -324,7 +324,7 @@ TEST(ChunkStoreReaderTest, LogicalBatchesPreserveObjectsAndBoundReservations) {
 
 TEST(ChunkStoreReaderTest, CancellationWakesAnEmptyLogicalBatch) {
   auto reader = *ChunkStoreReader::Create(
-      *LocalChunkStore::Create("logical-batch-cancel"));
+      *LocalChunkStore::CreateShared("logical-batch-cancel"));
   auto pending = reader->NextLogicalMany(8);
   reader->Cancel();
   const auto result = pending.Await(absl::Now() + absl::Seconds(2));
@@ -333,7 +333,7 @@ TEST(ChunkStoreReaderTest, CancellationWakesAnEmptyLogicalBatch) {
 
 TEST(ChunkStoreReaderTest, CancellationWakesAnEmptyLogicalRead) {
   auto reader = *ChunkStoreReader::Create(
-      *LocalChunkStore::Create("logical-single-cancel"));
+      *LocalChunkStore::CreateShared("logical-single-cancel"));
   auto pending = reader->NextLogical();
   reader->Cancel();
   const auto result = pending.Await(absl::Now() + absl::Seconds(2));
@@ -341,7 +341,7 @@ TEST(ChunkStoreReaderTest, CancellationWakesAnEmptyLogicalRead) {
 }
 
 TEST(ChunkStoreReaderTest, PopReplacesStoredPayloadWithTombstone) {
-  auto store = *LocalChunkStore::Create("reader-pop");
+  auto store = *LocalChunkStore::CreateShared("reader-pop");
   ASSERT_TRUE(
       store
           ->Put(data::NodeFragment{.data = data::Chunk{.data = "payload"},
@@ -361,7 +361,7 @@ TEST(ChunkStoreReaderTest, PopReplacesStoredPayloadWithTombstone) {
 }
 
 TEST(ChunkStoreReaderTest, CancelInterruptsPendingStoreRead) {
-  auto store = *LocalChunkStore::Create("reader-cancel");
+  auto store = *LocalChunkStore::CreateShared("reader-cancel");
   auto reader = *ChunkStoreReader::Create(store);
   a11::Future<std::optional<data::NodeFragment>> pending = reader->Next();
   thread::SleepFor(absl::Milliseconds(1));
@@ -373,7 +373,7 @@ TEST(ChunkStoreReaderTest, CancelInterruptsPendingStoreRead) {
 }
 
 TEST(ChunkStoreReaderTest, DoneWaitsWhenObservedBeforeCompletion) {
-  auto store = *LocalChunkStore::Create("reader-done");
+  auto store = *LocalChunkStore::CreateShared("reader-done");
   auto reader = *ChunkStoreReader::Create(store);
   auto done = reader->Done();
   EXPECT_FALSE(done.IsReady());
@@ -384,7 +384,7 @@ TEST(ChunkStoreReaderTest, DoneWaitsWhenObservedBeforeCompletion) {
 }
 
 TEST(ChunkStoreReaderTest, CancellingOneNextFutureDoesNotPoisonReader) {
-  auto store = *LocalChunkStore::Create("reader-request-cancel");
+  auto store = *LocalChunkStore::CreateShared("reader-request-cancel");
   auto reader = *ChunkStoreReader::Create(store);
   a11::Future<std::optional<data::NodeFragment>> pending = reader->Next();
   thread::SleepFor(absl::Milliseconds(1));
@@ -407,7 +407,7 @@ TEST(ChunkStoreReaderTest, CancellingOneNextFutureDoesNotPoisonReader) {
 }
 
 TEST(ChunkStoreReaderTest, ConcurrentRequestsUsePrefetchedResultsInOrder) {
-  auto store = *LocalChunkStore::Create("reader-concurrent");
+  auto store = *LocalChunkStore::CreateShared("reader-concurrent");
   auto reader = *ChunkStoreReader::Create(
       store, ChunkStoreReaderOptions{.num_chunks_to_buffer = 0});
   auto first = reader->Next(absl::Seconds(5));
@@ -431,7 +431,7 @@ TEST(ChunkStoreReaderTest, ConcurrentRequestsUsePrefetchedResultsInOrder) {
 }
 
 TEST(ChunkStoreReaderTest, StickyMimetypeExpandsOrderedChunkMetadata) {
-  auto store = *LocalChunkStore::Create("reader-sticky-mimetype");
+  auto store = *LocalChunkStore::CreateShared("reader-sticky-mimetype");
   ASSERT_TRUE(
       store
           ->PutMany({
@@ -495,7 +495,7 @@ TEST(ChunkStoreReaderTest, StickyMimetypeExpandsOrderedChunkMetadata) {
 }
 
 TEST(ChunkStoreReaderTest, UnorderedReaderDoesNotExpandStickyMimetype) {
-  auto store = *LocalChunkStore::Create("reader-unordered-sticky");
+  auto store = *LocalChunkStore::CreateShared("reader-unordered-sticky");
   ASSERT_TRUE(store
                   ->PutMany({
                       data::NodeFragment{
@@ -530,8 +530,8 @@ TEST(ChunkStoreReaderTest, ManyReadersShareStacklessPump) {
   std::vector<std::shared_ptr<ChunkStoreReader>> readers;
   readers.reserve(256);
   for (int index = 0; index < 256; ++index) {
-    readers.push_back(*ChunkStoreReader::Create(
-        *LocalChunkStore::Create("reader-pool-" + std::to_string(index))));
+    readers.push_back(*ChunkStoreReader::Create(*LocalChunkStore::CreateShared(
+        "reader-pool-" + std::to_string(index))));
   }
   thread::SleepFor(absl::Milliseconds(2));
   EXPECT_EQ(thread::internal::CreatedFiberCountForTesting(), created);
@@ -544,7 +544,7 @@ TEST(ChunkStoreReaderTest, ManyReadersShareStacklessPump) {
 // A fragment that arrived while the reader was already prefetching the next
 // sequence must still reach the caller that asks for it afterwards.
 TEST(ChunkStoreReaderTest, BufferedFragmentReachesALaterReader) {
-  auto store = *LocalChunkStore::Create("reader-prefetch");
+  auto store = *LocalChunkStore::CreateShared("reader-prefetch");
   auto reader = *ChunkStoreReader::Create(store);
   // Arms the first fetch, which waits on a store that is still empty.
   reader->EnsureStarted();

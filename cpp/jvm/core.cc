@@ -12,11 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <cstdint>
+#include <string>
+#include <utility>
+
+#include <absl/container/flat_hash_map.h>
+#include <absl/status/status.h>
+#include <absl/status/status_macros.h>
+#include <absl/status/statusor.h>
 #include <absl/strings/escaping.h>
 #include <absl/time/clock.h>
+#include <nlohmann/json_fwd.hpp>
 
 #include "a11/data/msgpack.h"
+#include "a11/data/types.h"
 #include "a11/json_codec.h"
+#include "a11/status.h"
 #include "a11/time.h"
 #include "a11/uuid.h"
 #include "jvm/bridge.h"
@@ -106,11 +117,11 @@ void BindCore(absl::flat_hash_map<std::string, Operation>* operations) {
     if (!values.is_array()) {
       return absl::InvalidArgumentError("Expected field array");
     }
-    data::MsgpackWriter writer;
+    A11_CREATE_OR_RETURN(auto writer, data::MsgpackWriter::Create());
     for (const nlohmann::json& value : values) {
-      ABSL_RETURN_IF_ERROR(writer.Pack(value));
+      ABSL_RETURN_IF_ERROR(writer->Pack(value));
     }
-    return Binary(writer.TakeBytes());
+    return Binary(writer->TakeBytes());
   };
   (*operations)["msgpack.decodeFields"] =
       [](std::int64_t,

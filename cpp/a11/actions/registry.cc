@@ -29,15 +29,43 @@
 #include "a11/actions/action.h"
 #include "a11/actions/authorization.h"
 #include "a11/actions/builtins.h"
+#include "a11/actions/internal/exception_guarded_handlers.h"
 #include "a11/actions/schema.h"
 #include "a11/data/types.h"
 #include "thread/boost_primitives.h"
 
 namespace a11::actions {
+namespace {
+
+bool SchemaHasAutofills(const ActionSchema& schema) {
+  for (const auto& [unused, port] : schema.inputs) {
+    (void)unused;
+    if (!port.autofills.empty()) {
+      return true;
+    }
+  }
+  for (const auto& [unused, port] : schema.outputs) {
+    (void)unused;
+    if (!port.autofills.empty()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
 
 absl::Status ActionRegistry::Register(std::string action_name,
                                       ActionSchema schema,
                                       ActionHandler handler) {
+  return RegisterInternal(std::move(action_name), std::move(schema),
+                          std::move(handler), /*already_guarded=*/false);
+}
+
+absl::Status ActionRegistry::RegisterInternal(std::string action_name,
+                                              ActionSchema schema,
+                                              ActionHandler handler,
+                                              bool already_guarded) {
   ABSL_RETURN_IF_ERROR(data::ValidateName(action_name));
   if (action_name == kCancelActionName) {
     return absl::InvalidArgumentError("The cancel action name is reserved");
@@ -54,10 +82,20 @@ absl::Status ActionRegistry::Register(std::string action_name,
     return absl::InvalidArgumentError(
         "Registry action name does not match schema name");
   }
-  thread::MutexLock lock(&mu_);
-  schemas_.insert_or_assign(action_name, std::move(schema));
+  std::shared_ptr<const ActionSchema> shared_schema =
+      std::make_shared<const ActionSchema>(std::move(schema));
+  std::optional<HandlerEntry> entry;
   if (handler) {
-    handlers_.insert_or_assign(std::move(action_name), std::move(handler));
+    ActionHandler raw = handler;
+    auto guarded = std::make_shared<const ActionHandler>(
+        already_guarded ? std::move(handler)
+                        : internal::GuardHandler(std::move(handler)));
+    entry.emplace(HandlerEntry{std::move(raw), std::move(guarded)});
+  }
+  thread::MutexLock lock(&mu_);
+  schemas_.insert_or_assign(action_name, std::move(shared_schema));
+  if (entry.has_value()) {
+    handlers_.insert_or_assign(std::move(action_name), std::move(*entry));
   } else {
     handlers_.erase(action_name);
   }
@@ -70,8 +108,9 @@ absl::Status ActionRegistry::RegisterSync(std::string action_name,
   if (!handler) {
     return absl::InvalidArgumentError("handler must be callable");
   }
-  return Register(std::move(action_name), std::move(schema),
-                  MakeAsyncActionHandler(std::move(handler)));
+  return RegisterInternal(std::move(action_name), std::move(schema),
+                          MakeAsyncActionHandler(std::move(handler)),
+                          /*already_guarded=*/true);
 }
 
 absl::Status ActionRegistry::Unregister(std::string_view action_name) {
@@ -107,8 +146,8 @@ bool ActionRegistry::IsRegistered(std::string_view action_name) const {
   return schemas_.find(action_name) != schemas_.end();
 }
 
-absl::StatusOr<ActionSchema> ActionRegistry::GetSchema(
-    std::string_view action_name) const {
+absl::StatusOr<std::shared_ptr<const ActionSchema>>
+ActionRegistry::GetSharedSchema(std::string_view action_name) const {
   ABSL_RETURN_IF_ERROR(data::ValidateName(action_name));
   {
     thread::MutexLock lock(&mu_);
@@ -122,7 +161,39 @@ absl::StatusOr<ActionSchema> ActionRegistry::GetSchema(
   if (const BuiltinAction* absl_nullable builtin =
           GetBuiltinAction(action_name);
       builtin != nullptr) {
-    return builtin->schema;
+    return std::shared_ptr<const ActionSchema>(std::shared_ptr<void>{},
+                                               &builtin->schema);
+  }
+  return absl::NotFoundError(
+      absl::StrCat("Action '", action_name, "' is not registered"));
+}
+
+absl::StatusOr<ActionSchema> ActionRegistry::GetSchema(
+    std::string_view action_name) const {
+  ABSL_ASSIGN_OR_RETURN(std::shared_ptr<const ActionSchema> schema,
+                        GetSharedSchema(action_name));
+  return *schema;
+}
+
+absl::StatusOr<std::shared_ptr<const ActionHandler>>
+ActionRegistry::GetSharedHandler(std::string_view action_name) const {
+  ABSL_RETURN_IF_ERROR(data::ValidateName(action_name));
+  {
+    thread::MutexLock lock(&mu_);
+    const auto found = handlers_.find(action_name);
+    if (found != handlers_.end()) {
+      return found->second.guarded;
+    }
+    if (schemas_.find(action_name) != schemas_.end()) {
+      return absl::NotFoundError(absl::StrCat(
+          "Action '", action_name, "' is registered without a handler"));
+    }
+  }
+  if (const BuiltinAction* absl_nullable builtin =
+          GetBuiltinAction(action_name);
+      builtin != nullptr) {
+    return std::shared_ptr<const ActionHandler>(std::shared_ptr<void>{},
+                                                &builtin->handler);
   }
   return absl::NotFoundError(
       absl::StrCat("Action '", action_name, "' is not registered"));
@@ -135,7 +206,7 @@ absl::StatusOr<ActionHandler> ActionRegistry::GetHandler(
     thread::MutexLock lock(&mu_);
     const auto found = handlers_.find(action_name);
     if (found != handlers_.end()) {
-      return found->second;
+      return found->second.raw;
     }
     if (schemas_.find(action_name) != schemas_.end()) {
       return absl::NotFoundError(absl::StrCat(
@@ -151,31 +222,44 @@ absl::StatusOr<ActionHandler> ActionRegistry::GetHandler(
       absl::StrCat("Action '", action_name, "' is not registered"));
 }
 
+absl::StatusOr<std::pair<std::shared_ptr<const ActionSchema>,
+                         std::shared_ptr<const ActionHandler>>>
+ActionRegistry::LookupShared(std::string_view action_name) const {
+  ABSL_RETURN_IF_ERROR(data::ValidateName(action_name));
+  {
+    thread::MutexLock lock(&mu_);
+    const auto found = schemas_.find(action_name);
+    if (found != schemas_.end()) {
+      std::shared_ptr<const ActionHandler> handler;
+      const auto handler_found = handlers_.find(action_name);
+      if (handler_found != handlers_.end()) {
+        handler = handler_found->second.guarded;
+      }
+      return std::pair(found->second, std::move(handler));
+    }
+  }
+  if (const BuiltinAction* absl_nullable builtin =
+          GetBuiltinAction(action_name);
+      builtin != nullptr) {
+    return std::pair(std::shared_ptr<const ActionSchema>(
+                         std::shared_ptr<void>{}, &builtin->schema),
+                     std::shared_ptr<const ActionHandler>(
+                         std::shared_ptr<void>{}, &builtin->handler));
+  }
+  return absl::NotFoundError(
+      absl::StrCat("Action '", action_name, "' is not registered"));
+}
+
 absl::StatusOr<std::shared_ptr<Action>> ActionRegistry::MakeAction(
     std::string_view action_name, std::string action_id,
     std::shared_ptr<nodes::NodeMap> node_map,
     std::shared_ptr<net::WireStream> stream,
     std::shared_ptr<service::Session> session) {
-  ABSL_ASSIGN_OR_RETURN(ActionSchema schema, GetSchema(action_name));
-  ActionHandler handler;
-  {
-    thread::MutexLock lock(&mu_);
-    const auto found = handlers_.find(action_name);
-    if (found != handlers_.end()) {
-      handler = found->second;
-    }
-  }
-  if (!handler) {
-    if (const BuiltinAction* absl_nullable builtin =
-            GetBuiltinAction(action_name);
-        builtin != nullptr) {
-      handler = builtin->handler;
-    }
-  }
-  return Action::Create(std::move(schema), std::move(action_id),
-                        std::move(handler), std::move(node_map),
-                        std::move(stream), std::move(session),
-                        shared_from_this());
+  ABSL_ASSIGN_OR_RETURN(auto entry, LookupShared(action_name));
+  return Action::CreateValidated(std::move(entry.first), std::move(action_id),
+                                 std::move(entry.second), std::move(node_map),
+                                 std::move(stream), std::move(session),
+                                 shared_from_this());
 }
 
 absl::StatusOr<data::ActionMessage> ActionRegistry::MakeActionMessage(
@@ -210,16 +294,18 @@ std::shared_ptr<ActionRegistry> ActionRegistry::Copy(
   thread::MutexLock result_lock(&result->mu_);
   result->authorization_contexts_ = authorization_contexts_;
   for (const auto& [name, original] : schemas_) {
-    ActionSchema schema = original;
-    if (clear_autofills) {
-      for (auto& [unused, port] : schema.inputs) {
+    std::shared_ptr<const ActionSchema> schema = original;
+    if (clear_autofills && SchemaHasAutofills(*original)) {
+      ActionSchema cleared = *original;
+      for (auto& [unused, port] : cleared.inputs) {
         (void)unused;
         port.autofills.clear();
       }
-      for (auto& [unused, port] : schema.outputs) {
+      for (auto& [unused, port] : cleared.outputs) {
         (void)unused;
         port.autofills.clear();
       }
+      schema = std::make_shared<const ActionSchema>(std::move(cleared));
     }
     result->schemas_.emplace(name, std::move(schema));
     const auto handler = handlers_.find(name);
@@ -241,7 +327,7 @@ absl::Status ActionRegistry::ResolveAuthorization(
   if (action == nullptr) {
     return absl::InvalidArgumentError("action must not be null");
   }
-  if (action->GetSchema().name == kAuthorizeAction) {
+  if (action->GetSharedSchema()->name == kAuthorizeAction) {
     return absl::OkStatus();
   }
   std::shared_ptr<AuthorizationContextStore> contexts;

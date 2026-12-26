@@ -185,15 +185,15 @@ void BindNodes(py::module_& module) {
       .def(py::init([](const py::object& factory,
                        std::optional<data::StorageIdentity> storage_identity) {
              if (factory.is_none()) {
-               return ValueOrThrow(
-                   nodes::NodeMap::Create({}, std::move(storage_identity)));
+               return ValueOrThrow(nodes::NodeMap::CreateShared(
+                   {}, std::move(storage_identity)));
              }
              if (PyCallable_Check(factory.ptr()) == 0) {
                ThrowStatus(
                    absl::InvalidArgumentError("factory must be callable"));
              }
              auto owner = std::make_shared<PythonFactory>(factory);
-             return ValueOrThrow(nodes::NodeMap::Create(
+             return ValueOrThrow(nodes::NodeMap::CreateShared(
                  [owner](const std::string& node_id) {
                    return owner->Call(node_id);
                  },
@@ -315,9 +315,9 @@ void BindNodes(py::module_& module) {
                        std::shared_ptr<data::SerializationRegistry> registry,
                        stores::ChunkStoreReaderOptions reader_options,
                        stores::ChunkStoreWriterOptions writer_options) {
-             return ValueOrThrow(
-                 nodes::AsyncNode::Create(std::move(store), std::move(registry),
-                                          reader_options, writer_options));
+             return ValueOrThrow(nodes::AsyncNode::CreateShared(
+                 std::move(store), std::move(registry), reader_options,
+                 writer_options));
            }),
            "Creates an asynchronous node over a chunk store. An AsyncNode is "
            "the core streaming primitive in A11: it wraps a chunk store with a "

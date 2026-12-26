@@ -23,17 +23,15 @@
 #include <absl/status/status_macros.h>
 
 namespace a11::io {
-absl::StatusOr<std::unique_ptr<RangeCache>> RangeCache::Create(
-    const RandomAccess& source, RangeCacheOptions options) {
-  if (options.pages == 0 || options.pages > 4096 || options.page_bytes == 0 ||
-      options.page_bytes > 16 * 1024 * 1024 ||
-      options.page_bytes > 1024ULL * 1024 * 1024 / options.pages) {
+absl::Status RangeCache::Initialize() {
+  if (options_.pages == 0 || options_.pages > 4096 ||
+      options_.page_bytes == 0 || options_.page_bytes > 16 * 1024 * 1024 ||
+      options_.page_bytes > 1024ULL * 1024 * 1024 / options_.pages) {
     return absl::InvalidArgumentError(
         "Range cache requires 1..4096 pages, at most 1 GiB");
   }
-  auto cache = std::unique_ptr<RangeCache>(new RangeCache(source, options));
-  cache->pages_.reserve(options.pages);
-  return cache;
+  pages_.reserve(options_.pages);
+  return absl::OkStatus();
 }
 
 absl::StatusOr<std::shared_ptr<const std::string>> RangeCache::Load(

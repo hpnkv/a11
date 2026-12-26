@@ -80,7 +80,8 @@ class SessionStreamSpanTest : public ::testing::Test {
 TEST_F(SessionStreamSpanTest, SessionSpanUsesSessionIdAsTrace) {
   service::SessionOptions options;
   options.no_stream_timeout = absl::InfiniteDuration();
-  auto session = *service::Session::Create(kSessionTrace, {}, {}, {}, options);
+  auto session =
+      *service::Session::CreateShared(kSessionTrace, {}, {}, {}, options);
   ASSERT_TRUE(session->HalfClose().ok());
   ASSERT_TRUE(session->Done().Await(absl::Now() + absl::Seconds(5)).ok());
 

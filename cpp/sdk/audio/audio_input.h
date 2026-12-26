@@ -33,6 +33,7 @@
 #include <absl/status/statusor.h>
 
 #include "a11/concurrency/future.h"
+#include "a11/factory.h"
 #include "sdk/audio/audio_buffer.h"
 #include "sdk/audio/device.h"
 #include "thread/boost_primitives.h"
@@ -142,8 +143,13 @@ class AudioSubscription {
  * begins lazily when the first subscription is created and stops when the last
  * is closed, so the device is only held while something is listening.
  */
-class AudioInput : public std::enable_shared_from_this<AudioInput> {
+class AudioInput final : public std::enable_shared_from_this<AudioInput>,
+                         public a11::Factory<AudioInput> {
+  friend class a11::Factory<AudioInput>;
+
  public:
+  using a11::Factory<AudioInput>::CreateShared;
+
   /// Resolve the device and validate options without starting capture.
   static absl::StatusOr<std::shared_ptr<AudioInput>> Open(
       const AudioInputOptions& options);
@@ -177,10 +183,8 @@ class AudioInput : public std::enable_shared_from_this<AudioInput> {
       size_t buffer_size);
 
  private:
-  AudioInput(DeviceInfo device, double sample_rate, int channels,
-             AudioInputOptions options,
-             std::shared_ptr<internal::PortAudioSession> session,
-             std::shared_ptr<internal::CaptureContext> context);
+  explicit AudioInput(AudioInputOptions options);
+  absl::Status Initialize();
 
   friend class AudioSubscription;
   void Unsubscribe(const std::shared_ptr<internal::SubscriptionState>& state);
@@ -188,9 +192,9 @@ class AudioInput : public std::enable_shared_from_this<AudioInput> {
   void StopCapture();
   void StopCaptureLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
-  const DeviceInfo device_;
-  const double sample_rate_;
-  const int channels_;
+  DeviceInfo device_;
+  double sample_rate_ = 0.0;
+  int channels_ = 0;
   const AudioInputOptions options_;
   std::shared_ptr<internal::PortAudioSession> session_;
   std::shared_ptr<internal::CaptureContext> context_;

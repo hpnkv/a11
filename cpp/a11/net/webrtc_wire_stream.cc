@@ -402,9 +402,9 @@ WebRtcWireStream::BuildMultiplexedStream(
       MakeState(std::move(channel), std::move(id), role,
                 std::move(open_operation), options,
                 ChannelFramingOptions{.split_size = split_size}));
-  return std::make_shared<WebRtcWireStream>(
-      ConstructorToken{}, std::move(state), std::move(primary_channel),
-      std::move(connection), std::move(signalling_endpoint), configured_mtu);
+  return CreateShared(std::move(state), std::move(primary_channel),
+                      std::move(connection), std::move(signalling_endpoint),
+                      configured_mtu);
 }
 
 absl::StatusOr<std::shared_ptr<WebRtcWireStream>> WebRtcWireStream::Create(
@@ -853,14 +853,18 @@ absl::Status ServerPeerStatus(
 
 }  // namespace
 
-struct WebRtcWireServer::State {
-  State(std::string value_identity, OnWebRtcStream stream_callback,
-        WebRtcConfiguration value_configuration,
-        WireStreamOptions value_stream_options)
-      : identity(std::move(value_identity)),
-        on_stream(std::move(stream_callback)),
-        configuration(std::move(value_configuration)),
-        stream_options(value_stream_options) {}
+struct WebRtcWireServer::State final
+    : public WebRtcWireServer,
+      public a11::Factory<WebRtcWireServer::State> {
+  friend class a11::Factory<WebRtcWireServer::State>;
+
+  enum class Mode { kService, kTransport };
+
+  ~State() { (void)Stop(); }
+
+  std::shared_ptr<State> SharedSelf() {
+    return std::static_pointer_cast<State>(shared_from_this());
+  }
 
   mutable thread::Mutex mu;
   const std::string identity;
@@ -874,7 +878,82 @@ struct WebRtcWireServer::State {
   bool running ABSL_GUARDED_BY(mu) = true;
   absl::flat_hash_map<std::string, std::shared_ptr<ServerPeerContext>> peers
       ABSL_GUARDED_BY(mu);
+
+ private:
+  State(a11::InitTag<Mode::kService>, std::string value_identity,
+        std::shared_ptr<SignallingService> service,
+        OnWebRtcStream stream_callback, WebRtcConfiguration value_configuration,
+        WireStreamOptions value_stream_options)
+      : identity(std::move(value_identity)),
+        on_stream(std::move(stream_callback)),
+        configuration(std::move(value_configuration)),
+        stream_options(value_stream_options),
+        pending_service_(std::move(service)) {}
+
+  State(a11::InitTag<Mode::kTransport>, std::string value_identity,
+        std::shared_ptr<SignallingTransport> transport,
+        OnWebRtcStream stream_callback, WebRtcConfiguration value_configuration,
+        WireStreamOptions value_stream_options)
+      : identity(std::move(value_identity)),
+        on_stream(std::move(stream_callback)),
+        configuration(std::move(value_configuration)),
+        stream_options(value_stream_options),
+        pending_transport_(std::move(transport)) {}
+
+  absl::Status Initialize(a11::InitTag<Mode::kService>) {
+    std::shared_ptr<SignallingService> signalling = std::move(pending_service_);
+    std::weak_ptr<State> weak = SharedSelf();
+    // Hold mu across Connect so immediate offers see the real callback and
+    // populated endpoint rather than a placeholder.
+    thread::MutexLock lock(&mu);
+    ABSL_ASSIGN_OR_RETURN(
+        std::shared_ptr<SignallingEndpoint> connected,
+        signalling->Connect(identity, [weak](const SignallingMessage& message) {
+          std::shared_ptr<State> held_state = weak.lock();
+          if (held_state == nullptr) {
+            return a11::ReadyTask();
+          }
+          return OnSignal(held_state, message);
+        }));
+    endpoint = std::move(connected);
+    return absl::OkStatus();
+  }
+
+  absl::Status Initialize(a11::InitTag<Mode::kTransport>) {
+    std::shared_ptr<SignallingTransport> signalling =
+        std::move(pending_transport_);
+    std::weak_ptr<State> weak = SharedSelf();
+    // Installing the callback makes the server externally reachable. Keep the
+    // state lock held until the transport is published so an immediate offer
+    // cannot observe a partially initialized server.
+    thread::MutexLock lock(&mu);
+    endpoint = signalling;
+    absl::Status installed =
+        signalling->SetOnMessage([weak](const SignallingMessage& message) {
+          std::shared_ptr<State> held_state = weak.lock();
+          if (held_state == nullptr) {
+            return a11::ReadyTask();
+          }
+          return OnSignal(held_state, message);
+        });
+    if (!installed.ok()) {
+      endpoint.reset();
+      return installed;
+    }
+    return absl::OkStatus();
+  }
+
+  std::shared_ptr<SignallingService> pending_service_;
+  std::shared_ptr<SignallingTransport> pending_transport_;
 };
+
+WebRtcWireServer::State* absl_nonnull WebRtcWireServer::state() {
+  return static_cast<State*>(this);
+}
+
+const WebRtcWireServer::State* absl_nonnull WebRtcWireServer::state() const {
+  return static_cast<const State*>(this);
+}
 
 absl::StatusOr<std::shared_ptr<WebRtcWireServer>> WebRtcWireServer::Create(
     std::string identity, const std::shared_ptr<SignallingService>& signalling,
@@ -890,32 +969,12 @@ absl::StatusOr<std::shared_ptr<WebRtcWireServer>> WebRtcWireServer::Create(
   }
   ABSL_RETURN_IF_ERROR(configuration.Validate());
   ABSL_RETURN_IF_ERROR(stream_options.Validate());
-  auto state = std::make_shared<State>(
-      identity, std::move(on_stream), std::move(configuration), stream_options);
-  std::weak_ptr<State> weak = state;
-  {
-    // Hold state->mu across Connect so immediate offers see the real callback
-    // and populated endpoint rather than a placeholder.
-    thread::MutexLock lock(&state->mu);
-    ABSL_ASSIGN_OR_RETURN(
-        std::shared_ptr<SignallingEndpoint> endpoint,
-        signalling->Connect(std::move(identity),
-                            [weak](const SignallingMessage& message) {
-                              std::shared_ptr<State> held_state = weak.lock();
-                              if (held_state == nullptr) {
-                                return a11::ReadyTask();
-                              }
-                              return OnSignal(held_state, message);
-                            }));
-    state->endpoint = std::move(endpoint);
-  }
-
-  struct MakeSharedEnabler final : WebRtcWireServer {
-    explicit MakeSharedEnabler(std::shared_ptr<State> state)
-        : WebRtcWireServer(std::move(state)) {}
-  };
-
-  return std::make_shared<MakeSharedEnabler>(std::move(state));
+  ABSL_ASSIGN_OR_RETURN(
+      std::shared_ptr<State> server,
+      State::CreateShared<State::Mode::kService>(
+          std::move(identity), signalling, std::move(on_stream),
+          std::move(configuration), stream_options));
+  return std::static_pointer_cast<WebRtcWireServer>(std::move(server));
 }
 
 absl::StatusOr<std::shared_ptr<WebRtcWireServer>> WebRtcWireServer::Create(
@@ -933,39 +992,12 @@ absl::StatusOr<std::shared_ptr<WebRtcWireServer>> WebRtcWireServer::Create(
   }
   ABSL_RETURN_IF_ERROR(configuration.Validate());
   ABSL_RETURN_IF_ERROR(stream_options.Validate());
-  auto state =
-      std::make_shared<State>(std::move(identity), std::move(on_stream),
-                              std::move(configuration), stream_options);
-  std::weak_ptr<State> weak = state;
-  {
-    // Installing the callback makes the server externally reachable. Keep the
-    // state lock held until the transport is published so an immediate offer
-    // cannot observe a partially initialized server.
-    thread::MutexLock lock(&state->mu);
-    state->endpoint = signalling;
-    absl::Status installed =
-        signalling->SetOnMessage([weak](const SignallingMessage& message) {
-          std::shared_ptr<State> held_state = weak.lock();
-          if (held_state == nullptr) {
-            return a11::ReadyTask();
-          }
-          return OnSignal(held_state, message);
-        });
-    if (!installed.ok()) {
-      return installed;
-    }
-  }
-
-  struct MakeSharedEnabler final : WebRtcWireServer {
-    explicit MakeSharedEnabler(std::shared_ptr<State> state)
-        : WebRtcWireServer(std::move(state)) {}
-  };
-
-  return std::make_shared<MakeSharedEnabler>(std::move(state));
-}
-
-WebRtcWireServer::~WebRtcWireServer() {
-  (void)Stop();
+  ABSL_ASSIGN_OR_RETURN(
+      std::shared_ptr<State> server,
+      State::CreateShared<State::Mode::kTransport>(
+          std::move(identity), signalling, std::move(on_stream),
+          std::move(configuration), stream_options));
+  return std::static_pointer_cast<WebRtcWireServer>(std::move(server));
 }
 
 a11::Task WebRtcWireServer::OnSignal(const std::shared_ptr<State>& state,
@@ -1311,13 +1343,13 @@ absl::Status WebRtcWireServer::Stop() {
   absl::flat_hash_map<std::string, std::shared_ptr<ServerPeerContext>> peers;
   std::shared_ptr<SignallingTransport> endpoint;
   {
-    thread::MutexLock lock(&state_->mu);
-    if (!state_->running) {
+    thread::MutexLock lock(&state()->mu);
+    if (!state()->running) {
       return absl::OkStatus();
     }
-    state_->running = false;
-    peers.swap(state_->peers);
-    endpoint = std::move(state_->endpoint);
+    state()->running = false;
+    peers.swap(state()->peers);
+    endpoint = std::move(state()->endpoint);
   }
   if (endpoint != nullptr) {
     (void)endpoint->Close();
@@ -1345,24 +1377,24 @@ absl::Status WebRtcWireServer::Stop() {
 }
 
 std::string WebRtcWireServer::identity() const {
-  thread::MutexLock lock(&state_->mu);
-  return state_->identity;
+  thread::MutexLock lock(&state()->mu);
+  return state()->identity;
 }
 
 bool WebRtcWireServer::running() const {
-  thread::MutexLock lock(&state_->mu);
-  return state_->running;
+  thread::MutexLock lock(&state()->mu);
+  return state()->running;
 }
 
 size_t WebRtcWireServer::pending_peer_count() const {
-  thread::MutexLock lock(&state_->mu);
-  return state_->peers.size();
+  thread::MutexLock lock(&state()->mu);
+  return state()->peers.size();
 }
 
 std::shared_ptr<SignallingTransport> WebRtcWireServer::signalling_endpoint()
     const {
-  thread::MutexLock lock(&state_->mu);
-  return state_->endpoint;
+  thread::MutexLock lock(&state()->mu);
+  return state()->endpoint;
 }
 
 }  // namespace a11::net

@@ -692,7 +692,11 @@ struct Terminal::State {
   }
 };
 
-Terminal::Terminal(std::shared_ptr<State> state) : state_(std::move(state)) {}
+Terminal::Terminal(TerminalOptions options, ChildSetup setup)
+    : pending_launch_(PendingLaunch{
+          .options = std::move(options),
+          .setup = std::move(setup),
+      }) {}
 
 void Terminal::ShutdownRuntime() {
   auto& children = State::Children();
@@ -704,6 +708,9 @@ void Terminal::ShutdownRuntime() {
 }
 
 Terminal::~Terminal() {
+  if (!state_) {
+    return;
+  }
   for (auto* pipe : {state_->input.get(), state_->output.get()}) {
     if (pipe != nullptr) {
       pipe->Close();
@@ -714,8 +721,11 @@ Terminal::~Terminal() {
   State::ScheduleCloseConsole(state_);
 }
 
-absl::StatusOr<std::unique_ptr<Terminal>> Terminal::Start(
-    const TerminalOptions& options, ChildSetup setup) {
+absl::Status Terminal::Initialize() {
+  const auto pending = std::move(*pending_launch_);
+  pending_launch_.reset();
+  const TerminalOptions& options = pending.options;
+  const ChildSetup& setup = pending.setup;
   if (options.program.empty()) {
     return absl::InvalidArgumentError("A terminal program is required");
   }
@@ -779,10 +789,10 @@ absl::StatusOr<std::unique_ptr<Terminal>> Terminal::Start(
   }
   ABSL_ASSIGN_OR_RETURN(
       state->input,
-      internal::Pipe::Adopt(std::exchange(input.parent, -1), false));
+      internal::Pipe::CreateUnique(std::exchange(input.parent, -1), false));
   ABSL_ASSIGN_OR_RETURN(
       state->output,
-      internal::Pipe::Adopt(std::exchange(output.parent, -1), true));
+      internal::Pipe::CreateUnique(std::exchange(output.parent, -1), true));
 
   Handle job(CreateJobObjectW(nullptr, nullptr));
   if (job.get() == nullptr) {
@@ -858,14 +868,14 @@ absl::StatusOr<std::unique_ptr<Terminal>> Terminal::Start(
     state->Kill(kKill).IgnoreError();
     return registered;
   }
-  auto owner = std::unique_ptr<Terminal>(new Terminal(state));
+  state_ = std::move(state);
   if (thread::Cancelled()) {
     return absl::CancelledError("Terminal start cancelled");
   }
   if (ResumeThread(initial_thread.get()) == static_cast<DWORD>(-1)) {
     return WindowsError("Resume terminal process");
   }
-  return owner;
+  return absl::OkStatus();
 }
 
 std::int64_t Terminal::pid() const {

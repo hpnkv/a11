@@ -81,7 +81,6 @@ struct Process::State {
   std::unique_ptr<internal::Pipe> input;
   std::unique_ptr<internal::Pipe> output;
   std::unique_ptr<internal::Pipe> errors;
-  std::unique_ptr<internal::Pipe> report;
   Promise<Exit> exited;
   std::atomic<bool> wait_requested{false};
   bool waiting = false;  // UV thread only; output may drain before reaping.
@@ -257,7 +256,11 @@ struct Process::State {
   }
 };
 
-Process::Process(std::shared_ptr<State> state) : state_(std::move(state)) {}
+Process::Process(Options options, ChildSetup setup)
+    : pending_launch_(PendingLaunch{
+          .options = std::move(options),
+          .setup = std::move(setup),
+      }) {}
 
 void Process::ShutdownRuntime() {
   auto& children = State::Children();
@@ -269,6 +272,9 @@ void Process::ShutdownRuntime() {
 }
 
 Process::~Process() {
+  if (!state_) {
+    return;
+  }
   Signal(SIGKILL).IgnoreError();
   // The loop retains state until the child is collected. All pipe destructors
   // only initiate closure; their handles retain their own buffers and state.
@@ -282,13 +288,13 @@ Process::~Process() {
   if (state_->errors) {
     state_->errors->Close();
   }
-  if (state_->report) {
-    state_->report->Close();
-  }
 }
 
-absl::StatusOr<std::unique_ptr<Process>> Process::Start(const Options& options,
-                                                        ChildSetup setup) {
+absl::Status Process::Initialize() {
+  const auto pending = std::move(*pending_launch_);
+  pending_launch_.reset();
+  const Options& options = pending.options;
+  const ChildSetup& setup = pending.setup;
   if (setup.restriction) {
     return absl::InvalidArgumentError(
         "Launch restriction belongs to another native host");
@@ -303,7 +309,7 @@ absl::StatusOr<std::unique_ptr<Process>> Process::Start(const Options& options,
   ABSL_RETURN_IF_ERROR(State::InitializeRuntime());
   ABSL_ASSIGN_OR_RETURN(auto launch, internal::LaunchChild(options, setup));
   auto state = std::make_shared<State>(launch.pid);
-  auto owner = std::unique_ptr<Process>(new Process(state));
+  state_ = state;
   ABSL_RETURN_IF_ERROR(uv::RunStatusOnUv([state] {
     State::Children().owners.push_back(state);
     state
@@ -312,16 +318,22 @@ absl::StatusOr<std::unique_ptr<Process>> Process::Start(const Options& options,
   }));
   // Adopt every descriptor even if one adoption fails. Cancellation may return
   // before a UV callback runs; queue ordering still closes each adopted handle.
-  auto input = internal::Pipe::Adopt(std::exchange(launch.input, -1), false);
-  auto output = internal::Pipe::Adopt(std::exchange(launch.output, -1), true);
-  auto errors = internal::Pipe::Adopt(std::exchange(launch.errors, -1), true);
-  auto report = internal::Pipe::Adopt(std::exchange(launch.report, -1), true);
-  ABSL_ASSIGN_OR_RETURN(state->input, std::move(input));
-  ABSL_ASSIGN_OR_RETURN(state->output, std::move(output));
-  ABSL_ASSIGN_OR_RETURN(state->errors, std::move(errors));
-  ABSL_ASSIGN_OR_RETURN(state->report, std::move(report));
-  ABSL_ASSIGN_OR_RETURN(const auto failure, state->report->Read().Await());
-  state->report.reset();
+  std::string failure;
+  {
+    auto input =
+        internal::Pipe::CreateUnique(std::exchange(launch.input, -1), false);
+    auto output =
+        internal::Pipe::CreateUnique(std::exchange(launch.output, -1), true);
+    auto errors =
+        internal::Pipe::CreateUnique(std::exchange(launch.errors, -1), true);
+    auto report =
+        internal::Pipe::Create(std::exchange(launch.report, -1), true);
+    ABSL_ASSIGN_OR_RETURN(state->input, std::move(input));
+    ABSL_ASSIGN_OR_RETURN(state->output, std::move(output));
+    ABSL_ASSIGN_OR_RETURN(state->errors, std::move(errors));
+    ABSL_RETURN_IF_ERROR(report.status());
+    ABSL_ASSIGN_OR_RETURN(failure, report->Read().Await());
+  }
   if (!failure.empty()) {
     if (failure.size() != sizeof(int)) {
       return absl::DataLossError("Truncated process startup report");
@@ -330,7 +342,7 @@ absl::StatusOr<std::unique_ptr<Process>> Process::Start(const Options& options,
     std::memcpy(&reason, failure.data(), sizeof(reason));
     return internal::ErrnoStatus(reason, "Cannot execute process");
   }
-  return owner;
+  return absl::OkStatus();
 }
 
 std::int64_t Process::pid() const {

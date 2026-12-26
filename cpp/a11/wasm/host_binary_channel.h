@@ -24,8 +24,9 @@
 #include <absl/status/statusor.h>
 #include <nlohmann/json.hpp>
 
-#include "a11/net/internal/binary_channel.h"
+#include "a11/factory.h"
 #include "a11/net/channel_wire_stream.h"
+#include "a11/net/internal/binary_channel.h"
 #include "thread/boost_primitives.h"
 
 namespace a11::wasm {
@@ -34,8 +35,8 @@ class HostBinaryChannel final : public net::internal::BinaryChannel {
  public:
   explicit HostBinaryChannel(std::string id) : id_(std::move(id)) {}
 
-  absl::Status SetCallbacks(net::internal::BinaryChannelCallbacks callbacks)
-      override;
+  absl::Status SetCallbacks(
+      net::internal::BinaryChannelCallbacks callbacks) override;
   absl::Status ResetCallbacks() override;
   absl::Status Open() override;
   absl::Status Send(std::string bytes) override;
@@ -43,6 +44,7 @@ class HostBinaryChannel final : public net::internal::BinaryChannel {
   absl::StatusOr<bool> IsOpen() const override;
   absl::Status Close() override;
   absl::Status Abort(absl::Status status) override;
+
   void* absl_nullable GetImpl() const override { return nullptr; }
 
   absl::Status Emit(std::string_view kind, const nlohmann::json& payload);
@@ -57,8 +59,13 @@ class HostBinaryChannel final : public net::internal::BinaryChannel {
   std::optional<absl::Status> pending_error_ ABSL_GUARDED_BY(mu_);
 };
 
-class HostChannelWireStream final : public net::ChannelWireStream {
+class HostChannelWireStream final : public net::ChannelWireStream,
+                                    public a11::Factory<HostChannelWireStream> {
+  friend class a11::Factory<HostChannelWireStream>;
+
  public:
+  using a11::Factory<HostChannelWireStream>::CreateShared;
+
   static absl::StatusOr<std::shared_ptr<HostChannelWireStream>> Create(
       const std::shared_ptr<HostBinaryChannel>& channel, std::string id,
       net::ChannelEndpointRole role, net::WireStreamOptions options,

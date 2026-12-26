@@ -613,7 +613,11 @@ struct Process::State {
   }
 };
 
-Process::Process(std::shared_ptr<State> state) : state_(std::move(state)) {}
+Process::Process(Options options, ChildSetup setup)
+    : pending_launch_(PendingLaunch{
+          .options = std::move(options),
+          .setup = std::move(setup),
+      }) {}
 
 void Process::ShutdownRuntime() {
   auto& children = State::Children();
@@ -625,6 +629,9 @@ void Process::ShutdownRuntime() {
 }
 
 Process::~Process() {
+  if (!state_) {
+    return;
+  }
   state_->Kill(kKill).IgnoreError();
   Wait();
   for (auto* pipe :
@@ -635,8 +642,11 @@ Process::~Process() {
   }
 }
 
-absl::StatusOr<std::unique_ptr<Process>> Process::Start(const Options& options,
-                                                        ChildSetup setup) {
+absl::Status Process::Initialize() {
+  const auto pending = std::move(*pending_launch_);
+  pending_launch_.reset();
+  const Options& options = pending.options;
+  const ChildSetup& setup = pending.setup;
   if (options.program.empty()) {
     return absl::InvalidArgumentError("A process program is required");
   }
@@ -683,13 +693,13 @@ absl::StatusOr<std::unique_ptr<Process>> Process::Start(const Options& options,
   state->restriction = setup.restriction;
   ABSL_ASSIGN_OR_RETURN(
       state->input,
-      internal::Pipe::Adopt(std::exchange(input.parent, -1), false));
+      internal::Pipe::CreateUnique(std::exchange(input.parent, -1), false));
   ABSL_ASSIGN_OR_RETURN(
       state->output,
-      internal::Pipe::Adopt(std::exchange(output.parent, -1), true));
+      internal::Pipe::CreateUnique(std::exchange(output.parent, -1), true));
   ABSL_ASSIGN_OR_RETURN(
       state->errors,
-      internal::Pipe::Adopt(std::exchange(errors.parent, -1), true));
+      internal::Pipe::CreateUnique(std::exchange(errors.parent, -1), true));
   HANDLE inherited[] = {input.child.get(), output.child.get(),
                         errors.child.get()};
   Handle job(CreateJobObjectW(nullptr, nullptr));
@@ -767,14 +777,14 @@ absl::StatusOr<std::unique_ptr<Process>> Process::Start(const Options& options,
     state->Kill(kKill).IgnoreError();
     return registered;
   }
-  auto owner = std::unique_ptr<Process>(new Process(state));
+  state_ = std::move(state);
   if (thread::Cancelled()) {
     return absl::CancelledError("Process start cancelled");
   }
   if (ResumeThread(initial_thread.get()) == static_cast<DWORD>(-1)) {
     return WindowsError("Resume process");
   }
-  return owner;
+  return absl::OkStatus();
 }
 
 std::int64_t Process::pid() const {

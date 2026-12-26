@@ -26,6 +26,12 @@ if(TARGET a11_flow_tool)
   set_tests_properties(a11_flow_cli_contract PROPERTIES TIMEOUT 60)
 endif()
 
+add_executable(a11_factory_test factory_test.cc)
+target_link_libraries(a11_factory_test PRIVATE a11::core GTest::gtest_main
+  a11::warnings)
+add_test(NAME a11_factory_test COMMAND a11_factory_test)
+set_tests_properties(a11_factory_test PROPERTIES TIMEOUT 10)
+
 add_executable(a11_future_teardown_test future_teardown_test.cc)
 target_link_libraries(a11_future_teardown_test PRIVATE a11::concurrency a11::warnings)
 add_test(NAME a11_future_teardown_test COMMAND a11_future_teardown_test)

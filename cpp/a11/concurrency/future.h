@@ -27,15 +27,16 @@
 #ifndef A11_CONCURRENCY_FUTURE_H_
 #define A11_CONCURRENCY_FUTURE_H_
 
+#include <cstddef>
 #include <exception>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
-#include <absl/base/no_destructor.h>
 #include <absl/base/nullability.h>
 #include <absl/functional/any_invocable.h>
 #include <absl/log/check.h>
@@ -69,10 +70,10 @@ namespace internal {
 template <typename T>
 struct FutureState {
   mutable thread::Mutex mu;
-  std::unique_ptr<thread::CondVar> cv ABSL_GUARDED_BY(mu);
+  std::optional<thread::CondVar> cv ABSL_GUARDED_BY(mu);
   std::optional<absl::StatusOr<T>> result ABSL_GUARDED_BY(mu);
   std::function<void()> cancel ABSL_GUARDED_BY(mu);
-  std::unique_ptr<thread::PermanentEvent> event ABSL_GUARDED_BY(mu);
+  std::optional<thread::PermanentEvent> event ABSL_GUARDED_BY(mu);
   std::vector<absl::AnyInvocable<void(const absl::StatusOr<T>&)>> callbacks
       ABSL_GUARDED_BY(mu);
 };
@@ -112,6 +113,12 @@ template <typename T>
 Future<T> Submit(absl::AnyInvocable<absl::StatusOr<T>() &&> work,
                  thread::TreeOptions tree_options = {});
 
+Future<Unit> SubmitTask(absl::AnyInvocable<absl::Status() &&> work,
+                        thread::TreeOptions tree_options = {});
+
+template <typename T>
+Future<T> CompletedFuture(absl::StatusOr<T> result);
+
 /**
  * @brief Shared handle to one asynchronous result.
  *
@@ -127,17 +134,46 @@ template <typename T>
 class Future {
  public:
   Future() = default;
+  Future(const Future&) = default;
+  Future& operator=(const Future&) = default;
 
-  /// Whether this handle refers to shared completion state.
-  [[nodiscard]] bool valid() const { return state_ != nullptr; }
+  Future(Future&& other) noexcept(
+      std::is_nothrow_move_constructible_v<
+          std::variant<std::monostate, absl::StatusOr<T>,
+                       std::shared_ptr<internal::FutureState<T>>>>)
+      : state_(std::move(other.state_)) {
+    other.state_.template emplace<kEmpty>();
+  }
+
+  Future& operator=(Future&& other) noexcept(
+      std::is_nothrow_move_assignable_v<
+          std::variant<std::monostate, absl::StatusOr<T>,
+                       std::shared_ptr<internal::FutureState<T>>>>) {
+    if (this != &other) {
+      state_ = std::move(other.state_);
+      other.state_.template emplace<kEmpty>();
+    }
+    return *this;
+  }
+
+  ~Future() = default;
+
+  /// Whether this handle refers to completion state or an inline ready result.
+  [[nodiscard]] bool valid() const {
+    return !std::holds_alternative<std::monostate>(state_);
+  }
 
   /// Whether the producer has published either a value or an error.
   [[nodiscard]] bool IsReady() const {
-    if (state_ == nullptr) {
+    if (state_.index() == kReady) {
+      return true;
+    }
+    const auto* state = std::get_if<kPending>(&state_);
+    if (state == nullptr || *state == nullptr) {
       return false;
     }
-    thread::MutexLock lock(&state_->mu);
-    return state_->result.has_value();
+    thread::MutexLock lock(&(*state)->mu);
+    return (*state)->result.has_value();
   }
 
   /// Borrow a level-triggered Thread selection case for completion. This Future
@@ -146,15 +182,19 @@ class Future {
   /// compose readiness with caller-owned cancellation events without a fiber
   /// or callback per wait. Read the published result with Await after selection.
   thread::Case OnReadyCase() const {
-    CHECK(state_ != nullptr);
-    thread::MutexLock lock(&state_->mu);
-    if (state_->event == nullptr) {
-      state_->event = std::make_unique<thread::PermanentEvent>();
-      if (state_->result.has_value()) {
-        state_->event->Notify();
+    if (state_.index() == kReady) {
+      return thread::AlwaysSelectableCase();
+    }
+    const auto* state = std::get_if<kPending>(&state_);
+    CHECK(state != nullptr && *state != nullptr);
+    thread::MutexLock lock(&(*state)->mu);
+    if (!(*state)->event.has_value()) {
+      (*state)->event.emplace();
+      if ((*state)->result.has_value()) {
+        (*state)->event->Notify();
       }
     }
-    return state_->event->OnEvent();
+    return (*state)->event->OnEvent();
   }
 
   /**
@@ -163,16 +203,20 @@ class Future {
    *   producer did not install a cancellation source.
    */
   absl::Status Cancel() const {
-    if (state_ == nullptr) {
+    if (state_.index() == kReady) {
+      return absl::OkStatus();
+    }
+    const auto* state = std::get_if<kPending>(&state_);
+    if (state == nullptr || *state == nullptr) {
       return absl::FailedPreconditionError("Future is not valid");
     }
     std::function<void()> cancel;
     {
-      thread::MutexLock lock(&state_->mu);
-      if (state_->result.has_value()) {
+      thread::MutexLock lock(&(*state)->mu);
+      if ((*state)->result.has_value()) {
         return absl::OkStatus();
       }
-      cancel = state_->cancel;
+      cancel = (*state)->cancel;
     }
 
     if (cancel == nullptr) {
@@ -192,19 +236,24 @@ class Future {
    * SetValue() to publish a Status as data.
    */
   absl::StatusOr<T> Await(absl::Time deadline = absl::InfiniteFuture()) const {
+    if (const auto* ready = std::get_if<kReady>(&state_); ready != nullptr) {
+      return *ready;
+    }
     const auto failed = [](absl::Status status) {
       // The StatusOr<Status> value constructor would turn this into data.
       absl::StatusOr<T> result;
       result.AssignStatus(std::move(status));
       return result;
     };
-    if (state_ == nullptr) {
+    const auto* state = std::get_if<kPending>(&state_);
+    if (state == nullptr || *state == nullptr) {
       return failed(absl::FailedPreconditionError("Future is not valid"));
     }
+    internal::FutureState<T>& shared = **state;
     {
-      thread::MutexLock lock(&state_->mu);
-      if (state_->result.has_value()) {
-        return *state_->result;
+      thread::MutexLock lock(&shared.mu);
+      if (shared.result.has_value()) {
+        return *shared.result;
       }
     }
 
@@ -212,16 +261,16 @@ class Future {
     // external threads use a cv variable and do not need a fiber
     // scheduler installed merely to wait for an A11 operation.
     if (thread::GetPerThreadFiberPtr() != nullptr) {
-      thread::PermanentEvent* event;
+      thread::PermanentEvent* event = nullptr;
       {
-        thread::MutexLock lock(&state_->mu);
-        if (state_->result.has_value()) {
-          return *state_->result;
+        thread::MutexLock lock(&shared.mu);
+        if (shared.result.has_value()) {
+          return *shared.result;
         }
-        if (state_->event == nullptr) {
-          state_->event = std::make_unique<thread::PermanentEvent>();
+        if (!shared.event.has_value()) {
+          shared.event.emplace();
         }
-        event = state_->event.get();
+        event = &*shared.event;
       }
       const int selected =
           thread::SelectUntil(deadline, {thread::OnCancel(), event->OnEvent()});
@@ -233,26 +282,26 @@ class Future {
             "Future was not ready before deadline"));
       }
     } else {
-      thread::MutexLock lock(&state_->mu);
-      while (!state_->result.has_value()) {
-        if (state_->cv == nullptr) {
-          state_->cv = std::make_unique<thread::CondVar>();
+      thread::MutexLock lock(&shared.mu);
+      while (!shared.result.has_value()) {
+        if (!shared.cv.has_value()) {
+          shared.cv.emplace();
         }
-        if (state_->cv->WaitWithDeadline(&state_->mu, deadline) &&
-            !state_->result.has_value()) {
+        if (shared.cv->WaitWithDeadline(&shared.mu, deadline) &&
+            !shared.result.has_value()) {
           return failed(absl::DeadlineExceededError(
               "Future was not ready before deadline"));
         }
       }
-      return *state_->result;
+      return *shared.result;
     }
 
-    thread::MutexLock lock(&state_->mu);
-    if (!state_->result.has_value()) {
+    thread::MutexLock lock(&shared.mu);
+    if (!shared.result.has_value()) {
       return failed(
           absl::InternalError("Future wake-up did not publish a result"));
     }
-    return *state_->result;
+    return *shared.result;
   }
 
   /**
@@ -266,7 +315,12 @@ class Future {
     if (callback == nullptr) {
       return;
     }
-    if (state_ == nullptr) {
+    if (const auto* ready = std::get_if<kReady>(&state_); ready != nullptr) {
+      internal::InvokeFutureCallback<T>(std::move(callback), *ready);
+      return;
+    }
+    const auto* state = std::get_if<kPending>(&state_);
+    if (state == nullptr || *state == nullptr) {
       absl::StatusOr<T> invalid;
       invalid.AssignStatus(
           absl::FailedPreconditionError("Future is not valid"));
@@ -275,33 +329,50 @@ class Future {
     }
     const absl::StatusOr<T>* absl_nullable ready_result = nullptr;
     {
-      thread::MutexLock lock(&state_->mu);
-      if (!state_->result.has_value()) {
-        state_->callbacks.push_back(std::move(callback));
+      thread::MutexLock lock(&(*state)->mu);
+      if (!(*state)->result.has_value()) {
+        (*state)->callbacks.push_back(std::move(callback));
         return;
       }
-      ready_result = &*state_->result;
+      ready_result = &*(*state)->result;
     }
     internal::InvokeFutureCallback<T>(std::move(callback), *ready_result);
   }
 
  private:
+  static constexpr size_t kEmpty = 0;
+  static constexpr size_t kReady = 1;
+  static constexpr size_t kPending = 2;
+
+  struct InlineReadyTag {};
+
   void SetCancellationCallbackForExecutor(std::function<void()> cancel) {
-    if (state_ == nullptr) {
+    const auto* state = std::get_if<kPending>(&state_);
+    if (state == nullptr || *state == nullptr) {
       return;
     }
-    thread::MutexLock lock(&state_->mu);
-    if (!state_->result.has_value()) {
-      state_->cancel = std::move(cancel);
+    thread::MutexLock lock(&(*state)->mu);
+    if (!(*state)->result.has_value()) {
+      (*state)->cancel = std::move(cancel);
     }
   }
 
-  explicit Future(std::shared_ptr<internal::FutureState<T>> state)
-      : state_(std::move(state)) {}
+  explicit Future(std::shared_ptr<internal::FutureState<T>> state) {
+    if (state != nullptr) {
+      state_.template emplace<kPending>(std::move(state));
+    }
+  }
 
-  std::shared_ptr<internal::FutureState<T>> state_;
+  explicit Future(InlineReadyTag, absl::StatusOr<T> result)
+      : state_(std::in_place_index<kReady>, std::move(result)) {}
+
+  std::variant<std::monostate, absl::StatusOr<T>,
+               std::shared_ptr<internal::FutureState<T>>>
+      state_;
 
   friend class Promise<T>;
+  template <typename U>
+  friend Future<U> CompletedFuture(absl::StatusOr<U> result);
   template <typename U>
   friend Future<U> Submit(absl::AnyInvocable<absl::StatusOr<U>() &&> work,
                           thread::TreeOptions tree_options);
@@ -310,6 +381,8 @@ class Future {
       absl::AnyInvocable<absl::StatusOr<U>() &&> work,
       std::function<void()> cancellation_hook,
       thread::TreeOptions tree_options);
+  friend Future<Unit> SubmitTask(absl::AnyInvocable<absl::Status() &&> work,
+                                 thread::TreeOptions tree_options);
 };
 
 /**
@@ -391,8 +464,8 @@ class Promise {
       state_->result.emplace(std::move(result));
       state_->cancel = {};
       published = &*state_->result;
-      event = state_->event.get();
-      cv = state_->cv.get();
+      event = state_->event.has_value() ? &*state_->event : nullptr;
+      cv = state_->cv.has_value() ? &*state_->cv : nullptr;
       callbacks.swap(state_->callbacks);
     }
     if (event != nullptr) {
@@ -429,31 +502,27 @@ class Promise {
   std::shared_ptr<internal::FutureState<T>> state_;
 };
 
-/// Return an already-successful future containing @p value.
-template <typename T>
-Future<T> ReadyFuture(T value) {
-  Promise<T> promise;
-  Future<T> future = promise.future();
-  promise.SetResult(std::move(value)).IgnoreError();
-  return future;
-}
-
 /// Return an already-completed future containing @p result.
 template <typename T>
 Future<T> CompletedFuture(absl::StatusOr<T> result) {
-  Promise<T> promise;
-  Future<T> future = promise.future();
-  promise.SetResult(std::move(result)).IgnoreError();
-  return future;
+  return Future<T>(typename Future<T>::InlineReadyTag{}, std::move(result));
+}
+
+/// Return an already-successful future containing @p value.
+template <typename T>
+Future<T> ReadyFuture(T value) {
+  return CompletedFuture<T>(absl::StatusOr<T>(std::move(value)));
 }
 
 /// Return an already-failed future containing @p status.
 template <typename T>
 Future<T> FailedFuture(absl::Status status) {
-  Promise<T> promise;
-  Future<T> future = promise.future();
-  promise.SetStatus(std::move(status)).IgnoreError();
-  return future;
+  if (status.ok()) {
+    status = absl::InternalError("FailedFuture requires a non-OK status");
+  }
+  absl::StatusOr<T> result;
+  result.AssignStatus(std::move(status));
+  return CompletedFuture<T>(std::move(result));
 }
 
 /// Asynchronous operation whose only successful result is completion itself.
@@ -461,9 +530,7 @@ using Task = Future<Unit>;
 
 /// Return an already-successful Task.
 inline Task ReadyTask() {
-  // Process-wide schedulers can finish callbacks during static destruction.
-  static const absl::NoDestructor<Task> ready(ReadyFuture(Unit{}));
-  return *ready;
+  return ReadyFuture(Unit{});
 }
 
 /// Return an already-failed Task.

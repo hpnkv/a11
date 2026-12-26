@@ -18,11 +18,10 @@
 #include <string>
 #include <utility>
 
-#include <emscripten.h>
-
 #include <absl/status/status.h>
 #include <absl/status/status_macros.h>
 #include <absl/strings/escaping.h>
+#include <emscripten.h>
 
 #include "a11/json_codec.h"
 #include "a11/status.h"
@@ -39,26 +38,39 @@ absl::StatusOr<nlohmann::json> HostBinaryChannel::Call(
   const std::string kind_text(kind);
   CompletionSignal completion;
   std::array<char, kCapacity> encoded{};
-  MAIN_THREAD_ASYNC_EM_ASM({
-    const complete = value => {
-      let text;
-      try { text = JSON.stringify(value); }
-      catch { text = JSON.stringify({status: {code: $5,
-        message: 'Binary channel response could not be serialized'}}); }
-      if (typeof text !== 'string' || lengthBytesUTF8(text) >= $4) {
-        text = JSON.stringify({status: {code: $5,
-          message: 'Binary channel response exceeds bridge limit'}});
-      }
-      stringToUTF8(text, $3, $4);
-      globalThis.__a11WasmCompletion($6);
-    };
+  MAIN_THREAD_ASYNC_EM_ASM(
+      {
+        const complete = value => {
+          let text;
+          try {
+            text = JSON.stringify(value);
+          } catch {
+            text = JSON.stringify({
+              status: {
+                code: $5,
+                message: 'Binary channel response could not be serialized'
+              }
+            });
+          }
+          if (typeof text != = 'string' || lengthBytesUTF8(text) >= $4) {
+            text = JSON.stringify({
+              status: {
+                code: $5,
+                message: 'Binary channel response exceeds bridge limit'
+              }
+            });
+          }
+          stringToUTF8(text, $3, $4);
+          globalThis.__a11WasmCompletion($6);
+        };
     Promise.resolve().then(() => globalThis.__a11WasmBinaryEvent(
       UTF8ToString($0), UTF8ToString($1),
       JSON.parse(UTF8ToString($2)))).then(complete,
       error => complete({status: {code: $5,
         message: String(error?.message ?? error)}}));
-  }, id_.c_str(), kind_text.c_str(), encoded_payload.c_str(),
-     encoded.data(), encoded.size(), kInternalCode, &completion);
+      },
+      id_.c_str(), kind_text.c_str(), encoded_payload.c_str(), encoded.data(),
+      encoded.size(), kInternalCode, &completion);
   completion.Wait();
   ABSL_ASSIGN_OR_RETURN(auto answer,
                         a11::ParseJson(encoded.data(), "binary channel reply"));
@@ -118,7 +130,8 @@ absl::StatusOr<size_t> HostBinaryChannel::BufferedAmount() const {
 absl::StatusOr<bool> HostBinaryChannel::IsOpen() const {
   ABSL_ASSIGN_OR_RETURN(auto value, Call("is_open", nullptr));
   if (!value.is_boolean()) {
-    return absl::InvalidArgumentError("Binary channel open state must be boolean");
+    return absl::InvalidArgumentError(
+        "Binary channel open state must be boolean");
   }
   return value.get<bool>();
 }
@@ -132,14 +145,16 @@ absl::Status HostBinaryChannel::Abort(absl::Status status) {
 }
 
 absl::Status HostBinaryChannel::Emit(std::string_view kind,
-                                      const nlohmann::json& payload) {
+                                     const nlohmann::json& payload) {
   net::internal::BinaryChannelCallbacks callbacks;
   {
     thread::MutexLock lock(&mu_);
     callbacks = callbacks_;
   }
   if (kind == "open") {
-    if (callbacks.on_open) callbacks.on_open();
+    if (callbacks.on_open) {
+      callbacks.on_open();
+    }
   } else if (kind == "message") {
     if (!payload.is_string()) {
       return absl::InvalidArgumentError("Binary packet must be base64 text");
@@ -148,7 +163,9 @@ absl::Status HostBinaryChannel::Emit(std::string_view kind,
     if (!absl::Base64Unescape(payload.get<std::string>(), &packet)) {
       return absl::InvalidArgumentError("Binary packet base64 is invalid");
     }
-    if (callbacks.on_message) callbacks.on_message(std::move(packet));
+    if (callbacks.on_message) {
+      callbacks.on_message(std::move(packet));
+    }
   } else if (kind == "error") {
     ABSL_ASSIGN_OR_RETURN(auto status, a11::StatusFromJson(payload));
     if (callbacks.on_error) {
@@ -158,7 +175,9 @@ absl::Status HostBinaryChannel::Emit(std::string_view kind,
       pending_error_ = std::move(status);
     }
   } else if (kind == "closed") {
-    if (callbacks.on_closed) callbacks.on_closed();
+    if (callbacks.on_closed) {
+      callbacks.on_closed();
+    }
   } else if (kind == "buffered_amount_low") {
     if (callbacks.on_buffered_amount_low) {
       callbacks.on_buffered_amount_low();
@@ -170,16 +189,15 @@ absl::Status HostBinaryChannel::Emit(std::string_view kind,
 }
 
 absl::StatusOr<std::shared_ptr<HostChannelWireStream>>
-HostChannelWireStream::Create(
-    const std::shared_ptr<HostBinaryChannel>& channel, std::string id,
-    net::ChannelEndpointRole role, net::WireStreamOptions options,
-    net::ChannelFramingOptions framing) {
-  ABSL_ASSIGN_OR_RETURN(
-      auto state,
-      MakeState(channel, std::move(id), role,
-                [channel]() { return channel->Open(); }, options, framing));
-  return std::shared_ptr<HostChannelWireStream>(
-      new HostChannelWireStream(std::move(state)));
+HostChannelWireStream::Create(const std::shared_ptr<HostBinaryChannel>& channel,
+                              std::string id, net::ChannelEndpointRole role,
+                              net::WireStreamOptions options,
+                              net::ChannelFramingOptions framing) {
+  ABSL_ASSIGN_OR_RETURN(auto state, MakeState(
+                                        channel, std::move(id), role,
+                                        [channel]() { return channel->Open(); },
+                                        options, framing));
+  return CreateShared(std::move(state));
 }
 
 }  // namespace a11::wasm

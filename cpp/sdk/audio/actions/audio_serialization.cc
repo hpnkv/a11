@@ -90,7 +90,7 @@ absl::StatusOr<std::string> A11ToMsgpackBytes(const AudioBuffer& value) {
     return absl::InvalidArgumentError(
         "AudioBuffer.samples size does not match num_channels * num_frames");
   }
-  MsgpackWriter writer;
+  A11_CREATE_OR_RETURN(auto writer, MsgpackWriter::Create());
   // Samples are packed as a raw little-endian float32 binary blob for
   // compactness; end_time is nanoseconds since the Unix epoch, or null when
   // it carries the infinite-past sentinel.
@@ -99,18 +99,18 @@ absl::StatusOr<std::string> A11ToMsgpackBytes(const AudioBuffer& value) {
           ? ""
           : reinterpret_cast<const char*>(value.samples.data()),
       value.samples.size() * sizeof(float));
-  ABSL_RETURN_IF_ERROR(writer.Pack(a11::data::Binary(sample_bytes)));
-  ABSL_RETURN_IF_ERROR(writer.Pack(value.num_channels));
-  ABSL_RETURN_IF_ERROR(writer.Pack(value.num_frames));
-  ABSL_RETURN_IF_ERROR(writer.Pack(value.sample_rate));
+  ABSL_RETURN_IF_ERROR(writer->Pack(a11::data::Binary(sample_bytes)));
+  ABSL_RETURN_IF_ERROR(writer->Pack(value.num_channels));
+  ABSL_RETURN_IF_ERROR(writer->Pack(value.num_frames));
+  ABSL_RETURN_IF_ERROR(writer->Pack(value.sample_rate));
   nlohmann::json end_time = nlohmann::json(nullptr);
   if (absl::StatusOr<std::int64_t> nanos =
           a11::TimeNanosecondsSinceEpoch(value.end_time);
       nanos.ok()) {
     end_time = *nanos;
   }
-  ABSL_RETURN_IF_ERROR(writer.Pack(end_time));
-  return writer.TakeBytes();
+  ABSL_RETURN_IF_ERROR(writer->Pack(end_time));
+  return writer->TakeBytes();
 }
 
 absl::StatusOr<AudioBuffer> A11FromMsgpackBytes(a11::data::TypeTag<AudioBuffer>,

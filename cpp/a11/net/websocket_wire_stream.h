@@ -41,6 +41,7 @@
 #include <absl/status/statusor.h>
 
 #include "a11/concurrency/future.h"
+#include "a11/factory.h"
 #include "a11/net/channel_wire_stream.h"
 #include "a11/net/describe_endpoint.h"
 #include "a11/net/http2.h"
@@ -83,9 +84,9 @@ struct WebSocketClientOptions {
  * are produced by WebSocketWireServer. Framing and message delivery are
  * handled by the ChannelWireStream base.
  */
-class WebSocketWireStream final : public ChannelWireStream {
- private:
-  struct ConstructorToken {};
+class WebSocketWireStream final : public ChannelWireStream,
+                                  public a11::Factory<WebSocketWireStream> {
+  friend class a11::Factory<WebSocketWireStream>;
 
  public:
   /**
@@ -124,10 +125,16 @@ class WebSocketWireStream final : public ChannelWireStream {
     return request_headers_;
   }
 
-  explicit WebSocketWireStream(ConstructorToken, std::shared_ptr<State> state)
+ private:
+  explicit WebSocketWireStream(std::shared_ptr<State> state)
       : ChannelWireStream(std::move(state)) {}
 
- private:
+  WebSocketWireStream(std::shared_ptr<State> state, std::string request_path,
+                      HttpHeaders request_headers)
+      : ChannelWireStream(std::move(state)),
+        request_path_(std::move(request_path)),
+        request_headers_(std::move(request_headers)) {}
+
   static absl::StatusOr<std::shared_ptr<WebSocketWireStream>> CreateAccepted(
       HttpRequest request, std::shared_ptr<Http2ResponseWriter> response,
       WireStreamOptions options, ChannelFramingOptions framing);
@@ -207,7 +214,7 @@ class WebSocketWireServer
    */
   static absl::StatusOr<std::shared_ptr<WebSocketWireServer>> Create(
       OnWebSocketStream on_stream, WebSocketServerOptions options = {});
-  ~WebSocketWireServer();
+  ~WebSocketWireServer() = default;
 
   /** Stops the server and closes the listening socket. */
   absl::Status Stop();
@@ -221,10 +228,10 @@ class WebSocketWireServer
  private:
   struct State;
 
-  explicit WebSocketWireServer(std::shared_ptr<State> state)
-      : state_(std::move(state)) {}
+  WebSocketWireServer() = default;
 
-  std::shared_ptr<State> state_;
+  State* absl_nonnull state();
+  const State* absl_nonnull state() const;
 };
 
 }  // namespace a11::net

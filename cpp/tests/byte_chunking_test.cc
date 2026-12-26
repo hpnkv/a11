@@ -63,9 +63,15 @@ TEST(ByteChunkingTest, OwningSplitAndParseMatchTheBorrowingOnes) {
     const std::string message(size, 'q');
     auto borrowed = SplitBytesIntoPackets(message, 42, 32);
     auto owned = SplitOwnedBytesIntoPackets(message, 42, 32);
+    auto inline_owned = SplitOwnedBytesIntoPacketsInline(message, 42, 32);
     ASSERT_TRUE(borrowed.ok()) << borrowed.status();
     ASSERT_TRUE(owned.ok()) << owned.status();
+    ASSERT_TRUE(inline_owned.ok()) << inline_owned.status();
     EXPECT_EQ(*owned, *borrowed) << "at size " << size;
+    EXPECT_EQ(
+        std::vector<std::string>(inline_owned->begin(), inline_owned->end()),
+        *borrowed)
+        << "at size " << size;
 
     for (const std::string& packet : *borrowed) {
       auto by_view = ParseBytePacket(packet);

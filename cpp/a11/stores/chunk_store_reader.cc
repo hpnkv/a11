@@ -16,8 +16,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <limits>
 #include <map>
 #include <memory>
@@ -42,6 +42,7 @@
 #include "a11/concurrency/inline_pump.h"
 #include "a11/data/types.h"
 #include "a11/stores/chunk_store.h"
+#include "a11/stores/internal/chunk_store_common.h"
 #include "thread/boost_primitives.h"
 #include "thread/executor.h"
 
@@ -71,8 +72,7 @@ absl::Status ChunkStoreReaderOptions::Validate() const {
   return absl::OkStatus();
 }
 
-struct ChunkStoreReader::State
-    : public std::enable_shared_from_this<ChunkStoreReader::State> {
+struct ChunkStoreReader::State final : public ChunkStoreReader {
   using NextResult = std::optional<data::NodeFragment>;
 
   struct Request {
@@ -101,11 +101,21 @@ struct ChunkStoreReader::State
   enum class Operation { kNone, kFetch, kClear };
 
   State(std::shared_ptr<ChunkStore> chunk_store,
-        ChunkStoreReaderOptions reader_options)
-      : store(std::move(chunk_store)),
+        ChunkStoreReaderOptions reader_options,
+        std::shared_ptr<ReferenceResolver> resolver)
+      : ChunkStoreReader(std::move(resolver)),
+        store(std::move(chunk_store)),
         options(reader_options),
         position(reader_options.offset),
         next_fetch_position(reader_options.offset) {}
+
+  std::shared_ptr<State> SharedSelf() {
+    return std::static_pointer_cast<State>(shared_from_this());
+  }
+
+  std::weak_ptr<State> WeakSelf() {
+    return std::static_pointer_cast<State>(shared_from_this());
+  }
 
   static a11::internal::CallbackScheduler& Scheduler() {
     static absl::NoDestructor<a11::internal::CallbackScheduler> scheduler;
@@ -122,12 +132,12 @@ struct ChunkStoreReader::State
       }
     }
     if (schedule) {
-      Scheduler().Schedule([self = shared_from_this()] { self->Drive(); });
+      Scheduler().Schedule([self = SharedSelf()] { self->Drive(); });
     }
   }
 
-  void Cancel() {
-    std::vector<Completion> completions;
+  void CancelState() {
+    absl::InlinedVector<Completion, 2> completions;
     a11::Future<data::NodeFragment> active;
     absl::InlinedVector<Fetch, 1> outstanding;
     {
@@ -156,6 +166,47 @@ struct ChunkStoreReader::State
     MaybeCompleteDone();
   }
 
+  void ApplyStickyMimetypeLocked(data::NodeFragment* absl_nonnull fragment)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu) {
+    if (!options.ordered || !options.sticky_mimetype) {
+      return;
+    }
+    data::Chunk* chunk = std::get_if<data::Chunk>(&fragment->data);
+    if (chunk == nullptr) {
+      return;
+    }
+    const std::string mimetype = chunk->GetMimetype();
+    if (!mimetype.empty()) {
+      if (mimetype != current_mimetype) {
+        current_mimetype = mimetype;
+      }
+    } else if (!current_mimetype.empty()) {
+      if (!chunk->metadata.has_value()) {
+        chunk->metadata.emplace();
+      }
+      chunk->metadata->mimetype = current_mimetype;
+    }
+  }
+
+  void AdvanceStateAfterFragmentLocked(bool continued)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu) {
+    ++chunks_read;
+    ++position;
+    if (options.max_chunks_to_read.has_value() &&
+        chunks_read == *options.max_chunks_to_read) {
+      status = absl::OkStatus();
+    } else if (options.ordered && !continued) {
+      if (!options.max_chunks_to_read.has_value()) {
+        status = absl::OkStatus();
+      } else {
+        status = absl::OutOfRangeError(
+            absl::StrCat("The final fragment arrived after ", chunks_read,
+                         " chunks, before max_chunks_to_read=",
+                         *options.max_chunks_to_read));
+      }
+    }
+  }
+
   /**
    * @brief Pops up to `limit` prefetched fragments without waiting.
    *
@@ -181,26 +232,201 @@ struct ChunkStoreReader::State
     return taken;
   }
 
-  std::optional<data::NodeFragment> TryTakeSimpleBuffered() {
-    thread::MutexLock lock(&mu);
-    if (!pending_reads.empty() || buffer.empty()) {
-      return std::nullopt;
+  std::optional<data::NodeFragment> TryTakeSimpleBufferedImpl() {
+    std::uint64_t pos = 0;
+    std::uint64_t gen = 0;
+    {
+      thread::MutexLock lock(&mu);
+      if (!pending_reads.empty()) {
+        return std::nullopt;
+      }
+      if (!buffer.empty()) {
+        const auto* chunk = std::get_if<data::Chunk>(&buffer.front().data);
+        // A ready NextChunk continuation materializes inline; keep host
+        // encoders on the asynchronous path.
+        if (chunk == nullptr || chunk->HasObject()) {
+          return std::nullopt;
+        }
+        data::NodeFragment fragment = std::move(buffer.front());
+        buffer.pop_front();
+        return fragment;
+      }
+      if (status.has_value() || !store->SupportsSyncFastPath() ||
+          options.pop_chunks || operation != Operation::kNone ||
+          fetches_in_flight > 0 || !arrived.empty() ||
+          next_fetch_position != position ||
+          position > std::numeric_limits<std::uint32_t>::max()) {
+        return std::nullopt;
+      }
+      if (options.max_chunks_to_read.has_value() &&
+          *options.max_chunks_to_read == 0) {
+        return std::nullopt;
+      }
+      pos = next_fetch_position++;
+      gen = fetch_generation;
+      ++fetches_in_flight;
     }
-    const auto* chunk = std::get_if<data::Chunk>(&buffer.front().data);
-    // A ready NextChunk continuation materializes inline; keep host encoders
-    // on the asynchronous path.
-    if (chunk == nullptr || chunk->HasObject()) {
-      return std::nullopt;
+
+    std::optional<absl::StatusOr<data::NodeFragment>> sync =
+        options.ordered ? store->TryGetSync(static_cast<std::uint32_t>(pos))
+                        : store->TryGetByArrivalOrderSync(pos);
+    bool terminal = false;
+    std::optional<data::NodeFragment> accepted;
+    {
+      thread::MutexLock lock(&mu);
+      if (gen != fetch_generation) {
+        return std::nullopt;
+      }
+      if (sync.has_value() && sync->ok() && (*sync)->seq.has_value() &&
+          !status.has_value() && arrived.empty() && pos == position &&
+          pending_reads.empty()) {
+        const auto* chunk = std::get_if<data::Chunk>(&(*sync)->data);
+        if (chunk != nullptr && !chunk->HasObject()) {
+          --fetches_in_flight;
+          ApplyStickyMimetypeLocked(&**sync);
+          const bool continued = (*sync)->continued;
+          AdvanceStateAfterFragmentLocked(continued);
+          terminal = status.has_value();
+          accepted = std::move(**sync);
+        } else {
+          --fetches_in_flight;
+          --next_fetch_position;
+        }
+      } else {
+        --fetches_in_flight;
+        --next_fetch_position;
+      }
     }
-    data::NodeFragment fragment = std::move(buffer.front());
-    buffer.pop_front();
-    return fragment;
+    if (terminal) {
+      MaybeCompleteDone();
+    }
+    return accepted;
   }
 
-  a11::Future<NextResult> Next(absl::Duration timeout) {
+  std::optional<absl::StatusOr<NextResult>> TryNextSyncImpl() {
+    std::uint64_t pos = 0;
+    std::uint64_t gen = 0;
+    bool refill_after_pop = false;
+    bool complete_done = false;
+    std::optional<absl::StatusOr<NextResult>> fast_result;
+    {
+      thread::MutexLock lock(&mu);
+      if (!pending_reads.empty()) {
+        return std::nullopt;
+      }
+      if (!buffer.empty()) {
+        data::NodeFragment fragment = std::move(buffer.front());
+        buffer.pop_front();
+        refill_after_pop =
+            !status.has_value() && !store->SupportsSyncFastPath();
+        fast_result = absl::StatusOr<NextResult>(std::move(fragment));
+      } else if (status.has_value()) {
+        if (status->ok()) {
+          fast_result = absl::StatusOr<NextResult>(NextResult{});
+        } else {
+          fast_result = *status;
+        }
+      } else if (options.max_chunks_to_read.has_value() &&
+                 *options.max_chunks_to_read == 0) {
+        status = absl::OkStatus();
+        complete_done = true;
+        fast_result = absl::StatusOr<NextResult>(NextResult{});
+      } else if (!store->SupportsSyncFastPath() || options.pop_chunks ||
+                 operation != Operation::kNone || fetches_in_flight > 0 ||
+                 !arrived.empty() || next_fetch_position != position) {
+        return std::nullopt;
+      } else if (next_fetch_position >
+                 std::numeric_limits<std::uint32_t>::max()) {
+        status = absl::OutOfRangeError(
+            "ChunkStoreReader position exceeds the sequence range");
+        complete_done = true;
+        fast_result = *status;
+      } else {
+        pos = next_fetch_position++;
+        gen = fetch_generation;
+        ++fetches_in_flight;
+      }
+    }
+    if (fast_result.has_value()) {
+      if (complete_done) {
+        MaybeCompleteDone();
+      } else if (refill_after_pop) {
+        Drive();
+      }
+      return fast_result;
+    }
+
+    std::optional<absl::StatusOr<data::NodeFragment>> sync =
+        options.ordered ? store->TryGetSync(static_cast<std::uint32_t>(pos))
+                        : store->TryGetByArrivalOrderSync(pos);
+    if (!sync.has_value()) {
+      thread::MutexLock lock(&mu);
+      if (gen == fetch_generation) {
+        --fetches_in_flight;
+        --next_fetch_position;
+      }
+      return std::nullopt;
+    }
+
+    bool hand_to_fetch_arrived = false;
+    bool terminal = false;
+    std::optional<absl::StatusOr<NextResult>> immediate;
+    {
+      thread::MutexLock lock(&mu);
+      if (gen != fetch_generation) {
+        return status.value_or(
+            absl::AbortedError("ChunkStoreReader was cancelled"));
+      }
+      if (pending_reads.empty() && !status.has_value() && arrived.empty() &&
+          pos == position) {
+        --fetches_in_flight;
+        if (!sync->ok()) {
+          if (absl::IsNotFound(sync->status()) &&
+              !options.max_chunks_to_read.has_value()) {
+            status = absl::OkStatus();
+            immediate = absl::StatusOr<NextResult>(NextResult{});
+          } else {
+            status = sync->status();
+            immediate = *status;
+          }
+          terminal = true;
+        } else if (!(*sync)->seq.has_value()) {
+          status = absl::DataLossError(
+              "ChunkStore returned a fragment without a sequence number");
+          immediate = *status;
+          terminal = true;
+        } else {
+          ApplyStickyMimetypeLocked(&**sync);
+          const bool continued = (*sync)->continued;
+          AdvanceStateAfterFragmentLocked(continued);
+          terminal = status.has_value();
+          immediate = absl::StatusOr<NextResult>(std::move(**sync));
+        }
+      } else {
+        hand_to_fetch_arrived = true;
+      }
+    }
+    if (hand_to_fetch_arrived) {
+      if (FetchArrived(pos, gen, std::move(*sync))) {
+        Drive();
+      }
+      return std::nullopt;
+    }
+    if (terminal) {
+      MaybeCompleteDone();
+    }
+    return immediate;
+  }
+
+  a11::Future<NextResult> NextImpl(absl::Duration timeout) {
+    if (std::optional<absl::StatusOr<NextResult>> ready = TryNextSyncImpl();
+        ready.has_value()) {
+      return a11::CompletedFuture<NextResult>(std::move(*ready));
+    }
+
     auto request = std::make_shared<Request>();
     a11::Future<NextResult> future = request->promise.future();
-    const std::weak_ptr<State> weak_state = weak_from_this();
+    const std::weak_ptr<State> weak_state = WeakSelf();
     const std::weak_ptr<Request> weak_request = request;
     const absl::Status cancellation_callback =
         request->promise.SetCancellationCallback([weak_state, weak_request] {
@@ -220,7 +446,7 @@ struct ChunkStoreReader::State
     (void)cancellation_callback;
 
     // Serve from the buffer on the caller's thread when it can be served.
-    std::vector<Completion> completions;
+    absl::InlinedVector<Completion, 2> completions;
     {
       thread::MutexLock lock(&mu);
       pending_reads.push_back(request);
@@ -250,10 +476,6 @@ struct ChunkStoreReader::State
         }
       });
     }
-    if (settled) {
-      // Drive() already refilled the buffer after this request completed.
-      return future;
-    }
     return future;
   }
 
@@ -272,16 +494,80 @@ struct ChunkStoreReader::State
   /** Maximum concurrent fetches, bounding the prefetch and reorder buffers. */
   static constexpr size_t kMaxFetchesInFlight = 16;
 
+  bool DriveOnceSync() {
+    absl::InlinedVector<Completion, 2> completions;
+    bool want_fetch = false;
+    std::uint64_t pos = 0;
+    std::uint64_t gen = 0;
+    bool ordered = true;
+    bool terminal = false;
+    {
+      thread::MutexLock lock(&mu);
+      queued = false;
+      CollectAvailableLocked(&completions);
+      ordered = options.ordered;
+      if (status.has_value() || operation != Operation::kNone ||
+          fetches_in_flight > 0) {
+        // Terminal requests were collected above; an active fetch or clear
+        // will arrange the next wake-up from its completion callback.
+      } else if (options.max_chunks_to_read.has_value() &&
+                 *options.max_chunks_to_read == 0) {
+        status = absl::OkStatus();
+        CollectAvailableLocked(&completions);
+      } else if (HasReadCapacityLocked(0)) {
+        if (next_fetch_position > std::numeric_limits<std::uint32_t>::max()) {
+          status = absl::OutOfRangeError(
+              "ChunkStoreReader position exceeds the sequence range");
+          CollectAvailableLocked(&completions);
+        } else {
+          pos = next_fetch_position++;
+          gen = fetch_generation;
+          ++fetches_in_flight;
+          want_fetch = true;
+        }
+      }
+      terminal = status.has_value();
+    }
+    Complete(std::move(completions));
+    if (terminal) {
+      MaybeCompleteDone();
+    }
+    if (!want_fetch) {
+      return false;
+    }
+
+    std::optional<absl::StatusOr<data::NodeFragment>> sync =
+        ordered ? store->TryGetSync(static_cast<std::uint32_t>(pos))
+                : store->TryGetByArrivalOrderSync(pos);
+    if (sync.has_value()) {
+      return FetchArrived(pos, gen, std::move(*sync));
+    }
+
+    a11::Future<data::NodeFragment> pending =
+        ordered ? store->Get(static_cast<std::uint32_t>(pos),
+                             absl::InfiniteFuture())
+                : store->GetByArrivalOrder(pos, absl::InfiniteFuture());
+    if (pending.IsReady()) {
+      return FetchArrived(pos, gen, pending.Await());
+    }
+    InstallFetch(pending, pos, gen);
+    return false;
+  }
+
   /** @return Whether the caller should drive again without yielding. */
   bool DriveOnce() {
-    std::vector<Completion> completions;
+    if (store->SupportsSyncFastPath()) {
+      return DriveOnceSync();
+    }
+
+    absl::InlinedVector<Completion, 2> completions;
 
     struct Wanted {
       std::uint64_t position;
       std::uint64_t generation;
     };
 
-    std::vector<Wanted> to_issue;
+    absl::InlinedVector<Wanted, kMaxFetchesInFlight> to_issue;
     bool ordered = true;
     bool terminal = false;
     {
@@ -331,13 +617,24 @@ struct ChunkStoreReader::State
     }
 
     bool drive_again = false;
-    for (const Wanted& wanted : to_issue) {
-      a11::Future<data::NodeFragment> pending;
-      pending = ordered
-                    ? store->Get(static_cast<std::uint32_t>(wanted.position),
-                                 absl::InfiniteFuture())
-                    : store->GetByArrivalOrder(wanted.position,
-                                               absl::InfiniteFuture());
+    for (size_t index = 0; index < to_issue.size(); ++index) {
+      const Wanted& wanted = to_issue[index];
+      if (index > 0) {
+        thread::MutexLock lock(&mu);
+        if (status.has_value() || wanted.generation != fetch_generation) {
+          const size_t unissued = to_issue.size() - index;
+          if (wanted.generation == fetch_generation &&
+              fetches_in_flight >= unissued) {
+            fetches_in_flight -= unissued;
+          }
+          break;
+        }
+      }
+      a11::Future<data::NodeFragment> pending =
+          ordered ? store->Get(static_cast<std::uint32_t>(wanted.position),
+                               absl::InfiniteFuture())
+                  : store->GetByArrivalOrder(wanted.position,
+                                             absl::InfiniteFuture());
       if (pending.IsReady()) {
         // Account for ready fetches in this scheduler pass.
         drive_again =
@@ -363,7 +660,7 @@ struct ChunkStoreReader::State
         cancel = status.has_value();
       }
     }
-    pending.OnReady([self = shared_from_this(), position_wanted, generation](
+    pending.OnReady([self = SharedSelf(), position_wanted, generation](
                         const absl::StatusOr<data::NodeFragment>& result) {
       if (self->FetchArrived(position_wanted, generation, result)) {
         self->Drive();
@@ -379,7 +676,7 @@ struct ChunkStoreReader::State
   // from their own completion callback.
   bool FetchArrived(std::uint64_t arrived_position, std::uint64_t generation,
                     absl::StatusOr<data::NodeFragment> result) {
-    std::vector<Completion> completions;
+    absl::InlinedVector<Completion, 2> completions;
     bool start_clear = false;
     std::uint32_t clear_seq = 0;
     std::uint64_t clear_generation = 0;
@@ -427,9 +724,9 @@ struct ChunkStoreReader::State
     }
 
     if (start_clear) {
-      a11::Future<data::NodeFragment> pending;
-      pending = options.preserve_popped_metadata ? store->ClearData(clear_seq)
-                                                 : store->ForgetData(clear_seq);
+      a11::Future<data::NodeFragment> pending =
+          options.preserve_popped_metadata ? store->ClearData(clear_seq)
+                                           : store->ForgetData(clear_seq);
       InstallClear(pending, clear_generation);
       return false;
     }
@@ -449,7 +746,7 @@ struct ChunkStoreReader::State
         cancel = status.has_value();
       }
     }
-    pending.OnReady([self = shared_from_this(), generation](
+    pending.OnReady([self = SharedSelf(), generation](
                         const absl::StatusOr<data::NodeFragment>& result) {
       self->ClearDone(generation, result);
     });
@@ -460,7 +757,7 @@ struct ChunkStoreReader::State
 
   void ClearDone(std::uint64_t generation,
                  const absl::StatusOr<data::NodeFragment>& result) {
-    std::vector<Completion> completions;
+    absl::InlinedVector<Completion, 2> completions;
     {
       thread::MutexLock lock(&mu);
       if (operation != Operation::kClear ||
@@ -484,22 +781,20 @@ struct ChunkStoreReader::State
   }
 
   void MaybeCompleteDone() {
-    a11::Promise<a11::Unit>* promise = nullptr;
+    std::optional<a11::Promise<a11::Unit>> promise;
     {
       thread::MutexLock lock(&mu);
       if (status.has_value() && !done_completed) {
         done_completed = true;
-        if (done_promise.has_value()) {
-          promise = &*done_promise;
-        }
+        promise = std::exchange(done_promise, std::nullopt);
       }
     }
-    if (promise != nullptr) {
+    if (promise.has_value()) {
       promise->SetValue(a11::Unit{}).IgnoreError();
     }
   }
 
-  a11::Task Done() {
+  a11::Task DoneImpl() {
     thread::MutexLock lock(&mu);
     if (!done_promise.has_value()) {
       if (done_completed) {
@@ -515,9 +810,10 @@ struct ChunkStoreReader::State
    *
    * Stops at the first gap or terminal result; later arrivals are discarded.
    */
-  void DrainArrivedLocked(std::vector<Completion>* completions,
-                          bool* start_clear, std::uint32_t* clear_seq,
-                          std::uint64_t* clear_generation)
+  void DrainArrivedLocked(
+      absl::InlinedVector<Completion, 2>* absl_nonnull completions,
+      bool* absl_nonnull start_clear, std::uint32_t* absl_nonnull clear_seq,
+      std::uint64_t* absl_nonnull clear_generation)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu) {
     while (!status.has_value()) {
       const auto head = arrived.find(position);
@@ -561,46 +857,17 @@ struct ChunkStoreReader::State
     }
   }
 
-  void FinishFragmentLocked(data::NodeFragment fragment,
-                            std::vector<Completion>* completions)
+  void FinishFragmentLocked(
+      data::NodeFragment fragment,
+      absl::InlinedVector<Completion, 2>* absl_nonnull completions)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu) {
-    if (options.ordered && options.sticky_mimetype) {
-      data::Chunk* chunk = std::get_if<data::Chunk>(&fragment.data);
-      if (chunk != nullptr) {
-        const std::string mimetype = chunk->GetMimetype();
-        if (!mimetype.empty()) {
-          if (mimetype != current_mimetype) {
-            current_mimetype = mimetype;
-          }
-        } else if (!current_mimetype.empty()) {
-          if (!chunk->metadata.has_value()) {
-            chunk->metadata.emplace();
-          }
-          chunk->metadata->mimetype = current_mimetype;
-        }
-      }
-    }
+    ApplyStickyMimetypeLocked(&fragment);
     const bool continued = fragment.continued;
     // Fetches are serialised through the operation guard, so fragments finish
     // in strictly increasing position order and the freshly read one always
     // belongs at the back of the ordered buffer.
     buffer.push_back(std::move(fragment));
-
-    ++chunks_read;
-    ++position;
-    if (options.max_chunks_to_read.has_value() &&
-        chunks_read == *options.max_chunks_to_read) {
-      status = absl::OkStatus();
-    } else if (options.ordered && !continued) {
-      if (!options.max_chunks_to_read.has_value()) {
-        status = absl::OkStatus();
-      } else {
-        status = absl::OutOfRangeError(
-            absl::StrCat("The final fragment arrived after ", chunks_read,
-                         " chunks, before max_chunks_to_read=",
-                         *options.max_chunks_to_read));
-      }
-    }
+    AdvanceStateAfterFragmentLocked(continued);
     CollectAvailableLocked(completions);
   }
 
@@ -639,7 +906,8 @@ struct ChunkStoreReader::State
     return nullptr;
   }
 
-  void CollectAvailableLocked(std::vector<Completion>* completions)
+  void CollectAvailableLocked(
+      absl::InlinedVector<Completion, 2>* absl_nonnull completions)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu) {
     while (!buffer.empty()) {
       std::shared_ptr<Request> request = PopPendingReadLocked();
@@ -668,7 +936,7 @@ struct ChunkStoreReader::State
     }
   }
 
-  static void Complete(std::vector<Completion> completions) {
+  static void Complete(absl::InlinedVector<Completion, 2> completions) {
     for (Completion& completion : completions) {
       switch (completion.kind) {
         case CompletionKind::kFragment:
@@ -694,8 +962,9 @@ struct ChunkStoreReader::State
   std::uint64_t chunks_read ABSL_GUARDED_BY(mu) = 0;
   std::string current_mimetype ABSL_GUARDED_BY(mu);
   std::optional<absl::Status> status ABSL_GUARDED_BY(mu);
-  std::deque<data::NodeFragment> buffer ABSL_GUARDED_BY(mu);
-  std::deque<std::shared_ptr<Request>> pending_reads ABSL_GUARDED_BY(mu);
+  internal::SmallFifo<data::NodeFragment, 2> buffer ABSL_GUARDED_BY(mu);
+  internal::SmallFifo<std::shared_ptr<Request>, 2> pending_reads
+      ABSL_GUARDED_BY(mu);
   bool queued ABSL_GUARDED_BY(mu) = false;
   // Re-entry bookkeeping for Drive(); read and written only under mu.
   InlinePumpState pump;
@@ -713,9 +982,19 @@ struct ChunkStoreReader::State
   bool done_completed ABSL_GUARDED_BY(mu) = false;
 };
 
-absl::StatusOr<std::shared_ptr<ChunkStoreReader>> ChunkStoreReader::Create(
-    std::shared_ptr<ChunkStore> store, ChunkStoreReaderOptions options,
-    std::shared_ptr<ReferenceResolver> resolver) {
+ChunkStoreReader::State* absl_nonnull ChunkStoreReader::state() {
+  return static_cast<State*>(this);
+}
+
+const ChunkStoreReader::State* absl_nonnull ChunkStoreReader::state() const {
+  return static_cast<const State*>(this);
+}
+
+absl::StatusOr<std::shared_ptr<ChunkStoreReader>>
+ChunkStoreReader::CreateInternal(std::shared_ptr<ChunkStore> store,
+                                 ChunkStoreReaderOptions options,
+                                 std::shared_ptr<ReferenceResolver> resolver,
+                                 bool start_immediately) {
   if (store == nullptr) {
     return absl::InvalidArgumentError("store must not be null");
   }
@@ -723,27 +1002,28 @@ absl::StatusOr<std::shared_ptr<ChunkStoreReader>> ChunkStoreReader::Create(
   if (!status.ok()) {
     return status;
   }
-
-  struct MakeSharedEnabler final : ChunkStoreReader {
-    explicit MakeSharedEnabler(std::shared_ptr<State> state)
-        : ChunkStoreReader(std::move(state)) {}
-  };
-
   std::shared_ptr<ChunkStoreReader> reader =
-      std::make_shared<MakeSharedEnabler>(
-          std::make_shared<State>(std::move(store), options));
-  reader->resolver_ = std::move(resolver);
-  reader->EnsureStarted();
+      std::make_shared<State>(std::move(store), options, std::move(resolver));
+  if (start_immediately) {
+    reader->EnsureStarted();
+  }
   return reader;
 }
 
+absl::StatusOr<std::shared_ptr<ChunkStoreReader>> ChunkStoreReader::Create(
+    std::shared_ptr<ChunkStore> store, ChunkStoreReaderOptions options,
+    std::shared_ptr<ReferenceResolver> resolver) {
+  return CreateInternal(std::move(store), options, std::move(resolver),
+                        /*start_immediately=*/true);
+}
+
 void ChunkStoreReader::EnsureStarted() {
-  state_->Wake();
+  state()->Wake();
 }
 
 void ChunkStoreReader::Cancel() {
   CancelLogical();
-  state_->Cancel();
+  state()->CancelState();
 }
 
 absl::Status ChunkStoreReader::GetStatus() const {
@@ -751,12 +1031,13 @@ absl::Status ChunkStoreReader::GetStatus() const {
   if (!logical_status.ok()) {
     return logical_status;
   }
-  thread::MutexLock lock(&state_->mu);
-  return state_->status.value_or(absl::OkStatus());
+  const State* self = state();
+  thread::MutexLock lock(&self->mu);
+  return self->status.value_or(absl::OkStatus());
 }
 
 a11::Task ChunkStoreReader::Done() const {
-  return state_->Done();
+  return const_cast<State*>(state())->DoneImpl();
 }
 
 a11::Future<std::optional<data::NodeFragment>> ChunkStoreReader::Next(
@@ -765,11 +1046,16 @@ a11::Future<std::optional<data::NodeFragment>> ChunkStoreReader::Next(
     return a11::FailedFuture<std::optional<data::NodeFragment>>(
         absl::InvalidArgumentError("timeout must be non-negative or infinite"));
   }
-  return state_->Next(timeout);
+  return state()->NextImpl(timeout);
 }
 
 std::optional<data::NodeFragment> ChunkStoreReader::TryTakeSimpleBuffered() {
-  return state_->TryTakeSimpleBuffered();
+  return state()->TryTakeSimpleBufferedImpl();
+}
+
+std::optional<absl::StatusOr<std::optional<data::NodeFragment>>>
+ChunkStoreReader::TryNextSync() {
+  return state()->TryNextSyncImpl();
 }
 
 a11::Future<std::vector<std::optional<data::NodeFragment>>>
@@ -784,7 +1070,8 @@ ChunkStoreReader::NextMany(size_t limit, absl::Duration timeout) {
         absl::InvalidArgumentError("timeout must be non-negative or infinite"));
   }
 
-  std::vector<data::NodeFragment> buffered = state_->TakeBuffered(limit);
+  State* self = state();
+  std::vector<data::NodeFragment> buffered = self->TakeBuffered(limit);
   if (!buffered.empty()) {
     Batch batch;
     batch.reserve(buffered.size());
@@ -796,10 +1083,10 @@ ChunkStoreReader::NextMany(size_t limit, absl::Duration timeout) {
 
   // Nothing prefetched. The fiber disappears from the common path without
   // moving the pump anywhere it was not already driven.
-  std::shared_ptr<State> state = state_;
+  std::shared_ptr<State> shared = self->SharedSelf();
   return a11::ThenAfterWaiting(
-      state->Next(timeout), absl::InfiniteFuture(),
-      [state, limit](const absl::StatusOr<State::NextResult>& first)
+      self->NextImpl(timeout), absl::InfiniteFuture(),
+      [shared, limit](const absl::StatusOr<State::NextResult>& first)
           -> absl::StatusOr<Batch> {
         if (!first.ok()) {
           return first.status();
@@ -809,7 +1096,7 @@ ChunkStoreReader::NextMany(size_t limit, absl::Duration timeout) {
         if (!batch.back().has_value()) {
           return batch;
         }
-        for (data::NodeFragment& fragment : state->TakeBuffered(limit - 1)) {
+        for (data::NodeFragment& fragment : shared->TakeBuffered(limit - 1)) {
           batch.emplace_back(std::move(fragment));
         }
         return batch;
@@ -817,16 +1104,17 @@ ChunkStoreReader::NextMany(size_t limit, absl::Duration timeout) {
 }
 
 std::shared_ptr<ChunkStore> ChunkStoreReader::store() const {
-  return state_->store;
+  return state()->store;
 }
 
 ChunkStoreReaderOptions ChunkStoreReader::options() const {
-  return state_->options;
+  return state()->options;
 }
 
 size_t ChunkStoreReader::buffer_size() const {
-  thread::MutexLock lock(&state_->mu);
-  return state_->buffer.size();
+  const State* self = state();
+  thread::MutexLock lock(&self->mu);
+  return self->buffer.size();
 }
 
 }  // namespace a11::stores

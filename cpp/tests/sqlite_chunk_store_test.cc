@@ -60,8 +60,8 @@ std::shared_ptr<SQLiteChunkStore> OpenStore(
     const TempDir& root, std::string node_id,
     SQLiteChunkStoreOptions options = {}) {
   absl::StatusOr<std::shared_ptr<SQLiteChunkStore>> created =
-      SQLiteChunkStore::Create(std::move(node_id), root.string(),
-                               std::move(options));
+      SQLiteChunkStore::CreateShared(std::move(node_id), root.string(),
+                                     std::move(options));
   EXPECT_TRUE(created.ok()) << created.status();
   return created.ok() ? *created : nullptr;
 }
@@ -156,7 +156,7 @@ TEST(SQLiteChunkStoreTest, UnicodeRootPersistsInlineAndExternalBytes) {
 #if defined(_WIN32)
 TEST(SQLiteChunkStoreTest, MalformedWindowsRootReturnsStatus) {
   const std::string invalid(1, static_cast<char>(0xff));
-  auto created = SQLiteChunkStore::Create("bad-path", invalid, {});
+  auto created = SQLiteChunkStore::CreateShared("bad-path", invalid, {});
   EXPECT_TRUE(absl::IsInvalidArgument(created.status())) << created.status();
 }
 #endif
@@ -623,7 +623,7 @@ TEST(SQLiteChunkStoreTest, ReportsMetadataAndSharesOneDatabasePerRoot) {
   SQLiteChunkStoreOptions options;
   options.owner_id = "owner";
   absl::StatusOr<std::shared_ptr<SQLiteChunkStoreFactory>> factory =
-      SQLiteChunkStoreFactory::Create(root.string(), options);
+      SQLiteChunkStoreFactory::CreateShared(root.string(), options);
   ASSERT_TRUE(factory.ok()) << factory.status();
 
   absl::StatusOr<std::shared_ptr<SQLiteChunkStore>> store =
@@ -646,7 +646,7 @@ TEST(SQLiteChunkStoreTest, ReportsMetadataAndSharesOneDatabasePerRoot) {
   // A second factory over the same directory reuses one database, so a store
   // it creates observes the first factory's committed writes immediately.
   absl::StatusOr<std::shared_ptr<SQLiteChunkStoreFactory>> second =
-      SQLiteChunkStoreFactory::Create(root.string(), options);
+      SQLiteChunkStoreFactory::CreateShared(root.string(), options);
   ASSERT_TRUE(second.ok()) << second.status();
   EXPECT_EQ((*second)->root(), (*factory)->root());
   absl::StatusOr<std::shared_ptr<SQLiteChunkStore>> alias =
@@ -661,9 +661,9 @@ TEST(SQLiteChunkStoreTest, ValidatesOptionsAndIds) {
   options.cross_process_poll_interval = -absl::Seconds(1);
   EXPECT_EQ(options.Validate().code(), absl::StatusCode::kInvalidArgument);
 
-  EXPECT_EQ(SQLiteChunkStore::Create("", root.string()).status().code(),
+  EXPECT_EQ(SQLiteChunkStore::CreateShared("", root.string()).status().code(),
             absl::StatusCode::kInvalidArgument);
-  EXPECT_EQ(SQLiteChunkStoreFactory::Create("").status().code(),
+  EXPECT_EQ(SQLiteChunkStoreFactory::CreateShared("").status().code(),
             absl::StatusCode::kInvalidArgument);
 }
 
@@ -674,7 +674,7 @@ TEST(SQLiteChunkStoreTest, SweepsOrphanBlobsButSparesFreshOnes) {
   // Zero grace so the sweep considers everything already old enough.
   options.blob_grace_period = absl::ZeroDuration();
   absl::StatusOr<std::shared_ptr<SQLiteChunkStoreFactory>> factory =
-      SQLiteChunkStoreFactory::Create(root.string(), options);
+      SQLiteChunkStoreFactory::CreateShared(root.string(), options);
   ASSERT_TRUE(factory.ok()) << factory.status();
   absl::StatusOr<std::shared_ptr<SQLiteChunkStore>> store =
       (*factory)->Open("sweep");

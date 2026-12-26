@@ -312,7 +312,7 @@ TEST(ActionLogTest, AnUnclaimedLocalLogMaterialisesNoNode) {
   // Nothing local reads an unclaimed log port, so writing to it would buffer
   // every line for the length of the run and then discard them.
   SinkCapture capture;
-  auto node_map = *nodes::NodeMap::Create();
+  auto node_map = *nodes::NodeMap::CreateShared();
   auto action = *Action::Create(QuietSchema(), "no-node", {}, node_map);
   ASSERT_TRUE(RunWith(action, [](const std::shared_ptr<Action>& running) {
                 return running->Log("into the sink");
@@ -510,9 +510,9 @@ TEST(ActionLogTest, ADispatchedActionsLogsReachTheCaller) {
 
   service::SessionOptions options;
   options.no_stream_timeout = absl::InfiniteDuration();
-  auto client = *service::Session::Create("client", {}, {}, {}, options);
-  auto server = *service::Session::Create("server", {}, {}, {}, options,
-                                          nullptr, registry);
+  auto client = *service::Session::CreateShared("client", {}, {}, {}, options);
+  auto server = *service::Session::CreateShared("server", {}, {}, {}, options,
+                                                nullptr, registry);
   auto pair = *net::InProcessWireStream::CreatePair();
   ASSERT_TRUE(
       client->AddStream(pair.first, service::StreamMode::kStart)->Await().ok());
@@ -563,9 +563,9 @@ TEST(ActionLogTest, ADispatchedActionThatNeverLogsStillEndsItsLogStream) {
 
   service::SessionOptions options;
   options.no_stream_timeout = absl::InfiniteDuration();
-  auto client = *service::Session::Create("client", {}, {}, {}, options);
-  auto server = *service::Session::Create("server", {}, {}, {}, options,
-                                          nullptr, registry);
+  auto client = *service::Session::CreateShared("client", {}, {}, {}, options);
+  auto server = *service::Session::CreateShared("server", {}, {}, {}, options,
+                                                nullptr, registry);
   auto pair = *net::InProcessWireStream::CreatePair();
   ASSERT_TRUE(
       client->AddStream(pair.first, service::StreamMode::kStart)->Await().ok());

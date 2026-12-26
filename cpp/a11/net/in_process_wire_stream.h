@@ -43,6 +43,7 @@
 
 #include "a11/concurrency/future.h"
 #include "a11/data/types.h"
+#include "a11/factory.h"
 #include "a11/net/wire_stream.h"
 
 namespace a11::net {
@@ -55,11 +56,12 @@ namespace a11::net {
  * Start() and the other Accept(); either may HalfClose() or Abort(). Construct
  * a connected pair with CreatePair() rather than instantiating directly.
  */
-class InProcessWireStream final : public WireStream {
+class InProcessWireStream final : public WireStream,
+                                  public a11::Factory<InProcessWireStream> {
+  friend class a11::Factory<InProcessWireStream>;
+
  private:
   struct State;
-
-  struct ConstructorToken {};
 
  public:
   /** A connected pair of endpoints returned by CreatePair(). */
@@ -109,10 +111,10 @@ class InProcessWireStream final : public WireStream {
   [[nodiscard]] std::string GetId() const override;
   [[nodiscard]] void* absl_nullable GetImpl() const override;
 
-  explicit InProcessWireStream(ConstructorToken, std::shared_ptr<State> state)
+ private:
+  explicit InProcessWireStream(std::shared_ptr<State> state)
       : state_(std::move(state)) {}
 
- private:
   a11::Task StartEndpoint(OnMessage on_message, OnDone on_done);
   static void Sender(const std::shared_ptr<State>& state);
   /// Delivers `message` on the calling thread, or queues it for Sender if the

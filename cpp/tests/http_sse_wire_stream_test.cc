@@ -107,7 +107,7 @@ TEST(HttpSseWireStreamTest, FragmentedRecordsPreserveCrlfFieldsAndFinalData) {
           });
         });
     ASSERT_TRUE(server.ok());
-    auto client = HttpSseClientWireStream::Create(
+    auto client = HttpSseClientWireStream::CreateShared(
         absl::StrCat("http://127.0.0.1:", (*server)->port()));
     ASSERT_TRUE(client.ok());
     auto recorder = std::make_shared<SseRecorder>();
@@ -263,9 +263,10 @@ TEST(ServerHeadersTest, RefusesAValueThatWouldSplitTheHeaderBlock) {
 TEST(HttpSseWireStreamTest, ExchangesWireMessagesOverHttp2Sse) {
   auto server = HttpSseServer::Create("127.0.0.1", 0);
   ASSERT_TRUE(server.ok()) << server.status();
-  auto client = HttpSseClientWireStream::Create(
-      "http://127.0.0.1:" + std::to_string((*server)->port()), {}, nullptr,
-      {{"X-Client", "native"}, {"X-A11-HTTP-Trace", "once"}});
+  auto client = HttpSseClientWireStream::CreateShared(
+      "http://127.0.0.1:" + std::to_string((*server)->port()), HttpSseOptions{},
+      nullptr,
+      HttpHeaders{{"X-Client", "native"}, {"X-A11-HTTP-Trace", "once"}});
   ASSERT_TRUE(client.ok()) << client.status();
 
   auto client_recorder = std::make_shared<SseRecorder>();
@@ -355,17 +356,17 @@ TEST(HttpSseWireStreamTest, ExchangesWireMessagesOverHttp2Sse) {
 TEST(HttpSseWireStreamTest, PullAdaptersFinishCleanlyAfterConcurrentHalfClose) {
   auto server = HttpSseServer::Create("127.0.0.1", 0);
   ASSERT_TRUE(server.ok()) << server.status();
-  auto raw_client = HttpSseClientWireStream::Create(
+  auto raw_client = HttpSseClientWireStream::CreateShared(
       "http://127.0.0.1:" + std::to_string((*server)->port()));
   ASSERT_TRUE(raw_client.ok()) << raw_client.status();
-  auto client = WireStreamWithRecv::Create(*raw_client);
+  auto client = WireStreamWithRecv::CreateShared(*raw_client);
   ASSERT_TRUE(client.ok()) << client.status();
 
   a11::Task client_started = (*client)->Start();
   auto raw_accepted =
       (*server)->WaitForStream().Await(absl::Now() + absl::Seconds(5));
   ASSERT_TRUE(raw_accepted.ok()) << raw_accepted.status();
-  auto accepted = WireStreamWithRecv::Create(*raw_accepted);
+  auto accepted = WireStreamWithRecv::CreateShared(*raw_accepted);
   ASSERT_TRUE(accepted.ok()) << accepted.status();
   ASSERT_TRUE((*accepted)->Accept().Await(absl::Now() + absl::Seconds(5)).ok());
   ASSERT_TRUE(client_started.Await(absl::Now() + absl::Seconds(5)).ok());
@@ -426,17 +427,17 @@ TEST(HttpSseWireStreamTest, ExchangesTerminalMessagesOverTls) {
   client_options.http2_options.tls.enabled = true;
   client_options.http2_options.tls.ca_certificate_pem_file =
       TestDataPath("localhost-cert.pem");
-  auto raw_client = HttpSseClientWireStream::Create(
+  auto raw_client = HttpSseClientWireStream::CreateShared(
       "https://127.0.0.1:" + std::to_string((*server)->port()), client_options);
   ASSERT_TRUE(raw_client.ok()) << raw_client.status();
-  auto client = WireStreamWithRecv::Create(*raw_client);
+  auto client = WireStreamWithRecv::CreateShared(*raw_client);
   ASSERT_TRUE(client.ok()) << client.status();
 
   a11::Task client_started = (*client)->Start();
   auto raw_accepted =
       (*server)->WaitForStream().Await(absl::Now() + absl::Seconds(5));
   ASSERT_TRUE(raw_accepted.ok()) << raw_accepted.status();
-  auto accepted = WireStreamWithRecv::Create(*raw_accepted);
+  auto accepted = WireStreamWithRecv::CreateShared(*raw_accepted);
   ASSERT_TRUE(accepted.ok()) << accepted.status();
   ASSERT_TRUE((*accepted)->Accept().Await(absl::Now() + absl::Seconds(5)).ok());
   ASSERT_TRUE(client_started.Await(absl::Now() + absl::Seconds(5)).ok());
@@ -477,9 +478,9 @@ TEST_P(HttpSseOutboundDeliveryTest, DeliversEveryMessageBeforeTheHalfClose) {
 
   auto server = HttpSseServer::Create("127.0.0.1", 0);
   ASSERT_TRUE(server.ok()) << server.status();
-  auto client = HttpSseClientWireStream::Create(
+  auto client = HttpSseClientWireStream::CreateShared(
       "http://127.0.0.1:" + std::to_string((*server)->port()), client_options,
-      nullptr, {{"X-Client", "native"}});
+      nullptr, HttpHeaders{{"X-Client", "native"}});
   ASSERT_TRUE(client.ok()) << client.status();
 
   auto client_recorder = std::make_shared<SseRecorder>();
@@ -560,7 +561,7 @@ TEST(HttpSseWireStreamTest, StreamsOutboundOverHttp11) {
   client_options.outbound = SseOutboundDelivery::kStream;
   client_options.http2_options.client_preference =
       Http2Options::ProtocolPreference::kHttp11;
-  auto client = HttpSseClientWireStream::Create(
+  auto client = HttpSseClientWireStream::CreateShared(
       "http://127.0.0.1:" + std::to_string((*server)->port()), client_options);
   ASSERT_TRUE(client.ok()) << client.status();
 
@@ -615,7 +616,7 @@ TEST(HttpSseWireStreamTest, SustainsAPipelinedEchoWithConcurrentPosts) {
   ASSERT_TRUE(server.ok()) << server.status();
   HttpSseOptions client_options;
   client_options.max_concurrent_posts = 8;
-  auto client = HttpSseClientWireStream::Create(
+  auto client = HttpSseClientWireStream::CreateShared(
       "http://127.0.0.1:" + std::to_string((*server)->port()), client_options);
   ASSERT_TRUE(client.ok()) << client.status();
 
@@ -701,7 +702,7 @@ TEST(HttpSseWireStreamTest, SustainsAPipelinedEchoWithConcurrentPosts) {
 TEST(HttpSseWireStreamTest, AdvertisesBothOutboundModesOnConnect) {
   auto server = HttpSseServer::Create("127.0.0.1", 0);
   ASSERT_TRUE(server.ok()) << server.status();
-  auto client = HttpSseClientWireStream::Create(
+  auto client = HttpSseClientWireStream::CreateShared(
       "http://127.0.0.1:" + std::to_string((*server)->port()));
   ASSERT_TRUE(client.ok()) << client.status();
   auto recorder = std::make_shared<SseRecorder>();
@@ -773,7 +774,7 @@ TEST(HttpSseWireStreamTest, FallsBackToPostsWhenTheServerIsSilentOnModes) {
 
   HttpSseOptions options;
   options.outbound = SseOutboundDelivery::kStream;
-  auto client = HttpSseClientWireStream::Create(
+  auto client = HttpSseClientWireStream::CreateShared(
       "http://127.0.0.1:" + std::to_string((*proxy)->port()), options);
   ASSERT_TRUE(client.ok()) << client.status();
   auto recorder = std::make_shared<SseRecorder>();

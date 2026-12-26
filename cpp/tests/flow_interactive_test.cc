@@ -30,7 +30,6 @@ struct Fixture {
       std::make_shared<actions::ActionRegistry>();
   std::atomic<int> started = 0, finished = 0;
   std::shared_ptr<actions::Action> owner;
-  std::unique_ptr<InteractiveSession> console;
 
   absl::Status Initialize() {
     actions::ActionSchema echo;
@@ -66,16 +65,14 @@ struct Fixture {
     ABSL_ASSIGN_OR_RETURN(
         owner, actions::Action::Create(schema, {}, {}, nullptr, nullptr,
                                        nullptr, registry));
-    ABSL_ASSIGN_OR_RETURN(console, InteractiveSession::Create(owner));
     return absl::OkStatus();
   }
 
-  absl::StatusOr<std::vector<InteractiveValue>> Execute(std::string source) {
+  static absl::StatusOr<std::vector<InteractiveValue>> Execute(
+      InteractiveSession* console, std::string source) {
     ABSL_ASSIGN_OR_RETURN(auto submission, console->Submit(std::move(source)));
     return console->Await(submission.sequence);
   }
-
-  ~Fixture() { console.reset(); }
 };
 
 ModuleEnvironment HostEnvironment() {
@@ -94,26 +91,27 @@ ModuleEnvironment HostEnvironment() {
 TEST(FlowInteractive, HostModulesStreamDirectlyAcrossSubmissionsAndReset) {
   Fixture fixture;
   ASSERT_TRUE(fixture.Initialize().ok());
-  auto console =
-      InteractiveSession::Create(fixture.owner, {}, {}, HostEnvironment());
+  auto console = InteractiveSession::Create(
+      fixture.owner, RunOptions{}, InteractiveLimits{}, HostEnvironment());
   ASSERT_TRUE(console.ok()) << console.status();
-  fixture.console = *std::move(console);
   for (int round = 0; round < 2; ++round) {
-    ASSERT_TRUE(fixture.Execute("job = run host::tools::reflect()").ok());
-    ASSERT_TRUE(fixture.Execute("\"hello\" -> job.request").ok());
-    ASSERT_TRUE(fixture.Execute("close job.request").ok());
-    auto result = fixture.Execute("job.response | collect");
+    ASSERT_TRUE(
+        Fixture::Execute(&*console, "job = run host::tools::reflect()").ok());
+    ASSERT_TRUE(Fixture::Execute(&*console, "\"hello\" -> job.request").ok());
+    ASSERT_TRUE(Fixture::Execute(&*console, "close job.request").ok());
+    auto result = Fixture::Execute(&*console, "job.response | collect");
     ASSERT_TRUE(result.ok()) << result.status();
     EXPECT_EQ(AsText(result->front().value), "[\"hello\"]");
-    const auto private_call = fixture.console->Submit("job = run echo()");
+    const auto private_call = console->Submit("job = run echo()");
     EXPECT_TRUE(absl::IsInvalidArgument(private_call.status()));
     EXPECT_NE(private_call.status().message().find("exported callable"),
               std::string_view::npos);
-    fixture.console->Reset();
+    console->Reset();
   }
-  ASSERT_TRUE(fixture.Execute("idle = run host::tools::reflect()").ok());
-  ASSERT_TRUE(fixture.Execute("\"waiting\" -> idle.request").ok());
-  fixture.console->Reset();
+  ASSERT_TRUE(
+      Fixture::Execute(&*console, "idle = run host::tools::reflect()").ok());
+  ASSERT_TRUE(Fixture::Execute(&*console, "\"waiting\" -> idle.request").ok());
+  console->Reset();
   EXPECT_EQ(fixture.started, 3);
   EXPECT_EQ(fixture.finished, 3);
 }
@@ -121,22 +119,23 @@ TEST(FlowInteractive, HostModulesStreamDirectlyAcrossSubmissionsAndReset) {
 TEST(FlowInteractive, LocalDefinitionsDoNotCaptureHostAliases) {
   Fixture fixture;
   ASSERT_TRUE(fixture.Initialize().ok());
-  auto console =
-      InteractiveSession::Create(fixture.owner, {}, {}, HostEnvironment());
+  auto console = InteractiveSession::Create(
+      fixture.owner, RunOptions{}, InteractiveLimits{}, HostEnvironment());
   ASSERT_TRUE(console.ok()) << console.status();
-  fixture.console = *std::move(console);
-  auto defined =
-      fixture.Execute("flow reflect {\nout value: integer\n7 -> value\n}");
+  auto defined = Fixture::Execute(
+      &*console, "flow reflect {\nout value: integer\n7 -> value\n}");
   ASSERT_TRUE(defined.ok()) << defined.status();
-  ASSERT_TRUE(fixture.Execute("job = run reflect()").ok());
-  auto result = fixture.Execute("take job.value");
+  ASSERT_TRUE(Fixture::Execute(&*console, "job = run reflect()").ok());
+  auto result = Fixture::Execute(&*console, "take job.value");
   ASSERT_TRUE(result.ok()) << result.status();
   EXPECT_EQ(AsText(result->front().value), "7");
   EXPECT_EQ(fixture.started, 0);
-  ASSERT_TRUE(fixture.Execute("host_job = run host::tools::reflect()").ok());
-  ASSERT_TRUE(fixture.Execute("\"host\" -> host_job.request").ok());
-  ASSERT_TRUE(fixture.Execute("close host_job.request").ok());
-  auto echoed = fixture.Execute("host_job.response | collect");
+  ASSERT_TRUE(
+      Fixture::Execute(&*console, "host_job = run host::tools::reflect()")
+          .ok());
+  ASSERT_TRUE(Fixture::Execute(&*console, "\"host\" -> host_job.request").ok());
+  ASSERT_TRUE(Fixture::Execute(&*console, "close host_job.request").ok());
+  auto echoed = Fixture::Execute(&*console, "host_job.response | collect");
   ASSERT_TRUE(echoed.ok()) << echoed.status();
   EXPECT_EQ(AsText(echoed->front().value), "[\"host\"]");
   EXPECT_EQ(fixture.started, 1);
@@ -146,60 +145,64 @@ TEST(FlowInteractive, HostModulesSurviveRecreationAndValidateConfiguration) {
   Fixture fixture;
   ASSERT_TRUE(fixture.Initialize().ok());
   for (int round = 0; round < 2; ++round) {
-    auto console =
-        InteractiveSession::Create(fixture.owner, {}, {}, HostEnvironment());
+    auto console = InteractiveSession::Create(
+        fixture.owner, RunOptions{}, InteractiveLimits{}, HostEnvironment());
     ASSERT_TRUE(console.ok()) << console.status();
-    fixture.console = *std::move(console);
-    ASSERT_TRUE(fixture.Execute("job = run host::tools::reflect()").ok());
-    ASSERT_TRUE(fixture.Execute("close job.request").ok());
-    ASSERT_TRUE(fixture.Execute("job.response | collect").ok());
-    fixture.console.reset();
+    ASSERT_TRUE(
+        Fixture::Execute(&*console, "job = run host::tools::reflect()").ok());
+    ASSERT_TRUE(Fixture::Execute(&*console, "close job.request").ok());
+    ASSERT_TRUE(Fixture::Execute(&*console, "job.response | collect").ok());
   }
   auto missing = HostEnvironment();
   missing.sources.clear();
-  EXPECT_FALSE(InteractiveSession::Create(fixture.owner, {}, {}, missing).ok());
+  EXPECT_FALSE(InteractiveSession::Create(fixture.owner, RunOptions{},
+                                          InteractiveLimits{}, missing)
+                   .ok());
   auto invalid = HostEnvironment();
   invalid.imports.emplace("bad alias", "host");
-  EXPECT_FALSE(InteractiveSession::Create(fixture.owner, {}, {}, invalid).ok());
+  EXPECT_FALSE(InteractiveSession::Create(fixture.owner, RunOptions{},
+                                          InteractiveLimits{}, invalid)
+                   .ok());
 }
 
 TEST(FlowInteractive, ValuesRebindAndSyntaxErrorsDoNotReplayPreviousCells) {
   Fixture fixture;
   ASSERT_TRUE(fixture.Initialize().ok());
-  auto first = fixture.Execute("answer = 21");
+  auto console = InteractiveSession::Create(fixture.owner);
+  ASSERT_TRUE(console.ok()) << console.status();
+  auto first = Fixture::Execute(&*console, "answer = 21");
   ASSERT_TRUE(first.ok()) << first.status();
   ASSERT_EQ(first->size(), 1);
   EXPECT_EQ(AsText(first->front().value), "21");
-  auto next = fixture.Execute("answer = answer * 2");
+  auto next = Fixture::Execute(&*console, "answer = answer * 2");
   ASSERT_TRUE(next.ok()) << next.status();
   EXPECT_EQ(AsText(next->front().value), "42");
-  EXPECT_FALSE(fixture.console->Submit("broken = run").ok());
-  auto expression = fixture.Execute("answer + 1");
+  EXPECT_FALSE(console->Submit("broken = run").ok());
+  auto expression = Fixture::Execute(&*console, "answer + 1");
   ASSERT_TRUE(expression.ok()) << expression.status();
   ASSERT_EQ(expression->size(), 1);
   EXPECT_EQ(AsText(expression->front().value), "43");
-  fixture.console->Reset();
-  EXPECT_FALSE(fixture.console->Submit("answer + 1").ok());
-  EXPECT_TRUE(fixture.Execute("answer = 1").ok());
+  console->Reset();
+  EXPECT_FALSE(console->Submit("answer + 1").ok());
+  EXPECT_TRUE(Fixture::Execute(&*console, "answer = 1").ok());
 }
 
 TEST(FlowInteractive, RebindingAtTheNameLimitDoesNotAllocateAnotherBinding) {
   Fixture fixture;
   ASSERT_TRUE(fixture.Initialize().ok());
-  auto limited =
-      InteractiveSession::Create(fixture.owner, {}, {.max_bindings = 1});
-  ASSERT_TRUE(limited.ok());
-  fixture.console = *std::move(limited);
-  auto first = fixture.console->Submit("answer = 21");
+  auto console = InteractiveSession::Create(
+      fixture.owner, RunOptions{}, InteractiveLimits{.max_bindings = 1});
+  ASSERT_TRUE(console.ok()) << console.status();
+  auto first = console->Submit("answer = 21");
   ASSERT_TRUE(first.ok()) << first.status();
   ASSERT_EQ(first->bindings.size(), 1);
   EXPECT_EQ(first->bindings.front().name, "answer");
-  auto rebound = fixture.Execute("answer = answer * 2");
+  auto rebound = Fixture::Execute(&*console, "answer = answer * 2");
   ASSERT_TRUE(rebound.ok()) << rebound.status();
   EXPECT_EQ(AsText(rebound->front().value), "42");
-  const auto rejected = fixture.console->Submit("another = 7");
+  const auto rejected = console->Submit("another = 7");
   EXPECT_TRUE(absl::IsResourceExhausted(rejected.status()));
-  auto existing = fixture.Execute("answer = answer + 1");
+  auto existing = Fixture::Execute(&*console, "answer = answer + 1");
   ASSERT_TRUE(existing.ok()) << existing.status();
   EXPECT_EQ(AsText(existing->front().value), "43");
 }
@@ -207,54 +210,58 @@ TEST(FlowInteractive, RebindingAtTheNameLimitDoesNotAllocateAnotherBinding) {
 TEST(FlowInteractive, RunningActionsAcceptLaterStatementsAndKeepOldBindings) {
   Fixture fixture;
   ASSERT_TRUE(fixture.Initialize().ok());
-  auto launch = fixture.Execute("job = run echo()");
+  auto console = InteractiveSession::Create(fixture.owner);
+  ASSERT_TRUE(console.ok()) << console.status();
+  auto launch = Fixture::Execute(&*console, "job = run echo()");
   ASSERT_TRUE(launch.ok()) << launch.status();
-  ASSERT_TRUE(fixture.Execute("\"one\" -> job.request").ok());
-  ASSERT_TRUE(fixture.Execute("old_output = job.response").ok());
-  ASSERT_TRUE(fixture.Execute("\"two\" -> job.request").ok());
-  auto closed = fixture.Execute("close job.request");
+  ASSERT_TRUE(Fixture::Execute(&*console, "\"one\" -> job.request").ok());
+  ASSERT_TRUE(Fixture::Execute(&*console, "old_output = job.response").ok());
+  ASSERT_TRUE(Fixture::Execute(&*console, "\"two\" -> job.request").ok());
+  auto closed = Fixture::Execute(&*console, "close job.request");
   ASSERT_TRUE(closed.ok()) << closed.status();
-  auto new_job = fixture.Execute("job = run echo()");
+  auto new_job = Fixture::Execute(&*console, "job = run echo()");
   ASSERT_TRUE(new_job.ok()) << new_job.status();
-  ASSERT_TRUE(fixture.Execute("\"new\" -> job.request").ok());
-  ASSERT_TRUE(fixture.Execute("close job.request").ok());
-  auto old = fixture.Execute("old_output | collect");
+  ASSERT_TRUE(Fixture::Execute(&*console, "\"new\" -> job.request").ok());
+  ASSERT_TRUE(Fixture::Execute(&*console, "close job.request").ok());
+  auto old = Fixture::Execute(&*console, "old_output | collect");
   ASSERT_TRUE(old.ok()) << old.status();
   ASSERT_EQ(old->size(), 1);
   EXPECT_EQ(AsText(old->front().value), "[\"one\", \"two\"]");
-  auto current = fixture.Execute("job.response | collect");
+  auto current = Fixture::Execute(&*console, "job.response | collect");
   ASSERT_TRUE(current.ok()) << current.status();
   EXPECT_EQ(AsText(current->front().value), "[\"new\"]");
   EXPECT_EQ(fixture.started, 2);
-  fixture.console->Reset();
+  console->Reset();
   EXPECT_EQ(fixture.finished, 2);
 }
 
 TEST(FlowInteractive, DefinitionsPersistAndResetCancelsIdleActions) {
   Fixture fixture;
   ASSERT_TRUE(fixture.Initialize().ok());
-  auto definition = fixture.Execute(
+  auto console = InteractiveSession::Create(fixture.owner);
+  ASSERT_TRUE(console.ok()) << console.status();
+  auto definition = Fixture::Execute(
+      &*console,
       "flow double { in x: integer required\n out y: integer\n x * 2 -> y }");
   ASSERT_TRUE(definition.ok()) << definition.status();
-  auto first = fixture.Execute("result = run double(x: 7)");
+  auto first = Fixture::Execute(&*console, "result = run double(x: 7)");
   ASSERT_TRUE(first.ok()) << first.status();
-  auto value = fixture.Execute("take result.y");
+  auto value = Fixture::Execute(&*console, "take result.y");
   ASSERT_TRUE(value.ok()) << value.status();
   EXPECT_EQ(AsText(value->front().value), "14");
-  ASSERT_TRUE(fixture.Execute("job = run echo()").ok());
-  ASSERT_TRUE(fixture.Execute("\"pending\" -> job.request").ok());
+  ASSERT_TRUE(Fixture::Execute(&*console, "job = run echo()").ok());
+  ASSERT_TRUE(Fixture::Execute(&*console, "\"pending\" -> job.request").ok());
   EXPECT_EQ(fixture.started, 1);
   EXPECT_EQ(fixture.finished, 0);
-  fixture.console->Reset();
+  console->Reset();
   EXPECT_EQ(fixture.finished, 1);
-  EXPECT_TRUE(fixture.Execute("result = 3").ok());
-  EXPECT_FALSE(fixture.console->Submit("job = run double(x: 1)").ok());
+  EXPECT_TRUE(Fixture::Execute(&*console, "result = 3").ok());
+  EXPECT_FALSE(console->Submit("job = run double(x: 1)").ok());
 }
 
 TEST(FlowInteractive, OpaqueSchemaPortsSurviveForLaterSubmissions) {
   Fixture fixture;
   ASSERT_TRUE(fixture.Initialize().ok());
-  fixture.console.reset();
   actions::ActionSchema schema;
   schema.name = "opaque";
   schema.outputs.emplace(
@@ -285,10 +292,9 @@ TEST(FlowInteractive, OpaqueSchemaPortsSurviveForLaterSubmissions) {
                   }))
           .ok());
   auto console = InteractiveSession::Create(fixture.owner);
-  ASSERT_TRUE(console.ok());
-  fixture.console = *std::move(console);
-  ASSERT_TRUE(fixture.Execute("job = run opaque()").ok());
-  auto result = fixture.Execute("take job.result");
+  ASSERT_TRUE(console.ok()) << console.status();
+  ASSERT_TRUE(Fixture::Execute(&*console, "job = run opaque()").ok());
+  auto result = Fixture::Execute(&*console, "take job.result");
   ASSERT_TRUE(result.ok()) << result.status();
   ASSERT_EQ(result->size(), 1);
   EXPECT_EQ(AsText(result->front().value), "{\"value\": 7}");
@@ -357,18 +363,20 @@ TEST(FlowInteractive, StreamingActionExposesPersistentCellsAndDiagnostics) {
 TEST(FlowInteractive, NodeClosureAndErrorsDoNotPoisonOtherCells) {
   Fixture fixture;
   ASSERT_TRUE(fixture.Initialize().ok());
-  auto initial = fixture.Execute("n = node()");
+  auto console = InteractiveSession::Create(fixture.owner);
+  ASSERT_TRUE(console.ok()) << console.status();
+  auto initial = Fixture::Execute(&*console, "n = node()");
   ASSERT_TRUE(initial.ok()) << initial.status();
-  auto pending = fixture.console->Submit("wait n");
+  auto pending = console->Submit("wait n");
   ASSERT_TRUE(pending.ok()) << pending.status();
-  ASSERT_TRUE(fixture.Execute("5 -> n").ok());
-  auto closed = fixture.Execute("close n");
+  ASSERT_TRUE(Fixture::Execute(&*console, "5 -> n").ok());
+  auto closed = Fixture::Execute(&*console, "close n");
   ASSERT_TRUE(closed.ok()) << closed.status();
-  EXPECT_TRUE(fixture.console->Await(pending->sequence).ok());
-  auto failed = fixture.Execute("fail not_found \"expected\"");
+  EXPECT_TRUE(console->Await(pending->sequence).ok());
+  auto failed = Fixture::Execute(&*console, "fail not_found \"expected\"");
   EXPECT_FALSE(failed.ok());
-  EXPECT_TRUE(fixture.Execute("answer = 12").ok());
-  auto values = fixture.Execute("answer + 1");
+  EXPECT_TRUE(Fixture::Execute(&*console, "answer = 12").ok());
+  auto values = Fixture::Execute(&*console, "answer + 1");
   ASSERT_TRUE(values.ok()) << values.status();
   EXPECT_EQ(AsText(values->front().value), "13");
 }

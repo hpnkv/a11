@@ -249,7 +249,7 @@ absl::StatusOr<std::shared_ptr<service::Session>> CreateSession(
   if (!converted_headers.ok()) {
     return converted_headers.status();
   }
-  return service::Session::Create(
+  return service::Session::CreateShared(
       std::move(session_id), std::move(callbacks->on_message),
       std::move(callbacks->on_done), std::move(*converted_headers),
       options.value_or(service::SessionOptions{}), std::move(node_map),
@@ -266,7 +266,7 @@ absl::StatusOr<std::shared_ptr<service::SessionWithRecv>> CreateSessionWithRecv(
   if (!converted_headers.ok()) {
     return converted_headers.status();
   }
-  return service::SessionWithRecv::Create(
+  return service::SessionWithRecv::CreateShared(
       std::move(session_id), std::move(*converted_headers),
       options.value_or(service::SessionOptions{}), std::move(node_map),
       std::move(registry));
@@ -805,7 +805,7 @@ Examples:
                  return callback->Call(session, stream);
                };
              }
-             return ValueOrThrow(service::Service::Create(
+             return ValueOrThrow(service::Service::CreateShared(
                  std::move(action_registry), std::move(hook),
                  options.value_or(service::ServiceOptions{})));
            }),

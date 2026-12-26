@@ -68,48 +68,64 @@ void StopSignal::Shared::Finish() {
   }
 }
 
+StopSignal::StopSignal(a11::InitTag<Mode::kAction>,
+                       const std::shared_ptr<actions::Action>& action,
+                       std::string_view control_port,
+                       OnControlCommand on_command)
+    : pending_(PendingInit{.action = action,
+                           .control_port = control_port,
+                           .on_command = std::move(on_command),
+                           .is_source = false}) {}
+
+StopSignal::StopSignal(a11::InitTag<Mode::kSource>,
+                       const std::shared_ptr<actions::Action>& action,
+                       std::string_view control_port,
+                       OnControlCommand on_command)
+    : pending_(PendingInit{.action = action,
+                           .control_port = control_port,
+                           .on_command = std::move(on_command),
+                           .is_source = true}) {}
+
 absl::StatusOr<std::shared_ptr<StopSignal>> StopSignal::Create(
     const std::shared_ptr<actions::Action>& action,
     std::string_view control_port, OnControlCommand on_command) {
-  return CreateImpl(action, control_port, std::move(on_command),
-                    /*is_source=*/false);
+  return CreateShared<Mode::kAction>(action, control_port,
+                                     std::move(on_command));
 }
 
 absl::StatusOr<std::shared_ptr<StopSignal>> StopSignal::CreateSource(
     const std::shared_ptr<actions::Action>& action,
     std::string_view control_port, OnControlCommand on_command) {
-  return CreateImpl(action, control_port, std::move(on_command),
-                    /*is_source=*/true);
+  return CreateShared<Mode::kSource>(action, control_port,
+                                     std::move(on_command));
 }
 
-absl::StatusOr<std::shared_ptr<StopSignal>> StopSignal::CreateImpl(
-    const std::shared_ptr<actions::Action>& action,
-    std::string_view control_port, OnControlCommand on_command,
-    bool is_source) {
-  if (action == nullptr) {
+absl::Status StopSignal::Initialize() {
+  PendingInit params = std::move(*pending_);
+  pending_.reset();
+  if (params.action == nullptr) {
     return absl::InvalidArgumentError("an action is required");
   }
-  auto signal = std::shared_ptr<StopSignal>(new StopSignal());
   ABSL_ASSIGN_OR_RETURN(std::optional<data::Bytes> raw,
-                        action->GetHeader(absl::StrCat(
+                        params.action->GetHeader(absl::StrCat(
                             actions::kActionHeaderPrefix, "deadline")));
   if (raw.has_value()) {
-    ABSL_ASSIGN_OR_RETURN(signal->deadline_, ParseDeadlineHeader(*raw));
-    if (signal->deadline_ <= absl::Now()) {
-      if (is_source) {
-        signal->shared_->Stop(StopReason::kDeadline);
-        return signal;
+    ABSL_ASSIGN_OR_RETURN(deadline_, ParseDeadlineHeader(*raw));
+    if (deadline_ <= absl::Now()) {
+      if (params.is_source) {
+        shared_->Stop(StopReason::kDeadline);
+        return absl::OkStatus();
       }
       return absl::DeadlineExceededError("x-a11-deadline has already passed");
     }
   }
-  if (!control_port.empty()) {
-    ABSL_ASSIGN_OR_RETURN(signal->control_,
-                          action->GetInput(std::string(control_port)));
+  if (!params.control_port.empty()) {
+    ABSL_ASSIGN_OR_RETURN(
+        control_, params.action->GetInput(std::string(params.control_port)));
   }
-  const auto shared = signal->shared_;
-  const auto control = signal->control_;
-  ABSL_RETURN_IF_ERROR(action->SetOnCancelled(
+  const auto shared = shared_;
+  const auto control = control_;
+  ABSL_RETURN_IF_ERROR(params.action->SetOnCancelled(
       [shared, control](const std::shared_ptr<actions::Action>&) {
         shared->Stop(StopReason::kCancelled);
         if (control != nullptr) {
@@ -118,9 +134,9 @@ absl::StatusOr<std::shared_ptr<StopSignal>> StopSignal::CreateImpl(
         return absl::OkStatus();
       }));
   if (control != nullptr) {
-    signal->control_task_ =
-        a11::SubmitTask([shared, control,
-                         on_command = std::move(on_command)]() -> absl::Status {
+    control_task_ = a11::SubmitTask(
+        [shared, control,
+         on_command = std::move(params.on_command)]() -> absl::Status {
           while (!shared->finishing.load(std::memory_order_acquire)) {
             auto command = ReadJsonInput(control);
             if (!command.ok() || !command->has_value()) {
@@ -139,7 +155,7 @@ absl::StatusOr<std::shared_ptr<StopSignal>> StopSignal::CreateImpl(
           return absl::OkStatus();
         });
   }
-  return signal;
+  return absl::OkStatus();
 }
 
 StopSignal::~StopSignal() {

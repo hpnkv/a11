@@ -33,7 +33,6 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -44,26 +43,26 @@
 
 #include "a11/concurrency/future.h"
 #include "a11/net/http2.h"
+#include "a11/stores/internal/chunk_store_common.h"
 #include "thread/boost_primitives.h"
 
 namespace a11::net {
 
-struct Http2RequestBodyStream::State {
+struct Http2RequestBodyStream::State final : public Http2RequestBodyStream {
   explicit State(size_t maximum_buffered_bytes)
       : max_buffered_bytes(maximum_buffered_bytes),
-        done_promise(std::make_shared<a11::Promise<a11::Unit>>()),
-        done_future(done_promise->future()) {}
+        done_future(done_promise.future()) {}
 
   mutable thread::Mutex mu;
   HttpStreamId stream_id ABSL_GUARDED_BY(mu) = -1;
   const size_t max_buffered_bytes;
   size_t buffered_bytes ABSL_GUARDED_BY(mu) = 0;
-  std::deque<std::string> chunks ABSL_GUARDED_BY(mu);
+  stores::internal::SmallFifo<std::string, 1> chunks ABSL_GUARDED_BY(mu);
   bool done ABSL_GUARDED_BY(mu) = false;
   absl::Status status ABSL_GUARDED_BY(mu);
-  const std::shared_ptr<a11::Promise<a11::Unit>> done_promise;
+  a11::Promise<a11::Unit> done_promise;
   const a11::Task done_future;
-  std::shared_ptr<a11::Promise<std::optional<std::string>>> pending_read
+  std::optional<a11::Promise<std::optional<std::string>>> pending_read
       ABSL_GUARDED_BY(mu);
   std::function<absl::Status(absl::Status)> cancel ABSL_GUARDED_BY(mu);
 
@@ -71,7 +70,7 @@ struct Http2RequestBodyStream::State {
   std::function<void(size_t)> consume ABSL_GUARDED_BY(mu);
 
   absl::Status Push(std::string data) {
-    std::shared_ptr<a11::Promise<std::optional<std::string>>> reader;
+    std::optional<a11::Promise<std::optional<std::string>>> reader;
     std::function<void(size_t)> consumed;
     {
       thread::MutexLock lock(&mu);
@@ -79,8 +78,8 @@ struct Http2RequestBodyStream::State {
         return status.ok() ? absl::CancelledError("Request body is done")
                            : status;
       }
-      if (pending_read != nullptr) {
-        reader = std::move(pending_read);
+      if (pending_read.has_value()) {
+        reader = std::exchange(pending_read, std::nullopt);
         consumed = consume;
       } else {
         if (!chunks.empty() &&
@@ -102,7 +101,7 @@ struct Http2RequestBodyStream::State {
   }
 
   void Finish(const absl::Status& completion) {
-    std::shared_ptr<a11::Promise<std::optional<std::string>>> reader;
+    std::optional<a11::Promise<std::optional<std::string>>> reader;
     {
       thread::MutexLock lock(&mu);
       if (done) {
@@ -110,9 +109,9 @@ struct Http2RequestBodyStream::State {
       }
       done = true;
       status = completion;
-      reader = std::move(pending_read);
+      reader = std::exchange(pending_read, std::nullopt);
     }
-    if (reader != nullptr) {
+    if (reader.has_value()) {
       if (completion.ok()) {
         (void)reader->SetValue(std::nullopt);
       } else {
@@ -120,32 +119,29 @@ struct Http2RequestBodyStream::State {
       }
     }
     if (completion.ok()) {
-      (void)done_promise->SetValue(a11::Unit{});
+      (void)done_promise.SetValue(a11::Unit{});
     } else {
-      (void)done_promise->SetStatus(completion);
+      (void)done_promise.SetStatus(completion);
     }
   }
 };
 
-struct Http2ResponseStream::State {
+struct Http2ResponseStream::State final : public Http2ResponseStream {
   explicit State(size_t maximum_buffered_bytes)
       : max_buffered_bytes(maximum_buffered_bytes),
-        headers_promise(std::make_shared<a11::Promise<HttpResponseHead>>()),
-        headers_future(headers_promise->future()),
-        trailers_promise(std::make_shared<a11::Promise<HttpHeaders>>()),
-        trailers_future(trailers_promise->future()),
-        done_promise(std::make_shared<a11::Promise<a11::Unit>>()),
-        done_future(done_promise->future()) {}
+        headers_future(headers_promise.future()),
+        trailers_future(trailers_promise.future()),
+        done_future(done_promise.future()) {}
 
   mutable thread::Mutex mu;
   HttpStreamId stream_id ABSL_GUARDED_BY(mu) = -1;
   const size_t max_buffered_bytes;
   size_t buffered_bytes ABSL_GUARDED_BY(mu) = 0;
-  std::deque<std::string> chunks ABSL_GUARDED_BY(mu);
+  stores::internal::SmallFifo<std::string, 1> chunks ABSL_GUARDED_BY(mu);
   bool headers_ready ABSL_GUARDED_BY(mu) = false;
   bool done ABSL_GUARDED_BY(mu) = false;
   absl::Status status ABSL_GUARDED_BY(mu);
-  const std::shared_ptr<a11::Promise<HttpResponseHead>> headers_promise;
+  a11::Promise<HttpResponseHead> headers_promise;
   const a11::Future<HttpResponseHead> headers_future;
   /**
    * The trailer fields, collected before Finish() publishes them.
@@ -156,11 +152,11 @@ struct Http2ResponseStream::State {
    * single await rather than a conditional one.
    */
   HttpHeaders trailers ABSL_GUARDED_BY(mu);
-  const std::shared_ptr<a11::Promise<HttpHeaders>> trailers_promise;
+  a11::Promise<HttpHeaders> trailers_promise;
   const a11::Future<HttpHeaders> trailers_future;
-  const std::shared_ptr<a11::Promise<a11::Unit>> done_promise;
+  a11::Promise<a11::Unit> done_promise;
   const a11::Task done_future;
-  std::shared_ptr<a11::Promise<std::optional<std::string>>> pending_read
+  std::optional<a11::Promise<std::optional<std::string>>> pending_read
       ABSL_GUARDED_BY(mu);
   /**
    * Responses the peer pushed alongside this one, and a reader waiting for one.
@@ -170,8 +166,8 @@ struct Http2ResponseStream::State {
    * body uses. Unbounded only in the sense that the peer's own
    * SETTINGS_MAX_CONCURRENT_STREAMS bounds how many can be outstanding.
    */
-  std::deque<HttpPushedResponse> pushes ABSL_GUARDED_BY(mu);
-  std::shared_ptr<a11::Promise<std::optional<HttpPushedResponse>>> pending_push
+  stores::internal::CompactFifo<HttpPushedResponse> pushes ABSL_GUARDED_BY(mu);
+  std::optional<a11::Promise<std::optional<HttpPushedResponse>>> pending_push
       ABSL_GUARDED_BY(mu);
   std::function<absl::Status(absl::Status)> cancel ABSL_GUARDED_BY(mu);
   /**
@@ -197,7 +193,7 @@ struct Http2ResponseStream::State {
       }
     }
     if (publish) {
-      (void)headers_promise->SetValue(std::move(head));
+      (void)headers_promise.SetValue(std::move(head));
     }
   }
 
@@ -214,14 +210,14 @@ struct Http2ResponseStream::State {
 
   /** Delivers a pushed response to a waiting reader, or queues it. */
   void PushPromised(HttpPushedResponse promised) {
-    std::shared_ptr<a11::Promise<std::optional<HttpPushedResponse>>> reader;
+    std::optional<a11::Promise<std::optional<HttpPushedResponse>>> reader;
     {
       thread::MutexLock lock(&mu);
       if (done) {
         return;  // Too late to be read; the caller resets the pushed stream.
       }
-      if (pending_push != nullptr) {
-        reader = std::move(pending_push);
+      if (pending_push.has_value()) {
+        reader = std::exchange(pending_push, std::nullopt);
       } else {
         pushes.push_back(std::move(promised));
         return;
@@ -235,7 +231,7 @@ struct Http2ResponseStream::State {
   std::function<void(size_t)> consume ABSL_GUARDED_BY(mu);
 
   absl::Status Push(std::string data) {
-    std::shared_ptr<a11::Promise<std::optional<std::string>>> reader;
+    std::optional<a11::Promise<std::optional<std::string>>> reader;
     std::function<void(bool)> pause;
     std::function<void(size_t)> consumed;
     {
@@ -243,8 +239,8 @@ struct Http2ResponseStream::State {
       if (done) {
         return status.ok() ? absl::CancelledError("Response is done") : status;
       }
-      if (pending_read != nullptr) {
-        reader = std::move(pending_read);
+      if (pending_read.has_value()) {
+        reader = std::exchange(pending_read, std::nullopt);
         consumed = consume;
       } else {
         buffered_bytes += data.size();
@@ -262,10 +258,10 @@ struct Http2ResponseStream::State {
       pause(true);
       return absl::OkStatus();
     }
-    if (reader == nullptr) {
+    if (!reader.has_value()) {
       return absl::OkStatus();
     }
-    // Only the branch leaving `reader` null moves `data` into `chunks`.
+    // Only the branch leaving `reader` empty moves `data` into `chunks`.
     if (consumed) {
       // NOLINTNEXTLINE(bugprone-use-after-move)
       consumed(data.size());
@@ -276,9 +272,8 @@ struct Http2ResponseStream::State {
   }
 
   void Finish(const absl::Status& completion) {
-    std::shared_ptr<a11::Promise<std::optional<std::string>>> reader;
-    std::shared_ptr<a11::Promise<std::optional<HttpPushedResponse>>>
-        push_reader;
+    std::optional<a11::Promise<std::optional<std::string>>> reader;
+    std::optional<a11::Promise<std::optional<HttpPushedResponse>>> push_reader;
     bool publish_headers_error = false;
     HttpHeaders published_trailers;
     {
@@ -288,8 +283,8 @@ struct Http2ResponseStream::State {
       }
       done = true;
       status = completion;
-      reader = std::move(pending_read);
-      push_reader = std::move(pending_push);
+      reader = std::exchange(pending_read, std::nullopt);
+      push_reader = std::exchange(pending_push, std::nullopt);
       published_trailers = std::move(trailers);
       if (!headers_ready) {
         headers_ready = true;
@@ -298,7 +293,7 @@ struct Http2ResponseStream::State {
     }
     // No PUSH_PROMISE may follow the stream it is associated with, so the end
     // of this response is the end of its pushes.
-    if (push_reader != nullptr) {
+    if (push_reader.has_value()) {
       if (completion.ok()) {
         (void)push_reader->SetValue(std::nullopt);
       } else {
@@ -310,16 +305,16 @@ struct Http2ResponseStream::State {
           completion.ok()
               ? absl::DataLossError("HTTP stream ended before response headers")
               : completion;
-      (void)headers_promise->SetStatus(error);
+      (void)headers_promise.SetStatus(error);
     }
     // A failed stream fails its trailers too: a reader awaiting them would
     // otherwise see an empty section and read it as "the peer sent none".
     if (completion.ok()) {
-      (void)trailers_promise->SetValue(std::move(published_trailers));
+      (void)trailers_promise.SetValue(std::move(published_trailers));
     } else {
-      (void)trailers_promise->SetStatus(completion);
+      (void)trailers_promise.SetStatus(completion);
     }
-    if (reader != nullptr) {
+    if (reader.has_value()) {
       if (completion.ok()) {
         (void)reader->SetValue(std::nullopt);
       } else {
@@ -327,17 +322,17 @@ struct Http2ResponseStream::State {
       }
     }
     if (completion.ok()) {
-      (void)done_promise->SetValue(a11::Unit{});
+      (void)done_promise.SetValue(a11::Unit{});
     } else {
-      (void)done_promise->SetStatus(completion);
+      (void)done_promise.SetStatus(completion);
     }
   }
 };
 
-struct Http2ResponseWriter::State {
-  State()
-      : done_promise(std::make_shared<a11::Promise<a11::Unit>>()),
-        done_future(done_promise->future()) {}
+struct Http2ResponseWriter::State final : public Http2ResponseWriter {
+  State(std::weak_ptr<HttpConnection> connection, HttpStreamId stream_id)
+      : Http2ResponseWriter(std::move(connection), stream_id),
+        done_future(done_promise.future()) {}
 
   mutable thread::Mutex mu;
   bool done ABSL_GUARDED_BY(mu) = false;
@@ -345,7 +340,7 @@ struct Http2ResponseWriter::State {
   // later; read by the dispatch loop's fallback. See
   // Http2ResponseWriter::DeferResponse().
   std::atomic<bool> deferred{false};
-  const std::shared_ptr<a11::Promise<a11::Unit>> done_promise;
+  a11::Promise<a11::Unit> done_promise;
   const a11::Task done_future;
 
   void Finish(const absl::Status& status) {
@@ -357,9 +352,9 @@ struct Http2ResponseWriter::State {
       done = true;
     }
     if (status.ok()) {
-      (void)done_promise->SetValue(a11::Unit{});
+      (void)done_promise.SetValue(a11::Unit{});
     } else {
-      (void)done_promise->SetStatus(status);
+      (void)done_promise.SetStatus(status);
     }
   }
 };

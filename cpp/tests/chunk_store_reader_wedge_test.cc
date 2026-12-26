@@ -88,7 +88,7 @@ data::NodeFragment FinalFragment(std::string payload) {
 TEST(ChunkStoreReaderWedgeTest, ReadParkedBeforeTheWriteIsWokenByIt) {
   for (int attempt = 0; attempt < 200; ++attempt) {
     absl::StatusOr<std::shared_ptr<LocalChunkStore>> store =
-        LocalChunkStore::Create("wedge");
+        LocalChunkStore::CreateShared("wedge");
     ASSERT_TRUE(store.ok()) << store.status();
     absl::StatusOr<std::shared_ptr<ChunkStoreReader>> reader =
         ChunkStoreReader::Create(*store);
@@ -131,7 +131,7 @@ TEST(ChunkStoreReaderWedgeTest, ConcurrentNodesEachWakeTheirOwnReader) {
   // by its own store rather than finding its fragment already there.
   for (size_t index = 0; index < kNodes; ++index) {
     absl::StatusOr<std::shared_ptr<LocalChunkStore>> store =
-        LocalChunkStore::Create(absl::StrCat("wedge-", index));
+        LocalChunkStore::CreateShared(absl::StrCat("wedge-", index));
     ASSERT_TRUE(store.ok()) << store.status();
     absl::StatusOr<std::shared_ptr<ChunkStoreReader>> reader =
         ChunkStoreReader::Create(*store);
@@ -171,7 +171,7 @@ TEST(ChunkStoreReaderWedgeTest, ConcurrentNodesEachWakeTheirOwnReader) {
  */
 TEST(ChunkStoreReaderWedgeTest, ConcurrentNodesWrittenThroughTheirWriter) {
   constexpr size_t kNodes = 256;
-  absl::StatusOr<std::shared_ptr<NodeMap>> map = NodeMap::Create();
+  absl::StatusOr<std::shared_ptr<NodeMap>> map = NodeMap::CreateShared();
   ASSERT_TRUE(map.ok()) << map.status();
 
   std::vector<a11::Future<std::optional<data::Chunk>>> reads;
@@ -228,7 +228,7 @@ TEST(ChunkStoreReaderWedgeTest, ConcurrentNodesWrittenThroughTheirWriter) {
  */
 TEST(ChunkStoreReaderWedgeTest, ConcurrentStreamBoundNodesWakeTheirReaders) {
   constexpr size_t kNodes = 128;
-  absl::StatusOr<std::shared_ptr<NodeMap>> map = NodeMap::Create();
+  absl::StatusOr<std::shared_ptr<NodeMap>> map = NodeMap::CreateShared();
   ASSERT_TRUE(map.ok()) << map.status();
 
   std::vector<net::InProcessWireStream::Pair> pairs;

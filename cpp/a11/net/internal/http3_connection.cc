@@ -18,7 +18,6 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
-#include <deque>
 #include <limits>
 #include <utility>
 
@@ -51,6 +50,7 @@
 #include "a11/net/internal/http_streams.h"
 #include "a11/net/internal/http_transport.h"
 #include "a11/status.h"
+#include "a11/stores/internal/chunk_store_common.h"
 
 namespace a11::net {
 namespace {
@@ -67,6 +67,23 @@ constexpr std::array<uint16_t, 6> kMtuProbes{1452, 16336, 8192,
 constexpr size_t kMaxConnections = 256;
 constexpr size_t kMaxStreams = 100;
 constexpr size_t kMaxHeaderBytes = 64 * 1024;
+constexpr size_t kMaxPooledStreams = 64;
+constexpr size_t kMaxRetainedStreamBufferBytes = 64 * 1024;
+constexpr size_t kMaxRetainedStreamHeaders = 64;
+
+void ClearBounded(std::string* absl_nonnull value) {
+  value->clear();
+  if (value->capacity() > kMaxRetainedStreamBufferBytes) {
+    std::string().swap(*value);
+  }
+}
+
+void ClearBounded(HttpHeaders* absl_nonnull headers) {
+  headers->clear();
+  if (headers->capacity() > kMaxRetainedStreamHeaders) {
+    HttpHeaders().swap(*headers);
+  }
+}
 
 uint64_t Timestamp() {
   return static_cast<uint64_t>(
@@ -642,11 +659,12 @@ class Http3Connection final
       }
       auto it = self->streams_.find(id);
       if (it != self->streams_.end()) {
-        FinishReaders(*it->second,
-                      code == NGHTTP3_H3_NO_ERROR
-                          ? absl::OkStatus()
-                          : absl::CancelledError("QUIC stream closed"));
+        std::unique_ptr<Stream> owned = std::move(it->second);
         self->streams_.erase(it);
+        FinishReaders(*owned, code == NGHTTP3_H3_NO_ERROR
+                                  ? absl::OkStatus()
+                                  : absl::CancelledError("QUIC stream closed"));
+        self->RecycleStream(std::move(owned));
       }
       if (self->server_ && ngtcp2_is_bidi_stream(id)) {
         ngtcp2_conn_extend_max_streams_bidi(self->quic_, 1);
@@ -953,11 +971,60 @@ class Http3Connection final
     std::shared_ptr<Http2ResponseStream::State> response;
     std::shared_ptr<Http2RequestBodyStream::State> body;
     std::shared_ptr<Http2ResponseWriter::State> writer;
-    std::deque<std::string> outgoing;
+    stores::internal::SmallFifo<std::string, 1> outgoing;
     size_t submitted = 0;
     size_t acked = 0;
     size_t retained_bytes = 0;
+
+    void Reset() {
+      ClearBounded(&request.method);
+      ClearBounded(&request.protocol);
+      ClearBounded(&request.scheme);
+      ClearBounded(&request.authority);
+      ClearBounded(&request.path);
+      ClearBounded(&request.headers);
+      ClearBounded(&request.body);
+      request.body_stream.reset();
+      head.status = 0;
+      ClearBounded(&head.headers);
+      ClearBounded(&trailers);
+      header_bytes = 0;
+      ClearBounded(&pending_input);
+      headers_received = false;
+      headers_sent = false;
+      dispatched = false;
+      finished = false;
+      response.reset();
+      body.reset();
+      writer.reset();
+      if (outgoing.capacity() > kMaxRetainedStreamHeaders) {
+        outgoing.reset();
+      } else {
+        outgoing.clear();
+      }
+      submitted = 0;
+      acked = 0;
+      retained_bytes = 0;
+    }
   };
+
+  std::unique_ptr<Stream> AcquireStream() {
+    if (!free_streams_.empty()) {
+      std::unique_ptr<Stream> stream = std::move(free_streams_.back());
+      free_streams_.pop_back();
+      return stream;
+    }
+    return std::make_unique<Stream>();
+  }
+
+  void RecycleStream(std::unique_ptr<Stream> stream) {
+    if (stream == nullptr || closed_ ||
+        free_streams_.size() >= kMaxPooledStreams) {
+      return;
+    }
+    stream->Reset();
+    free_streams_.push_back(std::move(stream));
+  }
 
   absl::Status ResetStream(Stream& stream, HttpStreamId id,
                            const absl::Status& status) {
@@ -1132,6 +1199,16 @@ class Http3Connection final
     auto& stream = *it->second;
     if (stream.submitted < stream.outgoing.size()) {
       auto& data = stream.outgoing[stream.submitted++];
+      if (!stream.finished) {
+        // Streaming writes may later grow `outgoing` and move `std::string`
+        // entries; detach SSO buffers so the raw pointer held by nghttp3 stays
+        // valid until `acked_stream_data`.
+        const char* ptr = data.data();
+        if (ptr >= reinterpret_cast<const char*>(&data) &&
+            ptr < reinterpret_cast<const char*>(&data + 1)) {
+          data.reserve(sizeof(std::string) * 2);
+        }
+      }
       vec[0] = {reinterpret_cast<uint8_t*>(data.data()), data.size()};
       if (stream.finished && stream.submitted == stream.outgoing.size()) {
         *flags |= NGHTTP3_DATA_FLAG_EOF;
@@ -1162,7 +1239,7 @@ class Http3Connection final
         if (!self->server_ || self->streams_.size() >= kMaxStreams) {
           return NGHTTP3_ERR_CALLBACK_FAILURE;
         }
-        self->streams_[id] = std::make_unique<Stream>();
+        self->streams_[id] = self->AcquireStream();
       }
       return 0;
     };
@@ -1182,8 +1259,7 @@ class Http3Connection final
           stream.body = std::make_shared<Http2RequestBodyStream::State>(
               self->options_.max_buffered_request_bytes);
           self->Attach(stream.body, id);
-          stream.request.body_stream = std::shared_ptr<Http2RequestBodyStream>(
-              new Http2RequestBodyStream(stream.body));
+          stream.request.body_stream = stream.body;
           self->Dispatch(id);
         }
       } else if (stream.head.status >= 200) {
@@ -1358,9 +1434,9 @@ class Http3Connection final
   void Dispatch(int64_t id) {
     auto& stream = *streams_.at(id);
     stream.dispatched = true;
-    stream.writer = std::make_shared<Http2ResponseWriter::State>();
-    auto writer = std::shared_ptr<Http2ResponseWriter>(
-        new Http2ResponseWriter(shared_from_this(), id, stream.writer));
+    stream.writer =
+        std::make_shared<Http2ResponseWriter::State>(shared_from_this(), id);
+    std::shared_ptr<Http2ResponseWriter> writer = stream.writer;
     auto self = shared_from_this();
     a11::Schedule(
         [self, writer, request = std::move(stream.request)]() mutable {
@@ -1406,7 +1482,7 @@ class Http3Connection final
     if (rv != 0) {
       return QuicError(rv);
     }
-    auto stream = std::make_unique<Stream>();
+    auto stream = AcquireStream();
     stream->finished = finished;
     stream->retained_bytes = body.size();
     if (!body.empty()) {
@@ -1415,8 +1491,7 @@ class Http3Connection final
     stream->response = std::make_shared<Http2ResponseStream::State>(
         options_.max_buffered_response_bytes);
     Attach(stream->response, id);
-    auto response = std::shared_ptr<Http2ResponseStream>(
-        new Http2ResponseStream(stream->response));
+    std::shared_ptr<Http2ResponseStream> response = stream->response;
     streams_[id] = std::move(stream);
     nghttp3_data_reader reader{ReadData};
     auto fields = Fields(headers);
@@ -1690,6 +1765,7 @@ class Http3Connection final
       FinishReaders(*stream, status);
     }
     streams_.clear();
+    free_streams_.clear();
     if (!server_) {
       socket_->Close();
     }
@@ -1719,6 +1795,7 @@ class Http3Connection final
   ngtcp2_crypto_conn_ref crypto_ref_{};
   std::shared_ptr<uvw::timer_handle> timer_;
   absl::flat_hash_map<int64_t, std::unique_ptr<Stream>> streams_;
+  std::vector<std::unique_ptr<Stream>> free_streams_;
 };
 
 namespace internal {

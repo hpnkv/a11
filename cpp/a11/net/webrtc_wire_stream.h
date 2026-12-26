@@ -48,6 +48,7 @@
 #include <absl/time/time.h>
 
 #include "a11/concurrency/future.h"
+#include "a11/factory.h"
 #include "a11/net/channel_wire_stream.h"
 #include "a11/net/signalling.h"
 #include "a11/net/wire_stream.h"
@@ -165,9 +166,9 @@ struct WebRtcConfiguration {
  * (Create, used internally by WebRtcWireServer). Framing and fragmentation are
  * handled by the ChannelWireStream base.
  */
-class WebRtcWireStream final : public ChannelWireStream {
- private:
-  struct ConstructorToken {};
+class WebRtcWireStream final : public ChannelWireStream,
+                               public a11::Factory<WebRtcWireStream> {
+  friend class a11::Factory<WebRtcWireStream>;
 
  public:
   /**
@@ -298,7 +299,8 @@ class WebRtcWireStream final : public ChannelWireStream {
   /// running.
   [[nodiscard]] size_t discovered_path_mtu() const;
 
-  WebRtcWireStream(ConstructorToken, std::shared_ptr<State> state,
+ private:
+  WebRtcWireStream(std::shared_ptr<State> state,
                    std::shared_ptr<rtc::DataChannel> data_channel,
                    std::shared_ptr<rtc::PeerConnection> connection,
                    std::shared_ptr<SignallingTransport> signalling_endpoint,
@@ -309,7 +311,6 @@ class WebRtcWireStream final : public ChannelWireStream {
         signalling_endpoint_(std::move(signalling_endpoint)),
         path_mtu_(configured_mtu) {}
 
- private:
   std::shared_ptr<rtc::DataChannel> data_channel_;
   std::shared_ptr<rtc::PeerConnection> connection_;
   std::shared_ptr<SignallingTransport> signalling_endpoint_;
@@ -378,7 +379,7 @@ class WebRtcWireServer : public std::enable_shared_from_this<WebRtcWireServer> {
       OnWebRtcStream on_stream, WebRtcConfiguration configuration = {},
       WireStreamOptions stream_options = {});
 
-  ~WebRtcWireServer();
+  ~WebRtcWireServer() = default;
 
   /** Stops the server and stops accepting new peer connections. */
   absl::Status Stop();
@@ -395,8 +396,10 @@ class WebRtcWireServer : public std::enable_shared_from_this<WebRtcWireServer> {
  private:
   struct State;
 
-  explicit WebRtcWireServer(std::shared_ptr<State> state)
-      : state_(std::move(state)) {}
+  WebRtcWireServer() = default;
+
+  State* absl_nonnull state();
+  const State* absl_nonnull state() const;
 
   static a11::Task OnSignal(const std::shared_ptr<State>& state,
                             const SignallingMessage& message);
@@ -406,8 +409,6 @@ class WebRtcWireServer : public std::enable_shared_from_this<WebRtcWireServer> {
                                       const SignallingMessage& message);
   static void ReportPeerError(const std::shared_ptr<State>& state,
                               std::string peer_identity, absl::Status status);
-
-  std::shared_ptr<State> state_;
 };
 
 }  // namespace a11::net

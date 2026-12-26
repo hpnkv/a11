@@ -31,6 +31,7 @@
 #include <utility>
 #include <vector>
 
+#include <absl/base/nullability.h>
 #include <absl/status/status.h>
 #include <absl/status/statusor.h>
 #include <absl/time/time.h>
@@ -193,6 +194,63 @@ class ChunkStore {
    * serialization. Callers materialize values before writing to other stores.
    */
   [[nodiscard]] virtual bool HoldsObjects() const { return false; }
+
+  /**
+   * @brief Whether this store provides non-blocking synchronous fast paths.
+   *
+   * In-memory stores (such as LocalChunkStore) can serve ready reads, writes,
+   * and closures synchronously without allocating intermediate Future states.
+   */
+  [[nodiscard]] virtual bool SupportsSyncFastPath() const { return false; }
+
+  /// Non-blocking synchronous Get; returns nullopt if unsupported or waiting.
+  virtual std::optional<absl::StatusOr<data::NodeFragment>> TryGetSync(
+      std::uint32_t seq) {
+    (void)seq;
+    return std::nullopt;
+  }
+
+  /// Non-blocking synchronous GetByArrivalOrder; nullopt if waiting/unsupported.
+  virtual std::optional<absl::StatusOr<data::NodeFragment>>
+  TryGetByArrivalOrderSync(std::uint64_t arrival_order) {
+    (void)arrival_order;
+    return std::nullopt;
+  }
+
+  /// Non-blocking synchronous single Put; leaves *fragment untouched on nullopt.
+  virtual std::optional<absl::StatusOr<std::uint32_t>> TryPutSync(
+      data::NodeFragment* absl_nonnull fragment) {
+    (void)fragment;
+    return std::nullopt;
+  }
+
+  /// Non-blocking synchronous PutMany; leaves *fragments untouched on nullopt.
+  virtual std::optional<absl::StatusOr<std::vector<std::uint32_t>>>
+  TryPutManySync(std::vector<data::NodeFragment>* absl_nonnull fragments) {
+    (void)fragments;
+    return std::nullopt;
+  }
+
+  /// Non-blocking synchronous CloseWritesWithStatus; nullopt if unsupported.
+  virtual std::optional<absl::StatusOr<absl::Status>>
+  TryCloseWritesWithStatusSync(const absl::Status& status,
+                               bool return_status_if_already_closed) {
+    (void)status;
+    (void)return_status_if_already_closed;
+    return std::nullopt;
+  }
+
+  /// Non-blocking synchronous GetFinalSeq; nullopt if unsupported.
+  virtual std::optional<absl::StatusOr<std::optional<std::uint32_t>>>
+  TryGetFinalSeqSync() {
+    return std::nullopt;
+  }
+
+  /// Non-blocking synchronous GetWriteStatus; nullopt if unsupported.
+  virtual std::optional<std::optional<absl::Status>> TryGetWriteStatusSync()
+      const {
+    return std::nullopt;
+  }
 
   /**
    * @brief Append one fragment to the log.

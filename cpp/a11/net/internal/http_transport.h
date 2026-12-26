@@ -64,6 +64,7 @@
 #include <uv.h>
 
 #include "a11/concurrency/future.h"
+#include "a11/factory.h"
 #include "a11/internal/environment.h"
 #include "a11/net/http2.h"
 #include "a11/net/internal/http_session.h"
@@ -345,6 +346,9 @@ inline bool IsIpAddress(std::string_view host) {
  */
 constexpr std::size_t kMaxQueuedWriteBytes = 4 * 1024 * 1024;
 
+/// Endpoint role for an HTTP transport connection.
+enum class HttpRole { kClient, kServer };
+
 /**
  * @brief TCP + optional TLS transport shared by the HTTP connections.
  *
@@ -355,6 +359,8 @@ constexpr std::size_t kMaxQueuedWriteBytes = 4 * 1024 * 1024;
 class HttpTransport : public HttpSession,
                       public std::enable_shared_from_this<HttpTransport> {
  public:
+  using Role = HttpRole;
+
   ~HttpTransport() override {
     if (ssl_ != nullptr) {
       SSL_free(ssl_);
@@ -383,15 +389,26 @@ class HttpTransport : public HttpSession,
   }
 
  protected:
-  HttpTransport(std::shared_ptr<uvw::tcp_handle> tcp, bool server,
+  HttpTransport(InitTag<Role::kClient>, std::shared_ptr<uvw::tcp_handle> tcp,
                 Http2Options options, SslContext tls_context,
                 std::string tls_server_name,
-                std::function<void(HttpTransport* absl_nonnull)> on_closed)
+                std::function<void(HttpTransport* absl_nonnull)> on_closed = {})
       : tcp_(std::move(tcp)),
-        server_(server),
+        role_(Role::kClient),
         options_(std::move(options)),
         ssl_context_(std::move(tls_context)),
         tls_server_name_(std::move(tls_server_name)),
+        on_closed_(std::move(on_closed)),
+        ready_promise_(std::make_shared<a11::Promise<a11::Unit>>()),
+        ready_future_(ready_promise_->future()) {}
+
+  HttpTransport(InitTag<Role::kServer>, std::shared_ptr<uvw::tcp_handle> tcp,
+                Http2Options options, SslContext tls_context,
+                std::function<void(HttpTransport* absl_nonnull)> on_closed = {})
+      : tcp_(std::move(tcp)),
+        role_(Role::kServer),
+        options_(std::move(options)),
+        ssl_context_(std::move(tls_context)),
         on_closed_(std::move(on_closed)),
         ready_promise_(std::make_shared<a11::Promise<a11::Unit>>()),
         ready_future_(ready_promise_->future()) {}
@@ -537,39 +554,19 @@ class HttpTransport : public HttpSession,
     return posted;
   }
 
-  absl::Status InitializeTransport(std::string prebuffered = {}) {
-    std::weak_ptr<HttpTransport> weak = shared_from_this();
-    tcp_->on<uvw::data_event>(
-        [weak](const uvw::data_event& event, uvw::tcp_handle&) {
-          if (std::shared_ptr<HttpTransport> self = weak.lock()) {
-            self->OnTcpData(event.data.get(), event.length);
-          }
-        });
-    tcp_->on<uvw::error_event>(
-        [weak](const uvw::error_event& event, uvw::tcp_handle&) {
-          if (std::shared_ptr<HttpTransport> self = weak.lock()) {
-            self->CloseOnLoop(absl::UnavailableError(
-                absl::StrCat("HTTP TCP error: ", event.what())));
-          }
-        });
-    tcp_->on<uvw::end_event>([weak](const uvw::end_event&, uvw::tcp_handle&) {
-      if (std::shared_ptr<HttpTransport> self = weak.lock()) {
-        self->CloseOnLoop(
-            absl::UnavailableError("HTTP peer closed the TCP connection"));
-      }
-    });
-    tcp_->on<uvw::close_event>(
-        [weak](const uvw::close_event&, uvw::tcp_handle&) {
-          if (std::shared_ptr<HttpTransport> self = weak.lock()) {
-            self->connected_.store(false);
-          }
-        });
-    tcp_->no_delay(true);
-    // A receive buffer sized for a fast path.
-    tcp_->recv_buffer_size(static_cast<int>(kSocketReceiveBufferSize));
-    tcp_->read();
+  absl::Status InitializeTransport(InitTag<Role::kClient>) {
+    ABSL_RETURN_IF_ERROR(InitializeSocket());
     if (ssl_context_ != nullptr) {
-      return InitializeTls();
+      return InitializeTls(InitTag<Role::kClient>{});
+    }
+    return StartProtocol();
+  }
+
+  absl::Status InitializeTransport(InitTag<Role::kServer>,
+                                   std::string prebuffered = {}) {
+    ABSL_RETURN_IF_ERROR(InitializeSocket());
+    if (ssl_context_ != nullptr) {
+      return InitializeTls(InitTag<Role::kServer>{});
     }
     ABSL_RETURN_IF_ERROR(StartProtocol());
     if (!prebuffered.empty() && !closed_) {
@@ -673,14 +670,16 @@ class HttpTransport : public HttpSession,
   }
 
   // Accessors for derived protocol connections.
-  [[nodiscard]] bool server() const { return server_; }
+  [[nodiscard]] Role role() const { return role_; }
+
+  [[nodiscard]] bool server() const { return role_ == Role::kServer; }
 
   [[nodiscard]] const Http2Options& options() const { return options_; }
 
   [[nodiscard]] bool closed() const { return closed_; }
 
   const std::shared_ptr<uvw::tcp_handle> tcp_;
-  const bool server_;
+  const Role role_;
   const Http2Options options_;
   const SslContext ssl_context_;
   const std::string tls_server_name_;
@@ -703,7 +702,44 @@ class HttpTransport : public HttpSession,
   bool protocol_started_ = false;
 
  private:
-  absl::Status InitializeTls() {
+  absl::Status InitializeSocket() {
+    if (tcp_ == nullptr) {
+      return absl::InvalidArgumentError("TCP handle must not be null");
+    }
+    std::weak_ptr<HttpTransport> weak = shared_from_this();
+    tcp_->on<uvw::data_event>(
+        [weak](const uvw::data_event& event, uvw::tcp_handle&) {
+          if (std::shared_ptr<HttpTransport> self = weak.lock()) {
+            self->OnTcpData(event.data.get(), event.length);
+          }
+        });
+    tcp_->on<uvw::error_event>(
+        [weak](const uvw::error_event& event, uvw::tcp_handle&) {
+          if (std::shared_ptr<HttpTransport> self = weak.lock()) {
+            self->CloseOnLoop(absl::UnavailableError(
+                absl::StrCat("HTTP TCP error: ", event.what())));
+          }
+        });
+    tcp_->on<uvw::end_event>([weak](const uvw::end_event&, uvw::tcp_handle&) {
+      if (std::shared_ptr<HttpTransport> self = weak.lock()) {
+        self->CloseOnLoop(
+            absl::UnavailableError("HTTP peer closed the TCP connection"));
+      }
+    });
+    tcp_->on<uvw::close_event>(
+        [weak](const uvw::close_event&, uvw::tcp_handle&) {
+          if (std::shared_ptr<HttpTransport> self = weak.lock()) {
+            self->connected_.store(false);
+          }
+        });
+    tcp_->no_delay(true);
+    // A receive buffer sized for a fast path.
+    tcp_->recv_buffer_size(static_cast<int>(kSocketReceiveBufferSize));
+    tcp_->read();
+    return absl::OkStatus();
+  }
+
+  absl::Status InitializeSslObject() {
     ERR_clear_error();
     ssl_ = SSL_new(ssl_context_.get());
     if (ssl_ == nullptr) {
@@ -733,44 +769,49 @@ class HttpTransport : public HttpSession,
     BIO_set_mem_eof_return(encrypted_output, -1);
     // SSL owns both BIOs after this call.
     SSL_set_bio(ssl_, encrypted_input, encrypted_output);
+    return absl::OkStatus();
+  }
 
-    if (server_) {
-      SSL_set_accept_state(ssl_);
-    } else {
-      SSL_set_connect_state(ssl_);
-      const std::vector<unsigned char> alpn = ClientAlpnWire();
-      if (!alpn.empty() &&
-          SSL_set_alpn_protos(ssl_, alpn.data(),
-                              static_cast<unsigned int>(alpn.size())) != 0) {
+  absl::Status InitializeTls(InitTag<Role::kServer>) {
+    ABSL_RETURN_IF_ERROR(InitializeSslObject());
+    SSL_set_accept_state(ssl_);
+    return AdvanceTlsHandshake();
+  }
+
+  absl::Status InitializeTls(InitTag<Role::kClient>) {
+    ABSL_RETURN_IF_ERROR(InitializeSslObject());
+    SSL_set_connect_state(ssl_);
+    const std::vector<unsigned char> alpn = ClientAlpnWire();
+    if (!alpn.empty() &&
+        SSL_set_alpn_protos(ssl_, alpn.data(),
+                            static_cast<unsigned int>(alpn.size())) != 0) {
+      return absl::InternalError(OpenSslErrorMessage("Configuring HTTP ALPN"));
+    }
+    if (tls_server_name_.empty()) {
+      return absl::InvalidArgumentError(
+          "A TLS HTTP client requires a server name");
+    }
+    const bool ip_address = IsIpAddress(tls_server_name_);
+    if (!ip_address &&
+        SSL_set_tlsext_host_name(ssl_, tls_server_name_.c_str()) != 1) {
+      return absl::InvalidArgumentError(
+          OpenSslErrorMessage("Configuring TLS SNI"));
+    }
+    if (options_.tls.verify_peer) {
+      X509_VERIFY_PARAM* parameters = SSL_get0_param(ssl_);
+      if (parameters == nullptr) {
         return absl::InternalError(
-            OpenSslErrorMessage("Configuring HTTP ALPN"));
+            "The TLS connection has no verification parameters");
       }
-      if (tls_server_name_.empty()) {
+      X509_VERIFY_PARAM_set_hostflags(parameters,
+                                      X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+      const int configured =
+          ip_address ? X509_VERIFY_PARAM_set1_ip_asc(parameters,
+                                                     tls_server_name_.c_str())
+                     : SSL_set1_host(ssl_, tls_server_name_.c_str());
+      if (configured != 1) {
         return absl::InvalidArgumentError(
-            "A TLS HTTP client requires a server name");
-      }
-      const bool ip_address = IsIpAddress(tls_server_name_);
-      if (!ip_address &&
-          SSL_set_tlsext_host_name(ssl_, tls_server_name_.c_str()) != 1) {
-        return absl::InvalidArgumentError(
-            OpenSslErrorMessage("Configuring TLS SNI"));
-      }
-      if (options_.tls.verify_peer) {
-        X509_VERIFY_PARAM* parameters = SSL_get0_param(ssl_);
-        if (parameters == nullptr) {
-          return absl::InternalError(
-              "The TLS connection has no verification parameters");
-        }
-        X509_VERIFY_PARAM_set_hostflags(parameters,
-                                        X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-        const int configured =
-            ip_address ? X509_VERIFY_PARAM_set1_ip_asc(parameters,
-                                                       tls_server_name_.c_str())
-                       : SSL_set1_host(ssl_, tls_server_name_.c_str());
-        if (configured != 1) {
-          return absl::InvalidArgumentError(
-              OpenSslErrorMessage("Configuring TLS hostname verification"));
-        }
+            OpenSslErrorMessage("Configuring TLS hostname verification"));
       }
     }
     return AdvanceTlsHandshake();
@@ -849,7 +890,7 @@ class HttpTransport : public HttpSession,
       const std::string_view negotiated(reinterpret_cast<const char*>(protocol),
                                         protocol_length);
       ABSL_RETURN_IF_ERROR(OnAlpnNegotiated(negotiated));
-      if (!server_ && options_.tls.verify_peer) {
+      if (role_ == Role::kClient && options_.tls.verify_peer) {
         const long verification = SSL_get_verify_result(ssl_);
         if (verification != X509_V_OK) {
           return absl::UnauthenticatedError(
@@ -865,7 +906,8 @@ class HttpTransport : public HttpSession,
       return absl::OkStatus();
     }
     const long verification = SSL_get_verify_result(ssl_);
-    if (!server_ && options_.tls.verify_peer && verification != X509_V_OK) {
+    if (role_ == Role::kClient && options_.tls.verify_peer &&
+        verification != X509_V_OK) {
       return absl::UnauthenticatedError(
           absl::StrCat("TLS certificate verification failed: ",
                        X509_verify_cert_error_string(verification)));

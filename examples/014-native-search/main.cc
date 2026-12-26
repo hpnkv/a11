@@ -69,7 +69,7 @@ int main(int argc, char** argv) {
   }
   std::unique_ptr<a11::BlockingPool> pool;
   if (workers != 0) {
-    auto created = a11::BlockingPool::Create(workers);
+    auto created = a11::BlockingPool::CreateUnique(workers);
     if (!created.ok()) {
       LOG(ERROR) << created.status();
       return 2;

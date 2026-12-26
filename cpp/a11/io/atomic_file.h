@@ -32,7 +32,13 @@
 #include <memory>
 #include <string>
 
+#include <absl/status/status.h>
+#include <absl/status/statusor.h>
+
+#include "a11/factory.h"
+#include "a11/io/buffer.h"
 #include "a11/io/file.h"
+#include "a11/io/source.h"
 
 namespace a11::io {
 /// Same-directory exclusive temporary. Destruction removes an uncommitted file.
@@ -40,12 +46,16 @@ namespace a11::io {
 /// be reported after replacement; it never restores the previous destination.
 /// Calls require external serialization; this owner retains its destination
 /// path and descriptor and creates no worker or scheduler.
-class AtomicFile final : public Sink {
+///
+/// Construct via Create(path, permissions = 0600) or CreateUnique(...).
+/// Creates without following an existing temporary symlink. POSIX applies
+/// permissions through umask; the destination is replaced by this new inode.
+class AtomicFile final : public Sink, public a11::Factory<AtomicFile> {
+  friend class a11::Factory<AtomicFile>;
+
  public:
-  /// Creates without following an existing temporary symlink. POSIX applies
-  /// permissions through umask; the destination is replaced by this new inode.
-  static absl::StatusOr<std::unique_ptr<AtomicFile>> Create(
-      std::string path, unsigned permissions = 0600);
+  AtomicFile(const AtomicFile&) = delete;
+  AtomicFile& operator=(const AtomicFile&) = delete;
   ~AtomicFile() override;
   absl::StatusOr<size_t> Write(Bytes bytes) override;
   /// Publishes bytes written so far. durable requests file sync plus parent
@@ -56,8 +66,11 @@ class AtomicFile final : public Sink {
   absl::Status Commit(bool durable = true);
 
  private:
-  AtomicFile(std::string path, std::string temporary, File file);
+  explicit AtomicFile(std::string path, unsigned permissions = 0600);
+  absl::Status Initialize();
+
   std::string path_;
+  unsigned permissions_ = 0600;
   std::string temporary_;
   File file_;
   bool committed_ = false;

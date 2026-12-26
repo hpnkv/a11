@@ -63,7 +63,7 @@ absl::StatusOr<std::shared_ptr<nodes::NodeMap>> MakeTrackedNodeMap(
   if (registry == nullptr) {
     return absl::InvalidArgumentError("store registry is required");
   }
-  return nodes::NodeMap::Create(
+  return nodes::NodeMap::CreateShared(
       [registry](std::string node_id)
           -> absl::StatusOr<std::shared_ptr<stores::ChunkStore>> {
         thread::MutexLock lock(&registry->mu);
@@ -75,7 +75,7 @@ absl::StatusOr<std::shared_ptr<nodes::NodeMap>> MakeTrackedNodeMap(
           }
         }
         ABSL_ASSIGN_OR_RETURN(auto store,
-                              stores::LocalChunkStore::Create(node_id));
+                              stores::LocalChunkStore::CreateShared(node_id));
         auto owner = std::make_shared<TrackedStore>();
         owner->registry = registry;
         owner->id = node_id;

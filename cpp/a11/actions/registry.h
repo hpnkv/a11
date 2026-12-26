@@ -85,8 +85,15 @@ class ActionRegistry : public std::enable_shared_from_this<ActionRegistry> {
   [[nodiscard]] bool IsRegistered(std::string_view action_name) const;
   /** @brief Returns the schema for @p action_name, or NotFound. */
   absl::StatusOr<ActionSchema> GetSchema(std::string_view action_name) const;
+  /** @brief Returns a shared immutable schema for @p action_name, or NotFound. */
+  absl::StatusOr<std::shared_ptr<const ActionSchema>> GetSharedSchema(
+      std::string_view action_name) const;
   /** @brief Returns the handler for @p action_name, or NotFound. */
   absl::StatusOr<ActionHandler> GetHandler(std::string_view action_name) const;
+  /** @brief Returns a shared pre-guarded handler for @p action_name, or
+   * NotFound. */
+  absl::StatusOr<std::shared_ptr<const ActionHandler>> GetSharedHandler(
+      std::string_view action_name) const;
   /**
    * @brief Builds a runnable Action for a registered action.
    * @param action_name Name of the registered action.
@@ -124,12 +131,25 @@ class ActionRegistry : public std::enable_shared_from_this<ActionRegistry> {
       const std::shared_ptr<Action>& action) const;
 
  private:
+  absl::Status RegisterInternal(std::string action_name, ActionSchema schema,
+                                ActionHandler handler, bool already_guarded);
+  absl::StatusOr<std::pair<std::shared_ptr<const ActionSchema>,
+                           std::shared_ptr<const ActionHandler>>>
+  LookupShared(std::string_view action_name) const;
+
+  struct HandlerEntry {
+    ActionHandler raw;
+    std::shared_ptr<const ActionHandler> guarded;
+  };
+
   mutable thread::Mutex mu_;
-  absl::flat_hash_map<std::string, ActionSchema> schemas_ ABSL_GUARDED_BY(mu_);
-  absl::flat_hash_map<std::string, ActionHandler> handlers_
+  absl::flat_hash_map<std::string, std::shared_ptr<const ActionSchema>> schemas_
       ABSL_GUARDED_BY(mu_);
+  absl::flat_hash_map<std::string, HandlerEntry> handlers_ ABSL_GUARDED_BY(mu_);
   std::shared_ptr<AuthorizationContextStore> authorization_contexts_
       ABSL_GUARDED_BY(mu_);
+
+  friend class Action;
 };
 
 }  // namespace a11::actions

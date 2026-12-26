@@ -154,6 +154,8 @@ class HttpConnectionPool
   [[nodiscard]] size_t size() const;
 
  private:
+  HttpConnectionPool() = default;
+
   /// One origin's shared connection and the dial that may be producing it.
   struct Entry {
     /// Weak on purpose: the leases own the connection, not the pool.

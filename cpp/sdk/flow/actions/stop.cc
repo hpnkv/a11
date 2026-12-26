@@ -103,49 +103,64 @@ void StopSignal::Shared::Finish() {
   }
 }
 
+StopSignal::StopSignal(a11::InitTag<Mode::kAction>,
+                       const std::shared_ptr<actions::Action>& action,
+                       std::string_view control_port,
+                       OnControlCommand on_command)
+    : pending_(PendingInit{.action = action,
+                           .control_port = control_port,
+                           .on_command = std::move(on_command),
+                           .is_source = false}) {}
+
+StopSignal::StopSignal(a11::InitTag<Mode::kSource>,
+                       const std::shared_ptr<actions::Action>& action,
+                       std::string_view control_port,
+                       OnControlCommand on_command)
+    : pending_(PendingInit{.action = action,
+                           .control_port = control_port,
+                           .on_command = std::move(on_command),
+                           .is_source = true}) {}
+
 absl::StatusOr<std::shared_ptr<StopSignal>> StopSignal::Create(
     const std::shared_ptr<actions::Action>& action,
     std::string_view control_port, OnControlCommand on_command) {
-  return CreateImpl(action, control_port, std::move(on_command),
-                    /*is_source=*/false);
+  return CreateShared<Mode::kAction>(action, control_port,
+                                     std::move(on_command));
 }
 
 absl::StatusOr<std::shared_ptr<StopSignal>> StopSignal::CreateSource(
     const std::shared_ptr<actions::Action>& action,
     std::string_view control_port, OnControlCommand on_command) {
-  return CreateImpl(action, control_port, std::move(on_command),
-                    /*is_source=*/true);
+  return CreateShared<Mode::kSource>(action, control_port,
+                                     std::move(on_command));
 }
 
-absl::StatusOr<std::shared_ptr<StopSignal>> StopSignal::CreateImpl(
-    const std::shared_ptr<actions::Action>& action,
-    std::string_view control_port, OnControlCommand on_command,
-    bool is_source) {
-  if (action == nullptr) {
+absl::Status StopSignal::Initialize() {
+  PendingInit params = std::move(*pending_);
+  pending_.reset();
+  if (params.action == nullptr) {
     return absl::InvalidArgumentError("an action is required");
   }
-  auto signal = std::shared_ptr<StopSignal>(new StopSignal());
-  ABSL_ASSIGN_OR_RETURN(signal->deadline_, DeadlineFromAction(action));
-  if (signal->deadline_ <= absl::Now()) {
-    if (is_source) {
-      signal->shared_->Stop(StopReason::kDeadline);
-      return signal;
+  ABSL_ASSIGN_OR_RETURN(deadline_, DeadlineFromAction(params.action));
+  if (deadline_ <= absl::Now()) {
+    if (params.is_source) {
+      shared_->Stop(StopReason::kDeadline);
+      return absl::OkStatus();
     }
-    return DeadlineStatus(signal->deadline_,
-                          "x-a11-deadline has already passed");
+    return DeadlineStatus(deadline_, "x-a11-deadline has already passed");
   }
-  const std::shared_ptr<Shared> shared = signal->shared_;
+  const std::shared_ptr<Shared> shared = shared_;
 
-  if (!control_port.empty()) {
-    ABSL_ASSIGN_OR_RETURN(signal->control_,
-                          action->GetInput(std::string(control_port)));
+  if (!params.control_port.empty()) {
+    ABSL_ASSIGN_OR_RETURN(
+        control_, params.action->GetInput(std::string(params.control_port)));
   }
-  const std::shared_ptr<AsyncNode> control = signal->control_;
+  const std::shared_ptr<AsyncNode> control = control_;
 
   // Runs on a foreign thread, before the handler's fiber is cancelled, so it
   // must not block: Stop() is an atomic exchange and a notify, and CancelReader
   // only unblocks the control watcher.
-  ABSL_RETURN_IF_ERROR(action->SetOnCancelled(
+  ABSL_RETURN_IF_ERROR(params.action->SetOnCancelled(
       [shared,
        control](const std::shared_ptr<actions::Action>&) -> absl::Status {
         shared->Stop(StopReason::kCancelled);
@@ -156,50 +171,49 @@ absl::StatusOr<std::shared_ptr<StopSignal>> StopSignal::CreateImpl(
       }));
 
   // Arm a timer so deadlines wake actions parked in reads. Join() disarms it.
-  if (signal->has_deadline()) {
-    ABSL_RETURN_IF_ERROR(signal->ArmDeadlineTimer());
+  if (has_deadline()) {
+    ABSL_RETURN_IF_ERROR(ArmDeadlineTimer());
   }
 
   if (control != nullptr) {
-    signal->control_task_ =
-        a11::SubmitTask([shared, control,
-                         on_command = std::move(on_command)]() -> absl::Status {
-          while (!shared->finishing.load(std::memory_order_acquire)) {
-            absl::StatusOr<std::optional<nlohmann::json>> command =
-                ReadJsonInput(control);
-            if (!command.ok()) {
-              // The reader was cancelled during teardown, which is how this
-              // fiber is meant to end.
-              return absl::OkStatus();
-            }
-            if (!command->has_value()) {
-              // The control stream ended without a stop. This is not a
-              // reason to stop: a caller that closes a port it is not using
-              // has not asked for anything.
-              return absl::OkStatus();
-            }
-            if (IsStopCommand(**command)) {
-              shared->Stop(StopReason::kControl);
-              return absl::OkStatus();
-            }
-            if (on_command == nullptr) {
-              // Reject control commands without a handler.
-              shared->Stop(StopReason::kControl);
-              return absl::InvalidArgumentError(absl::StrCat(
-                  "this action takes no control command but was sent ",
-                  (*command)->dump()));
-            }
-            if (const absl::Status handled = on_command(**command);
-                !handled.ok()) {
-              shared->Stop(StopReason::kControl);
-              return handled;
-            }
-          }
+    control_task_ = a11::SubmitTask([shared, control,
+                                     on_command = std::move(
+                                         params.on_command)]() -> absl::Status {
+      while (!shared->finishing.load(std::memory_order_acquire)) {
+        absl::StatusOr<std::optional<nlohmann::json>> command =
+            ReadJsonInput(control);
+        if (!command.ok()) {
+          // The reader was cancelled during teardown, which is how this
+          // fiber is meant to end.
           return absl::OkStatus();
-        });
+        }
+        if (!command->has_value()) {
+          // The control stream ended without a stop. This is not a
+          // reason to stop: a caller that closes a port it is not using
+          // has not asked for anything.
+          return absl::OkStatus();
+        }
+        if (IsStopCommand(**command)) {
+          shared->Stop(StopReason::kControl);
+          return absl::OkStatus();
+        }
+        if (on_command == nullptr) {
+          // Reject control commands without a handler.
+          shared->Stop(StopReason::kControl);
+          return absl::InvalidArgumentError(
+              absl::StrCat("this action takes no control command but was sent ",
+                           (*command)->dump()));
+        }
+        if (const absl::Status handled = on_command(**command); !handled.ok()) {
+          shared->Stop(StopReason::kControl);
+          return handled;
+        }
+      }
+      return absl::OkStatus();
+    });
   }
 
-  return signal;
+  return absl::OkStatus();
 }
 
 absl::Status StopSignal::ArmDeadlineTimer() {

@@ -83,7 +83,9 @@ TEST(SearchQuery, BasicModes) {
 
 TEST(SearchTree, ParallelAndIndex) {
   search::MemoryTree tree;
-  search::TrigramBuilder builder;
+  auto builder_result = search::TrigramBuilder::Create();
+  ASSERT_TRUE(builder_result.ok()) << builder_result.status();
+  auto& builder = *builder_result;
   for (unsigned i = 0; i < 20; ++i) {
     std::string text = i % 2 == 0 ? "needle\n" : "haystack\n";
     std::string id = std::to_string(i);
@@ -99,11 +101,11 @@ TEST(SearchTree, ParallelAndIndex) {
   auto query =
       search::Query::Compile("needle", {.kind = search::PatternKind::kLiteral});
   ASSERT_TRUE(query.ok());
-  auto pool = a11::BlockingPool::Create(2);
+  auto pool = a11::BlockingPool::Create(size_t{2});
   ASSERT_TRUE(pool.ok());
   search::TreeOptions options;
   options.scan.mode = search::ResultMode::kCount;
-  options.pool = pool->get();
+  options.pool = &*pool;
   options.ordering = search::Ordering::kUnordered;
   options.index = &*index;
   const auto result = search::SearchTree(tree, *query, {}, options);
@@ -517,7 +519,9 @@ TEST(SearchGlob, ClassesEscapesAndSubsequence) {
 }
 
 TEST(SearchIndex, SegmentsSnapshotsUpdatesStalenessAndLimits) {
-  search::TrigramBuilder builder;
+  auto builder_result = search::TrigramBuilder::Create();
+  ASSERT_TRUE(builder_result.ok()) << builder_result.status();
+  auto& builder = *builder_result;
   ASSERT_TRUE(builder.Begin(1, "first").ok());
   ASSERT_TRUE(builder.Append("ab").ok());
   ASSERT_TRUE(builder.Append("cd").ok());
@@ -539,7 +543,10 @@ TEST(SearchIndex, SegmentsSnapshotsUpdatesStalenessAndLimits) {
   auto removed = builder.Finish();
   ASSERT_TRUE(removed.ok());
   EXPECT_EQ(removed->documents(), 0);
-  search::TrigramBuilder limited({.max_document_trigrams = 1});
+  auto limited_result = search::TrigramBuilder::Create(
+      search::IndexLimits{.max_document_trigrams = 1});
+  ASSERT_TRUE(limited_result.ok()) << limited_result.status();
+  auto& limited = *limited_result;
   ASSERT_TRUE(limited.Begin(9, "v").ok());
   EXPECT_TRUE(absl::IsResourceExhausted(limited.Append("abcdef")));
   EXPECT_FALSE(limited.Commit().ok());
@@ -556,7 +563,9 @@ TEST(SearchIndex, SegmentsSnapshotsUpdatesStalenessAndLimits) {
 TEST(SearchIndex, DifferentialAgainstScanning) {
   std::mt19937 random(876);
   std::vector<std::string> documents(100);
-  search::TrigramBuilder builder;
+  auto builder_result = search::TrigramBuilder::Create();
+  ASSERT_TRUE(builder_result.ok()) << builder_result.status();
+  auto& builder = *builder_result;
   for (size_t id = 0; id < documents.size(); ++id) {
     auto& text = documents[id];
     text.resize(100);
@@ -594,10 +603,10 @@ TEST(SearchTree, GlobalLimitsCancellationExistsAndProgress) {
   auto query =
       search::Query::Compile("match", {.kind = search::PatternKind::kLiteral});
   ASSERT_TRUE(query.ok());
-  auto pool = a11::BlockingPool::Create(3);
+  auto pool = a11::BlockingPool::Create(size_t{3});
   ASSERT_TRUE(pool.ok());
   search::TreeOptions options;
-  options.pool = pool->get();
+  options.pool = &*pool;
   options.ordering = search::Ordering::kUnordered;
   options.max_pending_sources = 1;
   options.scan.max_matches = 7;
@@ -633,24 +642,23 @@ TEST(SearchTree, GlobalLimitsCancellationExistsAndProgress) {
 }
 
 TEST(ThreadBlockingPool, BoundedQueueFifoAndLifetime) {
-  auto pool = a11::BlockingPool::Create(1, 1);
+  auto pool = a11::BlockingPool::Create(size_t{1}, size_t{1});
   ASSERT_TRUE(pool.ok());
   thread::PermanentEvent entered, release;
   std::vector<int> order;
-  ASSERT_TRUE((*pool)
-                  ->TryPost([&] {
+  ASSERT_TRUE(pool->TryPost([&] {
                     entered.Notify();
                     thread::Select({release.OnEvent()});
                     order.push_back(1);
                   })
                   .ok());
   thread::Select({entered.OnEvent()});
-  ASSERT_TRUE((*pool)->TryPost([&] { order.push_back(2); }).ok());
-  EXPECT_TRUE(absl::IsResourceExhausted((*pool)->TryPost([] {})));
+  ASSERT_TRUE(pool->TryPost([&] { order.push_back(2); }).ok());
+  EXPECT_TRUE(absl::IsResourceExhausted(pool->TryPost([] {})));
   release.Notify();
-  (*pool)->WaitIdle();
+  pool->WaitIdle();
   EXPECT_EQ(order, (std::vector<int>{1, 2}));
-  EXPECT_FALSE(a11::BlockingPool::Create(0).ok());
+  EXPECT_FALSE(a11::BlockingPool::Create(size_t{0}).ok());
 }
 
 TEST(IoFile, PositionedVectoredMappingTransferAndSparseOffsets) {
@@ -761,7 +769,7 @@ TEST(SearchFiles, ParallelSubtreesShareRulesAndDrainBoundedQueues) {
   auto query =
       search::Query::Compile("needle", {.kind = search::PatternKind::kLiteral});
   ASSERT_TRUE(query.ok());
-  auto pool = BlockingPool::Create(4);
+  auto pool = BlockingPool::Create(size_t{4});
   ASSERT_TRUE(pool.ok());
   for (size_t depth : {size_t{1}, size_t{2}, size_t{64}}) {
     std::vector<std::string> expected;
@@ -778,7 +786,7 @@ TEST(SearchFiles, ParallelSubtreesShareRulesAndDrainBoundedQueues) {
     std::sort(expected.begin(), expected.end());
     for (size_t pending : {size_t{1}, size_t{2}, size_t{32}}) {
       auto parallel = serial;
-      parallel.execution.pool = pool->get();
+      parallel.execution.pool = &*pool;
       parallel.execution.ordering = search::Ordering::kUnordered;
       parallel.execution.max_pending_sources = pending;
       std::vector<std::string> actual;
@@ -799,7 +807,7 @@ TEST(SearchFiles, ParallelSubtreesShareRulesAndDrainBoundedQueues) {
     }
   }
   search::FilesystemOptions limited;
-  limited.execution.pool = pool->get();
+  limited.execution.pool = &*pool;
   limited.execution.ordering = search::Ordering::kUnordered;
   limited.execution.max_pending_sources = 1;
   limited.execution.scan.max_matches = 3;

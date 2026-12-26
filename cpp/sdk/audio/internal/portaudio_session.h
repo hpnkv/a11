@@ -29,6 +29,8 @@
 #include <absl/status/statusor.h>
 #include <portaudio.h>
 
+#include "a11/factory.h"
+
 namespace a11::sdk::audio::internal {
 
 /**
@@ -40,7 +42,9 @@ namespace a11::sdk::audio::internal {
  * initialization: the first Acquire() calls @c Pa_Initialize and the last
  * released handle calls @c Pa_Terminate.
  */
-class PortAudioSession {
+class PortAudioSession final : public a11::Factory<PortAudioSession> {
+  friend class a11::Factory<PortAudioSession>;
+
  public:
   /// Return a handle that keeps PortAudio initialized, initializing if needed.
   static absl::StatusOr<std::shared_ptr<PortAudioSession>> Acquire();
@@ -51,6 +55,9 @@ class PortAudioSession {
 
  private:
   PortAudioSession() = default;
+  absl::Status Initialize();
+
+  bool initialized_ = false;
 };
 
 /// Translate a PortAudio error code into an A11 status; @p error must be

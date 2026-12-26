@@ -14,8 +14,10 @@
 
 #include <string>
 
+#include <absl/time/time.h>
 #include <gtest/gtest.h>
 
+#include "a11/data/msgpack.h"
 #include "a11/data/types.h"
 
 namespace a11::data {
@@ -115,6 +117,85 @@ TEST(DataTypesTest, NodeReferenceCredentialsRemainTypedAndOptional) {
   EXPECT_EQ(*NodeRef::FromMsgpack(*encoded), *with_service);
   EXPECT_EQ(with_service->DebugString().find("secret"), std::string::npos);
   EXPECT_EQ(with_service->DebugString().find("other"), std::string::npos);
+}
+
+TEST(DataTypesTest, TypedDecodersRoundTripRichFieldsAndLargeMaps) {
+  ByteMap many_headers;
+  for (int i = 0; i < 12; ++i) {
+    many_headers.emplace("header_" + std::to_string(i),
+                         "val_" + std::to_string(i));
+  }
+  WireMessage message{
+      .node_fragments =
+          {
+              {.id = "node_a",
+               .data = Chunk{.metadata =
+                                 ChunkMetadata{
+                                     .mimetype = "application/octet-stream",
+                                     .timestamp =
+                                         absl::FromUnixMicros(-123456789LL),
+                                     .attributes = many_headers},
+                             .data = "payload"},
+               .seq = 42,
+               .continued = true},
+              {.id = "node_b",
+               .data = Chunk{.ref = "other_node"},
+               .seq = std::nullopt,
+               .continued = false},
+              {.id = "node_c",
+               .data = NodeRef{.id = "target", .offset = 10, .length = 20},
+               .seq = 7,
+               .continued = false},
+          },
+      .actions = {{.id = "act_1",
+                   .name = "transform",
+                   .inputs = {{.name = "in", .id = "node_a"}},
+                   .outputs = {{.name = "out", .id = "node_b"}},
+                   .headers = many_headers}},
+      .headers = many_headers,
+  };
+  const auto encoded = message.ToMsgpack();
+  ASSERT_TRUE(encoded.ok()) << encoded.status();
+  const auto decoded = WireMessage::FromMsgpack(*encoded);
+  ASSERT_TRUE(decoded.ok()) << decoded.status();
+  EXPECT_EQ(*decoded, message);
+}
+
+TEST(DataTypesTest, TypedDecodersRejectMalformedAndAdversarialPayloads) {
+  // Truncated WireMessage at every prefix fails cleanly.
+  const auto valid =
+      WireMessage{
+          .node_fragments = {{.id = "n", .data = Chunk{.data = "hi"}}},
+          .actions = {{.id = "a", .name = "echo", .inputs = {{.name = "i"}}}},
+          .headers = {{"k", "v"}},
+      }
+          .ToMsgpack();
+  ASSERT_TRUE(valid.ok());
+  for (size_t prefix = 0; prefix < valid->size(); ++prefix) {
+    EXPECT_FALSE(
+        WireMessage::FromMsgpack(std::string_view(*valid).substr(0, prefix))
+            .ok())
+        << "prefix " << prefix;
+  }
+
+  // Adversarial huge array/map counts never OOM and fail with InvalidArgument.
+  const std::string huge_fragments("\x01\xdd\xff\xff\xff\xff", 6);
+  EXPECT_TRUE(absl::IsInvalidArgument(
+      WireMessage::FromMsgpack(huge_fragments).status()));
+
+  // Repeated map key keeps the last value, matching JSON decoding.
+  auto dup_meta = MsgpackWriter::Create();
+  ASSERT_TRUE(dup_meta.ok());
+  ASSERT_TRUE(dup_meta->PackString("text/plain").ok());
+  dup_meta->PackNil();
+  ASSERT_TRUE(dup_meta->PackMapHeader(2).ok());
+  ASSERT_TRUE(dup_meta->PackString("key").ok());
+  ASSERT_TRUE(dup_meta->PackBinary("first").ok());
+  ASSERT_TRUE(dup_meta->PackString("key").ok());
+  ASSERT_TRUE(dup_meta->PackBinary("second").ok());
+  const auto meta = ChunkMetadata::FromMsgpack(dup_meta->bytes());
+  ASSERT_TRUE(meta.ok()) << meta.status();
+  EXPECT_EQ(meta->attributes.at("key"), "second");
 }
 
 }  // namespace

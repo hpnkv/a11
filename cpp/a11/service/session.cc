@@ -89,15 +89,14 @@ bool IsSessionStreamAbortStatus(const absl::Status& status) {
          status.message() == expected.message();
 }
 
-std::optional<std::pair<std::string, std::string>> ActionSpecialNode(
+std::optional<std::pair<std::string_view, std::string_view>> ActionSpecialNode(
     std::string_view node_id) {
   for (const std::string_view name :
        {actions::kActionDispatchStatusOutput, actions::kActionStatusOutput}) {
-    const std::string suffix = absl::StrCat("#", name);
-    if (node_id.size() > suffix.size() && node_id.ends_with(suffix)) {
-      return std::pair(
-          std::string(node_id.substr(0, node_id.size() - suffix.size())),
-          std::string(name));
+    if (node_id.size() > name.size() + 1 && node_id.ends_with(name) &&
+        node_id[node_id.size() - name.size() - 1] == '#') {
+      return std::pair(node_id.substr(0, node_id.size() - name.size() - 1),
+                       name);
     }
   }
   return std::nullopt;
@@ -167,8 +166,8 @@ struct Session::State {
         nested_limiter(std::move(nested)),
         deadline(value_options.deadline),
         no_stream_since(absl::Now()),
-        done_promise(std::make_shared<a11::Promise<a11::Unit>>()),
-        done_future(done_promise->future()),
+        done_promise(),
+        done_future(done_promise.future()),
         changed(std::make_shared<thread::PermanentEvent>()) {}
 
   ~State() { changed->Notify(); }
@@ -203,7 +202,7 @@ struct Session::State {
       ABSL_GUARDED_BY(mu);
   absl::flat_hash_set<std::string> retired_action_statuses ABSL_GUARDED_BY(mu);
 
-  const std::shared_ptr<a11::Promise<a11::Unit>> done_promise;
+  a11::Promise<a11::Unit> done_promise ABSL_GUARDED_BY(mu);
   const a11::Task done_future;
   std::shared_ptr<thread::PermanentEvent> changed ABSL_GUARDED_BY(mu);
 
@@ -249,35 +248,61 @@ absl::StatusOr<data::ByteMap> NormalizeSessionHeaders(data::ByteMap headers) {
   return result;
 }
 
-absl::StatusOr<std::shared_ptr<Session>> Session::Create(
+Session::Session(std::string session_id,
+                 OnSessionStreamMessage on_stream_message,
+                 OnSessionStreamDone on_stream_done, data::ByteMap headers,
+                 SessionOptions options,
+                 std::shared_ptr<nodes::NodeMap> node_map,
+                 std::shared_ptr<actions::ActionRegistry> action_registry)
+    : init_params_(InitParams{
+          .session_id = std::move(session_id),
+          .on_stream_message = std::move(on_stream_message),
+          .on_stream_done = std::move(on_stream_done),
+          .headers = std::move(headers),
+          .options = options,
+          .node_map = std::move(node_map),
+          .action_registry = std::move(action_registry),
+      }) {}
+
+absl::StatusOr<std::shared_ptr<Session>> Session::CreateShared(
     std::string session_id, OnSessionStreamMessage on_stream_message,
     OnSessionStreamDone on_stream_done, data::ByteMap headers,
     SessionOptions options, std::shared_ptr<nodes::NodeMap> node_map,
     std::shared_ptr<actions::ActionRegistry> action_registry) {
-  struct MakeSharedEnabler final : Session {};
-
-  std::shared_ptr<Session> session = std::make_shared<MakeSharedEnabler>();
-  ABSL_RETURN_IF_ERROR(session->Initialize(
-      session, std::move(session_id), std::move(on_stream_message),
+  return a11::Factory<Session>::CreateShared(
+      std::move(session_id), std::move(on_stream_message),
       std::move(on_stream_done), std::move(headers), options,
-      std::move(node_map), std::move(action_registry)));
-  return session;
+      std::move(node_map), std::move(action_registry));
 }
 
-absl::Status Session::Initialize(
-    const std::shared_ptr<Session>& self, std::string session_id,
-    OnSessionStreamMessage on_stream_message,
+absl::Status Session::Initialize() {
+  InitParams params;
+  if (init_params_.has_value()) {
+    params = std::move(*init_params_);
+    init_params_.reset();
+  }
+  return InitializeSession(
+      std::move(params.session_id), std::move(params.on_stream_message),
+      std::move(params.on_stream_done), std::move(params.headers),
+      params.options, std::move(params.node_map),
+      std::move(params.action_registry));
+}
+
+absl::Status Session::InitializeSession(
+    std::string session_id, OnSessionStreamMessage on_stream_message,
     OnSessionStreamDone on_stream_done, data::ByteMap headers,
     SessionOptions options, std::shared_ptr<nodes::NodeMap> node_map,
     std::shared_ptr<actions::ActionRegistry> action_registry) {
-  if (self == nullptr || self.get() != this) {
-    return absl::InvalidArgumentError("Session self ownership is invalid");
+  std::weak_ptr<Session> weak_self = weak_from_this();
+  if (weak_self.expired()) {
+    return absl::FailedPreconditionError(
+        "Session must be created via CreateShared");
   }
   ABSL_RETURN_IF_ERROR(options.Validate());
   ABSL_ASSIGN_OR_RETURN(data::ByteMap normalized,
                         NormalizeSessionHeaders(std::move(headers)));
   if (node_map == nullptr) {
-    ABSL_ASSIGN_OR_RETURN(node_map, nodes::NodeMap::Create());
+    ABSL_ASSIGN_OR_RETURN(node_map, nodes::NodeMap::CreateShared());
   }
   ABSL_ASSIGN_OR_RETURN(
       std::shared_ptr<actions::ActionLimiter> root,
@@ -288,7 +313,6 @@ absl::Status Session::Initialize(
   if (session_id.empty()) {
     session_id = NewSessionId();
   }
-  std::weak_ptr<Session> weak_self = self;
   OnSessionStreamMessage message_callback =
       on_stream_message
           ? std::move(on_stream_message)
@@ -704,6 +728,8 @@ void Session::UntrackAction(const std::shared_ptr<actions::Action>& action) {
   if (action == nullptr) {
     return;
   }
+  bool notify = false;
+  bool should_finish = false;
   {
     thread::MutexLock lock(&state_->mu);
     const auto found = state_->actions.find(action->GetId());
@@ -711,9 +737,18 @@ void Session::UntrackAction(const std::shared_ptr<actions::Action>& action) {
       return;
     }
     state_->actions.erase(found);
+    const bool closing = state_->phase != Phase::kOpen || state_->remote_closed;
+    if (closing && state_->actions.empty()) {
+      notify = true;
+      should_finish = state_->stream_states.empty() && !state_->destroyed;
+    }
   }
-  NotifyStateChanged();
-  FinishIfPossible();
+  if (notify) {
+    NotifyStateChanged();
+  }
+  if (should_finish) {
+    FinishIfPossible();
+  }
 }
 
 std::shared_ptr<actions::ActionLimiter> Session::GetActionLimiter(
@@ -738,28 +773,31 @@ a11::Future<std::uint32_t> Session::DispatchNodeFragment(
     }
   }
 
-  const std::string references_suffix =
-      absl::StrCat("#", actions::kActionStreamsOutput);
   const data::Chunk* reference_chunk = std::get_if<data::Chunk>(&fragment.data);
-  if (fragment.id.ends_with(references_suffix) && reference_chunk != nullptr &&
-      reference_chunk->metadata.has_value() &&
+  if (fragment.id.size() > actions::kActionStreamsOutput.size() + 1 &&
+      fragment.id.ends_with(actions::kActionStreamsOutput) &&
+      fragment.id[fragment.id.size() - actions::kActionStreamsOutput.size() -
+                  1] == '#' &&
+      reference_chunk != nullptr && reference_chunk->metadata.has_value() &&
       reference_chunk->metadata->attributes.find(
           actions::kStreamReferenceAttribute) !=
           reference_chunk->metadata->attributes.end()) {
     auto self = shared_from_this();
-    return a11::Submit<std::uint32_t>(
-        [self, fragment = std::move(fragment),
-         references_suffix]() mutable -> absl::StatusOr<std::uint32_t> {
-          ABSL_ASSIGN_OR_RETURN(
-              auto action,
-              self->GetAction(fragment.id.substr(
-                  0, fragment.id.size() - references_suffix.size())));
-          ABSL_ASSIGN_OR_RETURN(auto reference,
-                                actions::StreamReferenceFromChunk(std::move(
-                                    std::get<data::Chunk>(fragment.data))));
-          ABSL_RETURN_IF_ERROR(action->ReceiveStreamReference(reference));
-          return fragment.seq.value_or(0);
-        });
+    return a11::Submit<std::uint32_t>([self,
+                                       fragment = std::move(fragment)]() mutable
+                                          -> absl::StatusOr<std::uint32_t> {
+      ABSL_ASSIGN_OR_RETURN(
+          auto action,
+          self->GetAction(
+              std::string_view(fragment.id)
+                  .substr(0, fragment.id.size() -
+                                 actions::kActionStreamsOutput.size() - 1)));
+      ABSL_ASSIGN_OR_RETURN(
+          auto reference, actions::StreamReferenceFromChunk(
+                              std::move(std::get<data::Chunk>(fragment.data))));
+      ABSL_RETURN_IF_ERROR(action->ReceiveStreamReference(reference));
+      return fragment.seq.value_or(0);
+    });
   }
 
   // An ordinary data fragment for an ordinary node -- the overwhelming majority
@@ -1130,7 +1168,7 @@ a11::Task Session::DispatchActionMessage(
         dispatch_status = action.status();
         unknown_action = absl::IsNotFound(dispatch_status);
       } else {
-        dispatch_status = (*action)->MapPortsFromMessage(message);
+        dispatch_status = (*action)->MapPortsFromValidatedMessage(message);
         for (const auto& [name, value] : message.headers) {
           if (!dispatch_status.ok()) {
             break;
@@ -1148,7 +1186,7 @@ a11::Task Session::DispatchActionMessage(
           // node fragments are dispatched.
           dispatch_status = (*action)->ApplyInputAutofills();
           if (dispatch_status.ok()) {
-            action_has_no_handler = !(*action)->GetHandler();
+            action_has_no_handler = !(*action)->HasHandler();
             absl::StatusOr<std::shared_ptr<actions::Action>> started =
                 (*action)->Run();
             dispatch_status = started.status();
@@ -1776,7 +1814,7 @@ void Session::RemoveStream(const std::shared_ptr<StreamState>& stream_state) {
 }
 
 void Session::FinishIfPossible() {
-  std::shared_ptr<a11::Promise<a11::Unit>> promise;
+  std::optional<a11::Promise<a11::Unit>> promise;
   obs::Span span;
   absl::Status status;
   {
@@ -1787,7 +1825,7 @@ void Session::FinishIfPossible() {
       return;
     }
     state_->destroyed = true;
-    promise = state_->done_promise;
+    promise.emplace(std::move(state_->done_promise));
     span = std::move(state_->span);
     status = state_->status;
   }
@@ -1977,13 +2015,40 @@ struct SessionWithRecv::ReceiveState {
       std::make_shared<thread::PermanentEvent>();
 };
 
-absl::StatusOr<std::shared_ptr<SessionWithRecv>> SessionWithRecv::Create(
+SessionWithRecv::SessionWithRecv(
+    std::string session_id, data::ByteMap headers, SessionOptions options,
+    std::shared_ptr<nodes::NodeMap> node_map,
+    std::shared_ptr<actions::ActionRegistry> action_registry)
+    : recv_init_params_(RecvInitParams{
+          .session_id = std::move(session_id),
+          .headers = std::move(headers),
+          .options = options,
+          .node_map = std::move(node_map),
+          .action_registry = std::move(action_registry),
+      }) {}
+
+absl::StatusOr<std::shared_ptr<SessionWithRecv>> SessionWithRecv::CreateShared(
     std::string session_id, data::ByteMap headers, SessionOptions options,
     std::shared_ptr<nodes::NodeMap> node_map,
     std::shared_ptr<actions::ActionRegistry> action_registry) {
-  auto session = std::make_shared<SessionWithRecv>();
-  session->receive_state_ = std::make_shared<ReceiveState>();
-  std::weak_ptr<SessionWithRecv> weak = session;
+  return a11::Factory<SessionWithRecv>::CreateShared(
+      std::move(session_id), std::move(headers), options, std::move(node_map),
+      std::move(action_registry));
+}
+
+absl::Status SessionWithRecv::Initialize() {
+  if (weak_from_this().expired()) {
+    return absl::FailedPreconditionError(
+        "SessionWithRecv must be created via CreateShared");
+  }
+  RecvInitParams params;
+  if (recv_init_params_.has_value()) {
+    params = std::move(*recv_init_params_);
+    recv_init_params_.reset();
+  }
+  receive_state_ = std::make_shared<ReceiveState>();
+  std::weak_ptr<SessionWithRecv> weak =
+      std::static_pointer_cast<SessionWithRecv>(shared_from_this());
   OnSessionStreamMessage on_message =
       [weak](std::optional<data::WireMessage> message,
              std::shared_ptr<net::WireStream> stream,
@@ -1998,11 +2063,10 @@ absl::StatusOr<std::shared_ptr<SessionWithRecv>> SessionWithRecv::Create(
     std::shared_ptr<SessionWithRecv> self = weak.lock();
     return self != nullptr ? self->OnDone(std::move(stream)) : a11::ReadyTask();
   };
-  ABSL_RETURN_IF_ERROR(
-      session->Initialize(session, std::move(session_id), std::move(on_message),
-                          std::move(on_done), std::move(headers), options,
-                          std::move(node_map), std::move(action_registry)));
-  return session;
+  return InitializeSession(std::move(params.session_id), std::move(on_message),
+                           std::move(on_done), std::move(params.headers),
+                           params.options, std::move(params.node_map),
+                           std::move(params.action_registry));
 }
 
 a11::Task SessionWithRecv::OnMessage(std::optional<data::WireMessage> message,

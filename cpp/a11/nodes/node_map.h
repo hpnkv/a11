@@ -43,6 +43,7 @@
 
 #include "a11/concurrency/future.h"
 #include "a11/data/types.h"
+#include "a11/factory.h"
 #include "thread/boost_primitives.h"
 
 namespace a11::stores {
@@ -67,17 +68,24 @@ using ChunkStoreFactory =
  *
  * Nodes are created lazily on first access via the map's
  * `ChunkStoreFactory`. Instances are heap-allocated and shared via
- * `Create`.
+ * `CreateShared`.
  */
-class NodeMap : public std::enable_shared_from_this<NodeMap> {
+class NodeMap : public std::enable_shared_from_this<NodeMap>,
+                public a11::Factory<NodeMap> {
+  friend class a11::Factory<NodeMap>;
+
  public:
+  using a11::Factory<NodeMap>::Create;
+  using a11::Factory<NodeMap>::CreateUnique;
+  using a11::Factory<NodeMap>::CreateShared;
+
   /**
    * @brief Create a node map.
    * @param factory Factory invoked to build the backing store for each new
    *   node; a default store is used when omitted.
    * @return The new map, or an error status on failure.
    */
-  static absl::StatusOr<std::shared_ptr<NodeMap>> Create(
+  static absl::StatusOr<std::shared_ptr<NodeMap>> CreateShared(
       ChunkStoreFactory factory = {},
       std::optional<data::StorageIdentity> storage = {});
   ~NodeMap() = default;
@@ -179,8 +187,16 @@ class NodeMap : public std::enable_shared_from_this<NodeMap> {
  private:
   explicit NodeMap(ChunkStoreFactory factory,
                    std::optional<data::StorageIdentity> storage);
+  absl::Status Initialize();
 
   absl::Status Insert(const std::shared_ptr<AsyncNode>& node);
+
+  struct NodeEntry {
+    // Empty for LocalChunkStore (key view borrows LocalChunkStore::node_id_);
+    // heap-owned only for custom ChunkStore implementations.
+    std::unique_ptr<std::string> owned_key;
+    std::shared_ptr<AsyncNode> node;
+  };
 
   const ChunkStoreFactory factory_;
   const std::optional<data::StorageIdentity> storage_;
@@ -193,8 +209,7 @@ class NodeMap : public std::enable_shared_from_this<NodeMap> {
   absl::flat_hash_map<
       std::string, absl::flat_hash_map<std::string, std::shared_ptr<AsyncNode>>>
       imported_ ABSL_GUARDED_BY(mu_);
-  absl::flat_hash_map<std::string, std::shared_ptr<AsyncNode>> nodes_
-      ABSL_GUARDED_BY(mu_);
+  absl::flat_hash_map<std::string_view, NodeEntry> nodes_ ABSL_GUARDED_BY(mu_);
   absl::flat_hash_map<std::string, std::shared_ptr<AsyncNode>> retained_refs_
       ABSL_GUARDED_BY(mu_);
 };

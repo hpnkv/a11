@@ -42,7 +42,7 @@ absl::StatusOr<std::shared_ptr<nodes::AsyncNode>> Action::GetStreamSourcesNode(
     if (request_payload) {
       EnsureStreamStateLocked().reader_requested = true;
       std::vector<std::string> supported;
-      const auto inherited = headers_.find(std::string(kStreamStorageHeader));
+      const auto inherited = headers_.find(kStreamStorageHeader);
       for (const auto& identity : accessible) {
         if (inherited == headers_.end()) {
           supported.push_back(identity);
@@ -69,11 +69,11 @@ absl::Status Action::ExposeStreamSources(std::string port,
   {
     thread::MutexLock lock(&mu_);
     if (outputs_finished_ ||
-        (stream_state_ != nullptr && !stream_state_->references.empty())) {
+        (stream_state_.has_value() && !stream_state_->references.empty())) {
       return absl::FailedPreconditionError(
           "Expose stream sources before registering producers");
     }
-    if (schema_.outputs.find(port) == schema_.outputs.end() ||
+    if (schema_->outputs.find(port) == schema_->outputs.end() ||
         purpose.empty()) {
       return absl::InvalidArgumentError(
           "A declared output and purpose are required");
@@ -126,8 +126,8 @@ absl::Status Action::ReceiveStreamReference(const StreamReference& reference) {
   bool require_direct = false;
   {
     thread::MutexLock lock(&mu_);
-    const auto capabilities = headers_.find(std::string(kStreamStorageHeader));
-    if (stream_state_ != nullptr && stream_state_->reader_requested &&
+    const auto capabilities = headers_.find(kStreamStorageHeader);
+    if (stream_state_.has_value() && stream_state_->reader_requested &&
         reference.node.storage.has_value() && capabilities != headers_.end()) {
       for (const auto identity : absl::StrSplit(capabilities->second, ',')) {
         if (identity == reference.node.storage->id) {
@@ -163,8 +163,7 @@ absl::Status Action::PublishStreamReference(const StreamReference& reference) {
       remote_run = current->mode_ == Mode::kRun &&
                    current->stream_ != nullptr && parent == nullptr;
       if (remote_run && reference.node.storage.has_value()) {
-        const auto capabilities =
-            current->headers_.find(std::string(kStreamStorageHeader));
+        const auto capabilities = current->headers_.find(kStreamStorageHeader);
         if (capabilities != current->headers_.end()) {
           for (const auto identity :
                absl::StrSplit(capabilities->second, ',')) {
@@ -239,7 +238,7 @@ absl::Status Action::WaitForStreamChildren() {
   {
     thread::MutexLock lock(&mu_);
     if (!streams_enabled_ &&
-        headers_.find(std::string(kStreamScopeHeader)) == headers_.end()) {
+        headers_.find(kStreamScopeHeader) == headers_.end()) {
       return absl::OkStatus();
     }
     children.assign(children_.begin(), children_.end());

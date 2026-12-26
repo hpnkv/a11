@@ -205,16 +205,16 @@ void PipeBench(Recorder& out, double scale) {
   for (size_t size : {size_t{64}, size_t{4096}, size_t{65536}}) {
     int descriptors[2];
     CHECK_EQ(uv_pipe(descriptors, UV_NONBLOCK_PIPE, UV_NONBLOCK_PIPE), 0);
-    auto reader = process::internal::Pipe::Adopt(descriptors[0], true);
-    auto writer = process::internal::Pipe::Adopt(descriptors[1], false);
+    auto reader = process::internal::Pipe::Create(descriptors[0], true);
+    auto writer = process::internal::Pipe::Create(descriptors[1], false);
     CHECK_OK(reader.status());
     CHECK_OK(writer.status());
     const std::string bytes(size, 'x');
     auto operation = [&](std::int64_t) {
-      auto sent = (*writer)->Write(bytes);
+      auto sent = writer->Write(bytes);
       size_t received = 0;
       while (received < size) {
-        auto read = (*reader)->Read().Await(Deadline());
+        auto read = reader->Read().Await(Deadline());
         CHECK_OK(read.status());
         CHECK(!read->empty());
         CHECK_EQ(read->front(), 'x');
@@ -239,8 +239,8 @@ void PipeBench(Recorder& out, double scale) {
              .name = "process_pipe",
              .metrics = metrics,
              .params = {{"bytes", std::to_string(size)}}});
-    CHECK_OK((*writer)->Close().Await(Deadline()).status());
-    CHECK_OK((*reader)->Close().Await(Deadline()).status());
+    CHECK_OK(writer->Close().Await(Deadline()).status());
+    CHECK_OK(reader->Close().Await(Deadline()).status());
   }
 }
 #endif
@@ -260,7 +260,7 @@ void SseBench(Recorder& out, double scale) {
               [] { return ReadyTask(); });
         });
     CHECK_OK(server.status());
-    auto client = net::HttpSseClientWireStream::Create(
+    auto client = net::HttpSseClientWireStream::CreateShared(
         absl::StrCat("http://127.0.0.1:", (*server)->port()));
     CHECK_OK(client.status());
 

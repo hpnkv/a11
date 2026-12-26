@@ -20,14 +20,14 @@
 #endif
 
 int main() {
-  const auto node_map = a11::nodes::NodeMap::Create();
+  const auto node_map = a11::nodes::NodeMap::CreateShared();
   if (!node_map.ok() || *node_map == nullptr) {
     return 1;
   }
 #ifdef A11_INSTALL_SMOKE_AUDIO
   // This reaches SpeechRecognizer's translation unit (and therefore validates
   // all static whisper.cpp link dependencies) without opening an audio device.
-  const auto recognizer = a11::sdk::audio::SpeechRecognizer::Create(
+  const auto recognizer = a11::sdk::audio::SpeechRecognizer::CreateShared(
       "a11-install-smoke-model-does-not-exist.ggml");
   if (recognizer.ok()) {
     return 1;

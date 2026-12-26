@@ -371,11 +371,11 @@ absl::Status RunSpawnProcess(const std::shared_ptr<Action>& action,
   if (stop->stopped()) {
     return give_up(stop->Check());
   }
-  auto started = process::Process::Start(launch, setup);
+  auto started = process::Process::CreateShared(launch, setup);
   if (!started.ok()) {
     return give_up(started.status());
   }
-  const std::shared_ptr<process::Process> child(std::move(*started));
+  const std::shared_ptr<process::Process> child = std::move(*started);
   {
     thread::MutexLock lock(&child_slot->mutex);
     child_slot->child = child;
@@ -753,11 +753,11 @@ absl::Status RunSpawnTerminal(const std::shared_ptr<Action>& action,
   if (stop->stopped()) {
     return give_up(stop->Check());
   }
-  auto started = process::Terminal::Start(launch, setup);
+  auto started = process::Terminal::CreateShared(launch, setup);
   if (!started.ok()) {
     return give_up(started.status());
   }
-  const std::shared_ptr<process::Terminal> child(std::move(*started));
+  const std::shared_ptr<process::Terminal> child = std::move(*started);
   {
     thread::MutexLock lock(&child_slot->mutex);
     child_slot->child = child;

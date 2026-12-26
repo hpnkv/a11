@@ -27,8 +27,6 @@ namespace a11::flow::internal {
 /// decodes it once, and every reader of the same item shares that.
 class Item {
  public:
-  ~Item();
-
   static ItemPtr OfChunk(data::Chunk chunk);
   static ItemPtr OfReference(data::NodeRef reference);
 
@@ -52,12 +50,11 @@ class Item {
   void Prime(absl::StatusOr<Value> result) const;
 
  private:
-  struct DecodeState;
-  DecodeState* absl_nonnull State() const;
-
   std::optional<data::Chunk> chunk_;
-  // Owned here, allocated only if a reader inspects this chunk's value.
-  mutable std::atomic<DecodeState*> state_{nullptr};
+  mutable thread::Mutex decode_mu_;
+  mutable std::optional<absl::StatusOr<Value>> decoded_
+      ABSL_GUARDED_BY(decode_mu_);
+  mutable std::atomic<bool> decoded_ready_{false};
 };
 
 /// One reader's view of a stream.
@@ -76,6 +73,8 @@ class Reader {
   /// Appending nothing means the stream has ended, as a null item does for
   /// [Next].
   virtual absl::Status NextMany(std::vector<ItemPtr>& out, size_t limit);
+  virtual absl::Status NextMany(absl::InlinedVector<ItemPtr, kQueueDepth>& out,
+                                size_t limit);
 
   /// The next item, or `DeadlineExceeded` when none arrives by `deadline`.
   ///
@@ -105,6 +104,8 @@ class ListReader : public Reader {
   absl::StatusOr<ItemPtr> Next() override;
 
   absl::Status NextMany(std::vector<ItemPtr>& out, size_t limit) override;
+  absl::Status NextMany(absl::InlinedVector<ItemPtr, kQueueDepth>& out,
+                        size_t limit) override;
 
   void Stop() override { at_ = items_.size(); }
 
@@ -185,7 +186,7 @@ class Sink {
 };
 
 /// One item and an independent terminal state, shared by all subscriptions.
-class SingleSlot : public std::enable_shared_from_this<SingleSlot> {
+class SingleSlot {
  public:
   using Produce = std::function<absl::Status(const Sink&)>;
 

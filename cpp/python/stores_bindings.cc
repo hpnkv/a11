@@ -493,21 +493,21 @@ Examples:
           "does not override `get_id`.");
 
   py::classh<stores::LocalChunkStore, ChunkStore>(module, "LocalChunkStore")
-      .def(
-          py::init([](std::string id) {
-            return ValueOrThrow(stores::LocalChunkStore::Create(std::move(id)));
-          }),
-          "Create an in-memory ChunkStore identified by `id`. This is the "
-          "default backing store for an agent running in a single process: "
-          "all reads and writes stay in local memory yet still return "
-          "awaitables, so it composes with the same async reader and writer "
-          "as remote stores.",
-          py::arg("id"))
+      .def(py::init([](std::string id) {
+             return ValueOrThrow(
+                 stores::LocalChunkStore::CreateShared(std::move(id)));
+           }),
+           "Create an in-memory ChunkStore identified by `id`. This is the "
+           "default backing store for an agent running in a single process: "
+           "all reads and writes stay in local memory yet still return "
+           "awaitables, so it composes with the same async reader and writer "
+           "as remote stores.",
+           py::arg("id"))
       .def_static(
           "create",
           [](std::string node_id) {
             return ValueOrThrow(
-                stores::LocalChunkStore::Create(std::move(node_id)));
+                stores::LocalChunkStore::CreateShared(std::move(node_id)));
           },
           "Create a LocalChunkStore for the given node id. Equivalent to the "
           "constructor; use whichever reads more clearly at the call site.",
@@ -638,7 +638,7 @@ Examples:
                      ? ValueOrThrow(
                            stores::RedisChunkStoreOptions::FromEnvironment())
                      : options_value.cast<stores::RedisChunkStoreOptions>();
-             return ValueOrThrow(stores::RedisChunkStore::Create(
+             return ValueOrThrow(stores::RedisChunkStore::CreateShared(
                  std::move(id), std::move(client), std::move(options)));
            }),
            "Create a Redis store. By default it composes the process-global "
@@ -660,7 +660,7 @@ Examples:
                     ? ValueOrThrow(
                           stores::RedisChunkStoreOptions::FromEnvironment())
                     : options_value.cast<stores::RedisChunkStoreOptions>();
-            return ValueOrThrow(stores::RedisChunkStore::Create(
+            return ValueOrThrow(stores::RedisChunkStore::CreateShared(
                 std::move(id), std::move(client), std::move(options)));
           },
           "Create a Redis store with optional injected client and options.",
@@ -850,7 +850,7 @@ Examples:
              std::string directory =
                  root.is_none() ? stores::SQLiteChunkStoreFactory::DefaultRoot()
                                 : root.cast<std::string>();
-             return ValueOrThrow(stores::SQLiteChunkStore::Create(
+             return ValueOrThrow(stores::SQLiteChunkStore::CreateShared(
                  std::move(id), directory, std::move(options)));
            }),
            "Create a SQLite store. Without a root it uses the default cache "
@@ -869,7 +869,7 @@ Examples:
             std::string directory =
                 root.is_none() ? stores::SQLiteChunkStoreFactory::DefaultRoot()
                                : root.cast<std::string>();
-            return ValueOrThrow(stores::SQLiteChunkStore::Create(
+            return ValueOrThrow(stores::SQLiteChunkStore::CreateShared(
                 std::move(id), directory, std::move(options)));
           },
           "Create a SQLite store with an optional root and options.",
@@ -920,7 +920,7 @@ Examples:
             std::string directory =
                 root.is_none() ? stores::SQLiteChunkStoreFactory::DefaultRoot()
                                : root.cast<std::string>();
-            return ValueOrThrow(stores::SQLiteChunkStoreFactory::Create(
+            return ValueOrThrow(stores::SQLiteChunkStoreFactory::CreateShared(
                 directory, std::move(options)));
           }),
           "Create a factory rooted at a directory, defaulting to the A11 "

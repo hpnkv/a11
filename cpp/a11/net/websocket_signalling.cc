@@ -38,6 +38,7 @@
 #include "a11/concurrency/executor.h"
 #include "a11/concurrency/future.h"
 #include "a11/data/types.h"
+#include "a11/factory.h"
 #include "a11/net/http/url.h"
 #include "a11/net/http2.h"
 #include "a11/net/internal/binary_channel.h"
@@ -223,8 +224,13 @@ WebSocketSignallingClient::Connect(std::string url, std::string identity,
     state->channel = std::move(*channel);
     state->on_message = std::move(on_message);
   }
-  auto client =
-      std::make_shared<WebSocketSignallingClient>(ConstructorToken{}, state);
+  absl::StatusOr<std::shared_ptr<WebSocketSignallingClient>> created =
+      CreateShared(state);
+  if (!created.ok()) {
+    return a11::FailedFuture<std::shared_ptr<WebSocketSignallingClient>>(
+        created.status());
+  }
+  std::shared_ptr<WebSocketSignallingClient> client = std::move(*created);
   std::shared_ptr<internal::BinaryChannel> active_channel;
   {
     thread::MutexLock lock(&state->mu);
@@ -505,7 +511,11 @@ absl::Status WebSocketSignallingServerOptions::Validate() const {
   return http2_options.Validate();
 }
 
-struct WebSocketSignallingServer::State {
+struct WebSocketSignallingServer::State final
+    : public WebSocketSignallingServer,
+      public a11::Factory<WebSocketSignallingServer::State> {
+  friend class a11::Factory<WebSocketSignallingServer::State>;
+
   struct Connection {
     std::shared_ptr<internal::BinaryChannel> channel;
     std::shared_ptr<SignallingEndpoint> endpoint;
@@ -513,9 +523,11 @@ struct WebSocketSignallingServer::State {
     std::uint64_t serial = 0;
   };
 
-  State(std::shared_ptr<SignallingService> value_service,
-        WebSocketSignallingServerOptions value_options)
-      : service(std::move(value_service)), options(std::move(value_options)) {}
+  ~State() { (void)Stop(); }
+
+  std::shared_ptr<State> SharedSelf() {
+    return std::static_pointer_cast<State>(shared_from_this());
+  }
 
   mutable thread::Mutex mu;
   bool running ABSL_GUARDED_BY(mu) = true;
@@ -524,7 +536,100 @@ struct WebSocketSignallingServer::State {
   std::shared_ptr<Http2Server> server ABSL_GUARDED_BY(mu);
   absl::flat_hash_map<std::string, Connection> connections ABSL_GUARDED_BY(mu);
   std::uint64_t next_serial ABSL_GUARDED_BY(mu) = 1;
+
+ private:
+  State(std::shared_ptr<SignallingService> value_service,
+        WebSocketSignallingServerOptions value_options)
+      : service(std::move(value_service)), options(std::move(value_options)) {}
+
+  absl::Status Initialize() {
+    std::weak_ptr<State> weak = SharedSelf();
+    ABSL_ASSIGN_OR_RETURN(
+        std::shared_ptr<Http2Server> created_server,
+        Http2Server::Create(
+            options.bind_address, options.port,
+            [weak](HttpRequest request,
+                   std::shared_ptr<Http2ResponseWriter> response) -> a11::Task {
+              std::shared_ptr<State> held_state = weak.lock();
+              if (held_state == nullptr) {
+                return a11::FailedTask(
+                    absl::CancelledError("Signalling server stopped"));
+              }
+              if (request.method != "CONNECT" ||
+                  request.protocol != "websocket" ||
+                  !absl::StartsWith(request.path,
+                                    held_state->options.path_prefix) ||
+                  request.path.size() <=
+                      held_state->options.path_prefix.size()) {
+                absl::Status status = response->SendResponse(
+                    404, {{"content-type", "text/plain; charset=utf-8"}},
+                    "Signalling endpoint not found");
+                return status.ok() ? a11::ReadyTask() : a11::FailedTask(status);
+              }
+              std::string identity =
+                  request.path.substr(held_state->options.path_prefix.size());
+              const size_t suffix = identity.find_first_of("?#");
+              if (suffix != std::string::npos) {
+                identity.erase(suffix);
+              }
+              absl::Status validation = data::ValidateName(identity);
+              if (!validation.ok()) {
+                return Reject(response, validation);
+              }
+
+              if (!held_state->options.on_admit) {
+                return Register(held_state, std::move(identity),
+                                std::move(request), std::move(response));
+              }
+
+              std::string query;
+              if (const size_t mark = request.path.find('?');
+                  mark != std::string::npos) {
+                query = request.path.substr(mark + 1);
+              }
+              SignallingAdmission admission{
+                  .identity = identity,
+                  .path = request.path,
+                  .query = std::move(query),
+                  .headers = request.headers,
+              };
+
+              // Admission runs before the upgrade, so a rejected peer gets an
+              // HTTP status it can read rather than a WebSocket that closes the
+              // moment it opens.
+              return a11::Then(
+                  held_state->options.on_admit(std::move(admission)),
+                  [held_state, identity = std::move(identity),
+                   request = std::move(request),
+                   response = std::move(response)](
+                      const absl::StatusOr<a11::Unit>& admitted) mutable
+                      -> absl::StatusOr<a11::Unit> {
+                    if (!admitted.ok()) {
+                      return Reject(response, admitted.status()).Await();
+                    }
+                    return Register(held_state, std::move(identity),
+                                    std::move(request), std::move(response))
+                        .Await();
+                  });
+            },
+            options.http2_options));
+    {
+      thread::MutexLock lock(&mu);
+      server = std::move(created_server);
+    }
+    return absl::OkStatus();
+  }
 };
+
+WebSocketSignallingServer::State* absl_nonnull
+WebSocketSignallingServer::state() {
+  return static_cast<State*>(this);
+}
+
+const WebSocketSignallingServer::State* absl_nonnull
+WebSocketSignallingServer::state() const {
+  return static_cast<const State*>(this);
+}
 
 absl::StatusOr<std::shared_ptr<WebSocketSignallingServer>>
 WebSocketSignallingServer::Create(std::shared_ptr<SignallingService> service,
@@ -534,86 +639,10 @@ WebSocketSignallingServer::Create(std::shared_ptr<SignallingService> service,
         "WebSocket signalling service must not be null");
   }
   ABSL_RETURN_IF_ERROR(options.Validate());
-  auto state = std::make_shared<State>(std::move(service), std::move(options));
-  std::weak_ptr<State> weak = state;
   ABSL_ASSIGN_OR_RETURN(
-      std::shared_ptr<Http2Server> server,
-      Http2Server::Create(
-          state->options.bind_address, state->options.port,
-          [weak](HttpRequest request,
-                 std::shared_ptr<Http2ResponseWriter> response) -> a11::Task {
-            std::shared_ptr<State> held_state = weak.lock();
-            if (held_state == nullptr) {
-              return a11::FailedTask(
-                  absl::CancelledError("Signalling server stopped"));
-            }
-            if (request.method != "CONNECT" ||
-                request.protocol != "websocket" ||
-                !absl::StartsWith(request.path,
-                                  held_state->options.path_prefix) ||
-                request.path.size() <= held_state->options.path_prefix.size()) {
-              absl::Status status = response->SendResponse(
-                  404, {{"content-type", "text/plain; charset=utf-8"}},
-                  "Signalling endpoint not found");
-              return status.ok() ? a11::ReadyTask() : a11::FailedTask(status);
-            }
-            std::string identity =
-                request.path.substr(held_state->options.path_prefix.size());
-            const size_t suffix = identity.find_first_of("?#");
-            if (suffix != std::string::npos) {
-              identity.erase(suffix);
-            }
-            absl::Status validation = data::ValidateName(identity);
-            if (!validation.ok()) {
-              return Reject(response, validation);
-            }
-
-            if (!held_state->options.on_admit) {
-              return Register(held_state, std::move(identity),
-                              std::move(request), std::move(response));
-            }
-
-            std::string query;
-            if (const size_t mark = request.path.find('?');
-                mark != std::string::npos) {
-              query = request.path.substr(mark + 1);
-            }
-            SignallingAdmission admission{
-                .identity = identity,
-                .path = request.path,
-                .query = std::move(query),
-                .headers = request.headers,
-            };
-
-            // Admission runs before the upgrade, so a rejected peer gets an
-            // HTTP status it can read rather than a WebSocket that closes the
-            // moment it opens.
-            return a11::Then(
-                held_state->options.on_admit(std::move(admission)),
-                [held_state, identity = std::move(identity),
-                 request = std::move(request), response = std::move(response)](
-                    const absl::StatusOr<a11::Unit>& admitted) mutable
-                    -> absl::StatusOr<a11::Unit> {
-                  if (!admitted.ok()) {
-                    return Reject(response, admitted.status()).Await();
-                  }
-                  return Register(held_state, std::move(identity),
-                                  std::move(request), std::move(response))
-                      .Await();
-                });
-          },
-          state->options.http2_options));
-  {
-    thread::MutexLock lock(&state->mu);
-    state->server = std::move(server);
-  }
-
-  struct MakeSharedEnabler final : WebSocketSignallingServer {
-    explicit MakeSharedEnabler(std::shared_ptr<State> state)
-        : WebSocketSignallingServer(std::move(state)) {}
-  };
-
-  return std::make_shared<MakeSharedEnabler>(std::move(state));
+      std::shared_ptr<State> server,
+      State::CreateShared(std::move(service), std::move(options)));
+  return std::static_pointer_cast<WebSocketSignallingServer>(std::move(server));
 }
 
 a11::Task WebSocketSignallingServer::Register(
@@ -824,13 +853,13 @@ a11::Task WebSocketSignallingServer::Register(
 absl::Status WebSocketSignallingServer::Disconnect(std::string_view identity) {
   const std::string name(identity);
   {
-    thread::MutexLock lock(&state_->mu);
-    if (state_->connections.find(name) == state_->connections.end()) {
+    thread::MutexLock lock(&state()->mu);
+    if (state()->connections.find(name) == state()->connections.end()) {
       return absl::NotFoundError(
           absl::StrCat("No signalling connection for ", name));
     }
   }
-  Remove(state_, name);
+  Remove(state()->SharedSelf(), name);
   return absl::OkStatus();
 }
 
@@ -867,21 +896,17 @@ void WebSocketSignallingServer::Remove(const std::shared_ptr<State>& state,
   }
 }
 
-WebSocketSignallingServer::~WebSocketSignallingServer() {
-  (void)Stop();
-}
-
 absl::Status WebSocketSignallingServer::Stop() {
   absl::flat_hash_map<std::string, State::Connection> connections;
   std::shared_ptr<Http2Server> server;
   {
-    thread::MutexLock lock(&state_->mu);
-    if (!state_->running) {
+    thread::MutexLock lock(&state()->mu);
+    if (!state()->running) {
       return absl::OkStatus();
     }
-    state_->running = false;
-    connections.swap(state_->connections);
-    server = std::move(state_->server);
+    state()->running = false;
+    connections.swap(state()->connections);
+    server = std::move(state()->server);
   }
   for (auto& [identity, connection] : connections) {
     (void)identity;
@@ -902,23 +927,23 @@ absl::Status WebSocketSignallingServer::Stop() {
 }
 
 std::uint16_t WebSocketSignallingServer::port() const {
-  thread::MutexLock lock(&state_->mu);
-  return state_->server == nullptr ? 0 : state_->server->port();
+  thread::MutexLock lock(&state()->mu);
+  return state()->server == nullptr ? 0 : state()->server->port();
 }
 
 bool WebSocketSignallingServer::running() const {
-  thread::MutexLock lock(&state_->mu);
-  return state_->running && state_->server != nullptr &&
-         state_->server->running();
+  thread::MutexLock lock(&state()->mu);
+  return state()->running && state()->server != nullptr &&
+         state()->server->running();
 }
 
 std::shared_ptr<SignallingService> WebSocketSignallingServer::service() const {
-  return state_->service;
+  return state()->service;
 }
 
 void* absl_nullable WebSocketSignallingServer::GetImpl() const {
-  thread::MutexLock lock(&state_->mu);
-  return state_->server == nullptr ? nullptr : state_->server->GetImpl();
+  thread::MutexLock lock(&state()->mu);
+  return state()->server == nullptr ? nullptr : state()->server->GetImpl();
 }
 
 }  // namespace a11::net

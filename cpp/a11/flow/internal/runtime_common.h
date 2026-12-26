@@ -71,7 +71,8 @@
 namespace a11::flow {
 struct ExecutionSnapshot {
   absl::flat_hash_map<std::string,
-                      std::pair<actions::ActionSchema, actions::ActionHandler>>
+                      std::pair<std::shared_ptr<const actions::ActionSchema>,
+                                std::shared_ptr<const actions::ActionHandler>>>
       external;
   bool sealed = false;
 };

@@ -82,12 +82,15 @@ constexpr std::string_view kFragmentColumns =
 
 absl::Status StepDone(sqlite3_stmt* statement, std::string_view what) {
   const int code = sqlite3_step(statement);
+  absl::Status status;
   if (code != SQLITE_DONE) {
     sqlite3* handle = sqlite3_db_handle(statement);
-    return absl::InternalError(absl::StrCat(what, ": ", sqlite3_errmsg(handle),
-                                            " (sqlite ", code, ")"));
+    status = absl::InternalError(absl::StrCat(
+        what, ": ", sqlite3_errmsg(handle), " (sqlite ", code, ")"));
   }
-  return absl::OkStatus();
+  sqlite3_reset(statement);
+  sqlite3_clear_bindings(statement);
+  return status;
 }
 
 absl::Status BindStatus(sqlite3_stmt* statement, int code) {
@@ -100,22 +103,24 @@ absl::Status BindStatus(sqlite3_stmt* statement, int code) {
   return absl::InternalError(sqlite3_errmsg(sqlite3_db_handle(statement)));
 }
 
+// Callers ensure `value` outlives `sqlite3_step` and every cached statement is
+// cleared via `sqlite3_clear_bindings` in `StepDone`, `Prepare`, and
+// `SqliteConnection::ResetAll`.
 absl::Status BindText(sqlite3_stmt* statement, int index,
                       std::string_view value) {
   return BindStatus(
       statement,
       sqlite3_bind_text64(statement, index, value.empty() ? "" : value.data(),
                           static_cast<sqlite3_uint64>(value.size()),
-                          SQLITE_TRANSIENT, SQLITE_UTF8));
+                          SQLITE_STATIC, SQLITE_UTF8));
 }
 
 absl::Status BindBlob(sqlite3_stmt* statement, int index,
                       std::string_view value) {
   return BindStatus(
-      statement,
-      sqlite3_bind_blob64(statement, index, value.empty() ? "" : value.data(),
-                          static_cast<sqlite3_uint64>(value.size()),
-                          SQLITE_TRANSIENT));
+      statement, sqlite3_bind_blob64(
+                     statement, index, value.empty() ? "" : value.data(),
+                     static_cast<sqlite3_uint64>(value.size()), SQLITE_STATIC));
 }
 
 std::string ColumnText(sqlite3_stmt* statement, int index) {
@@ -248,8 +253,8 @@ FragmentRow ReadFragmentRow(sqlite3_stmt* statement) {
 
 /** Rebuilds a fragment using the current final sequence for `continued`. */
 absl::StatusOr<data::NodeFragment> DecodeFragment(
-    const SqliteDatabase& database, std::string_view node_id,
-    const FragmentRow& row, const std::optional<std::uint32_t>& final_seq) {
+    const SqliteDatabase& database, std::string_view node_id, FragmentRow row,
+    const std::optional<std::uint32_t>& final_seq) {
   data::NodeFragment fragment;
   fragment.id = std::string(node_id);
   fragment.seq = row.seq;
@@ -266,7 +271,7 @@ absl::StatusOr<data::NodeFragment> DecodeFragment(
           "Fragment ", row.seq, " claims to be a node reference but has none"));
     }
     fragment.data = data::NodeRef{
-        .id = *row.node_ref_id,
+        .id = std::move(*row.node_ref_id),
         .offset = row.node_ref_offset,
         .length = row.node_ref_length,
     };
@@ -280,14 +285,14 @@ absl::StatusOr<data::NodeFragment> DecodeFragment(
   }
   switch (row.storage) {
     case kStorageInline:
-      chunk.data = row.data;
+      chunk.data = std::move(row.data);
       break;
     case kStorageBlob: {
       ABSL_ASSIGN_OR_RETURN(chunk.data, database.ReadBlob(row.ref));
       break;
     }
     case kStorageChunkRef:
-      chunk.ref = row.ref;
+      chunk.ref = std::move(row.ref);
       break;
     case kStorageTombstone:
       chunk.ref = std::string(kTombstoneReference);
@@ -567,9 +572,10 @@ std::string SQLiteChunkStoreFactory::DefaultRoot() {
   return {path.begin(), path.end()};
 }
 
-absl::StatusOr<std::shared_ptr<SQLiteChunkStoreFactory>>
-SQLiteChunkStoreFactory::Create(const std::string& root,
-                                SQLiteChunkStoreOptions options) {
+namespace {
+
+absl::StatusOr<std::shared_ptr<SqliteDatabase>> OpenSqliteDatabase(
+    const std::string& root, const SQLiteChunkStoreOptions& options) {
   if (root.empty()) {
     return absl::InvalidArgumentError(
         "SQLite chunk-store root must not be empty");
@@ -586,31 +592,51 @@ SQLiteChunkStoreFactory::Create(const std::string& root,
       .cross_process_poll_interval = options.cross_process_poll_interval,
       .blob_grace_period = options.blob_grace_period,
   };
-  ABSL_ASSIGN_OR_RETURN(
-      std::shared_ptr<SqliteDatabase> database,
-      SqliteDatabase::Open(std::filesystem::u8path(root), database_options));
-  return std::make_shared<SQLiteChunkStoreFactory>(
-      ConstructorToken{}, std::move(database), std::move(options));
+  return SqliteDatabase::Open(std::filesystem::u8path(root), database_options);
+}
+
+}  // namespace
+
+SQLiteChunkStoreFactory::SQLiteChunkStoreFactory()
+    : init_root_(DefaultRoot()), load_env_options_(true) {}
+
+SQLiteChunkStoreFactory::SQLiteChunkStoreFactory(std::string root)
+    : init_root_(std::move(root)), load_env_options_(true) {}
+
+SQLiteChunkStoreFactory::SQLiteChunkStoreFactory(
+    std::string root, SQLiteChunkStoreOptions options)
+    : options_(std::move(options)), init_root_(std::move(root)) {}
+
+absl::Status SQLiteChunkStoreFactory::Initialize() {
+  if (load_env_options_) {
+    ABSL_ASSIGN_OR_RETURN(options_, SQLiteChunkStoreOptions::FromEnvironment());
+  }
+  ABSL_ASSIGN_OR_RETURN(database_, OpenSqliteDatabase(init_root_, options_));
+  init_root_.clear();
+  return absl::OkStatus();
 }
 
 absl::StatusOr<std::shared_ptr<SQLiteChunkStoreFactory>>
-SQLiteChunkStoreFactory::Create(const std::string& root) {
-  ABSL_ASSIGN_OR_RETURN(SQLiteChunkStoreOptions options,
-                        SQLiteChunkStoreOptions::FromEnvironment());
-  return Create(root, std::move(options));
+SQLiteChunkStoreFactory::CreateShared(const std::string& root,
+                                      SQLiteChunkStoreOptions options) {
+  return a11::Factory<SQLiteChunkStoreFactory>::CreateShared(
+      root, std::move(options));
 }
 
 absl::StatusOr<std::shared_ptr<SQLiteChunkStoreFactory>>
-SQLiteChunkStoreFactory::Create() {
-  return Create(DefaultRoot());
+SQLiteChunkStoreFactory::CreateShared(const std::string& root) {
+  return a11::Factory<SQLiteChunkStoreFactory>::CreateShared(root);
+}
+
+absl::StatusOr<std::shared_ptr<SQLiteChunkStoreFactory>>
+SQLiteChunkStoreFactory::CreateShared() {
+  return a11::Factory<SQLiteChunkStoreFactory>::CreateShared();
 }
 
 absl::StatusOr<std::shared_ptr<SQLiteChunkStore>> SQLiteChunkStoreFactory::Open(
     std::string node_id) {
-  ABSL_RETURN_IF_ERROR(data::ValidateName(node_id));
-  return std::make_shared<SQLiteChunkStore>(
-      SQLiteChunkStore::ConstructorToken{}, std::move(node_id), database_,
-      options_);
+  return SQLiteChunkStore::CreateShared(std::move(node_id), database_,
+                                        options_);
 }
 
 std::string SQLiteChunkStoreFactory::root() const {
@@ -628,25 +654,52 @@ a11::Future<size_t> SQLiteChunkStoreFactory::SweepOrphanBlobs() {
 // -------------------------------------------------------------------------
 // Construction
 
-absl::StatusOr<std::shared_ptr<SQLiteChunkStore>> SQLiteChunkStore::Create(
-    std::string node_id, const std::string& root,
-    SQLiteChunkStoreOptions options) {
-  ABSL_ASSIGN_OR_RETURN(
-      std::shared_ptr<SQLiteChunkStoreFactory> factory,
-      SQLiteChunkStoreFactory::Create(root, std::move(options)));
-  return factory->Open(std::move(node_id));
+SQLiteChunkStore::SQLiteChunkStore(std::string node_id)
+    : SQLiteChunkStore(std::move(node_id),
+                       SQLiteChunkStoreFactory::DefaultRoot()) {}
+
+SQLiteChunkStore::SQLiteChunkStore(std::string node_id, std::string root)
+    : node_id_(std::move(node_id)),
+      init_root_(std::move(root)),
+      load_env_options_(true) {}
+
+SQLiteChunkStore::SQLiteChunkStore(std::string node_id, std::string root,
+                                   SQLiteChunkStoreOptions options)
+    : node_id_(std::move(node_id)),
+      options_(std::move(options)),
+      init_root_(std::move(root)) {}
+
+absl::Status SQLiteChunkStore::Initialize() {
+  if (init_root_.has_value()) {
+    if (load_env_options_) {
+      ABSL_ASSIGN_OR_RETURN(options_,
+                            SQLiteChunkStoreOptions::FromEnvironment());
+    }
+    ABSL_ASSIGN_OR_RETURN(database_, OpenSqliteDatabase(*init_root_, options_));
+    init_root_.reset();
+  } else if (database_ == nullptr) {
+    return absl::InvalidArgumentError("SQLite database must not be null");
+  }
+  ABSL_RETURN_IF_ERROR(data::ValidateName(node_id_));
+  return absl::OkStatus();
 }
 
-absl::StatusOr<std::shared_ptr<SQLiteChunkStore>> SQLiteChunkStore::Create(
-    std::string node_id, std::string root) {
-  ABSL_ASSIGN_OR_RETURN(SQLiteChunkStoreOptions options,
-                        SQLiteChunkStoreOptions::FromEnvironment());
-  return Create(std::move(node_id), root, std::move(options));
+absl::StatusOr<std::shared_ptr<SQLiteChunkStore>>
+SQLiteChunkStore::CreateShared(std::string node_id, const std::string& root,
+                               SQLiteChunkStoreOptions options) {
+  return a11::Factory<SQLiteChunkStore>::CreateShared(std::move(node_id), root,
+                                                      std::move(options));
 }
 
-absl::StatusOr<std::shared_ptr<SQLiteChunkStore>> SQLiteChunkStore::Create(
-    std::string node_id) {
-  return Create(std::move(node_id), SQLiteChunkStoreFactory::DefaultRoot());
+absl::StatusOr<std::shared_ptr<SQLiteChunkStore>>
+SQLiteChunkStore::CreateShared(std::string node_id, std::string root) {
+  return a11::Factory<SQLiteChunkStore>::CreateShared(std::move(node_id),
+                                                      std::move(root));
+}
+
+absl::StatusOr<std::shared_ptr<SQLiteChunkStore>>
+SQLiteChunkStore::CreateShared(std::string node_id) {
+  return a11::Factory<SQLiteChunkStore>::CreateShared(std::move(node_id));
 }
 
 absl::StatusOr<std::string> SQLiteChunkStore::GetId() const {
@@ -720,8 +773,8 @@ a11::Future<data::NodeFragment> SQLiteChunkStore::Read(ReadKind kind,
                 }
 
                 if (row.has_value()) {
-                  outcome =
-                      DecodeFragment(*database, node_id, *row, state.final_seq);
+                  outcome = DecodeFragment(*database, node_id, std::move(*row),
+                                           state.final_seq);
                   return absl::OkStatus();
                 }
                 if (!state.closed) {
@@ -836,9 +889,10 @@ SQLiteChunkStore::Next(absl::Time deadline, size_t limit) {
                     break;  // Gap in an open store: park and retry.
                   }
 
-                  ABSL_ASSIGN_OR_RETURN(data::NodeFragment fragment,
-                                        DecodeFragment(*database, node_id, *row,
-                                                       state.final_seq));
+                  ABSL_ASSIGN_OR_RETURN(
+                      data::NodeFragment fragment,
+                      DecodeFragment(*database, node_id, std::move(*row),
+                                     state.final_seq));
                   fragments.emplace_back(std::move(fragment));
                   ++cursor;
                 }
@@ -1145,13 +1199,14 @@ a11::Future<data::NodeFragment> SQLiteChunkStore::ClearData(std::uint32_t seq) {
             return absl::UnimplementedError(absl::StrCat(
                 "Cannot clear the payload of node-reference fragment ", seq));
           }
-          ABSL_ASSIGN_OR_RETURN(
-              data::NodeFragment decoded,
-              DecodeFragment(*database, node_id, row, state.final_seq));
-          original = std::move(decoded);
           if (row.storage == kStorageBlob) {
             freed_blob = row.ref;
           }
+          ABSL_ASSIGN_OR_RETURN(
+              data::NodeFragment decoded,
+              DecodeFragment(*database, node_id, std::move(row),
+                             state.final_seq));
+          original = std::move(decoded);
           // The decoded chunk holds the payload wherever it lived, so this
           // is the right figure for both inline rows and blob files.
           std::uint64_t cleared_bytes = 0;
@@ -1421,9 +1476,10 @@ a11::Future<std::vector<data::NodeFragment>> SQLiteChunkStore::FindReferrers(
             }
             ABSL_ASSIGN_OR_RETURN(const SqliteNodeState referrer_state,
                                   LoadNodeState(connection, referrer_id));
-            ABSL_ASSIGN_OR_RETURN(data::NodeFragment fragment,
-                                  DecodeFragment(*database, referrer_id, row,
-                                                 referrer_state.final_seq));
+            ABSL_ASSIGN_OR_RETURN(
+                data::NodeFragment fragment,
+                DecodeFragment(*database, referrer_id, std::move(row),
+                               referrer_state.final_seq));
             referrers.push_back(std::move(fragment));
           }
           return absl::OkStatus();

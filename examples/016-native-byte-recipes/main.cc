@@ -99,14 +99,14 @@ struct Document {
 
 absl::Status VerifyCandidates() {
   const std::vector<Document> original{{1, "v1", "alpha"}, {2, "v1", "needle"}};
-  a11::search::TrigramBuilder builder;
+  A11_CREATE_OR_RETURN(auto builder, a11::search::TrigramBuilder::Create());
   for (const auto& document : original) {
-    ABSL_RETURN_IF_ERROR(builder.Add(
+    ABSL_RETURN_IF_ERROR(builder->Add(
         document, [](const auto& d) { return d.id; },
         [](const auto& d) { return d.revision; },
         [](const auto& d) { return std::string_view(d.text); }));
   }
-  ABSL_ASSIGN_OR_RETURN(auto snapshot, builder.Finish());
+  ABSL_ASSIGN_OR_RETURN(auto snapshot, builder->Finish());
   const auto candidates = snapshot.Select("needle");
   ABSL_ASSIGN_OR_RETURN(
       auto query, a11::search::Query::Compile(
@@ -137,14 +137,16 @@ absl::Status IndexInSteps() {
   const std::string backing = "alpha needle omega";
   FragmentSource source(backing);
   a11::search::IndexWorkBudget work(4);
-  a11::search::TrigramBuilder builder({.work = &work});
+  A11_CREATE_OR_RETURN(auto builder,
+                       a11::search::TrigramBuilder::Create(
+                           a11::search::IndexLimits{.work = &work}));
   a11::search::IndexSourceOptions options;
   options.input.buffer_bytes = 8;
   a11::search::StreamIndexer indexer(
       source, {7, "pinned-v1", a11::search::IndexCoverage::kImmutable}, options,
       1024, 64 * 1024);
   while (true) {
-    const auto result = indexer.Step(builder, work);
+    const auto result = indexer.Step(*builder, work);
     if (result.stop == a11::search::StopReason::kWorkBudget) {
       ABSL_RETURN_IF_ERROR(work.Grant(1024));
       continue;
@@ -156,7 +158,7 @@ absl::Status IndexInSteps() {
     break;
   }
   ABSL_RETURN_IF_ERROR(work.Grant(1024));
-  ABSL_ASSIGN_OR_RETURN(auto snapshot, builder.Finish());
+  ABSL_ASSIGN_OR_RETURN(auto snapshot, builder->Finish());
   return snapshot.MatchesRevision(7, "pinned-v1")
              ? absl::OkStatus()
              : absl::DataLossError("Missing committed stream revision");

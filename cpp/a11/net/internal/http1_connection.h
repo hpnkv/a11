@@ -44,6 +44,7 @@
 #include <absl/status/status.h>
 #include <absl/status/statusor.h>
 
+#include "a11/factory.h"
 #include "a11/net/http2.h"
 #include "a11/net/internal/http1_codec.h"
 #include "a11/net/internal/http_connection.h"
@@ -57,21 +58,12 @@ namespace a11::net {
  * Created by the HTTP server accept path (when the peer negotiates HTTP/1.1)
  * and by Http2Client::Connect (when the client resolves to HTTP/1.1).
  */
-class Http1Connection : public internal::HttpTransport, public HttpConnection {
- public:
-  /**
-   * @brief Creates and initializes an HTTP/1.1 connection on @p tcp.
-   *
-   * @param prebuffered Bytes already read from the socket during cleartext
-   *     protocol detection; replayed into the parser before new reads.
-   */
-  static absl::StatusOr<std::shared_ptr<Http1Connection>> Create(
-      std::shared_ptr<uvw::tcp_handle> tcp, bool server,
-      Http2RequestHandler handler, Http2Options options,
-      internal::SslContext tls_context = {}, std::string tls_server_name = {},
-      std::function<void(HttpTransport* absl_nonnull)> on_closed = {},
-      std::string prebuffered = {});
+class Http1Connection final : public internal::HttpTransport,
+                              public HttpConnection,
+                              public a11::Factory<Http1Connection> {
+  friend class a11::Factory<Http1Connection>;
 
+ public:
   ~Http1Connection() override = default;
 
   /// Down-casts the shared HttpTransport identity to this concrete type.
@@ -132,13 +124,21 @@ class Http1Connection : public internal::HttpTransport, public HttpConnection {
     kDone
   };
 
-  Http1Connection(std::shared_ptr<uvw::tcp_handle> tcp, bool server,
-                  Http2RequestHandler handler, Http2Options options,
-                  internal::SslContext tls_context, std::string tls_server_name,
-                  std::function<void(HttpTransport* absl_nonnull)> on_closed,
-                  std::string prebuffered);
+  Http1Connection(
+      InitTag<Role::kClient>, std::shared_ptr<uvw::tcp_handle> tcp,
+      Http2Options options, internal::SslContext tls_context = {},
+      std::string tls_server_name = {},
+      std::function<void(HttpTransport* absl_nonnull)> on_closed = {});
 
-  absl::Status Initialize();
+  Http1Connection(
+      InitTag<Role::kServer>, std::shared_ptr<uvw::tcp_handle> tcp,
+      Http2RequestHandler handler, Http2Options options,
+      internal::SslContext tls_context = {},
+      std::function<void(HttpTransport* absl_nonnull)> on_closed = {},
+      std::string prebuffered = {});
+
+  absl::Status Initialize(InitTag<Role::kClient>);
+  absl::Status Initialize(InitTag<Role::kServer>);
 
   // Server parsing.
   absl::Status ServerParse();

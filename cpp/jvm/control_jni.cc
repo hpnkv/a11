@@ -12,9 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <cstdint>
+#include <memory>
+
 #include "a11/data/msgpack.h"
+#include "a11/data/types.h"
+#include "a11/status.h"
 #include "a11/stores/chunk_store.h"
 #include "a11/stores/chunk_store_reader.h"
+#include "jvm/bridge.h"
 #include "jvm/interop.h"
 
 using namespace a11::jvm;

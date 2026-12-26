@@ -143,7 +143,7 @@ SessionOptions TestOptions() {
 }
 
 TEST(SessionTest, DoneWaitsForActionCompletionAfterHalfClose) {
-  auto created = Session::Create("completion", {}, {}, {}, TestOptions());
+  auto created = Session::CreateShared("completion", {}, {}, {}, TestOptions());
   ASSERT_TRUE(created.ok()) << created.status();
   auto session = *created;
   auto finish = std::make_shared<a11::Promise<a11::Unit>>();
@@ -172,7 +172,7 @@ TEST(SessionTest, AbortRetiresCancelledCallsWithoutWaitingForPeerCompletion) {
   for (const bool half_close_before_abort : {false, true}) {
     for (const bool cancel_before_abort : {false, true}) {
       auto created =
-          Session::Create("terminal-call", {}, {}, {}, TestOptions());
+          Session::CreateShared("terminal-call", {}, {}, {}, TestOptions());
       ASSERT_TRUE(created.ok()) << created.status();
       auto session = *created;
       const auto pair = net::InProcessWireStream::CreatePair();
@@ -207,7 +207,7 @@ TEST(SessionTest, StreamRetentionExpiryCancelsRetainedCallsAndLocalActions) {
   for (const bool remote_call : {false, true}) {
     auto options = TestOptions();
     options.no_stream_timeout = absl::Milliseconds(50);
-    auto created = Session::Create("retention", {}, {}, {}, options);
+    auto created = Session::CreateShared("retention", {}, {}, {}, options);
     ASSERT_TRUE(created.ok()) << created.status();
     auto session = *created;
     const auto pair = net::InProcessWireStream::CreatePair();
@@ -241,17 +241,17 @@ TEST(SessionTest, StreamRetentionExpiryCancelsRetainedCallsAndLocalActions) {
 TEST(SessionTest, CloseMarkerRacingLocalAbortKeepsUnrelatedNodesUsable) {
   for (const bool defer_first : {false, true}) {
     SCOPED_TRACE(defer_first);
-    auto backing = stores::LocalChunkStore::Create("retired#__log__");
+    auto backing = stores::LocalChunkStore::CreateShared("retired#__log__");
     ASSERT_TRUE(backing.ok()) << backing.status();
     auto store = std::make_shared<TerminalRaceStore>(*backing, defer_first,
                                                      absl::OkStatus());
-    auto node_map = nodes::NodeMap::Create(
+    auto node_map = nodes::NodeMap::CreateShared(
         [store](std::string id)
             -> absl::StatusOr<std::shared_ptr<stores::ChunkStore>> {
           if (id == "retired#__log__") {
             return store;
           }
-          auto local = stores::LocalChunkStore::Create(std::move(id));
+          auto local = stores::LocalChunkStore::CreateShared(std::move(id));
           if (!local.ok()) {
             return local.status();
           }
@@ -259,7 +259,7 @@ TEST(SessionTest, CloseMarkerRacingLocalAbortKeepsUnrelatedNodesUsable) {
         });
     ASSERT_TRUE(node_map.ok()) << node_map.status();
     auto session =
-        Session::Create("session", {}, {}, {}, TestOptions(), *node_map);
+        Session::CreateShared("session", {}, {}, {}, TestOptions(), *node_map);
     ASSERT_TRUE(session.ok()) << session.status();
     auto mirror = (*node_map)->Get("retired#__log__");
     ASSERT_TRUE(mirror.ok()) << mirror.status();
@@ -301,17 +301,17 @@ TEST(SessionTest, CloseMarkerRacingLocalAbortKeepsUnrelatedNodesUsable) {
 
 TEST(SessionTest, CloseMarkerPreservesStorageClosureFailure) {
   const auto failure = absl::FailedPreconditionError("Storage close refused");
-  auto backing = stores::LocalChunkStore::Create("node");
+  auto backing = stores::LocalChunkStore::CreateShared("node");
   ASSERT_TRUE(backing.ok()) << backing.status();
   auto store = std::make_shared<TerminalRaceStore>(*backing, false, failure);
-  auto node_map = nodes::NodeMap::Create(
+  auto node_map = nodes::NodeMap::CreateShared(
       [store](
           std::string) -> absl::StatusOr<std::shared_ptr<stores::ChunkStore>> {
         return store;
       });
   ASSERT_TRUE(node_map.ok()) << node_map.status();
   auto session =
-      Session::Create("session", {}, {}, {}, TestOptions(), *node_map);
+      Session::CreateShared("session", {}, {}, {}, TestOptions(), *node_map);
   ASSERT_TRUE(session.ok()) << session.status();
   auto closing = data::MakeStatusChunk(absl::OkStatus(), true);
   ASSERT_TRUE(closing.ok()) << closing.status();
@@ -323,7 +323,7 @@ TEST(SessionTest, CloseMarkerPreservesStorageClosureFailure) {
 }
 
 TEST(SessionTest, CloseMarkerClosesAnAlreadyFinalMirror) {
-  auto session = *Session::Create("session", {}, {}, {}, TestOptions());
+  auto session = *Session::CreateShared("session", {}, {}, {}, TestOptions());
   ASSERT_TRUE(session
                   ->DispatchNodeFragment({.id = "result",
                                           .data = data::Chunk{.data = "value"},
@@ -350,7 +350,7 @@ TEST(SessionTest, CloseMarkerClosesAnAlreadyFinalMirror) {
 }
 
 TEST(SessionTest, CompletedCallRetiresOptedInPortsAfterStorageClosure) {
-  auto session = *Session::Create("session", {}, {}, {}, TestOptions());
+  auto session = *Session::CreateShared("session", {}, {}, {}, TestOptions());
   const auto pair = *net::InProcessWireStream::CreatePair();
   actions::ActionSchema schema;
   schema.name = "echo";
@@ -422,10 +422,10 @@ TEST(SessionTest, CompletedCallRetiresOptedInPortsAfterStorageClosure) {
 }
 
 TEST(SessionTest, DispatchRejectionClosesMappedOutputsAndCompletionStorage) {
-  auto client = *Session::Create("client", {}, {}, {}, TestOptions());
+  auto client = *Session::CreateShared("client", {}, {}, {}, TestOptions());
   auto registry = std::make_shared<actions::ActionRegistry>();
-  auto server =
-      *Session::Create("server", {}, {}, {}, TestOptions(), nullptr, registry);
+  auto server = *Session::CreateShared("server", {}, {}, {}, TestOptions(),
+                                       nullptr, registry);
   const auto pair = *net::InProcessWireStream::CreatePair();
   ASSERT_TRUE(client->AddStream(pair.first, StreamMode::kStart)->Await().ok());
   ASSERT_TRUE(
@@ -468,7 +468,7 @@ TEST(SessionTest, CompletionDuringReceiptCreationHonorsOutputCleanup) {
       SCOPED_TRACE(clear);
       SCOPED_TRACE(late);
       auto owner = std::make_shared<std::weak_ptr<Session>>();
-      const auto nodes = nodes::NodeMap::Create(
+      const auto nodes = nodes::NodeMap::CreateShared(
           [owner](std::string id)
               -> absl::StatusOr<std::shared_ptr<stores::ChunkStore>> {
             if (id == "call#__dispatch_status__") {
@@ -488,7 +488,8 @@ TEST(SessionTest, CompletionDuringReceiptCreationHonorsOutputCleanup) {
                 }
               }
             }
-            const auto store = stores::LocalChunkStore::Create(std::move(id));
+            const auto store =
+                stores::LocalChunkStore::CreateShared(std::move(id));
             if (!store.ok()) {
               return store.status();
             }
@@ -496,7 +497,7 @@ TEST(SessionTest, CompletionDuringReceiptCreationHonorsOutputCleanup) {
           });
       ASSERT_TRUE(nodes.ok()) << nodes.status();
       const auto session =
-          *Session::Create("session", {}, {}, {}, TestOptions(), *nodes);
+          *Session::CreateShared("session", {}, {}, {}, TestOptions(), *nodes);
       *owner = session;
       const auto pair = *net::InProcessWireStream::CreatePair();
       actions::ActionSchema schema;
@@ -536,7 +537,7 @@ TEST(SessionTest, CompletionDuringReceiptCreationHonorsOutputCleanup) {
 TEST(SessionTest, FailedCallPreservesExistingReceiptAndDropsItsNewReceipt) {
   for (const bool prepared : {false, true}) {
     SCOPED_TRACE(prepared);
-    const auto nodes = *nodes::NodeMap::Create();
+    const auto nodes = *nodes::NodeMap::CreateShared();
     actions::ActionSchema schema;
     schema.name = "echo";
     const auto action = *actions::Action::Create(schema, "call", {}, nodes);
@@ -555,8 +556,9 @@ TEST(SessionTest, FailedCallPreservesExistingReceiptAndDropsItsNewReceipt) {
 TEST(SessionTest, FinishedStreamsReleaseTheirSessionCallbackState) {
   for (const bool abort : {false, true}) {
     SCOPED_TRACE(abort);
-    auto sender = Session::Create("sender", {}, {}, {}, TestOptions());
-    auto receiver = Session::Create("receiver", {}, {}, {}, TestOptions());
+    auto sender = Session::CreateShared("sender", {}, {}, {}, TestOptions());
+    auto receiver =
+        Session::CreateShared("receiver", {}, {}, {}, TestOptions());
     ASSERT_TRUE(sender.ok()) << sender.status();
     ASSERT_TRUE(receiver.ok()) << receiver.status();
     auto pair = net::InProcessWireStream::CreatePair();
@@ -603,7 +605,7 @@ TEST(SessionTest, FinishedStreamsReleaseTheirSessionCallbackState) {
 }
 
 TEST(SessionTest, DispatchesFragmentsIntoItsNodeMap) {
-  auto session = *Session::Create("session", {}, {}, {}, TestOptions());
+  auto session = *Session::CreateShared("session", {}, {}, {}, TestOptions());
   data::NodeFragment fragment{.id = "node",
                               .data = data::Chunk{.data = "payload"},
                               .seq = 0,
@@ -620,7 +622,7 @@ TEST(SessionTest, DispatchesFragmentsIntoItsNodeMap) {
 
 TEST(SessionTest, FiberDispatchesOneFragmentWithoutNestedFibers) {
   (void)thread::Fiber::Current();
-  auto session = *Session::Create("session", {}, {}, {}, TestOptions());
+  auto session = *Session::CreateShared("session", {}, {}, {}, TestOptions());
   data::WireMessage message{.node_fragments = {{
                                 .id = "node",
                                 .data = data::Chunk{.data = "payload"},
@@ -656,8 +658,8 @@ TEST(SessionTest, FiberDispatchesActionMessageWithoutNestedFibers) {
                                return completion->future();
                              })
                   .ok());
-  auto session =
-      *Session::Create("session", {}, {}, {}, TestOptions(), nullptr, registry);
+  auto session = *Session::CreateShared("session", {}, {}, {}, TestOptions(),
+                                        nullptr, registry);
   data::WireMessage message{.actions = {{.id = "action", .name = "hold"}}};
 
   const size_t created = thread::internal::CreatedFiberCountForTesting();
@@ -678,8 +680,9 @@ TEST(SessionTest, FiberDispatchesActionMessageWithoutNestedFibers) {
 
 TEST(SessionTest, LocalObjectAdmissionDoesNotRequireSerialization) {
   auto receiver =
-      *SessionWithRecv::Create("object-receiver", {}, TestOptions());
-  auto sender = *Session::Create("object-sender", {}, {}, {}, TestOptions());
+      *SessionWithRecv::CreateShared("object-receiver", {}, TestOptions());
+  auto sender =
+      *Session::CreateShared("object-sender", {}, {}, {}, TestOptions());
   auto pair = *net::InProcessWireStream::CreatePair();
   ASSERT_TRUE(sender->AddStream(pair.first, StreamMode::kStart)->Await().ok());
   ASSERT_TRUE(
@@ -705,8 +708,8 @@ TEST(SessionTest, LocalObjectAdmissionDoesNotRequireSerialization) {
 
 TEST(SessionTest, DispatchReceiptMayFollowCompletionWithoutLosingTheStream) {
   for (const bool receipt_first : {false, true}) {
-    auto client = *Session::Create("client", {}, {}, {}, TestOptions());
-    auto peer = *SessionWithRecv::Create("peer", {}, TestOptions());
+    auto client = *Session::CreateShared("client", {}, {}, {}, TestOptions());
+    auto peer = *SessionWithRecv::CreateShared("peer", {}, TestOptions());
     auto pair = *net::InProcessWireStream::CreatePair();
     ASSERT_TRUE(
         client->AddStream(pair.first, StreamMode::kStart)->Await().ok());
@@ -778,7 +781,7 @@ TEST(SessionTest, DispatchReceiptMayFollowCompletionWithoutLosingTheStream) {
 }
 
 TEST(SessionTest, UnownedDispatchReceiptsStillValidateTheirPayload) {
-  auto session = *Session::Create("session", {}, {}, {}, TestOptions());
+  auto session = *Session::CreateShared("session", {}, {}, {}, TestOptions());
   const auto receipt = *actions::Action::MakeNodeId(
       "unowned", actions::kActionDispatchStatusOutput);
   auto invalid = session->DispatchNodeFragment(
@@ -797,7 +800,7 @@ TEST(SessionTest, UnownedDispatchReceiptsStillValidateTheirPayload) {
 }
 
 TEST(SessionTest, RetiredActionCompletionIsExplicitValidatedAndBounded) {
-  auto session = *Session::Create("session", {}, {}, {}, TestOptions());
+  auto session = *Session::CreateShared("session", {}, {}, {}, TestOptions());
   EXPECT_TRUE(absl::IsInvalidArgument(session->ExpectRetiredActionStatus("")));
   EXPECT_TRUE(absl::IsInvalidArgument(
       session->ExpectRetiredActionStatus(std::string(129, 'a'))));
@@ -880,10 +883,10 @@ TEST(SessionTest, RetiredPeerCancellationDoesNotAbortReplacementTransport) {
                                       : FailedTask(installed);
               })
           .ok());
-  auto peer = *Session::Create("retained-peer", {}, {}, {}, TestOptions(),
-                               nullptr, registry);
+  auto peer = *Session::CreateShared("retained-peer", {}, {}, {}, TestOptions(),
+                                     nullptr, registry);
   auto client =
-      *Session::Create("replacement-client", {}, {}, {}, TestOptions());
+      *Session::CreateShared("replacement-client", {}, {}, {}, TestOptions());
   auto pair = *net::InProcessWireStream::CreatePair();
   ASSERT_TRUE(client->ExpectRetiredActionStatus("owned-call").ok());
   ASSERT_TRUE(client->AddStream(pair.first, StreamMode::kStart)->Await().ok());
@@ -931,8 +934,8 @@ TEST(SessionTest, RetiredPeerCancellationDoesNotAbortReplacementTransport) {
 }
 
 TEST(SessionTest, ReceiveAdapterReturnsStreamIdAndSessionHalfClose) {
-  auto receiver = *SessionWithRecv::Create("receiver", {}, TestOptions());
-  auto sender = *Session::Create("sender", {}, {}, {}, TestOptions());
+  auto receiver = *SessionWithRecv::CreateShared("receiver", {}, TestOptions());
+  auto sender = *Session::CreateShared("sender", {}, {}, {}, TestOptions());
   auto pair = *net::InProcessWireStream::CreatePair();
   ASSERT_TRUE(sender->AddStream(pair.first, StreamMode::kStart)->Await().ok());
   ASSERT_TRUE(
@@ -954,8 +957,8 @@ TEST(SessionTest, ReceiveAdapterReturnsStreamIdAndSessionHalfClose) {
 }
 
 TEST(SessionTest, CancelledReceiveDoesNotConsumeALaterMessage) {
-  auto receiver = *SessionWithRecv::Create("receiver", {}, TestOptions());
-  auto sender = *Session::Create("sender", {}, {}, {}, TestOptions());
+  auto receiver = *SessionWithRecv::CreateShared("receiver", {}, TestOptions());
+  auto sender = *Session::CreateShared("sender", {}, {}, {}, TestOptions());
   auto pair = *net::InProcessWireStream::CreatePair();
   ASSERT_TRUE(sender->AddStream(pair.first, StreamMode::kStart)->Await().ok());
   ASSERT_TRUE(
@@ -998,8 +1001,9 @@ TEST(SessionTest, AbortStatusPrecedesDoneCallback) {
     closed = session->IsClosed();
     return a11::ReadyTask();
   };
-  auto receiver = *Session::Create("receiver", {}, on_done, {}, TestOptions());
-  auto sender = *Session::Create("sender", {}, {}, {}, TestOptions());
+  auto receiver =
+      *Session::CreateShared("receiver", {}, on_done, {}, TestOptions());
+  auto sender = *Session::CreateShared("sender", {}, {}, {}, TestOptions());
   auto pair = *net::InProcessWireStream::CreatePair();
   ASSERT_TRUE(sender->AddStream(pair.first)->Await().ok());
   ASSERT_TRUE(

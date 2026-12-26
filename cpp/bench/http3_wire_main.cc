@@ -129,7 +129,7 @@ absl::Status Run(const std::filesystem::path& certificates, bool quic, bool sse,
     client_options.http2_options = options;
     client_options.outbound = SseOutboundDelivery::kStream;
     ABSL_ASSIGN_OR_RETURN(
-        raw, HttpSseClientWireStream::Create(
+        raw, HttpSseClientWireStream::CreateShared(
                  "https://127.0.0.1:" + std::to_string(port), client_options));
   } else {
     WebSocketClientOptions client_options;
@@ -139,7 +139,7 @@ absl::Status Run(const std::filesystem::path& certificates, bool quic, bool sse,
                  "wss://127.0.0.1:" + std::to_string(port) + "/a11", {},
                  client_options));
   }
-  ABSL_ASSIGN_OR_RETURN(auto client, WireStreamWithRecv::Create(raw));
+  ABSL_ASSIGN_OR_RETURN(auto client, WireStreamWithRecv::CreateShared(raw));
   auto client_done = std::make_shared<Promise<Unit>>();
   ABSL_RETURN_IF_ERROR(
       client

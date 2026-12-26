@@ -53,8 +53,8 @@ class FinalizationWarnings final : public absl::LogSink {
 };
 
 TEST(AsyncNodeFinalization, IntentionalAbortDoesNotWarnOnLateFinalization) {
-  const auto node =
-      *AsyncNode::Create(*stores::LocalChunkStore::Create("cancellation-test"));
+  const auto node = *AsyncNode::CreateShared(
+      *stores::LocalChunkStore::CreateShared("cancellation-test"));
   ASSERT_TRUE(
       node->AbortWithStatus(absl::CancelledError("Detached")).Await().ok());
   FinalizationWarnings warnings;
@@ -67,8 +67,8 @@ TEST(AsyncNodeFinalization, IntentionalAbortDoesNotWarnOnLateFinalization) {
 }
 
 TEST(AsyncNodeFinalization, WriterCancellationDoesNotWarnOnLateFinalization) {
-  const auto node =
-      *AsyncNode::Create(*stores::LocalChunkStore::Create("cancellation-test"));
+  const auto node = *AsyncNode::CreateShared(
+      *stores::LocalChunkStore::CreateShared("cancellation-test"));
   node->CancelWriter();
   ASSERT_TRUE((*node->writer())->Cancel().Await().ok());
   FinalizationWarnings warnings;
@@ -77,8 +77,8 @@ TEST(AsyncNodeFinalization, WriterCancellationDoesNotWarnOnLateFinalization) {
 }
 
 TEST(AsyncNodeFinalization, UnexpectedAbortStillWarnsAndPreservesStatus) {
-  const auto node =
-      *AsyncNode::Create(*stores::LocalChunkStore::Create("cancellation-test"));
+  const auto node = *AsyncNode::CreateShared(
+      *stores::LocalChunkStore::CreateShared("cancellation-test"));
   const auto failure = absl::DataLossError("Corrupt source");
   ASSERT_TRUE(node->AbortWithStatus(failure).Await().ok());
   FinalizationWarnings warnings;
@@ -136,8 +136,8 @@ std::shared_ptr<data::SerializationRegistry> CountedRegistry() {
 }
 
 std::shared_ptr<AsyncNode> CountedNode() {
-  auto store = *stores::LocalChunkStore::Create("counted");
-  return *AsyncNode::Create(store, CountedRegistry());
+  auto store = *stores::LocalChunkStore::CreateShared("counted");
+  return *AsyncNode::CreateShared(store, CountedRegistry());
 }
 
 TEST(ChunkObjectTest, AValueWrittenAndReadLocallyIsNeverEncoded) {
@@ -278,7 +278,7 @@ TEST(ChunkObjectTest, MatchingTagDoesNotCastAnotherObjectClass) {
 }
 
 TEST(AsyncNodeTest, SerializesAndStreamsObjects) {
-  auto map = *NodeMap::Create();
+  auto map = *NodeMap::CreateShared();
   auto node = *map->Get("values");
   nlohmann::json expected{{"answer", 42}};
   auto confirmation = node->Put(expected, std::nullopt, true);
@@ -291,8 +291,8 @@ TEST(AsyncNodeTest, SerializesAndStreamsObjects) {
 }
 
 TEST(AsyncNodeTest, RawAndLogicalReadsHaveIndependentPositions) {
-  auto store = *stores::LocalChunkStore::Create("independent-readers");
-  auto node = *AsyncNode::Create(store);
+  auto store = *stores::LocalChunkStore::CreateShared("independent-readers");
+  auto node = *AsyncNode::CreateShared(store);
   ASSERT_TRUE(node->PutChunk(data::Chunk{.data = "value"}, std::nullopt, true)
                   .Await()
                   .ok());
@@ -309,7 +309,7 @@ TEST(AsyncNodeTest, RawAndLogicalReadsHaveIndependentPositions) {
 }
 
 TEST(AsyncNodeTest, FinalizeWritesTheLastValueAndCloses) {
-  auto map = *NodeMap::Create();
+  auto map = *NodeMap::CreateShared();
   auto node = *map->Get("unary");
   nlohmann::json expected{{"answer", 42}};
   ASSERT_TRUE(node->Finalize(expected, {.wait = true}).Await().ok());
@@ -322,7 +322,7 @@ TEST(AsyncNodeTest, FinalizeWritesTheLastValueAndCloses) {
 }
 
 TEST(AsyncNodeTest, FinalizeWithoutWaitingStillEndsTheStream) {
-  auto map = *NodeMap::Create();
+  auto map = *NodeMap::CreateShared();
   auto node = *map->Get("deferred");
   // Nothing is awaited here: the write and the close are the writer's pump's
   // work, which is what lets a producer finalise and walk away.
@@ -336,7 +336,7 @@ TEST(AsyncNodeTest, FinalizeWithoutWaitingStillEndsTheStream) {
 }
 
 TEST(AsyncNodeTest, FinalizeCanLeaveTheWriterOpen) {
-  auto map = *NodeMap::Create();
+  auto map = *NodeMap::CreateShared();
   auto node = *map->Get("open");
   ASSERT_TRUE(node->Finalize({.wait = true, .close = false}).Await().ok());
   // The node reports unwritable because a final sequence exists -- that is
@@ -349,7 +349,7 @@ TEST(AsyncNodeTest, FinalizeCanLeaveTheWriterOpen) {
 }
 
 TEST(AsyncNodeTest, CloseEndsAStreamWithNoFinality) {
-  auto map = *NodeMap::Create();
+  auto map = *NodeMap::CreateShared();
   auto node = *map->Get("logs");
   ASSERT_TRUE(node->Put(nlohmann::json{{"line", 1}}).Await().ok());
   ASSERT_TRUE(node->Close().Await().ok());
@@ -358,7 +358,7 @@ TEST(AsyncNodeTest, CloseEndsAStreamWithNoFinality) {
 }
 
 TEST(AsyncNodeTest, CompletionObservationPreservesUnreadData) {
-  auto node = *(*NodeMap::Create())->Get("observed");
+  auto node = *(*NodeMap::CreateShared())->Get("observed");
   auto completion = node->ObserveCompletion();
   ASSERT_TRUE(node->Put(nlohmann::json(42)).Await().ok());
   EXPECT_FALSE(completion.IsReady());
@@ -372,7 +372,7 @@ TEST(AsyncNodeTest, CompletionObservationPreservesUnreadData) {
 }
 
 TEST(AsyncNodeTest, CancelledObservationLeavesWriterOpen) {
-  auto node = *(*NodeMap::Create())->Get("observed");
+  auto node = *(*NodeMap::CreateShared())->Get("observed");
   auto completion = node->ObserveCompletion();
   ASSERT_TRUE(completion.Cancel().ok());
   EXPECT_EQ(completion.Await().status().code(), absl::StatusCode::kCancelled);
@@ -383,7 +383,7 @@ TEST(AsyncNodeTest, CancelledObservationLeavesWriterOpen) {
 }
 
 TEST(AsyncNodeTest, NodeMapCachesAndDiscardsIdentity) {
-  auto map = *NodeMap::Create();
+  auto map = *NodeMap::CreateShared();
   auto first = *map->Get("node");
   auto second = *map->Get("node");
   EXPECT_EQ(first, second);
@@ -393,15 +393,15 @@ TEST(AsyncNodeTest, NodeMapCachesAndDiscardsIdentity) {
 }
 
 TEST(NodeMap, ImportsWholeNodeReferencesWithoutCopyingTheirStreams) {
-  auto source = *NodeMap::Create();
-  auto target = *NodeMap::Create();
+  auto source = *NodeMap::CreateShared();
+  auto target = *NodeMap::CreateShared();
   data::NodeRef reference{.id = "shared", .offset = 0, .length = std::nullopt};
   auto original = *source->Resolve(reference);
   auto imported = target->ImportReference(reference, source);
   ASSERT_TRUE(imported.ok()) << imported.status();
   EXPECT_EQ(*imported, original);
   EXPECT_EQ(*target->Resolve(reference), original);
-  auto other = *NodeMap::Create();
+  auto other = *NodeMap::CreateShared();
   EXPECT_EQ(target->ImportReference(reference, other).status().code(),
             absl::StatusCode::kAlreadyExists);
   ASSERT_TRUE(source->Discard("shared", original).ok());
@@ -414,7 +414,7 @@ TEST(NodeMap, ImportsWholeNodeReferencesWithoutCopyingTheirStreams) {
 }
 
 TEST(AsyncNodeReferences, ReadsFragmentWindowsInSourceOrder) {
-  auto map = *NodeMap::Create();
+  auto map = *NodeMap::CreateShared();
   auto target = *map->Get("target");
   auto destination = *map->Get("destination");
   for (const auto* value : {"one", "two", "three"}) {
@@ -442,7 +442,7 @@ TEST(AsyncNodeReferences, ReadsFragmentWindowsInSourceOrder) {
 }
 
 TEST(AsyncNodeReferences, DisabledFollowingLeavesRawReferenceReadable) {
-  auto map = *NodeMap::Create();
+  auto map = *NodeMap::CreateShared();
   auto target = *map->Get("target");
   auto destination = *map->Get("destination");
   auto reference = *target->Ref();
@@ -462,7 +462,7 @@ TEST(AsyncNodeReferences, DisabledFollowingLeavesRawReferenceReadable) {
 }
 
 TEST(AsyncNodeReferences, LeafLimitDoesNotCountReferenceFragments) {
-  auto map = *NodeMap::Create();
+  auto map = *NodeMap::CreateShared();
   auto target = *map->Get("target");
   auto destination = *map->Get("destination");
   ASSERT_TRUE(target->PutChunk(data::Chunk{.data = "first"}).Await().ok());
@@ -478,7 +478,7 @@ TEST(AsyncNodeReferences, LeafLimitDoesNotCountReferenceFragments) {
 }
 
 TEST(AsyncNodeReferences, MissingTargetAndCycleHaveDistinctStatuses) {
-  auto map = *NodeMap::Create();
+  auto map = *NodeMap::CreateShared();
   auto destination = *map->Get("destination");
   ASSERT_TRUE(
       destination->PutReference(data::NodeRef{.id = "missing"}, {}, true)
@@ -494,7 +494,7 @@ TEST(AsyncNodeReferences, MissingTargetAndCycleHaveDistinctStatuses) {
 }
 
 TEST(AsyncNodeReferences, TimedOutDescendantResumesAtItsPosition) {
-  auto map = *NodeMap::Create();
+  auto map = *NodeMap::CreateShared();
   auto target = *map->Get("target");
   auto destination = *map->Get("destination");
   ASSERT_TRUE(destination->PutReference(*target->Ref(), {}, true).Await().ok());
@@ -512,7 +512,7 @@ TEST(AsyncNodeReferences, TimedOutDescendantResumesAtItsPosition) {
 
 TEST(AsyncNodeReferences,
      PendingRootReadAcceptsLaterReferenceAndEmptyFragments) {
-  auto map = *NodeMap::Create();
+  auto map = *NodeMap::CreateShared();
   auto target = *map->Get("target-after-wait");
   auto destination = *map->Get("root-before-reference");
   auto pending = destination->NextChunk();
@@ -538,7 +538,7 @@ TEST(AsyncNodeReferences,
 }
 
 TEST(AsyncNodeReferences, EmptyWindowNeedsNoTargetResolution) {
-  auto map = *NodeMap::Create();
+  auto map = *NodeMap::CreateShared();
   auto destination = *map->Get("destination");
   ASSERT_TRUE(
       destination->PutReference(data::NodeRef{.id = "missing", .length = 0})
@@ -551,8 +551,9 @@ TEST(AsyncNodeReferences, EmptyWindowNeedsNoTargetResolution) {
 }
 
 TEST(AsyncNodeReferences, HostMayOpenUncachedDurableTargets) {
-  auto backend = *NodeMap::Create({}, data::StorageIdentity{.id = "durable"});
-  auto host = *NodeMap::Create();
+  auto backend =
+      *NodeMap::CreateShared({}, data::StorageIdentity{.id = "durable"});
+  auto host = *NodeMap::CreateShared();
   ASSERT_TRUE(host->RegisterStorage("durable", backend).ok());
   const data::NodeRef reference{
       .id = "uncached", .storage = data::StorageIdentity{.id = "durable"}};
@@ -565,7 +566,7 @@ TEST(AsyncNodeReferences, HostMayOpenUncachedDurableTargets) {
 }
 
 TEST(NodeMapRetirement, FinalityKeepsMirrorUntilWriteClosure) {
-  auto map = *NodeMap::Create();
+  auto map = *NodeMap::CreateShared();
   auto node = *map->Get("reply");
   ASSERT_TRUE(
       node->PutChunk(data::Chunk{.data = "owned"}, {}, true).Await().ok());
@@ -582,7 +583,7 @@ TEST(NodeMapRetirement, FinalityKeepsMirrorUntilWriteClosure) {
 }
 
 TEST(NodeMapRetirement, DelayedCleanupPreservesReplacement) {
-  auto map = *NodeMap::Create();
+  auto map = *NodeMap::CreateShared();
   auto old = *map->Get("reused");
   auto retired = map->Retire("reused");
   ASSERT_TRUE(map->Discard("reused", old).ok());
@@ -594,7 +595,7 @@ TEST(NodeMapRetirement, DelayedCleanupPreservesReplacement) {
 }
 
 TEST(NodeMapRetirement, CancellationAndDeadlinePreserveOpenBindings) {
-  auto map = *NodeMap::Create();
+  auto map = *NodeMap::CreateShared();
   auto node = *map->Get("pending");
   auto retired = map->Retire("pending");
   EXPECT_TRUE(retired.Cancel().ok());
@@ -610,7 +611,7 @@ TEST(NodeMapRetirement, CancellationAndDeadlinePreserveOpenBindings) {
 }
 
 TEST(NodeMapRetirement, AbortedClosureReleasesBindingAndMapHasNoCycle) {
-  auto map = *NodeMap::Create();
+  auto map = *NodeMap::CreateShared();
   auto node = *map->Get("aborted");
   auto retired = map->Retire("aborted");
   ASSERT_TRUE(node->AbortWithStatus(absl::DeadlineExceededError("producer"))
@@ -625,6 +626,169 @@ TEST(NodeMapRetirement, AbortedClosureReleasesBindingAndMapHasNoCycle) {
   EXPECT_TRUE(weak.expired());
   ASSERT_TRUE(pending->Close().Await().ok());
   EXPECT_TRUE(cleanup.Await(absl::Now() + absl::Seconds(2)).ok());
+}
+
+TEST(AsyncNodeLogicalFastPath,
+     EscalatesMidStreamToReferencesAndPreservesState) {
+  auto map = *NodeMap::CreateShared();
+  auto target = *map->Get("target");
+  ASSERT_TRUE(target->Finalize(data::Chunk{.data = "from-ref"}, {.wait = true})
+                  .Await()
+                  .ok());
+
+  auto root = *map->Get("root");
+  ASSERT_TRUE(root->SetReaderOptions(stores::ChunkStoreReaderOptions{
+                                         .max_chunks_to_read = 3,
+                                         .sticky_mimetype = true,
+                                     })
+                  .ok());
+  ASSERT_TRUE(root
+                  ->PutChunk(data::Chunk{
+                      .metadata = data::ChunkMetadata{.mimetype = "text/plain"},
+                      .data = "first"})
+                  .Await()
+                  .ok());
+  ASSERT_TRUE(root->PutReference(*target->Ref()).Await().ok());
+  ASSERT_TRUE(root->Finalize(data::Chunk{.data = "third"}, {.wait = true})
+                  .Await()
+                  .ok());
+
+  // First read hits inline fast path and captures sticky mimetype.
+  auto first = root->NextChunk();
+  ASSERT_TRUE(first.IsReady());
+  auto first_val = first.Await();
+  ASSERT_TRUE(first_val.ok()) << first_val.status();
+  ASSERT_TRUE(first_val->has_value());
+  EXPECT_EQ((*first_val)->data, "first");
+  EXPECT_EQ((*first_val)->GetMimetype(), "text/plain");
+  // Options must be locked once inline logical reading has begun.
+  EXPECT_TRUE(absl::IsFailedPrecondition(
+      root->SetReaderOptions(stores::ChunkStoreReaderOptions{})));
+
+  // Second read encounters a NodeRef and escalates to LogicalChunkStoreReader.
+  auto second = root->NextChunk().Await(absl::Now() + absl::Seconds(2));
+  ASSERT_TRUE(second.ok()) << second.status();
+  ASSERT_TRUE(second->has_value());
+  EXPECT_EQ((*second)->data, "from-ref");
+  EXPECT_EQ((*second)->GetMimetype(), "text/plain");
+
+  // Third read inherits sticky mimetype and observes final sequence.
+  auto third = root->NextChunk().Await(absl::Now() + absl::Seconds(2));
+  ASSERT_TRUE(third.ok()) << third.status();
+  ASSERT_TRUE(third->has_value());
+  EXPECT_EQ((*third)->data, "third");
+  EXPECT_EQ((*third)->GetMimetype(), "text/plain");
+  EXPECT_TRUE(root->LogicalSawFinal());
+
+  auto eof = root->NextChunk().Await(absl::Now() + absl::Seconds(2));
+  ASSERT_TRUE(eof.ok()) << eof.status();
+  EXPECT_FALSE(eof->has_value());
+}
+
+TEST(AsyncNodeLogicalFastPath, EscalatesToAsyncWaitAndSupportsResetAndCancel) {
+  auto store = *stores::LocalChunkStore::CreateShared("fast-escalate");
+  auto node = *AsyncNode::CreateShared(store);
+  ASSERT_TRUE(node->PutChunk(data::Chunk{.data = "one"}).Await().ok());
+
+  // Inline fast path reads seq 0 immediately.
+  auto first = node->NextChunk();
+  ASSERT_TRUE(first.IsReady());
+  ASSERT_EQ((*first.Await())->data, "one");
+
+  // Seq 1 is not written yet; must escalate and wait asynchronously.
+  auto second = node->NextChunk();
+  EXPECT_FALSE(second.IsReady());
+  ASSERT_TRUE(
+      node->Finalize(data::Chunk{.data = "two"}, {.wait = true}).Await().ok());
+  auto second_val = second.Await(absl::Now() + absl::Seconds(2));
+  ASSERT_TRUE(second_val.ok()) << second_val.status();
+  ASSERT_TRUE(second_val->has_value());
+  EXPECT_EQ((*second_val)->data, "two");
+  EXPECT_TRUE(node->LogicalSawFinal());
+
+  // ResetReader clears inline and escalated logical state.
+  ASSERT_TRUE(node->ResetReader().ok());
+  EXPECT_FALSE(node->LogicalSawFinal());
+  auto replay = node->NextChunk();
+  ASSERT_TRUE(replay.IsReady());
+  ASSERT_EQ((*replay.Await())->data, "one");
+
+  // CancelReader cancels an active inline logical cursor.
+  node->CancelReader();
+  EXPECT_TRUE(absl::IsCancelled(node->GetReaderStatus()));
+  EXPECT_TRUE(absl::IsCancelled(node->NextChunk().Await().status()));
+}
+
+TEST(AsyncNodeDirectWriterFastPath,
+     DirectFinalizeAndCloseKeepWriterAndRetirementConsistent) {
+  auto map = *NodeMap::CreateShared();
+  auto node = *map->Get("direct-unary");
+
+  // Direct Finalize (write + close) completes synchronously without allocating
+  // ChunkStoreWriter::State.
+  a11::Task finalized = node->Finalize(data::Chunk{.data = "done"},
+                                       {.wait = true, .close = true});
+  ASSERT_TRUE(finalized.IsReady());
+  ASSERT_TRUE(finalized.Await().ok());
+
+  EXPECT_TRUE(node->GetWriterStatus().ok());
+  EXPECT_FALSE(node->WasWriterCancelled());
+  EXPECT_FALSE(node->GetWriterAbortStatus().has_value());
+  auto writable = node->IsWritable();
+  ASSERT_TRUE(writable.IsReady());
+  EXPECT_FALSE(*writable.Await());
+  EXPECT_TRUE(absl::IsFailedPrecondition(
+      node->SetWriterOptions(stores::ChunkStoreWriterOptions{})));
+
+  // Calling writer() after direct close returns a writer in matching settled
+  // state.
+  auto materialized = node->writer();
+  ASSERT_TRUE(materialized.ok()) << materialized.status();
+  EXPECT_FALSE((*materialized)->IsWritable());
+  ASSERT_TRUE((*materialized)->GetStatus().has_value());
+  EXPECT_TRUE((*materialized)->GetStatus()->ok());
+
+  // Already-closed LocalChunkStore retires synchronously via
+  // TryGetWriteStatusSync().
+  a11::Task retired = map->Retire("direct-unary");
+  EXPECT_TRUE(retired.IsReady());
+  EXPECT_TRUE(retired.Await().ok());
+  EXPECT_FALSE(map->Contains("direct-unary"));
+
+  // Payload remains readable on the retained AsyncNode handle.
+  auto chunk = node->NextChunk();
+  ASSERT_TRUE(chunk.IsReady());
+  auto value = chunk.Await();
+  ASSERT_TRUE(value.ok()) << value.status();
+  ASSERT_TRUE(value->has_value());
+  EXPECT_EQ((*value)->data, "done");
+}
+
+TEST(AsyncNodeDirectWriterFastPath,
+     DirectCancelPropagatesToMaterializedWriter) {
+  auto store = *stores::LocalChunkStore::CreateShared("direct-cancel");
+  auto node = *AsyncNode::CreateShared(store);
+
+  auto seq = node->PutChunk(data::Chunk{.data = "first"});
+  ASSERT_TRUE(seq.IsReady());
+  ASSERT_EQ(*seq.Await(), 0U);
+
+  node->CancelWriter();
+  EXPECT_TRUE(node->WasWriterCancelled());
+  EXPECT_TRUE(node->GetWriterAbortStatus().has_value());
+  EXPECT_TRUE(absl::IsAborted(node->GetWriterStatus()));
+  EXPECT_FALSE(*node->IsWritable().Await());
+
+  // Subsequent writes observe the cancelled state.
+  EXPECT_TRUE(absl::IsAborted(
+      node->PutChunk(data::Chunk{.data = "second"}).Await().status()));
+
+  // Materializing the writer afterwards preserves cancellation metadata.
+  auto materialized = node->writer();
+  ASSERT_TRUE(materialized.ok()) << materialized.status();
+  EXPECT_TRUE((*materialized)->WasCancelled());
+  EXPECT_TRUE((*materialized)->GetAbortStatus().has_value());
+  EXPECT_FALSE((*materialized)->IsWritable());
 }
 
 }  // namespace

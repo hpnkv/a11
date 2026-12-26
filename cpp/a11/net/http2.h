@@ -249,10 +249,10 @@ class Http2RequestBodyStream
  private:
   struct State;
 
-  explicit Http2RequestBodyStream(std::shared_ptr<State> state)
-      : state_(std::move(state)) {}
+  State* absl_nonnull state();
+  const State* absl_nonnull state() const;
 
-  std::shared_ptr<State> state_;
+  Http2RequestBodyStream() = default;
 
   friend class Http2Connection;
   friend class Http1Connection;
@@ -308,10 +308,10 @@ class Http2ResponseStream
  private:
   struct State;
 
-  explicit Http2ResponseStream(std::shared_ptr<State> state)
-      : state_(std::move(state)) {}
+  State* absl_nonnull state();
+  const State* absl_nonnull state() const;
 
-  std::shared_ptr<State> state_;
+  Http2ResponseStream() = default;
 
   friend class Http2Connection;
   friend class Http1Connection;
@@ -449,14 +449,14 @@ class Http2ResponseWriter
   struct State;
 
   Http2ResponseWriter(std::weak_ptr<HttpConnection> connection,
-                      HttpStreamId stream_id, std::shared_ptr<State> state)
-      : connection_(std::move(connection)),
-        stream_id_(stream_id),
-        state_(std::move(state)) {}
+                      HttpStreamId stream_id)
+      : connection_(std::move(connection)), stream_id_(stream_id) {}
+
+  State* absl_nonnull state();
+  const State* absl_nonnull state() const;
 
   std::weak_ptr<HttpConnection> connection_;
   HttpStreamId stream_id_;
-  std::shared_ptr<State> state_;
 
   friend class Http2Connection;
   friend class Http1Connection;
@@ -488,7 +488,7 @@ class Http2Server : public std::enable_shared_from_this<Http2Server> {
       std::string bind_address, std::uint16_t port, Http2RequestHandler handler,
       const Http2Options& options = {});
 
-  ~Http2Server();
+  ~Http2Server() = default;
 
   /** Stops the server and releases its resources. */
   absl::Status Stop();
@@ -506,10 +506,10 @@ class Http2Server : public std::enable_shared_from_this<Http2Server> {
  private:
   struct State;
 
-  explicit Http2Server(std::shared_ptr<State> state)
-      : state_(std::move(state)) {}
+  Http2Server() = default;
 
-  std::shared_ptr<State> state_;
+  State* absl_nonnull state();
+  const State* absl_nonnull state() const;
 };
 
 /**

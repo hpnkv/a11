@@ -34,6 +34,7 @@
 #include "a11/actions/registry.h"
 #include "a11/concurrency/executor.h"
 #include "a11/data/json.h"
+#include "a11/flow/interactive.h"
 #include "a11/json_codec.h"
 #include "a11/net/wire_stream.h"
 #include "a11/nodes/async_node.h"
@@ -45,9 +46,8 @@
 #include "bridge_core.h"
 #include "native_objects.h"
 #include "sdk/flow/actions/time_actions.h"
-#include "a11/flow/interactive.h"
-#include "thread/wasm_system_actions.h"
 #include "thread/introspect.h"
+#include "thread/wasm_system_actions.h"
 
 namespace {
 
@@ -78,12 +78,18 @@ absl::Status EnsureInitialized(
          {std::pair{"make_http_request",
                     graph->host_settings.register_make_http_request},
           std::pair{"web-fetch", graph->host_settings.register_web_fetch}}) {
-      if (!enabled) continue;
+      if (!enabled) {
+        continue;
+      }
       auto schema = a11::wasm::SchemaFromCatalogue(name);
-      if (!schema.ok()) return graph->startup = schema.status();
-      graph->startup = a11::wasm::RegisterHostAction(
-          *registry, std::move(*schema), graph);
-      if (!graph->startup.ok()) break;
+      if (!schema.ok()) {
+        return graph->startup = schema.status();
+      }
+      graph->startup =
+          a11::wasm::RegisterHostAction(*registry, std::move(*schema), graph);
+      if (!graph->startup.ok()) {
+        break;
+      }
     }
   }
   if (!graph->startup.ok()) {
@@ -119,16 +125,19 @@ absl::StatusOr<nlohmann::json> RetainActionNode(
   return nlohmann::json{{"id", node_id}, {"ownerActionId", action_id}};
 }
 
-absl::Status ReadChannelConfig(
-    const nlohmann::json& request, a11::net::WireStreamOptions* options,
-    a11::net::ChannelFramingOptions* framing,
-    a11::net::ChannelEndpointRole* role) {
+absl::Status ReadChannelConfig(const nlohmann::json& request,
+                               a11::net::WireStreamOptions* options,
+                               a11::net::ChannelFramingOptions* framing,
+                               a11::net::ChannelEndpointRole* role) {
   const auto read_size = [](const nlohmann::json& object, const char* name,
                             size_t* target) -> absl::Status {
     const auto value = object.find(name);
-    if (value == object.end()) return absl::OkStatus();
+    if (value == object.end()) {
+      return absl::OkStatus();
+    }
     if (!value->is_number_unsigned()) {
-      return absl::InvalidArgumentError(std::string(name) + " must be unsigned");
+      return absl::InvalidArgumentError(std::string(name) +
+                                        " must be unsigned");
     }
     *target = value->get<size_t>();
     return absl::OkStatus();
@@ -160,8 +169,7 @@ absl::Status ReadChannelConfig(
       if (deadline->is_null()) {
         options->deadline = absl::InfiniteFuture();
       } else if (deadline->is_number_integer()) {
-        options->deadline =
-            absl::FromUnixMillis(deadline->get<std::int64_t>());
+        options->deadline = absl::FromUnixMillis(deadline->get<std::int64_t>());
       } else {
         return absl::InvalidArgumentError("channel deadline is invalid");
       }
@@ -176,18 +184,23 @@ absl::Status ReadChannelConfig(
         read_size(*configured, "splitSize", &framing->split_size));
     ABSL_RETURN_IF_ERROR(read_size(*configured, "maxPendingMessages",
                                    &framing->max_pending_messages));
-    ABSL_RETURN_IF_ERROR(read_size(*configured, "maxPendingBytes",
-                                   &framing->max_pending_bytes));
+    ABSL_RETURN_IF_ERROR(
+        read_size(*configured, "maxPendingBytes", &framing->max_pending_bytes));
   }
   if (const auto value = request.find("role"); value != request.end()) {
     if (!value->is_string()) {
       return absl::InvalidArgumentError("channel role must be a string");
     }
     const auto name = value->get<std::string>();
-    if (name == "client") *role = a11::net::ChannelEndpointRole::kClient;
-    else if (name == "server") *role = a11::net::ChannelEndpointRole::kServer;
-    else if (name == "either") *role = a11::net::ChannelEndpointRole::kEither;
-    else return absl::InvalidArgumentError("unknown channel role");
+    if (name == "client") {
+      *role = a11::net::ChannelEndpointRole::kClient;
+    } else if (name == "server") {
+      *role = a11::net::ChannelEndpointRole::kServer;
+    } else if (name == "either") {
+      *role = a11::net::ChannelEndpointRole::kEither;
+    } else {
+      return absl::InvalidArgumentError("unknown channel role");
+    }
   }
   ABSL_RETURN_IF_ERROR(options->Validate());
   return framing->Validate();
@@ -232,8 +245,7 @@ absl::Status ReadBoolField(const nlohmann::json& value, const char* name,
                            bool* output) {
   if (auto found = value.find(name); found != value.end()) {
     if (!found->is_boolean()) {
-      return absl::InvalidArgumentError(std::string(name) +
-                                        " must be boolean");
+      return absl::InvalidArgumentError(std::string(name) + " must be boolean");
     }
     *output = found->get<bool>();
   }
@@ -254,9 +266,9 @@ absl::Status ReadUnsignedField(const nlohmann::json& value, const char* name,
   return absl::OkStatus();
 }
 
-absl::Status ReadOptionalUnsignedField(
-    const nlohmann::json& value, const char* name,
-    std::optional<std::uint64_t>* output) {
+absl::Status ReadOptionalUnsignedField(const nlohmann::json& value,
+                                       const char* name,
+                                       std::optional<std::uint64_t>* output) {
   if (auto found = value.find(name); found != value.end()) {
     if (found->is_null()) {
       *output = std::nullopt;
@@ -271,8 +283,7 @@ absl::Status ReadOptionalUnsignedField(
 }
 
 absl::StatusOr<a11::stores::ChunkStoreReaderOptions> ReadReaderOptions(
-    const nlohmann::json& value,
-    a11::stores::ChunkStoreReaderOptions options) {
+    const nlohmann::json& value, a11::stores::ChunkStoreReaderOptions options) {
   if (!value.is_object()) {
     return absl::InvalidArgumentError("reader options must be an object");
   }
@@ -283,23 +294,22 @@ absl::StatusOr<a11::stores::ChunkStoreReaderOptions> ReadReaderOptions(
   ABSL_RETURN_IF_ERROR(ReadUnsignedField(value, "numChunksToBuffer",
                                          &options.num_chunks_to_buffer));
   ABSL_RETURN_IF_ERROR(ReadUnsignedField(value, "offset", &options.offset));
-  ABSL_RETURN_IF_ERROR(ReadOptionalUnsignedField(
-      value, "maxChunksToRead", &options.max_chunks_to_read));
-  ABSL_RETURN_IF_ERROR(ReadBoolField(value, "stickyMimetype",
-                                     &options.sticky_mimetype));
-  ABSL_RETURN_IF_ERROR(ReadBoolField(value, "followNodeRefs",
-                                     &options.follow_node_refs));
-  ABSL_RETURN_IF_ERROR(ReadUnsignedField(value, "maxRefDepth",
-                                         &options.max_ref_depth));
-  ABSL_RETURN_IF_ERROR(ReadUnsignedField(value, "maxRefBreadth",
-                                         &options.max_ref_breadth));
+  ABSL_RETURN_IF_ERROR(ReadOptionalUnsignedField(value, "maxChunksToRead",
+                                                 &options.max_chunks_to_read));
+  ABSL_RETURN_IF_ERROR(
+      ReadBoolField(value, "stickyMimetype", &options.sticky_mimetype));
+  ABSL_RETURN_IF_ERROR(
+      ReadBoolField(value, "followNodeRefs", &options.follow_node_refs));
+  ABSL_RETURN_IF_ERROR(
+      ReadUnsignedField(value, "maxRefDepth", &options.max_ref_depth));
+  ABSL_RETURN_IF_ERROR(
+      ReadUnsignedField(value, "maxRefBreadth", &options.max_ref_breadth));
   ABSL_RETURN_IF_ERROR(options.Validate());
   return options;
 }
 
 absl::StatusOr<a11::stores::ChunkStoreWriterOptions> ReadWriterOptions(
-    const nlohmann::json& value,
-    a11::stores::ChunkStoreWriterOptions options) {
+    const nlohmann::json& value, a11::stores::ChunkStoreWriterOptions options) {
   if (!value.is_object()) {
     return absl::InvalidArgumentError("writer options must be an object");
   }
@@ -308,8 +318,8 @@ absl::StatusOr<a11::stores::ChunkStoreWriterOptions> ReadWriterOptions(
                                          &options.max_chunks_to_write_at_once));
   ABSL_RETURN_IF_ERROR(ReadOptionalUnsignedField(
       value, "numChunksToBuffer", &options.num_chunks_to_buffer));
-  ABSL_RETURN_IF_ERROR(ReadBoolField(value, "stickyMimetype",
-                                     &options.sticky_mimetype));
+  ABSL_RETURN_IF_ERROR(
+      ReadBoolField(value, "stickyMimetype", &options.sticky_mimetype));
   ABSL_RETURN_IF_ERROR(options.Validate());
   return options;
 }
@@ -344,11 +354,12 @@ absl::StatusOr<a11::actions::ActionSchema> ReadActionSchema(
   if (auto headers = value.find("headers");
       headers != value.end() && headers->is_array()) {
     for (const auto& entry : *headers) {
-      if (!entry.is_object()) continue;
+      if (!entry.is_object()) {
+        continue;
+      }
       const auto name = entry.find("name");
       const auto encoded = entry.find("default_base64");
-      if (name == entry.end() || !name->is_string() ||
-          encoded == entry.end()) {
+      if (name == entry.end() || !name->is_string() || encoded == entry.end()) {
         continue;
       }
       if (!encoded->is_string()) {
@@ -356,11 +367,12 @@ absl::StatusOr<a11::actions::ActionSchema> ReadActionSchema(
             "header default_base64 must be a string");
       }
       auto found = schema.headers.find(name->get<std::string>());
-      if (found == schema.headers.end()) continue;
+      if (found == schema.headers.end()) {
+        continue;
+      }
       std::string decoded;
       if (!absl::Base64Unescape(encoded->get<std::string>(), &decoded)) {
-        return absl::InvalidArgumentError(
-            "header default_base64 is invalid");
+        return absl::InvalidArgumentError("header default_base64 is invalid");
       }
       found->second.default_value = std::move(decoded);
     }
@@ -368,7 +380,9 @@ absl::StatusOr<a11::actions::ActionSchema> ReadActionSchema(
   if (auto inputs = value.find("inputs");
       inputs != value.end() && inputs->is_array()) {
     for (const auto& entry : *inputs) {
-      if (!entry.is_object()) continue;
+      if (!entry.is_object()) {
+        continue;
+      }
       const auto name = entry.find("name");
       const auto autofills = entry.find("autofills");
       if (name == entry.end() || !name->is_string() ||
@@ -379,14 +393,15 @@ absl::StatusOr<a11::actions::ActionSchema> ReadActionSchema(
         return absl::InvalidArgumentError("input autofills must be an array");
       }
       auto found = schema.inputs.find(name->get<std::string>());
-      if (found == schema.inputs.end()) continue;
+      if (found == schema.inputs.end()) {
+        continue;
+      }
       for (const auto& fragment : *autofills) {
         if (fragment.is_null()) {
           found->second.autofills.emplace_back(std::nullopt);
         } else {
-          ABSL_ASSIGN_OR_RETURN(
-              auto decoded,
-              a11::data::NodeFragmentFromJsonValue(fragment));
+          ABSL_ASSIGN_OR_RETURN(auto decoded,
+                                a11::data::NodeFragmentFromJsonValue(fragment));
           found->second.autofills.emplace_back(std::move(decoded));
         }
       }
@@ -404,10 +419,11 @@ absl::StatusOr<nlohmann::json> WriteActionSchema(
       inputs != value.end() && inputs->is_array()) {
     for (auto& entry : *inputs) {
       const auto name = entry.find("name");
-      if (name == entry.end() || !name->is_string()) continue;
+      if (name == entry.end() || !name->is_string()) {
+        continue;
+      }
       auto found = schema.inputs.find(name->get<std::string>());
-      if (found == schema.inputs.end() ||
-          found->second.autofills.empty()) {
+      if (found == schema.inputs.end() || found->second.autofills.empty()) {
         continue;
       }
       nlohmann::json autofills = nlohmann::json::array();
@@ -427,7 +443,9 @@ absl::StatusOr<nlohmann::json> WriteActionSchema(
       headers != value.end() && headers->is_array()) {
     for (auto& entry : *headers) {
       const auto name = entry.find("name");
-      if (name == entry.end() || !name->is_string()) continue;
+      if (name == entry.end() || !name->is_string()) {
+        continue;
+      }
       auto found = schema.headers.find(name->get<std::string>());
       if (found == schema.headers.end() ||
           !found->second.default_value.has_value()) {
@@ -488,7 +506,7 @@ absl::StatusOr<a11::service::SessionOptions> ReadSessionOptions(
     if (timeout->is_null()) {
       options.no_stream_timeout = absl::InfiniteDuration();
     } else if (timeout->is_number_unsigned() &&
-               timeout->get<std::uint64_t>() <= 86'400'000) {
+               timeout->get<std::uint64_t>() <= 86 '400' 000) {
       options.no_stream_timeout =
           absl::Milliseconds(timeout->get<std::uint64_t>());
     } else {
@@ -537,7 +555,7 @@ absl::StatusOr<absl::Time> ReadDeadline(const nlohmann::json& request) {
     return absl::InfiniteFuture();
   }
   if (!found->is_number_unsigned() ||
-      found->get<std::uint64_t>() > 86'400'000) {
+      found->get<std::uint64_t>() > 86 '400' 000) {
     return absl::InvalidArgumentError("timeoutMs must be nonnegative");
   }
   return absl::Now() + absl::Milliseconds(found->get<std::uint64_t>());
@@ -560,8 +578,7 @@ absl::StatusOr<nlohmann::json> Command(
     if (host == request.end()) {
       return absl::InvalidArgumentError("configure requires host settings");
     }
-    ABSL_ASSIGN_OR_RETURN(auto settings,
-                          a11::wasm::ParseHostSettings(*host));
+    ABSL_ASSIGN_OR_RETURN(auto settings, a11::wasm::ParseHostSettings(*host));
     ABSL_ASSIGN_OR_RETURN(auto storage_id,
                           RequiredString(request, "storageId"));
     ABSL_RETURN_IF_ERROR(a11::data::ValidateName(storage_id));
@@ -771,10 +788,9 @@ absl::StatusOr<nlohmann::json> Command(
     auto role = a11::net::ChannelEndpointRole::kEither;
     ABSL_RETURN_IF_ERROR(ReadChannelConfig(request, &options, &framing, &role));
     auto channel = std::make_shared<a11::wasm::HostBinaryChannel>(id);
-    ABSL_ASSIGN_OR_RETURN(auto stream,
-                          a11::wasm::HostChannelWireStream::Create(
-                              channel, std::move(wire_id), role, options,
-                              framing));
+    ABSL_ASSIGN_OR_RETURN(
+        auto stream, a11::wasm::HostChannelWireStream::Create(
+                         channel, std::move(wire_id), role, options, framing));
     thread::MutexLock lock(&state->graph->mu);
     if (state->graph->channel_streams.find(id) !=
             state->graph->channel_streams.end() ||
@@ -815,8 +831,8 @@ absl::StatusOr<nlohmann::json> Command(
     }
     if (operation == "channel_start" || operation == "channel_accept") {
       const std::weak_ptr<a11::wasm::HostChannelWireStream> weak = stream;
-      auto on_message = [weak, id](
-                            std::optional<a11::data::WireMessage> message) {
+      auto on_message = [weak,
+                         id](std::optional<a11::data::WireMessage> message) {
         return a11::SubmitTask(
             [weak, id, message = std::move(message)]() mutable -> absl::Status {
               auto locked = weak.lock();
@@ -825,46 +841,45 @@ absl::StatusOr<nlohmann::json> Command(
               }
               if (!message.has_value()) {
                 a11::data::WireMessage marker;
-                marker.headers = locked->GetTrailers().value_or(
-                    a11::data::ByteMap{});
+                marker.headers =
+                    locked->GetTrailers().value_or(a11::data::ByteMap{});
                 ABSL_ASSIGN_OR_RETURN(
                     auto value, a11::data::WireMessageToJsonValue(marker));
-                ABSL_ASSIGN_OR_RETURN(
-                    auto encoded, a11::DumpJson(value, "channel close"));
+                ABSL_ASSIGN_OR_RETURN(auto encoded,
+                                      a11::DumpJson(value, "channel close"));
                 return a11::wasm::HostStreamEvent(id, "half_close", encoded);
               }
               ABSL_ASSIGN_OR_RETURN(
                   auto value, a11::data::WireMessageToJsonValue(*message));
-              ABSL_ASSIGN_OR_RETURN(
-                  auto encoded, a11::DumpJson(value, "channel message"));
+              ABSL_ASSIGN_OR_RETURN(auto encoded,
+                                    a11::DumpJson(value, "channel message"));
               return a11::wasm::HostStreamEvent(id, "message", encoded);
             });
       };
       auto on_done = [weak, id]() {
         return a11::SubmitTask([weak, id]() -> absl::Status {
           const auto active = weak.lock();
-          if (active == nullptr) return absl::OkStatus();
-          ABSL_ASSIGN_OR_RETURN(
-              auto encoded,
-              a11::DumpJson(a11::StatusToJsonOrEmptyDetails(
-                                active->GetStatus()),
-                            "channel completion"));
+          if (active == nullptr) {
+            return absl::OkStatus();
+          }
+          ABSL_ASSIGN_OR_RETURN(auto encoded,
+                                a11::DumpJson(a11::StatusToJsonOrEmptyDetails(
+                                                  active->GetStatus()),
+                                              "channel completion"));
           return a11::wasm::HostStreamEvent(id, "done", encoded);
         });
       };
-      auto started = operation == "channel_start"
-                         ? stream->Start(std::move(on_message),
-                                         std::move(on_done))
-                         : stream->Accept(std::move(on_message),
-                                          std::move(on_done));
+      auto started =
+          operation == "channel_start"
+              ? stream->Start(std::move(on_message), std::move(on_done))
+              : stream->Accept(std::move(on_message), std::move(on_done));
       ABSL_RETURN_IF_ERROR(started.Await().status());
       return nlohmann::json::object();
     }
     if (operation == "channel_recv_start" ||
         operation == "channel_recv_accept") {
-      ABSL_ASSIGN_OR_RETURN(
-          auto receiver,
-          a11::net::WireStreamWithRecv::Create(stream));
+      ABSL_ASSIGN_OR_RETURN(auto receiver,
+                            a11::net::WireStreamWithRecv::CreateShared(stream));
       {
         thread::MutexLock lock(&state->graph->mu);
         if (state->graph->channel_receivers.find(id) !=
@@ -874,41 +889,41 @@ absl::StatusOr<nlohmann::json> Command(
         state->graph->channel_receivers.emplace(id, receiver);
       }
       const std::weak_ptr<a11::wasm::HostChannelWireStream> weak = stream;
-      auto on_message = [weak, id](
-                            std::optional<a11::data::WireMessage> message) {
+      auto on_message = [weak,
+                         id](std::optional<a11::data::WireMessage> message) {
         return a11::SubmitTask(
-            [weak, id, message = std::move(message)]() mutable
-                -> absl::Status {
+            [weak, id, message = std::move(message)]() mutable -> absl::Status {
               const auto active = weak.lock();
               if (active == nullptr) {
                 return absl::CancelledError("channel stream was released");
               }
               if (!message.has_value()) {
                 a11::data::WireMessage marker;
-                marker.headers = active->GetTrailers().value_or(
-                    a11::data::ByteMap{});
+                marker.headers =
+                    active->GetTrailers().value_or(a11::data::ByteMap{});
                 ABSL_ASSIGN_OR_RETURN(
                     auto value, a11::data::WireMessageToJsonValue(marker));
-                ABSL_ASSIGN_OR_RETURN(
-                    auto encoded, a11::DumpJson(value, "channel close"));
+                ABSL_ASSIGN_OR_RETURN(auto encoded,
+                                      a11::DumpJson(value, "channel close"));
                 return a11::wasm::HostStreamEvent(id, "half_close", encoded);
               }
               ABSL_ASSIGN_OR_RETURN(
                   auto value, a11::data::WireMessageToJsonValue(*message));
-              ABSL_ASSIGN_OR_RETURN(
-                  auto encoded, a11::DumpJson(value, "channel message"));
+              ABSL_ASSIGN_OR_RETURN(auto encoded,
+                                    a11::DumpJson(value, "channel message"));
               return a11::wasm::HostStreamEvent(id, "message", encoded);
             });
       };
       auto on_done = [weak, id]() {
         return a11::SubmitTask([weak, id]() -> absl::Status {
           const auto active = weak.lock();
-          if (active == nullptr) return absl::OkStatus();
-          ABSL_ASSIGN_OR_RETURN(
-              auto encoded,
-              a11::DumpJson(a11::StatusToJsonOrEmptyDetails(
-                                active->GetStatus()),
-                            "channel completion"));
+          if (active == nullptr) {
+            return absl::OkStatus();
+          }
+          ABSL_ASSIGN_OR_RETURN(auto encoded,
+                                a11::DumpJson(a11::StatusToJsonOrEmptyDetails(
+                                                  active->GetStatus()),
+                                              "channel completion"));
           return a11::wasm::HostStreamEvent(id, "done", encoded);
         });
       };
@@ -931,7 +946,8 @@ absl::StatusOr<nlohmann::json> Command(
         thread::MutexLock lock(&state->graph->mu);
         const auto found = state->graph->channel_receivers.find(id);
         if (found == state->graph->channel_receivers.end()) {
-          return absl::FailedPreconditionError("channel receiver is not started");
+          return absl::FailedPreconditionError(
+              "channel receiver is not started");
         }
         receiver = found->second;
       }
@@ -941,7 +957,9 @@ absl::StatusOr<nlohmann::json> Command(
                                          : deadline - absl::Now();
       ABSL_ASSIGN_OR_RETURN(auto message,
                             receiver->Receive(timeout).Await(deadline));
-      if (!message.has_value()) return nlohmann::json(nullptr);
+      if (!message.has_value()) {
+        return nlohmann::json(nullptr);
+      }
       return a11::data::WireMessageToJsonValue(*message);
     }
     if (operation == "channel_send" || operation == "channel_half_close") {
@@ -981,12 +999,12 @@ absl::StatusOr<nlohmann::json> Command(
       return nlohmann::json::object();
     }
     if (operation == "channel_status") {
-      nlohmann::json result{{"status", a11::StatusToJsonOrEmptyDetails(
-                                             stream->GetStatus())}};
+      nlohmann::json result{
+          {"status", a11::StatusToJsonOrEmptyDetails(stream->GetStatus())}};
       const auto deadline = stream->deadline();
       result["deadlineMs"] = deadline == absl::InfiniteFuture()
-                                  ? nlohmann::json()
-                                  : nlohmann::json(absl::ToUnixMillis(deadline));
+                                 ? nlohmann::json()
+                                 : nlohmann::json(absl::ToUnixMillis(deadline));
       if (const auto trailers = stream->GetTrailers(); trailers.has_value()) {
         a11::data::WireMessage marker;
         marker.headers = *trailers;
@@ -1020,10 +1038,10 @@ absl::StatusOr<nlohmann::json> Command(
         return absl::InvalidArgumentError("mode must be start or accept");
       }
       ABSL_ASSIGN_OR_RETURN(
-          auto started, session->AddStream(
-                            stream, mode == "start"
-                                        ? a11::service::StreamMode::kStart
-                                        : a11::service::StreamMode::kAccept));
+          auto started,
+          session->AddStream(stream, mode == "start"
+                                         ? a11::service::StreamMode::kStart
+                                         : a11::service::StreamMode::kAccept));
       ABSL_RETURN_IF_ERROR(started.Await().status());
       return nlohmann::json{{"id", stream->GetId()}};
     }
@@ -1084,10 +1102,9 @@ absl::StatusOr<nlohmann::json> Command(
     return state->graph->registry->IsRegistered(id);
   }
   if (operation == "action_registry_schema") {
-    ABSL_ASSIGN_OR_RETURN(auto schema,
-                          state->graph->registry->GetSchema(id));
-    return WriteActionSchema(
-        schema, state->graph->registry->GetHandler(id).ok());
+    ABSL_ASSIGN_OR_RETURN(auto schema, state->graph->registry->GetSchema(id));
+    return WriteActionSchema(schema,
+                             state->graph->registry->GetHandler(id).ok());
   }
   if (operation == "action_registry_message") {
     std::string action_id;
@@ -1097,9 +1114,9 @@ absl::StatusOr<nlohmann::json> Command(
       }
       action_id = found->get<std::string>();
     }
-    ABSL_ASSIGN_OR_RETURN(auto message,
-                          state->graph->registry->MakeActionMessage(
-                              id, std::move(action_id)));
+    ABSL_ASSIGN_OR_RETURN(
+        auto message,
+        state->graph->registry->MakeActionMessage(id, std::move(action_id)));
     return a11::data::ActionMessageToJsonValue(message);
   }
   if (operation == "session_create") {
@@ -1145,7 +1162,7 @@ absl::StatusOr<nlohmann::json> Command(
     std::shared_ptr<a11::service::Session> session;
     if (with_recv) {
       ABSL_ASSIGN_OR_RETURN(auto receiver,
-                            a11::service::SessionWithRecv::Create(
+                            a11::service::SessionWithRecv::CreateShared(
                                 id, std::move(headers), std::move(options),
                                 state->graph->nodes, state->graph->registry));
       session = std::move(receiver);
@@ -1189,12 +1206,11 @@ absl::StatusOr<nlohmann::json> Command(
               });
         };
       }
-      ABSL_ASSIGN_OR_RETURN(session,
-                            a11::service::Session::Create(
-                                id, std::move(on_message), std::move(on_done),
-                                std::move(headers),
-                                std::move(options),
-                                state->graph->nodes, state->graph->registry));
+      ABSL_ASSIGN_OR_RETURN(
+          session,
+          a11::service::Session::CreateShared(
+              id, std::move(on_message), std::move(on_done), std::move(headers),
+              std::move(options), state->graph->nodes, state->graph->registry));
     }
     thread::MutexLock lock(&state->graph->mu);
     if (state->graph->sessions.find(id) != state->graph->sessions.end()) {
@@ -1216,14 +1232,14 @@ absl::StatusOr<nlohmann::json> Command(
     if (operation == "session_state") {
       const auto status = session->GetStatus();
       const absl::Time deadline = session->deadline();
-      return nlohmann::json{{"id", id},
-                            {"closed", session->IsClosed()},
-                            {"done", session->IsDone()},
-                            {"deadlineMs",
-                             deadline == absl::InfiniteFuture()
-                                 ? nlohmann::json(nullptr)
-                                 : nlohmann::json(absl::ToUnixMillis(deadline))},
-                            {"status", a11::StatusToJsonOrEmptyDetails(status)}};
+      return nlohmann::json{
+          {"id", id},
+          {"closed", session->IsClosed()},
+          {"done", session->IsDone()},
+          {"deadlineMs", deadline == absl::InfiniteFuture()
+                             ? nlohmann::json(nullptr)
+                             : nlohmann::json(absl::ToUnixMillis(deadline))},
+          {"status", a11::StatusToJsonOrEmptyDetails(status)}};
     }
     if (operation == "session_set_deadline") {
       auto found = request.find("deadlineMs");
@@ -1253,13 +1269,14 @@ absl::StatusOr<nlohmann::json> Command(
             "session was not created for pull-style receive");
       }
       ABSL_ASSIGN_OR_RETURN(auto deadline, ReadDeadline(request));
-      ABSL_ASSIGN_OR_RETURN(auto received,
-                            receiver->ReceiveWithStreamId(deadline).Await(
-                                deadline));
-      if (!received.has_value()) return nlohmann::json(nullptr);
-      ABSL_ASSIGN_OR_RETURN(auto message,
-                            a11::data::WireMessageToJsonValue(
-                                received->message));
+      ABSL_ASSIGN_OR_RETURN(
+          auto received,
+          receiver->ReceiveWithStreamId(deadline).Await(deadline));
+      if (!received.has_value()) {
+        return nlohmann::json(nullptr);
+      }
+      ABSL_ASSIGN_OR_RETURN(
+          auto message, a11::data::WireMessageToJsonValue(received->message));
       return nlohmann::json{{"message", std::move(message)},
                             {"streamId", received->stream_id}};
     }
@@ -1282,8 +1299,8 @@ absl::StatusOr<nlohmann::json> Command(
     if (operation == "session_actions") {
       nlohmann::json actions = nlohmann::json::array();
       for (const auto& [action_id, running] : session->Actions()) {
-        actions.push_back(nlohmann::json{
-            {"id", action_id}, {"name", running->GetSchema().name}});
+        actions.push_back(nlohmann::json{{"id", action_id},
+                                         {"name", running->GetSchema().name}});
       }
       return actions;
     }
@@ -1296,8 +1313,9 @@ absl::StatusOr<nlohmann::json> Command(
     }
     if (operation == "session_await_actions") {
       ABSL_ASSIGN_OR_RETURN(auto deadline, ReadDeadline(request));
-      ABSL_RETURN_IF_ERROR(session->AwaitAllActions(
-          deadline - absl::Now()).Await(deadline).status());
+      ABSL_RETURN_IF_ERROR(session->AwaitAllActions(deadline - absl::Now())
+                               .Await(deadline)
+                               .status());
       return nlohmann::json::object();
     }
     if (operation == "session_half_close") {
@@ -1336,8 +1354,7 @@ absl::StatusOr<nlohmann::json> Command(
       ABSL_ASSIGN_OR_RETURN(auto message,
                             a11::data::WireMessageFromJsonValue(*value));
       std::shared_ptr<a11::net::WireStream> origin;
-      if (auto found = request.find("streamId");
-          found != request.end()) {
+      if (auto found = request.find("streamId"); found != request.end()) {
         if (!found->is_string()) {
           return absl::InvalidArgumentError("streamId must be a string");
         }
@@ -1345,8 +1362,9 @@ absl::StatusOr<nlohmann::json> Command(
                               session->GetStream(found->get<std::string>()));
       }
       ABSL_RETURN_IF_ERROR(
-          session->DispatchWireMessage(std::move(message),
-                                       std::move(origin)).Await().status());
+          session->DispatchWireMessage(std::move(message), std::move(origin))
+              .Await()
+              .status());
       return nlohmann::json::object();
     }
     if (operation == "session_abort") {
@@ -1393,17 +1411,17 @@ absl::StatusOr<nlohmann::json> Command(
         !state->graph->registry->IsRegistered(name)) {
       ABSL_ASSIGN_OR_RETURN(auto schema, ReadActionSchema(*description));
       if (schema.name != name) {
-        return absl::InvalidArgumentError("action schema name differs from name");
+        return absl::InvalidArgumentError(
+            "action schema name differs from name");
       }
-      ABSL_ASSIGN_OR_RETURN(action,
-                            a11::actions::Action::Create(
-                                std::move(schema), id, {}, state->graph->nodes,
-                                stream, session, state->graph->registry));
+      ABSL_ASSIGN_OR_RETURN(
+          action, a11::actions::Action::Create(
+                      std::move(schema), id, {}, state->graph->nodes, stream,
+                      session, state->graph->registry));
     } else {
-      ABSL_ASSIGN_OR_RETURN(action,
-                            state->graph->registry->MakeAction(
-                                name, id, state->graph->nodes, stream,
-                                session));
+      ABSL_ASSIGN_OR_RETURN(
+          action, state->graph->registry->MakeAction(
+                      name, id, state->graph->nodes, stream, session));
     }
     if (auto found = request.find("settings"); found != request.end()) {
       ABSL_ASSIGN_OR_RETURN(auto settings,
@@ -1512,21 +1530,18 @@ absl::StatusOr<nlohmann::json> Command(
           return absl::InvalidArgumentError(
               "nested schema name differs from name");
         }
-        ABSL_ASSIGN_OR_RETURN(child,
-                              action->MakeNested(schema, propagate_io,
-                                                 forward_headers));
+        ABSL_ASSIGN_OR_RETURN(
+            child, action->MakeNested(schema, propagate_io, forward_headers));
       } else {
-        ABSL_ASSIGN_OR_RETURN(child,
-                              action->MakeNested(name, propagate_io,
-                                                 forward_headers));
+        ABSL_ASSIGN_OR_RETURN(
+            child, action->MakeNested(name, propagate_io, forward_headers));
       }
       if (auto requested_id = request.find("childId");
           requested_id != request.end()) {
         if (!requested_id->is_string()) {
           return absl::InvalidArgumentError("childId must be a string");
         }
-        ABSL_RETURN_IF_ERROR(
-            child->SetId(requested_id->get<std::string>()));
+        ABSL_RETURN_IF_ERROR(child->SetId(requested_id->get<std::string>()));
       }
       const std::string child_id = child->GetId();
       {
@@ -1537,8 +1552,7 @@ absl::StatusOr<nlohmann::json> Command(
       }
       return nlohmann::json{{"id", child_id}, {"name", name}};
     }
-    if (operation == "action_get_header" ||
-        operation == "action_has_header") {
+    if (operation == "action_get_header" || operation == "action_has_header") {
       ABSL_ASSIGN_OR_RETURN(auto name, RequiredString(request, "name"));
       if (operation == "action_has_header") {
         return action->HasHeader(name);
@@ -1567,20 +1581,19 @@ absl::StatusOr<nlohmann::json> Command(
       ABSL_RETURN_IF_ERROR(action->RemoveHeader(name));
       return nlohmann::json::object();
     }
-    if (operation == "action_wait" ||
-        operation == "action_wait_dispatch") {
+    if (operation == "action_wait" || operation == "action_wait_dispatch") {
       absl::Duration timeout = absl::InfiniteDuration();
       if (auto found = request.find("timeoutMs"); found != request.end()) {
         if (!found->is_number_unsigned() ||
-            found->get<std::uint64_t>() > 86'400'000) {
+            found->get<std::uint64_t>() > 86 '400' 000) {
           return absl::InvalidArgumentError("timeoutMs must be nonnegative");
         }
         timeout = absl::Milliseconds(found->get<std::uint64_t>());
       }
       if (operation == "action_wait_dispatch") {
-        ABSL_ASSIGN_OR_RETURN(auto dispatch,
-                              action->WaitForDispatch(timeout).Await(
-                                  absl::Now() + timeout));
+        ABSL_ASSIGN_OR_RETURN(
+            auto dispatch,
+            action->WaitForDispatch(timeout).Await(absl::Now() + timeout));
         return a11::StatusToJsonOrEmptyDetails(dispatch);
       }
       ABSL_RETURN_IF_ERROR(
@@ -1620,11 +1633,10 @@ absl::StatusOr<nlohmann::json> Command(
             "bindStream requires input or output direction");
       }
       absl::StatusOr<std::shared_ptr<a11::nodes::AsyncNode>> port =
-          direction == "input" ? action->GetInput(name, bind_stream)
-          : direction == "output"
-              ? action->GetOutput(name, bind_stream)
-              : direction == "either"
-                  ? action->GetPort(name)
+          direction == "input"    ? action->GetInput(name, bind_stream)
+          : direction == "output" ? action->GetOutput(name, bind_stream)
+          : direction == "either"
+              ? action->GetPort(name)
               : absl::StatusOr<std::shared_ptr<a11::nodes::AsyncNode>>(
                     absl::InvalidArgumentError(
                         "direction must be input, output, or either"));
@@ -1650,18 +1662,15 @@ absl::StatusOr<nlohmann::json> Command(
       if (found == request.end()) {
         return absl::InvalidArgumentError("chunk is required");
       }
-      ABSL_ASSIGN_OR_RETURN(auto chunk,
-                            a11::data::ChunkFromJsonValue(*found));
+      ABSL_ASSIGN_OR_RETURN(auto chunk, a11::data::ChunkFromJsonValue(*found));
       ABSL_RETURN_IF_ERROR(action->Log(std::move(chunk)));
       return nlohmann::json::object();
     }
     if (operation == "action_stream_sources_node") {
       bool request_payload = true;
-      if (auto found = request.find("requestPayload");
-          found != request.end()) {
+      if (auto found = request.find("requestPayload"); found != request.end()) {
         if (!found->is_boolean()) {
-          return absl::InvalidArgumentError(
-              "requestPayload must be boolean");
+          return absl::InvalidArgumentError("requestPayload must be boolean");
         }
         request_payload = found->get<bool>();
       }
@@ -1671,15 +1680,13 @@ absl::StatusOr<nlohmann::json> Command(
     }
     if (operation == "action_expose_stream_sources") {
       ABSL_ASSIGN_OR_RETURN(auto port, RequiredString(request, "port"));
-      ABSL_ASSIGN_OR_RETURN(auto purpose,
-                            RequiredString(request, "purpose"));
+      ABSL_ASSIGN_OR_RETURN(auto purpose, RequiredString(request, "purpose"));
       ABSL_RETURN_IF_ERROR(
           action->ExposeStreamSources(std::move(port), std::move(purpose)));
       return nlohmann::json::object();
     }
     if (operation == "action_register_stream") {
-      ABSL_ASSIGN_OR_RETURN(auto purpose,
-                            RequiredString(request, "purpose"));
+      ABSL_ASSIGN_OR_RETURN(auto purpose, RequiredString(request, "purpose"));
       const auto source = request.find("source");
       if (source == request.end()) {
         return absl::InvalidArgumentError("source chunk is required");
@@ -1688,8 +1695,7 @@ absl::StatusOr<nlohmann::json> Command(
                             a11::data::ChunkFromJsonValue(*source));
       std::string producer_id;
       std::string parent_producer_id;
-      if (auto found = request.find("producerId");
-          found != request.end()) {
+      if (auto found = request.find("producerId"); found != request.end()) {
         if (!found->is_string()) {
           return absl::InvalidArgumentError("producerId must be a string");
         }
@@ -1705,12 +1711,11 @@ absl::StatusOr<nlohmann::json> Command(
       }
       ABSL_ASSIGN_OR_RETURN(
           auto reference,
-          action->RegisterStream(std::move(purpose),
-                                 std::move(decoded_source),
+          action->RegisterStream(std::move(purpose), std::move(decoded_source),
                                  std::move(producer_id),
                                  std::move(parent_producer_id)));
-      ABSL_ASSIGN_OR_RETURN(
-          auto chunk, a11::actions::StreamReferenceToChunk(reference));
+      ABSL_ASSIGN_OR_RETURN(auto chunk,
+                            a11::actions::StreamReferenceToChunk(reference));
       return a11::data::ChunkToJsonValue(chunk);
     }
     if (operation == "action_node") {
@@ -1725,8 +1730,7 @@ absl::StatusOr<nlohmann::json> Command(
       }
       ABSL_ASSIGN_OR_RETURN(auto decoded,
                             a11::data::NodeRefFromJsonValue(*reference));
-      ABSL_ASSIGN_OR_RETURN(auto node,
-                            action->GetNodeMap()->Resolve(decoded));
+      ABSL_ASSIGN_OR_RETURN(auto node, action->GetNodeMap()->Resolve(decoded));
       return RetainActionNode(state->graph, action, std::move(node));
     }
     return absl::UnimplementedError("unknown native action operation");
@@ -2030,7 +2034,7 @@ absl::StatusOr<nlohmann::json> Command(
     absl::Time deadline = absl::InfiniteFuture();
     if (auto found = request.find("timeoutMs"); found != request.end()) {
       if (!found->is_number_unsigned() ||
-          found->get<std::uint64_t>() > 86'400'000) {
+          found->get<std::uint64_t>() > 86 '400' 000) {
         return absl::InvalidArgumentError("timeoutMs must be nonnegative");
       }
       deadline = absl::Now() + absl::Milliseconds(found->get<std::uint64_t>());
@@ -2045,7 +2049,7 @@ absl::StatusOr<nlohmann::json> Command(
     absl::Duration timeout = absl::InfiniteDuration();
     if (auto found = request.find("timeoutMs"); found != request.end()) {
       if (!found->is_number_unsigned() ||
-          found->get<std::uint64_t>() > 86'400'000) {
+          found->get<std::uint64_t>() > 86 '400' 000) {
         return absl::InvalidArgumentError("timeoutMs must be nonnegative");
       }
       timeout = absl::Milliseconds(found->get<std::uint64_t>());
@@ -2084,9 +2088,8 @@ absl::StatusOr<nlohmann::json> Command(
       }
       ABSL_RETURN_IF_ERROR(node->ResetReader());
     } else {
-      ABSL_ASSIGN_OR_RETURN(auto options,
-                            ReadReaderOptions(*found,
-                                              node->GetReaderOptions()));
+      ABSL_ASSIGN_OR_RETURN(
+          auto options, ReadReaderOptions(*found, node->GetReaderOptions()));
       ABSL_RETURN_IF_ERROR(operation == "node_reset_reader"
                                ? node->ResetReader(std::move(options))
                                : node->SetReaderOptions(std::move(options)));
@@ -2102,8 +2105,7 @@ absl::StatusOr<nlohmann::json> Command(
       return absl::InvalidArgumentError("writer options are required");
     }
     ABSL_ASSIGN_OR_RETURN(auto options,
-                          ReadWriterOptions(*found,
-                                            node->GetWriterOptions()));
+                          ReadWriterOptions(*found, node->GetWriterOptions()));
     ABSL_RETURN_IF_ERROR(node->SetWriterOptions(std::move(options)));
     return nlohmann::json::object();
   }

@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include <absl/container/inlined_vector.h>
 #include <absl/status/status.h>
 #include <absl/status/status_builder.h>
 #include <absl/status/status_macros.h>
@@ -36,8 +37,7 @@
 
 namespace a11::stores {
 
-struct ChunkStoreReader::LogicalState
-    : std::enable_shared_from_this<ChunkStoreReader::LogicalState> {
+struct ChunkStoreReader::LogicalState final : public LogicalChunkStoreReader {
   using NextResult = std::optional<data::NodeFragment>;
   using ReadyResult = std::optional<absl::StatusOr<NextResult>>;
 
@@ -60,8 +60,8 @@ struct ChunkStoreReader::LogicalState
   size_t issued ABSL_GUARDED_BY(issue_mu) = 0;
   a11::Task simple_barrier ABSL_GUARDED_BY(issue_mu);
   thread::Mutex readers_mu;
-  std::vector<Frame> frames ABSL_GUARDED_BY(mu);
-  std::vector<std::shared_ptr<ChunkStoreReader>> active
+  absl::InlinedVector<Frame, 1> frames ABSL_GUARDED_BY(mu);
+  absl::InlinedVector<std::shared_ptr<ChunkStoreReader>, 1> active
       ABSL_GUARDED_BY(readers_mu);
   std::atomic<bool> cancelled = false;
   ChunkStoreReaderOptions options;
@@ -75,21 +75,34 @@ struct ChunkStoreReader::LogicalState
   LogicalState(std::shared_ptr<ChunkStore> root,
                std::shared_ptr<ChunkStoreReader> reader,
                std::shared_ptr<ReferenceResolver> resolver,
-               ChunkStoreReaderOptions selected)
-      : frames{{std::move(root),
-                std::move(reader),
-                std::move(resolver),
-                std::nullopt,
-                {}}},
-        options(selected) {
+               ChunkStoreReaderOptions selected,
+               LogicalReaderResumeState resume_state = {})
+      : options(selected),
+        root_final(resume_state.root_final),
+        mimetype(std::move(resume_state.mimetype)) {
+    frames.push_back(Frame{
+        .store = std::move(root),
+        .reader = std::move(reader),
+        .resolver = std::move(resolver),
+        .remaining = std::nullopt,
+        .target_id = {},
+    });
     active.push_back(frames.front().reader);
   }
 
-  ~LogicalState() { Cancel(); }
+  ~LogicalState() { CancelImpl(); }
 
-  void Cancel() {
+  std::shared_ptr<LogicalState> SharedSelf() {
+    return std::static_pointer_cast<LogicalState>(shared_from_this());
+  }
+
+  std::weak_ptr<LogicalState> WeakSelf() {
+    return std::static_pointer_cast<LogicalState>(shared_from_this());
+  }
+
+  void CancelImpl() {
     cancelled.store(true, std::memory_order_release);
-    std::vector<std::shared_ptr<ChunkStoreReader>> readers;
+    absl::InlinedVector<std::shared_ptr<ChunkStoreReader>, 1> readers;
     {
       thread::MutexLock lock(&readers_mu);
       readers = active;
@@ -103,7 +116,7 @@ struct ChunkStoreReader::LogicalState
     }
   }
 
-  absl::Status Status() {
+  absl::Status StatusImpl() {
     thread::MutexLock lock(&mu);
     if (!status.ok() || frames.empty()) {
       return status;
@@ -111,7 +124,7 @@ struct ChunkStoreReader::LogicalState
     return frames.front().reader->GetStatus();
   }
 
-  bool SawFinal() {
+  bool SawFinalImpl() {
     thread::MutexLock lock(&mu);
     return root_final;
   }
@@ -175,6 +188,48 @@ struct ChunkStoreReader::LogicalState
     return std::nullopt;
   }
 
+  ReadyResult ApplySingleRootResult(
+      absl::StatusOr<NextResult> next,
+      std::shared_ptr<ChunkStoreReader>* absl_nonnull retired)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu) {
+    if (cancelled.load(std::memory_order_acquire)) {
+      return absl::StatusOr<NextResult>(
+          absl::CancelledError("Logical reader cancelled"));
+    }
+    if (!status.ok()) {
+      return absl::StatusOr<NextResult>(status);
+    }
+    if (!next.ok()) {
+      if (!absl::IsDeadlineExceeded(next.status())) {
+        status = next.status();
+      }
+      return absl::StatusOr<NextResult>(next.status());
+    }
+    if (!next->has_value()) {
+      if (!frames.empty()) {
+        *retired = frames.front().reader;
+        frames.clear();
+      }
+      {
+        thread::MutexLock readers_lock(&readers_mu);
+        active.clear();
+      }
+      ended = true;
+      return absl::StatusOr<NextResult>(NextResult{});
+    }
+    const auto* chunk = std::get_if<data::Chunk>(&(**next).data);
+    if (chunk != nullptr && (!chunk->IsNull() || !(**next).continued)) {
+      data::NodeFragment fragment = std::move(**next);
+      if (!fragment.continued) {
+        root_final = true;
+      }
+      return absl::StatusOr<NextResult>(
+          AcceptChunk(std::move(fragment)).result);
+    }
+    prefetched = std::move(next);
+    return std::nullopt;
+  }
+
   std::optional<a11::Future<NextResult>> TryNextWithoutFiber(
       absl::Duration timeout) {
     std::shared_ptr<ChunkStoreReader> reader;
@@ -185,79 +240,71 @@ struct ChunkStoreReader::LogicalState
       }
       reader = frames.front().reader;
     }
-    auto completion = std::make_shared<a11::Promise<NextResult>>();
-    auto result = completion->future();
-    completion
-        ->SetCancellationCallback([weak = weak_from_this()] {
-          if (auto self = weak.lock()) {
-            self->Cancel();
-          }
-        })
-        .IgnoreError();
-    const auto deadline = timeout == absl::InfiniteDuration()
-                              ? absl::InfiniteFuture()
-                              : absl::Now() + timeout;
-    reader->Next(timeout).OnReady([self = shared_from_this(), completion,
-                                   deadline](
-                                      const absl::StatusOr<NextResult>& next) {
+
+    if (std::optional<absl::StatusOr<NextResult>> sync = reader->TryNextSync();
+        sync.has_value()) {
       ReadyResult accepted;
       std::shared_ptr<ChunkStoreReader> retired;
       {
-        thread::MutexLock lock(&self->mu);
-        if (self->cancelled.load(std::memory_order_acquire)) {
-          accepted = absl::StatusOr<NextResult>(
-              absl::CancelledError("Logical reader cancelled"));
-        } else if (!self->status.ok()) {
-          accepted = absl::StatusOr<NextResult>(self->status);
-        } else if (!next.ok()) {
-          if (!absl::IsDeadlineExceeded(next.status())) {
-            self->status = next.status();
-          }
-          accepted = absl::StatusOr<NextResult>(next.status());
-        } else if (!next->has_value()) {
-          retired = self->frames.front().reader;
-          self->frames.clear();
-          {
-            thread::MutexLock readers_lock(&self->readers_mu);
-            self->active.clear();
-          }
-          self->ended = true;
-          accepted = absl::StatusOr<NextResult>(NextResult{});
-        } else if (const auto* chunk = std::get_if<data::Chunk>(&(**next).data);
-                   chunk != nullptr &&
-                   (!chunk->IsNull() || !(**next).continued)) {
-          auto fragment = **next;
-          if (!fragment.continued) {
-            self->root_final = true;
-          }
-          accepted = absl::StatusOr<NextResult>(
-              self->AcceptChunk(std::move(fragment)).result);
-        } else {
-          self->prefetched = next;
-        }
+        thread::MutexLock lock(&mu);
+        accepted = ApplySingleRootResult(std::move(*sync), &retired);
       }
       if (retired != nullptr) {
         retired->Cancel();
       }
       if (accepted.has_value()) {
-        completion->SetResult(*std::move(accepted)).IgnoreError();
-        return;
+        return a11::CompletedFuture<NextResult>(*std::move(accepted));
       }
-      auto followed = a11::Submit<NextResult>([self, deadline] {
-        const auto remaining =
-            deadline == absl::InfiniteFuture()
-                ? absl::InfiniteDuration()
-                : std::max(absl::ZeroDuration(), deadline - absl::Now());
-        return self->Next(remaining);
-      });
-      followed.OnReady([completion](const absl::StatusOr<NextResult>& value) {
-        completion->SetResult(value).IgnoreError();
-      });
-    });
+      // A NodeRef or non-final null chunk was parked in `prefetched`; let
+      // Next() dispatch to the fiber traversal.
+      return std::nullopt;
+    }
+
+    a11::Promise<NextResult> completion;
+    a11::Future<NextResult> result = completion.future();
+    completion
+        .SetCancellationCallback([weak = WeakSelf()] {
+          if (auto self = weak.lock()) {
+            self->CancelImpl();
+          }
+        })
+        .IgnoreError();
+    const absl::Time deadline = timeout == absl::InfiniteDuration()
+                                    ? absl::InfiniteFuture()
+                                    : absl::Now() + timeout;
+    reader->Next(timeout).OnReady(
+        [self = SharedSelf(), completion = std::move(completion),
+         deadline](const absl::StatusOr<NextResult>& next) mutable {
+          ReadyResult accepted;
+          std::shared_ptr<ChunkStoreReader> retired;
+          {
+            thread::MutexLock lock(&self->mu);
+            accepted = self->ApplySingleRootResult(next, &retired);
+          }
+          if (retired != nullptr) {
+            retired->Cancel();
+          }
+          if (accepted.has_value()) {
+            completion.SetResult(*std::move(accepted)).IgnoreError();
+            return;
+          }
+          auto followed = a11::Submit<NextResult>([self, deadline] {
+            const absl::Duration remaining =
+                deadline == absl::InfiniteFuture()
+                    ? absl::InfiniteDuration()
+                    : std::max(absl::ZeroDuration(), deadline - absl::Now());
+            return self->NextBlocking(remaining);
+          });
+          followed.OnReady(
+              [completion = std::move(completion)](
+                  const absl::StatusOr<NextResult>& value) mutable {
+                completion.SetResult(value).IgnoreError();
+              });
+        });
     return result;
   }
 
-  absl::StatusOr<std::optional<data::NodeFragment>> Next(
+  absl::StatusOr<std::optional<data::NodeFragment>> NextBlocking(
       absl::Duration timeout) {
     thread::MutexLock lock(&mu);
     if (!status.ok()) {
@@ -367,7 +414,8 @@ struct ChunkStoreReader::LogicalState
         child_options.max_chunks_to_read.reset();
         child_options.sticky_mimetype = false;
         child_options.num_chunks_to_buffer = 0;
-        auto child = ChunkStoreReader::Create(target->store, child_options);
+        auto child = ChunkStoreReader::CreateInternal(
+            target->store, child_options, nullptr, /*start_immediately=*/false);
         if (!child.ok()) {
           status = child.status();
           return status;
@@ -395,47 +443,60 @@ struct ChunkStoreReader::LogicalHolder {
   std::shared_ptr<LogicalChunkStoreReader> state ABSL_GUARDED_BY(mu);
 };
 
+ChunkStoreReader::LogicalState* absl_nonnull LogicalChunkStoreReader::state() {
+  return static_cast<ChunkStoreReader::LogicalState*>(this);
+}
+
+const ChunkStoreReader::LogicalState* absl_nonnull
+LogicalChunkStoreReader::state() const {
+  return static_cast<const ChunkStoreReader::LogicalState*>(this);
+}
+
 absl::StatusOr<std::shared_ptr<LogicalChunkStoreReader>>
 LogicalChunkStoreReader::Create(std::shared_ptr<ChunkStore> store,
                                 ChunkStoreReaderOptions options,
                                 std::shared_ptr<ReferenceResolver> resolver) {
+  return CreateWithResumeState(std::move(store), options, std::move(resolver),
+                               {});
+}
+
+absl::StatusOr<std::shared_ptr<LogicalChunkStoreReader>>
+LogicalChunkStoreReader::CreateWithResumeState(
+    std::shared_ptr<ChunkStore> store, ChunkStoreReaderOptions options,
+    std::shared_ptr<ReferenceResolver> resolver,
+    LogicalReaderResumeState resume_state) {
   ABSL_RETURN_IF_ERROR(options.Validate());
   auto raw_options = options;
   raw_options.max_chunks_to_read.reset();
   raw_options.sticky_mimetype = false;
-  auto raw = ChunkStoreReader::Create(store, raw_options);
+  auto raw = ChunkStoreReader::CreateInternal(store, raw_options, nullptr,
+                                              /*start_immediately=*/false);
   if (!raw.ok()) {
     return raw.status();
   }
-  auto state = std::make_shared<ChunkStoreReader::LogicalState>(
-      std::move(store), *raw, std::move(resolver), options);
-
-  struct MakeSharedEnabler final : LogicalChunkStoreReader {
-    explicit MakeSharedEnabler(
-        std::shared_ptr<ChunkStoreReader::LogicalState> state)
-        : LogicalChunkStoreReader(std::move(state)) {}
-  };
-
-  return std::make_shared<MakeSharedEnabler>(std::move(state));
+  return std::make_shared<ChunkStoreReader::LogicalState>(
+      std::move(store), std::move(*raw), std::move(resolver), options,
+      std::move(resume_state));
 }
 
 void LogicalChunkStoreReader::Cancel() {
-  state_->Cancel();
+  state()->CancelImpl();
 }
 
 absl::Status LogicalChunkStoreReader::GetStatus() const {
-  return state_->Status();
+  return const_cast<ChunkStoreReader::LogicalState*>(state())->StatusImpl();
 }
 
 bool LogicalChunkStoreReader::SawFinal() const {
-  return state_->SawFinal();
+  return const_cast<ChunkStoreReader::LogicalState*>(state())->SawFinalImpl();
 }
 
 ChunkStoreReader::~ChunkStoreReader() {
   delete logical_holder_.load(std::memory_order_relaxed);
 }
 
-ChunkStoreReader::LogicalHolder* ChunkStoreReader::GetLogicalHolder() {
+ChunkStoreReader::LogicalHolder* absl_nonnull
+ChunkStoreReader::GetLogicalHolder() {
   auto holder = logical_holder_.load(std::memory_order_acquire);
   if (holder != nullptr) {
     return holder;
@@ -525,41 +586,49 @@ a11::Future<std::optional<data::NodeFragment>> LogicalChunkStoreReader::Next(
     return a11::FailedFuture<std::optional<data::NodeFragment>>(
         absl::InvalidArgumentError("timeout must be non-negative or infinite"));
   }
-  auto state = state_;
+  ChunkStoreReader::LogicalState* self = state();
   a11::Future<ChunkStoreReader::LogicalState::NextResult> pending;
   {
-    thread::MutexLock lock(&state->issue_mu);
-    if (state->issued == 0) {
-      ChunkStoreReader::LogicalState::ReadyResult ready = state->TryNextReady();
+    thread::MutexLock lock(&self->issue_mu);
+    if (self->issued == 0) {
+      ChunkStoreReader::LogicalState::ReadyResult ready = self->TryNextReady();
       if (ready.has_value()) {
         return a11::CompletedFuture<ChunkStoreReader::LogicalState::NextResult>(
             *std::move(ready));
       }
     }
-    if (state->issued++ == 0) {
-      if (auto simple = state->TryNextWithoutFiber(timeout)) {
+    if (self->issued++ == 0) {
+      if (auto simple = self->TryNextWithoutFiber(timeout)) {
         pending = std::move(*simple);
-        state->simple_barrier =
+        if (pending.IsReady()) {
+          --self->issued;
+          return pending;
+        }
+        self->simple_barrier =
             a11::Then(pending, [](const auto&) -> absl::StatusOr<a11::Unit> {
               return a11::Unit{};
             });
       }
     }
     if (!pending.valid()) {
+      std::shared_ptr<ChunkStoreReader::LogicalState> shared =
+          self->SharedSelf();
       pending = a11::Submit<ChunkStoreReader::LogicalState::NextResult>(
-          [state, timeout, barrier = state->simple_barrier]()
+          [shared = std::move(shared), timeout,
+           barrier = self->simple_barrier]()
               -> absl::StatusOr<ChunkStoreReader::LogicalState::NextResult> {
             if (barrier.valid()) {
               ABSL_RETURN_IF_ERROR(barrier.Await().status());
             }
-            return state->Next(timeout);
+            return shared->NextBlocking(timeout);
           });
     }
   }
-  pending.OnReady([state](const auto&) {
-    thread::MutexLock lock(&state->issue_mu);
-    if (--state->issued == 0) {
-      state->simple_barrier = {};
+  std::shared_ptr<ChunkStoreReader::LogicalState> shared = self->SharedSelf();
+  pending.OnReady([shared = std::move(shared)](const auto&) {
+    thread::MutexLock lock(&shared->issue_mu);
+    if (--shared->issued == 0) {
+      shared->simple_barrier = {};
     }
   });
   return pending;
@@ -594,14 +663,14 @@ LogicalChunkStoreReader::NextMany(size_t limit, absl::Duration timeout) {
     return a11::FailedFuture<Batch>(
         absl::InvalidArgumentError("timeout must be non-negative or infinite"));
   }
-  auto state = state_;
+  ChunkStoreReader::LogicalState* self = state();
   a11::Future<Batch> pending;
   {
-    thread::MutexLock lock(&state->issue_mu);
-    if (state->issued == 0) {
+    thread::MutexLock lock(&self->issue_mu);
+    if (self->issued == 0) {
       Batch result;
       for (size_t index = 0; index < limit; ++index) {
-        auto next = state->TryNextReady();
+        auto next = self->TryNextReady();
         if (!next.has_value()) {
           break;
         }
@@ -620,18 +689,19 @@ LogicalChunkStoreReader::NextMany(size_t limit, absl::Duration timeout) {
         return a11::CompletedFuture<Batch>(std::move(result));
       }
     }
-    ++state->issued;
+    ++self->issued;
+    std::shared_ptr<ChunkStoreReader::LogicalState> shared = self->SharedSelf();
     pending = a11::Submit<Batch>(
-        [state, limit, timeout,
-         barrier = state->simple_barrier]() -> absl::StatusOr<Batch> {
+        [shared = std::move(shared), limit, timeout,
+         barrier = self->simple_barrier]() -> absl::StatusOr<Batch> {
           if (barrier.valid()) {
             ABSL_RETURN_IF_ERROR(barrier.Await().status());
           }
           Batch result;
           result.reserve(std::min(limit, size_t{32}));
           for (size_t index = 0; index < limit; ++index) {
-            auto next =
-                state->Next(index == 0 ? timeout : absl::ZeroDuration());
+            auto next = shared->NextBlocking(index == 0 ? timeout
+                                                        : absl::ZeroDuration());
             if (!next.ok()) {
               if (!result.empty() && absl::IsDeadlineExceeded(next.status())) {
                 break;
@@ -646,10 +716,11 @@ LogicalChunkStoreReader::NextMany(size_t limit, absl::Duration timeout) {
           return result;
         });
   }
-  pending.OnReady([state](const auto&) {
-    thread::MutexLock lock(&state->issue_mu);
-    if (--state->issued == 0) {
-      state->simple_barrier = {};
+  std::shared_ptr<ChunkStoreReader::LogicalState> shared = self->SharedSelf();
+  pending.OnReady([shared = std::move(shared)](const auto&) {
+    thread::MutexLock lock(&shared->issue_mu);
+    if (--shared->issued == 0) {
+      shared->simple_barrier = {};
     }
   });
   return pending;

@@ -209,7 +209,7 @@ Outcome RunFlow(std::string_view source, std::string_view name,
     return outcome;
   }
   absl::StatusOr<std::shared_ptr<nodes::NodeMap>> map =
-      nodes::NodeMap::Create();
+      nodes::NodeMap::CreateShared();
   if (!map.ok()) {
     outcome.status = map.status();
     return outcome;
@@ -395,7 +395,7 @@ flow main {
   ASSERT_TRUE(schema.ok()) << schema.status();
   auto handler = MakeHandler(*program, "main");
   ASSERT_TRUE(handler.ok()) << handler.status();
-  auto map = nodes::NodeMap::Create();
+  auto map = nodes::NodeMap::CreateShared();
   ASSERT_TRUE(map.ok()) << map.status();
   auto action = actions::Action::Create(*schema, "flow", *handler, *map,
                                         nullptr, nullptr, actions);

@@ -31,6 +31,7 @@
 #include <optional>
 #include <variant>
 
+#include <absl/base/nullability.h>
 #include <absl/status/status.h>
 #include <absl/status/statusor.h>
 
@@ -41,6 +42,10 @@
 namespace a11::net {
 class WireStream;
 }  // namespace a11::net
+
+namespace a11::nodes {
+class AsyncNode;
+}  // namespace a11::nodes
 
 namespace a11::stores {
 
@@ -99,7 +104,7 @@ struct ChunkStoreWrite {
  * though most code reaches one through a node. State is reference-counted and
  * held via shared_ptr.
  */
-class ChunkStoreWriter {
+class ChunkStoreWriter : public std::enable_shared_from_this<ChunkStoreWriter> {
  public:
   using ReferenceRewriter =
       std::function<absl::StatusOr<data::NodeRef>(const data::NodeRef&)>;
@@ -199,6 +204,18 @@ class ChunkStoreWriter {
   a11::Future<std::uint32_t> PutReference(
       data::NodeRef reference, std::optional<std::uint32_t> seq = std::nullopt,
       bool final = false);
+
+  /// Synchronous fast path for writing one chunk when the backing store
+  /// supports it and the writer is idle with no attached streams. Returns
+  /// nullopt without moving from `*chunk` when the async path is needed.
+  std::optional<absl::StatusOr<std::uint32_t>> TryPutChunkSync(
+      data::Chunk* absl_nonnull chunk,
+      std::optional<std::uint32_t> seq = std::nullopt, bool final = false);
+  /// Synchronous fast path for writing one reference; leaves `*reference`
+  /// untouched when returning nullopt.
+  std::optional<absl::StatusOr<std::uint32_t>> TryPutReferenceSync(
+      data::NodeRef* absl_nonnull reference,
+      std::optional<std::uint32_t> seq = std::nullopt, bool final = false);
 
   /// @return The writer's terminal status, or empty while still open.
   [[nodiscard]] std::optional<absl::Status> GetStatus() const;
@@ -303,15 +320,21 @@ class ChunkStoreWriter {
   [[nodiscard]] size_t queue_size() const;
 
  private:
+  friend class a11::nodes::AsyncNode;
+
+  static absl::StatusOr<std::shared_ptr<ChunkStoreWriter>> CreateSettled(
+      std::shared_ptr<ChunkStore> store, ChunkStoreWriterOptions options,
+      absl::Status terminal_status, std::optional<absl::Status> abort_status,
+      bool closed, bool cancelled);
+
   struct State;
+  State* absl_nonnull state();
+  const State* absl_nonnull state() const;
   ChunkStoreWrite EnqueuePayload(
       std::variant<data::Chunk, data::NodeRef> payload,
       std::optional<std::uint32_t> seq, bool final, bool ensure_started);
 
-  explicit ChunkStoreWriter(std::shared_ptr<State> state)
-      : state_(std::move(state)) {}
-
-  std::shared_ptr<State> state_;
+  ChunkStoreWriter() = default;
 };
 
 }  // namespace a11::stores

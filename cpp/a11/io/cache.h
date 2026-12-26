@@ -30,6 +30,7 @@
 #include <memory>
 #include <vector>
 
+#include "a11/factory.h"
 #include "a11/io/source.h"
 
 namespace a11::io {
@@ -51,10 +52,12 @@ struct RangeCacheStatistics {
 /// require external serialization. The caller pins a revision and invalidates
 /// before changing it; short reads are filled and failures are not cached.
 /// The source and configured Control ancestors outlive the cache.
-class RangeCache final : public RandomAccess {
+class RangeCache final : public RandomAccess, public a11::Factory<RangeCache> {
+  friend class a11::Factory<RangeCache>;
+
  public:
-  static absl::StatusOr<std::unique_ptr<RangeCache>> Create(
-      const RandomAccess& source, RangeCacheOptions options = {});
+  RangeCache(const RangeCache&) = delete;
+  RangeCache& operator=(const RangeCache&) = delete;
   absl::StatusOr<size_t> ReadAt(Offset offset,
                                 MutableBytes bytes) const override;
   /// Returns a retained view up to the end of one page. No coalescing or copy.
@@ -68,8 +71,11 @@ class RangeCache final : public RandomAccess {
   RangeCacheStatistics statistics() const { return statistics_; }
 
  private:
-  RangeCache(const RandomAccess& source, RangeCacheOptions options)
+  explicit RangeCache(const RandomAccess& source,
+                      RangeCacheOptions options = {})
       : source_(source), options_(options) {}
+
+  absl::Status Initialize();
 
   struct Page {
     Offset offset = 0;

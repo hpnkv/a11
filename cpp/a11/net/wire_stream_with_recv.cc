@@ -56,16 +56,15 @@ struct WireStreamWithRecv::State {
       std::make_shared<thread::PermanentEvent>();
 };
 
-absl::StatusOr<std::shared_ptr<WireStreamWithRecv>> WireStreamWithRecv::Create(
-    std::shared_ptr<WireStream> stream) {
-  if (stream == nullptr) {
+WireStreamWithRecv::WireStreamWithRecv(std::shared_ptr<WireStream> stream)
+    : stream_(std::move(stream)), state_(std::make_shared<State>()) {}
+
+absl::Status WireStreamWithRecv::Initialize() {
+  if (stream_ == nullptr) {
     return absl::InvalidArgumentError("stream must not be null");
   }
-  std::string id;
-  id = stream->GetId();
-  return std::make_shared<WireStreamWithRecv>(ConstructorToken{},
-                                              std::move(stream), std::move(id),
-                                              std::make_shared<State>());
+  id_ = stream_->GetId();
+  return absl::OkStatus();
 }
 
 absl::Status WireStreamWithRecv::Send(data::WireMessage message) {

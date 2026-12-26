@@ -21,16 +21,17 @@
 #include <absl/status/statusor.h>
 
 #include "a11/concurrency/future.h"
+#include "a11/factory.h"
 
 namespace a11::process::internal {
 
-/// A libuv-owned pipe or terminal endpoint. Adopt consumes the descriptor, including
-/// errors. Descriptor release follows the uv close callback, preventing reuse
-/// while an old watcher remains registered.
-class Pipe {
+/// A libuv-owned pipe or terminal endpoint. Create/CreateUnique consumes the
+/// descriptor, including on errors. Descriptor release follows the uv close
+/// callback, preventing reuse while an old watcher remains registered.
+class Pipe final : public a11::Factory<Pipe> {
+  friend class a11::Factory<Pipe>;
+
  public:
-  static absl::StatusOr<std::unique_ptr<Pipe>> Adopt(int descriptor,
-                                                     bool readable);
   ~Pipe();
   Pipe(const Pipe&) = delete;
   Pipe& operator=(const Pipe&) = delete;
@@ -40,8 +41,11 @@ class Pipe {
 
  private:
   struct State;
-  explicit Pipe(std::shared_ptr<State> state);
+  Pipe(int descriptor, bool readable);
+  absl::Status Initialize();
   std::shared_ptr<State> state_;
+  int descriptor_ = -1;
+  bool readable_ = false;
 };
 
 }  // namespace a11::process::internal

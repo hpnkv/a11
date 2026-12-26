@@ -94,14 +94,15 @@ TEST(AudioSerializationTest, RejectsOverflowingAudioDimensions) {
   buffer.num_frames = 2;
   EXPECT_FALSE(A11ToMsgpackBytes(buffer).ok());
 
-  data::MsgpackWriter writer;
-  ASSERT_TRUE(writer.PackBinary("").ok());
-  writer.PackUint(buffer.num_channels);
-  writer.PackUint(buffer.num_frames);
-  ASSERT_TRUE(writer.Pack(16000.0).ok());
-  writer.PackNil();
+  auto writer = data::MsgpackWriter::Create();
+  ASSERT_TRUE(writer.ok()) << writer.status();
+  ASSERT_TRUE(writer->PackBinary("").ok());
+  writer->PackUint(buffer.num_channels);
+  writer->PackUint(buffer.num_frames);
+  ASSERT_TRUE(writer->Pack(16000.0).ok());
+  writer->PackNil();
   EXPECT_FALSE(
-      A11FromMsgpackBytes(data::TypeTag<AudioBuffer>{}, writer.TakeBytes())
+      A11FromMsgpackBytes(data::TypeTag<AudioBuffer>{}, writer->TakeBytes())
           .ok());
 }
 

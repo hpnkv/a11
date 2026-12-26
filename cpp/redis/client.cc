@@ -28,6 +28,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <uvw.hpp>
@@ -45,6 +46,12 @@
 #include <absl/strings/str_cat.h>
 #include <absl/time/clock.h>
 #include <absl/time/time.h>
+#include <hiredis/async.h>
+#include <hiredis/hiredis.h>
+#include <hiredis/read.h>
+#include <uv.h>
+#include <uvw/async.h>
+#include <uvw/loop.h>
 #if __has_include(<hiredis/adapters/libuv.h>)
 #include <hiredis/adapters/libuv.h>
 #else
@@ -309,8 +316,23 @@ struct PendingResult {
   }
 };
 
+bool IsNoScriptError(const absl::Status& status) {
+  if (!absl::IsNotFound(status)) {
+    return false;
+  }
+  const std::optional<absl::Cord> payload =
+      status.GetPayload(kRedisErrorPayload);
+  if (!payload.has_value()) {
+    return false;
+  }
+  return absl::StartsWithIgnoreCase(std::string(*payload), "NOSCRIPT");
+}
+
 struct CommandRequest : PendingResult<Reply> {
   std::vector<std::string> parts;
+  std::shared_ptr<const std::string> fallback_script;
+  std::weak_ptr<Client::Impl> fallback_impl;
+  bool use_fallback_script = false;
 };
 
 struct CommandToken {
@@ -318,23 +340,7 @@ struct CommandToken {
 };
 
 void CommandCallback(redisAsyncContext* context, void* hiredis_reply,
-                     void* private_data) {
-  std::unique_ptr<CommandToken> token(static_cast<CommandToken*>(private_data));
-  if (token == nullptr || token->request == nullptr ||
-      token->request->completed.load(std::memory_order_acquire)) {
-    return;
-  }
-  if (hiredis_reply == nullptr) {
-    const std::string detail = context == nullptr || context->errstr == nullptr
-                                   ? "connection closed"
-                                   : context->errstr;
-    token->request->Fail(
-        absl::UnavailableError(absl::StrCat("Redis command failed: ", detail)));
-    return;
-  }
-  token->request->Complete(
-      ParseReply(static_cast<const redisReply*>(hiredis_reply)));
-}
+                     void* private_data);
 
 thread::Mutex& DefaultClientMutex() {
   static absl::NoDestructor<thread::Mutex> mu;
@@ -932,9 +938,15 @@ struct Client::Impl : public std::enable_shared_from_this<Client::Impl> {
     std::vector<size_t> lengths;
     values.reserve(request->parts.size());
     lengths.reserve(request->parts.size());
-    for (const std::string& part : request->parts) {
-      values.push_back(part.data());
-      lengths.push_back(part.size());
+    for (size_t index = 0; index < request->parts.size(); ++index) {
+      if (index == 1 && request->use_fallback_script &&
+          request->fallback_script != nullptr) {
+        values.push_back(request->fallback_script->data());
+        lengths.push_back(request->fallback_script->size());
+      } else {
+        values.push_back(request->parts[index].data());
+        lengths.push_back(request->parts[index].size());
+      }
     }
     auto* token = new CommandToken{.request = request};
     const int result = redisAsyncCommandArgv(
@@ -1171,6 +1183,41 @@ struct Client::Impl : public std::enable_shared_from_this<Client::Impl> {
   absl::flat_hash_map<std::string, Channel> channels;
 };
 
+namespace {
+
+void CommandCallback(redisAsyncContext* context, void* hiredis_reply,
+                     void* private_data) {
+  std::unique_ptr<CommandToken> token(static_cast<CommandToken*>(private_data));
+  if (token == nullptr || token->request == nullptr ||
+      token->request->completed.load(std::memory_order_acquire)) {
+    return;
+  }
+  if (hiredis_reply == nullptr) {
+    const std::string detail = context == nullptr || context->errstr == nullptr
+                                   ? "connection closed"
+                                   : context->errstr;
+    token->request->Fail(
+        absl::UnavailableError(absl::StrCat("Redis command failed: ", detail)));
+    return;
+  }
+  absl::StatusOr<Reply> parsed =
+      ParseReply(static_cast<const redisReply*>(hiredis_reply));
+  if (!parsed.ok() && IsNoScriptError(parsed.status()) &&
+      token->request->fallback_script != nullptr &&
+      !token->request->use_fallback_script) {
+    if (const std::shared_ptr<Client::Impl> impl =
+            token->request->fallback_impl.lock()) {
+      token->request->parts[0] = "EVAL";
+      token->request->use_fallback_script = true;
+      impl->SendCommand(token->request);
+      return;
+    }
+  }
+  token->request->Complete(std::move(parsed));
+}
+
+}  // namespace
+
 Subscription::~Subscription() {
   if (state_ == nullptr) {
     return;
@@ -1197,14 +1244,18 @@ a11::Future<std::uint64_t> Subscription::Wait(std::uint64_t after,
   return state_->Wait(after, deadline);
 }
 
-Client::Client(ClientOptions options)
-    : impl_(std::make_shared<Impl>(std::move(options))) {}
+Client::Client(ClientOptions options) : init_options_(std::move(options)) {}
 
-absl::StatusOr<std::shared_ptr<Client>> Client::Create(ClientOptions options) {
-  ABSL_RETURN_IF_ERROR(options.Validate());
-  std::shared_ptr<Client> client(new Client(std::move(options)));
-  client->impl_->Start();
-  return client;
+absl::Status Client::Initialize() {
+  ABSL_RETURN_IF_ERROR(init_options_.Validate());
+  impl_ = std::make_shared<Impl>(std::move(init_options_));
+  impl_->Start();
+  return absl::OkStatus();
+}
+
+absl::StatusOr<std::shared_ptr<Client>> Client::CreateShared(
+    ClientOptions options) {
+  return a11::Factory<Client>::CreateShared(std::move(options));
 }
 
 Client::~Client() {
@@ -1290,6 +1341,94 @@ a11::Future<Reply> Client::Eval(std::string script,
   return Command(std::move(command), deadline);
 }
 
+a11::Future<Reply> Client::EvalSha(std::string_view sha1,
+                                   absl::Span<const std::string> keys,
+                                   std::vector<std::string> arguments,
+                                   absl::Time deadline) {
+  if (sha1.empty()) {
+    return a11::FailedFuture<Reply>(
+        absl::InvalidArgumentError("Redis script SHA1 must not be empty"));
+  }
+  std::vector<std::string> command;
+  command.reserve(keys.size() + arguments.size() + 3);
+  command.emplace_back("EVALSHA");
+  command.emplace_back(sha1);
+  command.push_back(std::to_string(keys.size()));
+  for (const std::string& key : keys) {
+    command.push_back(key);
+  }
+  for (std::string& argument : arguments) {
+    command.push_back(std::move(argument));
+  }
+  return Command(std::move(command), deadline);
+}
+
+a11::Future<Reply> Client::EvalShaWithFallback(
+    std::string_view sha1, std::shared_ptr<const std::string> script,
+    absl::Span<const std::string> keys, std::vector<std::string> arguments,
+    absl::Time deadline) {
+  if (sha1.empty()) {
+    return a11::FailedFuture<Reply>(
+        absl::InvalidArgumentError("Redis script SHA1 must not be empty"));
+  }
+  if (script == nullptr || script->empty()) {
+    return a11::FailedFuture<Reply>(
+        absl::InvalidArgumentError("Redis script must not be empty"));
+  }
+  const size_t total_parts = keys.size() + arguments.size() + 3;
+  if (total_parts > static_cast<size_t>(std::numeric_limits<int>::max())) {
+    return a11::FailedFuture<Reply>(
+        absl::ResourceExhaustedError("Redis command has too many arguments"));
+  }
+  auto request = std::make_shared<CommandRequest>();
+  request->parts.reserve(total_parts);
+  request->parts.emplace_back("EVALSHA");
+  request->parts.emplace_back(sha1);
+  request->parts.push_back(std::to_string(keys.size()));
+  for (const std::string& key : keys) {
+    request->parts.push_back(key);
+  }
+  for (std::string& argument : arguments) {
+    request->parts.push_back(std::move(argument));
+  }
+  request->fallback_script = std::move(script);
+  request->fallback_impl = impl_;
+
+  a11::Future<Reply> future = request->promise.future();
+  const std::weak_ptr<CommandRequest> weak_request = request;
+  request->promise
+      .SetCancellationCallback([weak_request] {
+        if (const std::shared_ptr<CommandRequest> pending =
+                weak_request.lock()) {
+          pending->Fail(absl::CancelledError("Redis command was cancelled"));
+        }
+      })
+      .IgnoreError();
+
+  const absl::Time timeout_deadline =
+      impl_->options.command_timeout == absl::InfiniteDuration()
+          ? absl::InfiniteFuture()
+          : absl::Now() + impl_->options.command_timeout;
+  if (deadline == absl::InfiniteFuture() || timeout_deadline < deadline) {
+    deadline = timeout_deadline;
+  }
+  if (deadline != absl::InfiniteFuture()) {
+    thread::PostAt(deadline, [weak_request] {
+      if (const std::shared_ptr<CommandRequest> pending = weak_request.lock()) {
+        pending->Fail(absl::DeadlineExceededError(
+            "Redis command did not complete before the deadline"));
+      }
+    });
+  }
+
+  absl::Status queued = RedisIoLoop::Instance().Post(
+      [impl = impl_, request] { impl->QueueOrSend(request); });
+  if (!queued.ok()) {
+    request->Fail(std::move(queued));
+  }
+  return future;
+}
+
 a11::Future<std::shared_ptr<Subscription>> Client::Subscribe(
     std::string channel, absl::Time deadline) {
   if (channel.empty()) {
@@ -1372,7 +1511,7 @@ absl::StatusOr<std::shared_ptr<Client>> DefaultClient() {
   }
   ABSL_ASSIGN_OR_RETURN(ClientOptions options,
                         ClientOptions::FromEnvironment());
-  ABSL_ASSIGN_OR_RETURN(stored, Client::Create(std::move(options)));
+  ABSL_ASSIGN_OR_RETURN(stored, Client::CreateShared(std::move(options)));
   return stored;
 }
 

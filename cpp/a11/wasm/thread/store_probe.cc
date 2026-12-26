@@ -19,7 +19,7 @@
 #include "a11/stores/local_chunk_store.h"
 
 int main() {
-  auto store = a11::stores::LocalChunkStore::Create("probe");
+  auto store = a11::stores::LocalChunkStore::CreateShared("probe");
   if (!store.ok()) {
     return 1;
   }

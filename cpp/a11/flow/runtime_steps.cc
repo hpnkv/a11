@@ -38,8 +38,7 @@ absl::Status Scope::Execute(StepId step) {
           const auto parent = graph().refs[one.destination].subject_step;
           ABSL_RETURN_IF_ERROR(OperationDone(parent));
         }
-        std::vector<ItemPtr> batch;
-        batch.reserve(kQueueDepth);
+        absl::InlinedVector<ItemPtr, kQueueDepth> batch;
         size_t literal_bytes = 0;
         const auto flush = [&]() -> absl::Status {
           for (auto* destination : destinations) {

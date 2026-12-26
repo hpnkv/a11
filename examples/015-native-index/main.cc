@@ -23,18 +23,21 @@
 
 absl::Status Run(std::string input, std::string checkpoint) {
   a11::search::IndexWorkBudget work;
-  a11::search::TrigramBuilder builder({.max_memory_bytes = 256 * 1024 * 1024,
-                                       .max_workspace_bytes = 16 * 1024 * 1024,
-                                       .work = &work});
+  A11_CREATE_OR_RETURN(
+      auto builder,
+      a11::search::TrigramBuilder::Create(
+          a11::search::IndexLimits{.max_memory_bytes = 256 * 1024 * 1024,
+                                   .max_workspace_bytes = 16 * 1024 * 1024,
+                                   .work = &work}));
   a11::search::IndexSourceOptions options;
   options.input.max_bytes = 1024ULL * 1024 * 1024;
-  const auto indexed = a11::search::IndexFile(input, 1, builder, options);
+  const auto indexed = a11::search::IndexFile(input, 1, *builder, options);
   ABSL_RETURN_IF_ERROR(indexed.status);
   if (!indexed.complete()) {
     return absl::ResourceExhaustedError(
         "Input exceeds the index byte allowance");
   }
-  ABSL_ASSIGN_OR_RETURN(auto snapshot, builder.Finish());
+  ABSL_ASSIGN_OR_RETURN(auto snapshot, builder->Finish());
   ABSL_RETURN_IF_ERROR(snapshot.Checkpoint(checkpoint));
   std::printf("%llu bytes, %zu postings, %llu accounted storage bytes\n",
               static_cast<unsigned long long>(indexed.bytes_read),

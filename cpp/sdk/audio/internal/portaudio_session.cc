@@ -19,6 +19,7 @@
 #include <string_view>
 
 #include <absl/status/status.h>
+#include <absl/status/status_macros.h>
 #include <absl/status/statusor.h>
 #include <absl/strings/str_cat.h>
 #include <portaudio.h>
@@ -46,6 +47,15 @@ absl::Status PaErrorToStatus(std::string_view context, PaError error) {
       absl::StrCat(context, ": ", text == nullptr ? "unknown error" : text));
 }
 
+absl::Status PortAudioSession::Initialize() {
+  const PaError error = Pa_Initialize();
+  if (error != paNoError) {
+    return PaErrorToStatus("Pa_Initialize", error);
+  }
+  initialized_ = true;
+  return absl::OkStatus();
+}
+
 absl::StatusOr<std::shared_ptr<PortAudioSession>> PortAudioSession::Acquire() {
   // Serialize initialization with the final holder's teardown. PortAudio's
   // global Pa_Initialize/Pa_Terminate state is not safe to transition in both
@@ -54,16 +64,16 @@ absl::StatusOr<std::shared_ptr<PortAudioSession>> PortAudioSession::Acquire() {
   if (std::shared_ptr<PortAudioSession> existing = SessionCache().lock()) {
     return existing;
   }
-  const PaError error = Pa_Initialize();
-  if (error != paNoError) {
-    return PaErrorToStatus("Pa_Initialize", error);
-  }
-  std::shared_ptr<PortAudioSession> session(new PortAudioSession());
+  ABSL_ASSIGN_OR_RETURN(std::shared_ptr<PortAudioSession> session,
+                        CreateShared());
   SessionCache() = session;
   return session;
 }
 
 PortAudioSession::~PortAudioSession() {
+  if (!initialized_) {
+    return;
+  }
   thread::MutexLock lock(&SessionMutex());
   Pa_Terminate();
 }

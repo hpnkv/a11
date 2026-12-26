@@ -34,13 +34,16 @@
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <new>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
+#include <absl/base/nullability.h>
 #include <absl/status/status.h>
 #include <absl/status/status_macros.h>
 #include <absl/status/statusor.h>
@@ -55,6 +58,433 @@
 #include "thread/selectables.h"
 
 namespace a11::stores::internal {
+
+/**
+ * @brief
+ *   Compact FIFO queue with a 1-element inline fast path spilling to a
+ *   power-of-two circular ring buffer.
+ *
+ * Avoids `std::deque`'s eager 4 KiB block allocation for small/unary queues
+ * while guaranteeing strict O(1) `pop_front()` with zero O(N) compaction
+ * shifts under mutexes.
+ */
+template <typename T, size_t InlineCapacity = 2>
+class SmallFifo {
+ public:
+  SmallFifo() = default;
+
+  SmallFifo(const SmallFifo&) = delete;
+  SmallFifo& operator=(const SmallFifo&) = delete;
+
+  SmallFifo(SmallFifo&& other) noexcept
+      : data_(other.data_),
+        capacity_(other.capacity_),
+        head_(other.head_),
+        count_(other.count_) {
+    if (other.data_ == nullptr && other.count_ == 1) {
+      std::construct_at(InlinePtr(), std::move(*other.InlinePtr()));
+      std::destroy_at(other.InlinePtr());
+    }
+    other.data_ = nullptr;
+    other.capacity_ = 0;
+    other.head_ = 0;
+    other.count_ = 0;
+  }
+
+  SmallFifo& operator=(SmallFifo&& other) noexcept {
+    if (this == &other) {
+      return *this;
+    }
+    reset();
+    data_ = other.data_;
+    capacity_ = other.capacity_;
+    head_ = other.head_;
+    count_ = other.count_;
+    if (other.data_ == nullptr && other.count_ == 1) {
+      std::construct_at(InlinePtr(), std::move(*other.InlinePtr()));
+      std::destroy_at(other.InlinePtr());
+    }
+    other.data_ = nullptr;
+    other.capacity_ = 0;
+    other.head_ = 0;
+    other.count_ = 0;
+    return *this;
+  }
+
+  ~SmallFifo() { reset(); }
+
+  [[nodiscard]] bool empty() const { return count_ == 0; }
+
+  [[nodiscard]] size_t size() const { return count_; }
+
+  [[nodiscard]] size_t capacity() const {
+    return data_ == nullptr ? 1 : capacity_;
+  }
+
+  T& front() { return data_ == nullptr ? *InlinePtr() : data_[head_]; }
+
+  const T& front() const {
+    return data_ == nullptr ? *InlinePtr() : data_[head_];
+  }
+
+  T& operator[](size_t index) {
+    return data_ == nullptr ? *InlinePtr()
+                            : data_[(head_ + index) & (capacity_ - 1)];
+  }
+
+  const T& operator[](size_t index) const {
+    return data_ == nullptr ? *InlinePtr()
+                            : data_[(head_ + index) & (capacity_ - 1)];
+  }
+
+  void push_back(T value) { emplace_back(std::move(value)); }
+
+  template <typename... Args>
+  T& emplace_back(Args&&... args) {
+    if (data_ == nullptr) {
+      if (count_ == 0) {
+        T* slot = std::construct_at(InlinePtr(), std::forward<Args>(args)...);
+        count_ = 1;
+        return *slot;
+      }
+      SpillInlineToRing();
+    } else if (count_ == capacity_) {
+      GrowRing();
+    }
+    const size_t tail = (head_ + count_) & (capacity_ - 1);
+    T* slot = std::construct_at(data_ + tail, std::forward<Args>(args)...);
+    ++count_;
+    return *slot;
+  }
+
+  void push_front(T value) {
+    if (data_ == nullptr) {
+      if (count_ == 0) {
+        std::construct_at(InlinePtr(), std::move(value));
+        count_ = 1;
+        return;
+      }
+      SpillInlineToRing();
+    } else if (count_ == capacity_) {
+      GrowRing();
+    }
+    head_ = (head_ - 1) & (capacity_ - 1);
+    std::construct_at(data_ + head_, std::move(value));
+    ++count_;
+  }
+
+  void pop_front() {
+    if (data_ == nullptr) {
+      std::destroy_at(InlinePtr());
+      count_ = 0;
+      return;
+    }
+    std::destroy_at(data_ + head_);
+    --count_;
+    if (count_ == 0) {
+      head_ = 0;
+    } else {
+      head_ = (head_ + 1) & (capacity_ - 1);
+    }
+  }
+
+  void clear() {
+    if (data_ == nullptr) {
+      if (count_ == 1) {
+        std::destroy_at(InlinePtr());
+        count_ = 0;
+      }
+      return;
+    }
+    const size_t mask = capacity_ - 1;
+    for (size_t index = 0; index < count_; ++index) {
+      std::destroy_at(data_ + ((head_ + index) & mask));
+    }
+    head_ = 0;
+    count_ = 0;
+  }
+
+  void reset() {
+    clear();
+    if (data_ != nullptr) {
+      std::allocator<T>().deallocate(data_, capacity_);
+      data_ = nullptr;
+      capacity_ = 0;
+    }
+  }
+
+  template <bool Const>
+  class Iterator {
+   public:
+    using Owner = std::conditional_t<Const, const SmallFifo, SmallFifo>;
+    using Reference = std::conditional_t<Const, const T&, T&>;
+
+    Iterator(Owner* absl_nonnull owner, size_t offset)
+        : owner_(owner), offset_(offset) {}
+
+    Reference operator*() const { return (*owner_)[offset_]; }
+
+    Iterator& operator++() {
+      ++offset_;
+      return *this;
+    }
+
+    friend bool operator==(const Iterator& lhs, const Iterator& rhs) {
+      return lhs.offset_ == rhs.offset_;
+    }
+
+    friend bool operator!=(const Iterator& lhs, const Iterator& rhs) {
+      return lhs.offset_ != rhs.offset_;
+    }
+
+   private:
+    Owner* absl_nonnull owner_;
+    size_t offset_;
+  };
+
+  using iterator = Iterator<false>;
+  using const_iterator = Iterator<true>;
+
+  iterator begin() { return {this, 0}; }
+
+  iterator end() { return {this, count_}; }
+
+  const_iterator begin() const { return {this, 0}; }
+
+  const_iterator end() const { return {this, count_}; }
+
+ private:
+  static constexpr size_t InitialRingCapacity() {
+    size_t cap = 4;
+    while (cap < InlineCapacity) {
+      cap *= 2;
+    }
+    return cap;
+  }
+
+  T* absl_nonnull InlinePtr() {
+    return std::launder(reinterpret_cast<T*>(inline_storage_));
+  }
+
+  const T* absl_nonnull InlinePtr() const {
+    return std::launder(reinterpret_cast<const T*>(inline_storage_));
+  }
+
+  void SpillInlineToRing() {
+    constexpr size_t kNewCapacity = InitialRingCapacity();
+    T* new_data = std::allocator<T>().allocate(kNewCapacity);
+    std::construct_at(new_data, std::move(*InlinePtr()));
+    std::destroy_at(InlinePtr());
+    data_ = new_data;
+    capacity_ = kNewCapacity;
+    head_ = 0;
+  }
+
+  void GrowRing() {
+    const size_t new_capacity = capacity_ * 2;
+    T* new_data = std::allocator<T>().allocate(new_capacity);
+    const size_t mask = capacity_ - 1;
+    for (size_t index = 0; index < count_; ++index) {
+      T* src = data_ + ((head_ + index) & mask);
+      std::construct_at(new_data + index, std::move(*src));
+      std::destroy_at(src);
+    }
+    std::allocator<T>().deallocate(data_, capacity_);
+    data_ = new_data;
+    capacity_ = new_capacity;
+    head_ = 0;
+  }
+
+  alignas(T) std::byte inline_storage_[sizeof(T)];
+  T* absl_nullable data_ = nullptr;
+  size_t capacity_ = 0;
+  size_t head_ = 0;
+  size_t count_ = 0;
+};
+
+/**
+ * @brief
+ *   Zero-inline-footprint FIFO queue backed by a power-of-two circular ring
+ *   buffer.
+ *
+ * Suitable for queues that are empty in the common case (e.g. backpressure
+ * pending queues) without paying `std::deque`'s 4 KiB first-push allocation
+ * and with strict O(1) `pop_front()` (zero O(N) compaction shifts).
+ */
+template <typename T>
+class CompactFifo {
+ public:
+  CompactFifo() = default;
+
+  CompactFifo(const CompactFifo&) = delete;
+  CompactFifo& operator=(const CompactFifo&) = delete;
+
+  CompactFifo(CompactFifo&& other) noexcept
+      : data_(other.data_),
+        capacity_(other.capacity_),
+        head_(other.head_),
+        count_(other.count_) {
+    other.data_ = nullptr;
+    other.capacity_ = 0;
+    other.head_ = 0;
+    other.count_ = 0;
+  }
+
+  CompactFifo& operator=(CompactFifo&& other) noexcept {
+    if (this == &other) {
+      return *this;
+    }
+    reset();
+    data_ = other.data_;
+    capacity_ = other.capacity_;
+    head_ = other.head_;
+    count_ = other.count_;
+    other.data_ = nullptr;
+    other.capacity_ = 0;
+    other.head_ = 0;
+    other.count_ = 0;
+    return *this;
+  }
+
+  ~CompactFifo() { reset(); }
+
+  [[nodiscard]] bool empty() const { return count_ == 0; }
+
+  [[nodiscard]] size_t size() const { return count_; }
+
+  [[nodiscard]] size_t capacity() const { return capacity_; }
+
+  T& front() { return data_[head_]; }
+
+  const T& front() const { return data_[head_]; }
+
+  T& operator[](size_t index) {
+    return data_[(head_ + index) & (capacity_ - 1)];
+  }
+
+  const T& operator[](size_t index) const {
+    return data_[(head_ + index) & (capacity_ - 1)];
+  }
+
+  void push_back(T value) { emplace_back(std::move(value)); }
+
+  template <typename... Args>
+  T& emplace_back(Args&&... args) {
+    if (count_ == capacity_) {
+      Grow();
+    }
+    const size_t tail = (head_ + count_) & (capacity_ - 1);
+    T* slot = std::construct_at(data_ + tail, std::forward<Args>(args)...);
+    ++count_;
+    return *slot;
+  }
+
+  void push_front(T value) {
+    if (count_ == capacity_) {
+      Grow();
+    }
+    head_ = (head_ - 1) & (capacity_ - 1);
+    std::construct_at(data_ + head_, std::move(value));
+    ++count_;
+  }
+
+  void pop_front() {
+    std::destroy_at(data_ + head_);
+    --count_;
+    if (count_ == 0) {
+      head_ = 0;
+    } else {
+      head_ = (head_ + 1) & (capacity_ - 1);
+    }
+  }
+
+  void clear() {
+    if (data_ == nullptr) {
+      return;
+    }
+    const size_t mask = capacity_ - 1;
+    for (size_t index = 0; index < count_; ++index) {
+      std::destroy_at(data_ + ((head_ + index) & mask));
+    }
+    head_ = 0;
+    count_ = 0;
+  }
+
+  void reset() {
+    clear();
+    if (data_ != nullptr) {
+      std::allocator<T>().deallocate(data_, capacity_);
+      data_ = nullptr;
+      capacity_ = 0;
+    }
+  }
+
+  template <bool Const>
+  class Iterator {
+   public:
+    using Owner = std::conditional_t<Const, const CompactFifo, CompactFifo>;
+    using Reference = std::conditional_t<Const, const T&, T&>;
+
+    Iterator(Owner* absl_nonnull owner, size_t offset)
+        : owner_(owner), offset_(offset) {}
+
+    Reference operator*() const { return (*owner_)[offset_]; }
+
+    Iterator& operator++() {
+      ++offset_;
+      return *this;
+    }
+
+    friend bool operator==(const Iterator& lhs, const Iterator& rhs) {
+      return lhs.offset_ == rhs.offset_;
+    }
+
+    friend bool operator!=(const Iterator& lhs, const Iterator& rhs) {
+      return lhs.offset_ != rhs.offset_;
+    }
+
+   private:
+    Owner* absl_nonnull owner_;
+    size_t offset_;
+  };
+
+  using iterator = Iterator<false>;
+  using const_iterator = Iterator<true>;
+
+  iterator begin() { return {this, 0}; }
+
+  iterator end() { return {this, count_}; }
+
+  const_iterator begin() const { return {this, 0}; }
+
+  const_iterator end() const { return {this, count_}; }
+
+ private:
+  static constexpr size_t kInitialCapacity = 4;
+
+  void Grow() {
+    const size_t new_capacity =
+        capacity_ == 0 ? kInitialCapacity : capacity_ * 2;
+    T* new_data = std::allocator<T>().allocate(new_capacity);
+    if (data_ != nullptr) {
+      const size_t mask = capacity_ - 1;
+      for (size_t index = 0; index < count_; ++index) {
+        T* src = data_ + ((head_ + index) & mask);
+        std::construct_at(new_data + index, std::move(*src));
+        std::destroy_at(src);
+      }
+      std::allocator<T>().deallocate(data_, capacity_);
+    }
+    data_ = new_data;
+    capacity_ = new_capacity;
+    head_ = 0;
+  }
+
+  T* absl_nullable data_ = nullptr;
+  size_t capacity_ = 0;
+  size_t head_ = 0;
+  size_t count_ = 0;
+};
 
 /**
  * @brief

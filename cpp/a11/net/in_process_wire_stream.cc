@@ -19,7 +19,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <deque>
 #include <memory>
 #include <optional>
 #include <string>
@@ -41,6 +40,7 @@
 #include "a11/net/wire_stream.h"
 #include "a11/obs/span.h"
 #include "a11/obs/tracer.h"
+#include "a11/stores/internal/chunk_store_common.h"
 #include "a11/uuid.h"
 #include "thread/boost_primitives.h"
 
@@ -96,7 +96,7 @@ struct InProcessWireStream::State {
   thread::CondVar incoming_cv;  // Receiver, for something to deliver.
   thread::CondVar room_cv;      // The peer's Sender, for buffer room.
   thread::CondVar timing_cv;    // WatchTiming, for a deadline that moved in.
-  std::deque<Outbound> outbound ABSL_GUARDED_BY(mu);
+  stores::internal::CompactFifo<Outbound> outbound ABSL_GUARDED_BY(mu);
   size_t outbound_bytes ABSL_GUARDED_BY(mu) = 0;
 
   struct Incoming {
@@ -106,7 +106,7 @@ struct InProcessWireStream::State {
     [[nodiscard]] size_t size() const { return bytes; }
   };
 
-  std::deque<Incoming> incoming ABSL_GUARDED_BY(mu);
+  stores::internal::SmallFifo<Incoming, 1> incoming ABSL_GUARDED_BY(mu);
   size_t incoming_bytes ABSL_GUARDED_BY(mu) = 0;
   // Set while somebody is delivering a message that is no longer in `outbound`:
   // either Sender, or the thread that called Send and took the fast path.
@@ -162,10 +162,10 @@ absl::StatusOr<InProcessWireStream::Pair> InProcessWireStream::CreatePair(
   auto second_state = std::make_shared<State>(*second_options, id);
   first_state->peer = second_state;
   second_state->peer = first_state;
-  auto first =
-      std::make_shared<InProcessWireStream>(ConstructorToken{}, first_state);
-  auto second =
-      std::make_shared<InProcessWireStream>(ConstructorToken{}, second_state);
+  ABSL_ASSIGN_OR_RETURN(std::shared_ptr<InProcessWireStream> first,
+                        CreateShared(first_state));
+  ABSL_ASSIGN_OR_RETURN(std::shared_ptr<InProcessWireStream> second,
+                        CreateShared(second_state));
   if (first_options->deadline <= absl::Now()) {
     ForceAbort(first_state,
                absl::DeadlineExceededError("WireStream deadline exceeded"));

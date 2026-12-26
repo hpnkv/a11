@@ -41,6 +41,7 @@
 #include <gtest/gtest.h>
 
 #include "a11/actions/action.h"
+#include "a11/actions/registry.h"
 #include "a11/actions/schema.h"
 #include "a11/concurrency/future.h"
 #include "a11/data/serialization.h"
@@ -148,6 +149,53 @@ TEST(ExceptionBoundaryTest, AThrowingActionHandlerFailsTheAction) {
       (*action)->Wait(absl::Seconds(5)).Await().status();
   EXPECT_FALSE(status.ok());
   EXPECT_NE(status.message().find("from handler"), std::string::npos) << status;
+}
+
+TEST(ExceptionBoundaryTest, ThrowingRegisteredHandlersFailTheAction) {
+  auto registry = std::make_shared<actions::ActionRegistry>();
+  ASSERT_TRUE(
+      registry
+          ->Register("throw-async",
+                     actions::ActionSchema{.name = "throw-async"},
+                     [](const std::shared_ptr<actions::Action>&) -> a11::Task {
+                       throw std::runtime_error("from registered async");
+                     })
+          .ok());
+  ASSERT_TRUE(
+      registry
+          ->RegisterSync(
+              "throw-sync", actions::ActionSchema{.name = "throw-sync"},
+              [](const std::shared_ptr<actions::Action>&) -> absl::Status {
+                throw std::runtime_error("from registered sync");
+              })
+          .ok());
+
+  auto async_action = *registry->MakeAction("throw-async", "a1");
+  ASSERT_TRUE(async_action->Run().ok());
+  const absl::Status async_status =
+      async_action->Wait(absl::Seconds(5)).Await().status();
+  EXPECT_FALSE(async_status.ok());
+  EXPECT_NE(async_status.message().find("from registered async"),
+            std::string::npos)
+      << async_status;
+
+  auto sync_action = *registry->MakeAction("throw-sync", "s1");
+  ASSERT_TRUE(sync_action->Run().ok());
+  const absl::Status sync_status =
+      sync_action->Wait(absl::Seconds(5)).Await().status();
+  EXPECT_FALSE(sync_status.ok());
+  EXPECT_NE(sync_status.message().find("from registered sync"),
+            std::string::npos)
+      << sync_status;
+
+  auto nested_sync = *sync_action->MakeNested("throw-sync");
+  ASSERT_TRUE(nested_sync->Run().ok());
+  const absl::Status nested_status =
+      nested_sync->Wait(absl::Seconds(5)).Await().status();
+  EXPECT_FALSE(nested_status.ok());
+  EXPECT_NE(nested_status.message().find("from registered sync"),
+            std::string::npos)
+      << nested_status;
 }
 
 }  // namespace

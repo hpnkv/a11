@@ -19,6 +19,7 @@
 #include <string_view>
 #include <utility>
 
+#include <absl/base/no_destructor.h>
 #include <absl/container/flat_hash_map.h>
 #include <absl/container/flat_hash_set.h>
 #include <absl/status/status.h>
@@ -138,6 +139,11 @@ absl::Status ActionSchema::MapOutputToJson(std::string output_name,
 }
 
 absl::StatusOr<data::Chunk> StatusToChunk(const absl::Status& status) {
+  if (status.ok()) {
+    static const absl::NoDestructor<absl::StatusOr<data::Chunk>> kOkChunk(
+        data::MakeStatusChunk(absl::OkStatus()));
+    return *kOkChunk;
+  }
   return data::MakeStatusChunk(status);
 }
 

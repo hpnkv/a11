@@ -82,7 +82,7 @@ flow hello {
   }
   auto schema = a11::flow::FlowSchema(flow->plan);
   auto handler = a11::flow::MakeHandler(*program, "hello");
-  auto nodes = a11::nodes::NodeMap::Create();
+  auto nodes = a11::nodes::NodeMap::CreateShared();
   if (!schema.ok() || !handler.ok() || !nodes.ok()) {
     return 5;
   }

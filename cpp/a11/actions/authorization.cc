@@ -1,7 +1,6 @@
 // Copyright 2026 The A11 Authors
 
 #include "a11/actions/authorization.h"
-#include "a11/actions/authorization_codec_internal.h"
 
 #include <algorithm>
 #include <cctype>
@@ -27,6 +26,7 @@
 #include <openssl/sha.h>
 
 #include "a11/actions/action.h"
+#include "a11/actions/authorization_codec_internal.h"
 #include "a11/actions/registry.h"
 #include "a11/actions/schema.h"
 #include "a11/data/msgpack.h"
@@ -80,7 +80,8 @@ absl::Status EnforceRequestRestrictions(
       return absl::PermissionDeniedError(
           "The authorization action restriction is invalid");
     }
-    const std::string& name = action.GetSchema().name;
+    const std::shared_ptr<const ActionSchema> schema = action.GetSharedSchema();
+    const std::string& name = schema->name;
     bool allowed = false;
     for (const nlohmann::json& pattern : *actions) {
       if (!pattern.is_string()) {

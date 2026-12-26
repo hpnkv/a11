@@ -130,11 +130,11 @@ absl::StatusOr<std::unique_ptr<process::Process>> StartProbe(
   }
   const std::vector<std::string> arguments{std::move(mode),
                                            internal::PathUtf8(path)};
-  return process::Process::Start(
-      {.program = sandbox->WrapProgram(program),
-       .arguments = sandbox->WrapCommand(program, arguments),
-       .cwd = capabilities.filesystem.current_directory,
-       .clear_environment = clear_environment},
+  return process::Process::CreateUnique(
+      process::Options{.program = sandbox->WrapProgram(program),
+                       .arguments = sandbox->WrapCommand(program, arguments),
+                       .cwd = capabilities.filesystem.current_directory,
+                       .clear_environment = clear_environment},
       setup);
 }
 

@@ -45,6 +45,7 @@
 #include <absl/base/thread_annotations.h>
 #include <absl/container/flat_hash_map.h>
 #include <absl/container/flat_hash_set.h>
+#include <absl/container/inlined_vector.h>
 #include <absl/status/status.h>
 #include <absl/status/statusor.h>
 #include <absl/strings/str_format.h>
@@ -56,6 +57,7 @@
 #include "a11/concurrency/future.h"
 #include "a11/data/serialization.h"
 #include "a11/data/types.h"
+#include "a11/factory.h"
 #include "a11/obs/span.h"
 #include "thread/boost_primitives.h"
 
@@ -105,8 +107,13 @@ ActionHandler MakeAsyncActionHandler(SyncActionHandler handler);
  * Acquire blocks until a slot is free and unblocks if the owning action is
  * cancelled.
  */
-class ActionLimiter {
+class ActionLimiter final : public a11::Factory<ActionLimiter> {
+  friend class a11::Factory<ActionLimiter>;
+
  public:
+  using a11::Factory<ActionLimiter>::CreateUnique;
+  using a11::Factory<ActionLimiter>::CreateShared;
+
   /** @brief Creates a limiter admitting at most @p maximum holders. */
   static absl::StatusOr<std::shared_ptr<ActionLimiter>> Create(size_t maximum);
   /** @brief Acquires a slot if one is immediately available. */
@@ -118,6 +125,7 @@ class ActionLimiter {
 
  private:
   explicit ActionLimiter(size_t maximum);
+  absl::Status Initialize();
 
   thread::Mutex mu_;
   const size_t maximum_;
@@ -135,8 +143,13 @@ class ActionLimiter {
  * peer over a bound a11::net::WireStream (Call). Actions are always held by
  * @c std::shared_ptr and compose recursively via MakeNested.
  */
-class Action : public std::enable_shared_from_this<Action> {
+class Action final : public std::enable_shared_from_this<Action>,
+                     public a11::Factory<Action> {
+  friend class a11::Factory<Action>;
+
  public:
+  using a11::Factory<Action>::CreateShared;
+
   /**
    * @brief Creates an action.
    * @param schema Schema describing ports, headers and outputs.
@@ -173,6 +186,8 @@ class Action : public std::enable_shared_from_this<Action> {
   absl::Status SetId(std::string action_id);
   /** @brief Returns this action's schema. */
   [[nodiscard]] ActionSchema GetSchema() const;
+  /** @brief Returns a shared immutable handle to this action's schema. */
+  [[nodiscard]] std::shared_ptr<const ActionSchema> GetSharedSchema() const;
   /** @brief Replaces this action's schema (validated). */
   absl::Status SetSchema(ActionSchema schema);
   /** @brief Binds the handler invoked when the action runs. */
@@ -410,6 +425,14 @@ class Action : public std::enable_shared_from_this<Action> {
   absl::StatusOr<std::shared_ptr<Action>> MakeNested(
       std::string_view action_name, bool propagate_io = true,
       bool forward_headers = true);
+  /**
+   * @brief Creates a nested action sharing an immutable schema and optional
+   *   pre-guarded handler without copying either.
+   */
+  absl::StatusOr<std::shared_ptr<Action>> MakeNestedShared(
+      std::shared_ptr<const ActionSchema> schema,
+      std::shared_ptr<const ActionHandler> handler = nullptr,
+      bool propagate_io = true, bool forward_headers = true);
 
   /**
    * @brief Runs the action's handler locally.
@@ -508,6 +531,7 @@ class Action : public std::enable_shared_from_this<Action> {
   [[nodiscard]] std::optional<absl::Status> GetDispatchStatus() const;
 
  private:
+  enum class InitMode { kValidated };
   enum class Mode { kNone, kRun, kCall, kCancelled };
 
   struct PortOverrides {
@@ -525,31 +549,60 @@ class Action : public std::enable_shared_from_this<Action> {
   };
 
   struct DispatchState {
-    DispatchState()
-        : promise(std::make_shared<a11::Promise<a11::Unit>>()),
-          future(promise->future()) {}
+    DispatchState() : future(promise.future()) {}
 
     std::optional<absl::Status> status;
-    std::shared_ptr<a11::Promise<a11::Unit>> promise;
+    a11::Promise<a11::Unit> promise;
     a11::Task future;
     bool peer_finished = false;
     bool cancellation_pending = false;
-    std::shared_ptr<a11::Promise<a11::Unit>> cleanup;
+    std::optional<a11::Promise<a11::Unit>> cleanup;
   };
 
   absl::Status ReceiveStreamReference(const StreamReference& reference);
   absl::Status PublishStreamReference(const StreamReference& reference);
   absl::Status WaitForStreamChildren();
 
-  Action(ActionSchema schema, std::string id, ActionHandler handler,
+  static absl::StatusOr<std::shared_ptr<Action>> CreateValidated(
+      std::shared_ptr<const ActionSchema> schema, std::string action_id,
+      std::shared_ptr<const ActionHandler> handler,
+      std::shared_ptr<nodes::NodeMap> node_map,
+      std::shared_ptr<net::WireStream> stream,
+      std::shared_ptr<service::Session> session,
+      std::shared_ptr<ActionRegistry> registry,
+      size_t max_concurrent_nested_actions =
+          kDefaultMaxConcurrentNestedActions);
+
+  absl::StatusOr<std::shared_ptr<Action>> MakeNestedInternal(
+      std::shared_ptr<const ActionSchema> schema,
+      std::shared_ptr<const ActionHandler> handler, bool propagate_io,
+      bool forward_headers);
+
+  explicit Action(ActionSchema schema, std::string action_id = {},
+                  ActionHandler handler = {},
+                  std::shared_ptr<nodes::NodeMap> node_map = nullptr,
+                  std::shared_ptr<net::WireStream> stream = nullptr,
+                  std::shared_ptr<service::Session> session = nullptr,
+                  std::shared_ptr<ActionRegistry> registry = nullptr,
+                  size_t max_concurrent_nested_actions =
+                      kDefaultMaxConcurrentNestedActions);
+  absl::Status Initialize();
+
+  Action(InitTag<InitMode::kValidated>,
+         std::shared_ptr<const ActionSchema> schema, std::string id,
+         std::shared_ptr<const ActionHandler> handler,
          std::shared_ptr<nodes::NodeMap> node_map,
          std::shared_ptr<net::WireStream> stream,
          const std::shared_ptr<service::Session>& session,
          std::shared_ptr<ActionRegistry> registry,
          size_t max_concurrent_nested_actions);
 
+  absl::Status Initialize(InitTag<InitMode::kValidated>) {
+    return absl::OkStatus();
+  }
+
   absl::Status Begin(Mode mode);
-  absl::Status RemapDefaultPorts() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  absl::Status BeginLocked(Mode mode) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   [[nodiscard]] bool IsOutputPortLocked(std::string_view name) const
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   [[nodiscard]] std::string InputIdLocked(std::string_view name) const
@@ -558,6 +611,7 @@ class Action : public std::enable_shared_from_this<Action> {
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   PortOverrides& EnsurePortOverridesLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   StreamState& EnsureStreamStateLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  absl::Status MapPortsFromValidatedMessage(const data::ActionMessage& message);
   absl::Status AttachStreamIfRequested(
       const std::shared_ptr<nodes::AsyncNode>& node, bool bind);
   std::shared_ptr<ReferenceMirrorRegistry> MirrorRegistry();
@@ -571,6 +625,7 @@ class Action : public std::enable_shared_from_this<Action> {
       const;
   void StartFinish(absl::Status status);
   absl::Status FinishRun(absl::Status status);
+  void CompleteFinishRun(absl::Status final_status);
   // Whether any input port declares autofills, which are written before the
   // handler runs and so must not happen on the caller's thread.
   [[nodiscard]] bool HasInputAutofills() const;
@@ -614,8 +669,8 @@ class Action : public std::enable_shared_from_this<Action> {
   void RecordActionCallEvent(std::string_view name, std::string_view id);
 
   mutable thread::Mutex mu_;
-  ActionSchema schema_ ABSL_GUARDED_BY(mu_);
-  ActionHandler handler_ ABSL_GUARDED_BY(mu_);
+  std::shared_ptr<const ActionSchema> schema_ ABSL_GUARDED_BY(mu_);
+  std::shared_ptr<const ActionHandler> handler_ ABSL_GUARDED_BY(mu_);
   std::string id_ ABSL_GUARDED_BY(mu_);
   data::ByteMap headers_ ABSL_GUARDED_BY(mu_);
   ActionSettings settings_ ABSL_GUARDED_BY(mu_);
@@ -626,12 +681,13 @@ class Action : public std::enable_shared_from_this<Action> {
   std::shared_ptr<ActionRegistry> registry_ ABSL_GUARDED_BY(mu_);
   std::shared_ptr<const VerifiedAuthorization> verified_authorization_
       ABSL_GUARDED_BY(mu_);
-  std::unique_ptr<PortOverrides> port_overrides_ ABSL_GUARDED_BY(mu_);
-  absl::flat_hash_set<std::string> supplied_inputs_ ABSL_GUARDED_BY(mu_);
+  std::optional<PortOverrides> port_overrides_ ABSL_GUARDED_BY(mu_);
+  absl::InlinedVector<std::string, 2> supplied_inputs_ ABSL_GUARDED_BY(mu_);
   bool mapped_inputs_ ABSL_GUARDED_BY(mu_) = false;
-  absl::flat_hash_set<std::shared_ptr<nodes::AsyncNode>> input_nodes_
+  bool has_input_autofills_ ABSL_GUARDED_BY(mu_) = false;
+  absl::InlinedVector<std::shared_ptr<nodes::AsyncNode>, 2> input_nodes_
       ABSL_GUARDED_BY(mu_);
-  absl::flat_hash_set<std::shared_ptr<nodes::AsyncNode>> output_nodes_
+  absl::InlinedVector<std::shared_ptr<nodes::AsyncNode>, 2> output_nodes_
       ABSL_GUARDED_BY(mu_);
   absl::flat_hash_set<std::shared_ptr<nodes::AsyncNode>> stream_bound_nodes_
       ABSL_GUARDED_BY(mu_);
@@ -655,10 +711,11 @@ class Action : public std::enable_shared_from_this<Action> {
   // owns presentation, so WriteLog stops reporting to the process sink.
   bool log_claimed_ ABSL_GUARDED_BY(mu_) = false;
   bool streams_enabled_ ABSL_GUARDED_BY(mu_) = false;
-  std::unique_ptr<StreamState> stream_state_ ABSL_GUARDED_BY(mu_);
-  std::shared_ptr<a11::Promise<a11::Unit>> done_promise_ ABSL_GUARDED_BY(mu_);
-  a11::Task done_future_ ABSL_GUARDED_BY(mu_);
-  std::unique_ptr<DispatchState> dispatch_ ABSL_GUARDED_BY(mu_);
+  std::optional<StreamState> stream_state_ ABSL_GUARDED_BY(mu_);
+  std::optional<a11::Promise<a11::Unit>> done_promise_ ABSL_GUARDED_BY(mu_);
+  std::optional<a11::Promise<std::shared_ptr<Action>>> wait_promise_
+      ABSL_GUARDED_BY(mu_);
+  std::optional<DispatchState> dispatch_ ABSL_GUARDED_BY(mu_);
   std::vector<OnActionCancelled> cancel_callbacks_ ABSL_GUARDED_BY(mu_);
   std::weak_ptr<Action> parent_ ABSL_GUARDED_BY(mu_);
   absl::flat_hash_set<std::shared_ptr<Action>> children_ ABSL_GUARDED_BY(mu_);

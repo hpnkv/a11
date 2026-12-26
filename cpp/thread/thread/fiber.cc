@@ -23,6 +23,7 @@
 #include <vector>
 
 #include <absl/base/no_destructor.h>
+#include <absl/container/inlined_vector.h>
 #include <absl/log/check.h>
 
 #include "thread/boost_primitives.h"
@@ -295,7 +296,7 @@ void ReapFinishedFibers() {
     return;
   }
 
-  std::vector<ReapEntry> ready;
+  absl::InlinedVector<ReapEntry, kMaxScanPerPass> ready;
   {
     std::unique_lock<std::mutex> lock(ReapMutex(), std::try_to_lock);
     if (!lock.owns_lock()) {

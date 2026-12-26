@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -24,9 +25,11 @@
 #include <vector>
 
 #include <absl/base/nullability.h>
+#include <absl/functional/function_ref.h>
 #include <absl/status/status.h>
 #include <absl/status/status_macros.h>
 #include <absl/status/statusor.h>
+#include <absl/strings/cord.h>
 #include <absl/strings/str_cat.h>
 #include <nlohmann/json.hpp>
 
@@ -383,20 +386,28 @@ absl::Status MsgpackWriter::PackString(std::string_view value) {
   if (value.size() > std::numeric_limits<std::uint32_t>::max()) {
     return absl::OutOfRangeError("MessagePack string is too large");
   }
-  std::string header;
+  char header[5];
+  size_t header_size = 0;
   if (value.size() < 32U) {  // fixstr
-    AppendByte(&header, static_cast<std::uint8_t>(0xa0U | value.size()));
+    header[0] = static_cast<char>(0xa0U | value.size());
+    header_size = 1;
   } else if (value.size() <= std::numeric_limits<std::uint8_t>::max()) {
-    AppendByte(&header, 0xd9U);
-    AppendByte(&header, static_cast<std::uint8_t>(value.size()));
+    header[0] = static_cast<char>(0xd9U);
+    header[1] = static_cast<char>(value.size());
+    header_size = 2;
   } else if (value.size() <= std::numeric_limits<std::uint16_t>::max()) {
-    AppendByte(&header, 0xdaU);
-    AppendBigEndian(&header, static_cast<std::uint16_t>(value.size()));
+    header[0] = static_cast<char>(0xdaU);
+    io::StoreBigEndian(std::span<char>(header + 1, 2),
+                       static_cast<std::uint16_t>(value.size()));
+    header_size = 3;
   } else {
-    AppendByte(&header, 0xdbU);
-    AppendBigEndian(&header, static_cast<std::uint32_t>(value.size()));
+    header[0] = static_cast<char>(0xdbU);
+    io::StoreBigEndian(std::span<char>(header + 1, 4),
+                       static_cast<std::uint32_t>(value.size()));
+    header_size = 5;
   }
-  if (!io::AppendPrefixed(*bytes_, header, value)) {
+  if (!io::AppendPrefixed(*bytes_, std::string_view(header, header_size),
+                          value)) {
     return absl::OutOfRangeError("MessagePack record is too large");
   }
   return absl::OkStatus();
@@ -406,18 +417,25 @@ absl::Status MsgpackWriter::PackBinary(std::string_view value) {
   if (value.size() > std::numeric_limits<std::uint32_t>::max()) {
     return absl::OutOfRangeError("MessagePack binary is too large");
   }
-  std::string header;
+  char header[5];
+  size_t header_size = 0;
   if (value.size() <= std::numeric_limits<std::uint8_t>::max()) {
-    AppendByte(&header, 0xc4U);
-    AppendByte(&header, static_cast<std::uint8_t>(value.size()));
+    header[0] = static_cast<char>(0xc4U);
+    header[1] = static_cast<char>(value.size());
+    header_size = 2;
   } else if (value.size() <= std::numeric_limits<std::uint16_t>::max()) {
-    AppendByte(&header, 0xc5U);
-    AppendBigEndian(&header, static_cast<std::uint16_t>(value.size()));
+    header[0] = static_cast<char>(0xc5U);
+    io::StoreBigEndian(std::span<char>(header + 1, 2),
+                       static_cast<std::uint16_t>(value.size()));
+    header_size = 3;
   } else {
-    AppendByte(&header, 0xc6U);
-    AppendBigEndian(&header, static_cast<std::uint32_t>(value.size()));
+    header[0] = static_cast<char>(0xc6U);
+    io::StoreBigEndian(std::span<char>(header + 1, 4),
+                       static_cast<std::uint32_t>(value.size()));
+    header_size = 5;
   }
-  if (!io::AppendPrefixed(*bytes_, header, value)) {
+  if (!io::AppendPrefixed(*bytes_, std::string_view(header, header_size),
+                          value)) {
     return absl::OutOfRangeError("MessagePack record is too large");
   }
   return absl::OkStatus();
@@ -466,8 +484,8 @@ absl::Status MsgpackWriter::PackMapHeader(size_t length) {
 absl::Status MsgpackWriter::PackRecord(
     absl::FunctionRef<absl::Status(MsgpackWriter* absl_nonnull)> encode) {
   ScratchBytes scratch;
-  MsgpackWriter child(&scratch.get());
-  ABSL_RETURN_IF_ERROR(encode(&child));
+  A11_CREATE_OR_RETURN(auto child, MsgpackWriter::Create(&scratch.get()));
+  ABSL_RETURN_IF_ERROR(encode(&*child));
   return PackBinary(scratch.get());
 }
 
@@ -485,6 +503,177 @@ absl::StatusOr<nlohmann::json> MsgpackReader::Read() {
     return value.status();
   }
   return value;
+}
+
+absl::StatusOr<std::string_view> MsgpackReader::ReadStringView() {
+  const size_t begin = position_;
+  ABSL_RETURN_IF_ERROR(Need(position_, 1, bytes_.size()));
+  const auto marker = static_cast<std::uint8_t>(bytes_[position_]);
+  std::uint64_t length = 0;
+  if ((marker & 0xe0U) == 0xa0U) {  // fixstr
+    ++position_;
+    length = marker & 0x1fU;
+  } else if (marker == 0xd9U || marker == 0xdaU || marker == 0xdbU) {
+    ++position_;
+    const size_t width = marker == 0xd9U ? 1 : (marker == 0xdaU ? 2 : 4);
+    absl::StatusOr<std::uint64_t> parsed =
+        ReadUnsigned(bytes_, &position_, width);
+    if (!parsed.ok()) {
+      position_ = begin;
+      return parsed.status();
+    }
+    length = *parsed;
+  } else {
+    position_ = begin;
+    return absl::InvalidArgumentError(
+        "Expected a MessagePack string at this field");
+  }
+  if (length > std::numeric_limits<size_t>::max()) {
+    position_ = begin;
+    return absl::ResourceExhaustedError("MessagePack string is too large");
+  }
+  const auto size = static_cast<size_t>(length);
+  absl::Status available = Need(position_, size, bytes_.size());
+  if (!available.ok()) {
+    position_ = begin;
+    return available;
+  }
+  const std::string_view view = bytes_.substr(position_, size);
+  position_ += size;
+  return view;
+}
+
+absl::StatusOr<std::uint64_t> MsgpackReader::ReadUint() {
+  const size_t begin = position_;
+  ABSL_RETURN_IF_ERROR(Need(position_, 1, bytes_.size()));
+  const auto marker = static_cast<std::uint8_t>(bytes_[position_]);
+  if (marker <= 0x7fU) {  // positive fixint
+    ++position_;
+    return static_cast<std::uint64_t>(marker);
+  }
+  if (marker >= 0xccU && marker <= 0xcfU) {
+    ++position_;
+    const size_t width = size_t{1} << (marker - 0xccU);
+    absl::StatusOr<std::uint64_t> parsed =
+        ReadUnsigned(bytes_, &position_, width);
+    if (!parsed.ok()) {
+      position_ = begin;
+      return parsed.status();
+    }
+    return *parsed;
+  }
+  if (marker >= 0xd0U && marker <= 0xd3U) {
+    ++position_;
+    const size_t width = size_t{1} << (marker - 0xd0U);
+    absl::StatusOr<std::uint64_t> parsed =
+        ReadUnsigned(bytes_, &position_, width);
+    if (!parsed.ok()) {
+      position_ = begin;
+      return parsed.status();
+    }
+    std::int64_t signed_value = 0;
+    if (marker == 0xd0U) {
+      signed_value =
+          static_cast<std::int8_t>(static_cast<std::uint8_t>(*parsed));
+    } else if (marker == 0xd1U) {
+      signed_value =
+          static_cast<std::int16_t>(static_cast<std::uint16_t>(*parsed));
+    } else if (marker == 0xd2U) {
+      signed_value =
+          static_cast<std::int32_t>(static_cast<std::uint32_t>(*parsed));
+    } else {
+      signed_value = static_cast<std::int64_t>(*parsed);
+    }
+    if (signed_value < 0) {
+      position_ = begin;
+      return absl::InvalidArgumentError(
+          "Expected a non-negative MessagePack integer at this field");
+    }
+    return static_cast<std::uint64_t>(signed_value);
+  }
+  position_ = begin;
+  return absl::InvalidArgumentError(
+      "Expected a non-negative MessagePack integer at this field");
+}
+
+absl::StatusOr<std::int64_t> MsgpackReader::ReadInt() {
+  const size_t begin = position_;
+  ABSL_RETURN_IF_ERROR(Need(position_, 1, bytes_.size()));
+  const auto marker = static_cast<std::uint8_t>(bytes_[position_]);
+  if (marker <= 0x7fU) {  // positive fixint
+    ++position_;
+    return static_cast<std::int64_t>(marker);
+  }
+  if (marker >= 0xe0U) {  // negative fixint
+    ++position_;
+    return static_cast<std::int64_t>(static_cast<std::int8_t>(marker));
+  }
+  if (marker >= 0xccU && marker <= 0xcfU) {
+    ++position_;
+    const size_t width = size_t{1} << (marker - 0xccU);
+    absl::StatusOr<std::uint64_t> parsed =
+        ReadUnsigned(bytes_, &position_, width);
+    if (!parsed.ok()) {
+      position_ = begin;
+      return parsed.status();
+    }
+    if (*parsed >
+        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+      position_ = begin;
+      return absl::OutOfRangeError("MessagePack integer exceeds int64");
+    }
+    return static_cast<std::int64_t>(*parsed);
+  }
+  if (marker >= 0xd0U && marker <= 0xd3U) {
+    ++position_;
+    const size_t width = size_t{1} << (marker - 0xd0U);
+    absl::StatusOr<std::uint64_t> parsed =
+        ReadUnsigned(bytes_, &position_, width);
+    if (!parsed.ok()) {
+      position_ = begin;
+      return parsed.status();
+    }
+    if (marker == 0xd0U) {
+      return static_cast<std::int64_t>(
+          static_cast<std::int8_t>(static_cast<std::uint8_t>(*parsed)));
+    }
+    if (marker == 0xd1U) {
+      return static_cast<std::int64_t>(
+          static_cast<std::int16_t>(static_cast<std::uint16_t>(*parsed)));
+    }
+    if (marker == 0xd2U) {
+      return static_cast<std::int64_t>(
+          static_cast<std::int32_t>(static_cast<std::uint32_t>(*parsed)));
+    }
+    return static_cast<std::int64_t>(*parsed);
+  }
+  position_ = begin;
+  return absl::InvalidArgumentError(
+      "Expected a MessagePack integer at this field");
+}
+
+absl::StatusOr<bool> MsgpackReader::ReadBool() {
+  ABSL_RETURN_IF_ERROR(Need(position_, 1, bytes_.size()));
+  const auto marker = static_cast<std::uint8_t>(bytes_[position_]);
+  if (marker == 0xc2U) {
+    ++position_;
+    return false;
+  }
+  if (marker == 0xc3U) {
+    ++position_;
+    return true;
+  }
+  return absl::InvalidArgumentError(
+      "Expected a MessagePack boolean at this field");
+}
+
+bool MsgpackReader::TryReadNil() {
+  if (position_ < bytes_.size() &&
+      static_cast<std::uint8_t>(bytes_[position_]) == 0xc0U) {
+    ++position_;
+    return true;
+  }
+  return false;
 }
 
 absl::StatusOr<std::string_view> MsgpackReader::ReadBinaryView() {
@@ -523,27 +712,68 @@ absl::StatusOr<size_t> MsgpackReader::ReadArrayLength() {
   const size_t begin = position_;
   ABSL_RETURN_IF_ERROR(Need(position_, 1, bytes_.size()));
   const auto marker = static_cast<std::uint8_t>(bytes_[position_]);
+  std::uint64_t count = 0;
   if ((marker & 0xf0U) == 0x90U) {
     ++position_;
-    return static_cast<size_t>(marker & 0x0fU);
-  }
-  if (marker != 0xdc && marker != 0xdd) {
+    count = marker & 0x0fU;
+  } else if (marker == 0xdcU || marker == 0xddU) {
+    ++position_;
+    absl::StatusOr<std::uint64_t> parsed =
+        ReadUnsigned(bytes_, &position_, marker == 0xdcU ? 2 : 4);
+    if (!parsed.ok()) {
+      position_ = begin;
+      return parsed.status();
+    }
+    count = *parsed;
+  } else {
     position_ = begin;
     return absl::InvalidArgumentError(
         "Expected a MessagePack array at this field");
   }
-  ++position_;
-  absl::StatusOr<std::uint64_t> count =
-      ReadUnsigned(bytes_, &position_, marker == 0xdc ? 2 : 4);
-  if (!count.ok()) {
-    position_ = begin;
-    return count.status();
-  }
-  if (*count > std::numeric_limits<size_t>::max()) {
+  if (count > std::numeric_limits<size_t>::max()) {
     position_ = begin;
     return absl::ResourceExhaustedError("MessagePack array is too large");
   }
-  return static_cast<size_t>(*count);
+  const auto size = static_cast<size_t>(count);
+  if (size > bytes_.size() - position_) {
+    position_ = begin;
+    return absl::InvalidArgumentError("Truncated MessagePack data");
+  }
+  return size;
+}
+
+absl::StatusOr<size_t> MsgpackReader::ReadMapLength() {
+  const size_t begin = position_;
+  ABSL_RETURN_IF_ERROR(Need(position_, 1, bytes_.size()));
+  const auto marker = static_cast<std::uint8_t>(bytes_[position_]);
+  std::uint64_t count = 0;
+  if ((marker & 0xf0U) == 0x80U) {
+    ++position_;
+    count = marker & 0x0fU;
+  } else if (marker == 0xdeU || marker == 0xdfU) {
+    ++position_;
+    absl::StatusOr<std::uint64_t> parsed =
+        ReadUnsigned(bytes_, &position_, marker == 0xdeU ? 2 : 4);
+    if (!parsed.ok()) {
+      position_ = begin;
+      return parsed.status();
+    }
+    count = *parsed;
+  } else {
+    position_ = begin;
+    return absl::InvalidArgumentError(
+        "Expected a MessagePack map at this field");
+  }
+  if (count > std::numeric_limits<size_t>::max()) {
+    position_ = begin;
+    return absl::ResourceExhaustedError("MessagePack map is too large");
+  }
+  const auto size = static_cast<size_t>(count);
+  if (size > (bytes_.size() - position_) / 2) {
+    position_ = begin;
+    return absl::InvalidArgumentError("Truncated MessagePack data");
+  }
+  return size;
 }
 
 absl::Status MsgpackReader::EnsureFullyConsumed() const {
@@ -569,66 +799,87 @@ absl::StatusOr<std::string> GetBinary(const nlohmann::json& value,
 }
 
 absl::StatusOr<std::string> PackStatus(const absl::Status& status) {
+  bool has_payloads = false;
+  status.ForEachPayload([&has_payloads](std::string_view, const absl::Cord&) {
+    has_payloads = true;
+  });
+  if (!has_payloads) {
+    A11_CREATE_OR_RETURN(auto writer, MsgpackWriter::Create());
+    writer->PackInt(static_cast<std::int64_t>(status.code()));
+    ABSL_RETURN_IF_ERROR(writer->PackString(status.message()));
+    ABSL_RETURN_IF_ERROR(writer->PackArrayHeader(0));
+    return writer->TakeBytes();
+  }
   ABSL_ASSIGN_OR_RETURN(auto encoded, StatusToJson(status));
-  MsgpackWriter writer;
-  ABSL_RETURN_IF_ERROR(writer.Pack(static_cast<int>(status.code())));
-  ABSL_RETURN_IF_ERROR(writer.Pack(std::string(status.message())));
-  ABSL_RETURN_IF_ERROR(writer.Pack(encoded["details"]));
-  return writer.TakeBytes();
+  A11_CREATE_OR_RETURN(auto writer, MsgpackWriter::Create());
+  writer->PackInt(static_cast<std::int64_t>(status.code()));
+  ABSL_RETURN_IF_ERROR(writer->PackString(status.message()));
+  ABSL_RETURN_IF_ERROR(writer->Pack(encoded["details"]));
+  return writer->TakeBytes();
 }
 
 absl::StatusOr<absl::Status> UnpackStatus(std::string_view bytes) {
+  const auto fail = [](absl::Status error) {
+    absl::StatusOr<absl::Status> result;
+    result.AssignStatus(std::move(error));
+    return result;
+  };
   MsgpackReader reader(bytes);
-  absl::StatusOr<nlohmann::json> code = reader.Read();
+  absl::StatusOr<std::int64_t> code = reader.ReadInt();
   if (!code.ok()) {
-    absl::StatusOr<absl::Status> result;
-    result.AssignStatus(code.status());
-    return result;
+    if (absl::IsOutOfRange(code.status())) {
+      return fail(absl::InvalidArgumentError(
+          "MessagePack status code is not canonical"));
+    }
+    return fail(code.status());
   }
-  absl::StatusOr<nlohmann::json> message = reader.Read();
+  absl::StatusOr<std::string_view> message = reader.ReadStringView();
   if (!message.ok()) {
-    absl::StatusOr<absl::Status> result;
-    result.AssignStatus(message.status());
-    return result;
+    return fail(message.status());
   }
-  absl::StatusOr<nlohmann::json> details = reader.Read();
-  if (!details.ok()) {
-    absl::StatusOr<absl::Status> result;
-    result.AssignStatus(details.status());
-    return result;
+  if (*code < 0 || *code > 16) {
+    return fail(
+        absl::InvalidArgumentError("MessagePack status code is not canonical"));
+  }
+  if (reader.TryReadNil()) {
+    absl::Status consumed = reader.EnsureFullyConsumed();
+    if (!consumed.ok()) {
+      return fail(std::move(consumed));
+    }
+    return absl::StatusOr<absl::Status>(
+        std::in_place, static_cast<absl::StatusCode>(*code), *message);
+  }
+  absl::StatusOr<size_t> detail_count = reader.ReadArrayLength();
+  if (!detail_count.ok()) {
+    return fail(detail_count.status());
+  }
+  if (*detail_count == 0) {
+    absl::Status consumed = reader.EnsureFullyConsumed();
+    if (!consumed.ok()) {
+      return fail(std::move(consumed));
+    }
+    return absl::StatusOr<absl::Status>(
+        std::in_place, static_cast<absl::StatusCode>(*code), *message);
+  }
+  nlohmann::json detail_array = nlohmann::json::array();
+  detail_array.get_ref<nlohmann::json::array_t&>().reserve(*detail_count);
+  for (size_t index = 0; index < *detail_count; ++index) {
+    absl::StatusOr<nlohmann::json> detail = reader.Read();
+    if (!detail.ok()) {
+      return fail(detail.status());
+    }
+    if (!detail->is_object()) {
+      return fail(
+          absl::InvalidArgumentError("Each Status detail must be an object"));
+    }
+    detail_array.push_back(*std::move(detail));
   }
   absl::Status consumed = reader.EnsureFullyConsumed();
   if (!consumed.ok()) {
-    absl::StatusOr<absl::Status> result;
-    result.AssignStatus(std::move(consumed));
-    return result;
+    return fail(std::move(consumed));
   }
-  if (!code->is_number_integer() || !message->is_string() ||
-      (!details->is_null() && !details->is_array())) {
-    absl::StatusOr<absl::Status> result;
-    result.AssignStatus(absl::InvalidArgumentError(
-        "MessagePack does not contain a valid Status"));
-    return result;
-  }
-  const std::int64_t raw_code = code->get<std::int64_t>();
-  if (raw_code < 0 || raw_code > 16) {
-    absl::StatusOr<absl::Status> result;
-    result.AssignStatus(
-        absl::InvalidArgumentError("MessagePack status code is not canonical"));
-    return result;
-  }
-  nlohmann::json detail_array =
-      details->is_null() ? nlohmann::json::array() : std::move(*details);
-  for (const auto& detail : detail_array) {
-    if (!detail.is_object()) {
-      absl::StatusOr<absl::Status> result;
-      result.AssignStatus(
-          absl::InvalidArgumentError("Each Status detail must be an object"));
-      return result;
-    }
-  }
-  return StatusFromJson({{"code", raw_code},
-                         {"message", *message},
+  return StatusFromJson({{"code", *code},
+                         {"message", std::string(*message)},
                          {"details", std::move(detail_array)}});
 }
 

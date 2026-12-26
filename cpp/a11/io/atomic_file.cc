@@ -22,11 +22,16 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include <absl/status/status_macros.h>
+#include <absl/status/statusor.h>
 #include <absl/time/clock.h>
+
+#include "a11/io/buffer.h"
+#include "a11/io/file.h"
 #if defined(_WIN32)
 #include <io.h>
 #include <windows.h>
@@ -50,21 +55,18 @@ void Remove(const std::string& path) {
 }
 }  // namespace
 
-AtomicFile::AtomicFile(std::string path, std::string temporary, File file)
-    : path_(std::move(path)),
-      temporary_(std::move(temporary)),
-      file_(std::move(file)) {}
+AtomicFile::AtomicFile(std::string path, unsigned permissions)
+    : path_(std::move(path)), permissions_(permissions) {}
 
 AtomicFile::~AtomicFile() {
   file_.Close().IgnoreError();
-  if (!committed_) {
+  if (!committed_ && !temporary_.empty()) {
     Remove(temporary_);
   }
 }
 
-absl::StatusOr<std::unique_ptr<AtomicFile>> AtomicFile::Create(
-    std::string path, unsigned permissions) {
-  if (path.empty() || path.find('\0') != std::string::npos) {
+absl::Status AtomicFile::Initialize() {
+  if (path_.empty() || path_.find('\0') != std::string::npos) {
     return absl::InvalidArgumentError("Invalid checkpoint path");
   }
 #if defined(_WIN32)
@@ -72,14 +74,15 @@ absl::StatusOr<std::unique_ptr<AtomicFile>> AtomicFile::Create(
   LARGE_INTEGER clock{};
   QueryPerformanceCounter(&clock);
   for (unsigned i = 0; i < 128; ++i) {
-    std::string temporary = path + ".a11-" +
+    std::string temporary = path_ + ".a11-" +
                             std::to_string(GetCurrentProcessId()) + "-" +
                             std::to_string(clock.QuadPart) + "-" +
                             std::to_string(sequence.fetch_add(1));
-    auto file = File::Open(temporary, OpenMode::kCreateExclusive, permissions);
+    auto file = File::Open(temporary, OpenMode::kCreateExclusive, permissions_);
     if (file.ok()) {
-      return std::unique_ptr<AtomicFile>(new AtomicFile(
-          std::move(path), std::move(temporary), std::move(*file)));
+      temporary_ = std::move(temporary);
+      file_ = std::move(*file);
+      return absl::OkStatus();
     }
     if (!absl::IsAlreadyExists(file.status())) {
       return file.status();
@@ -89,13 +92,14 @@ absl::StatusOr<std::unique_ptr<AtomicFile>> AtomicFile::Create(
 #else
   static std::atomic<unsigned long long> sequence{0};
   for (unsigned attempt = 0; attempt < 128; ++attempt) {
-    std::string temporary = path + ".a11-" + std::to_string(::getpid()) + "-" +
+    std::string temporary = path_ + ".a11-" + std::to_string(::getpid()) + "-" +
                             std::to_string(absl::ToUnixNanos(absl::Now())) +
                             "-" + std::to_string(sequence.fetch_add(1));
-    auto file = File::Open(temporary, OpenMode::kCreateExclusive, permissions);
+    auto file = File::Open(temporary, OpenMode::kCreateExclusive, permissions_);
     if (file.ok()) {
-      return std::unique_ptr<AtomicFile>(new AtomicFile(
-          std::move(path), std::move(temporary), std::move(*file)));
+      temporary_ = std::move(temporary);
+      file_ = std::move(*file);
+      return absl::OkStatus();
     }
     if (!absl::IsAlreadyExists(file.status())) {
       return file.status();
@@ -176,7 +180,7 @@ absl::Status AtomicFile::Commit(bool durable) {
   if (durable) {
     const auto slash = path_.rfind('/');
     const std::string parent = slash == std::string::npos ? "."
-                               : slash == 0               ? "/"
+                               : slash == 0 ? "/"
                                             : path_.substr(0, slash);
     const int directory =
         ::open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);

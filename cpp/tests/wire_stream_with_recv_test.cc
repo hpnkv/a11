@@ -31,7 +31,7 @@ namespace {
 
 TEST(WireStreamWithRecvTest, PullsDataAndRemoteHalfCloseExactlyOnce) {
   auto pair = *InProcessWireStream::CreatePair();
-  auto receiver = *WireStreamWithRecv::Create(pair.second);
+  auto receiver = *WireStreamWithRecv::CreateShared(pair.second);
   ASSERT_TRUE(pair.first
                   ->Start(
                       [](const std::optional<data::WireMessage>&) {
@@ -64,7 +64,7 @@ TEST(WireStreamWithRecvTest, PullsDataAndRemoteHalfCloseExactlyOnce) {
 
 TEST(WireStreamWithRecvTest, TimeoutIsLocalAndAbortBeatsBufferedData) {
   auto pair = *InProcessWireStream::CreatePair();
-  auto receiver = *WireStreamWithRecv::Create(pair.second);
+  auto receiver = *WireStreamWithRecv::CreateShared(pair.second);
   ASSERT_TRUE(pair.first
                   ->Start(
                       [](const std::optional<data::WireMessage>&) {
@@ -97,7 +97,7 @@ TEST(WireStreamWithRecvTest, TimeoutIsLocalAndAbortBeatsBufferedData) {
 
 TEST(WireStreamWithRecvTest, CancelledReceiveDoesNotConsumeNextMessage) {
   auto pair = *InProcessWireStream::CreatePair();
-  auto receiver = *WireStreamWithRecv::Create(pair.second);
+  auto receiver = *WireStreamWithRecv::CreateShared(pair.second);
   ASSERT_TRUE(pair.first
                   ->Start(
                       [](const std::optional<data::WireMessage>&) {

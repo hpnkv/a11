@@ -33,6 +33,7 @@
 #include <vector>
 
 #include <absl/base/nullability.h>
+#include <absl/container/inlined_vector.h>
 #include <absl/status/status.h>
 #include <absl/status/statusor.h>
 
@@ -99,6 +100,13 @@ absl::StatusOr<std::vector<std::string>> SplitBytesIntoPackets(
  */
 absl::StatusOr<std::vector<std::string>> SplitOwnedBytesIntoPackets(
     std::string bytes, std::uint64_t transient_id, size_t packet_size);
+/**
+ * @brief Split owned bytes into packets without heap-allocating the outer
+ *        container on the common single-packet fast path.
+ */
+absl::StatusOr<absl::InlinedVector<std::string, 1>>
+SplitOwnedBytesIntoPacketsInline(std::string bytes, std::uint64_t transient_id,
+                                 size_t packet_size);
 /// Parse and validate one packet without retaining the input view.
 absl::StatusOr<BytePacket> ParseBytePacket(std::string_view packet);
 /**

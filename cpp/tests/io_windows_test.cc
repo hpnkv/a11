@@ -91,8 +91,8 @@ TEST_F(WindowsFileTest, AtomicReplacementPreservesAlreadyOpenFileIdentity) {
   ASSERT_EQ(original->WriteAt(0, "old").value_or(0), 3);
   auto replacement = AtomicFile::Create(path_);
   ASSERT_TRUE(replacement.ok()) << replacement.status();
-  ASSERT_EQ((*replacement)->Write("new").value_or(0), 3);
-  const auto committed = (*replacement)->Commit();
+  ASSERT_EQ(replacement->Write("new").value_or(0), 3);
+  const auto committed = replacement->Commit();
   ASSERT_TRUE(committed.ok()) << committed;
   auto current = File::Open(path_);
   ASSERT_TRUE(current.ok()) << current.status();
@@ -118,8 +118,8 @@ TEST_F(WindowsFileTest, OpaqueNativeNameSurvivesAtomicReplacement) {
   EXPECT_EQ(*decoded, native.native());
   auto file = AtomicFile::Create(bytes);
   ASSERT_TRUE(file.ok()) << file.status();
-  ASSERT_EQ((*file)->Write("opaque bytes").value_or(0), 12);
-  ASSERT_TRUE((*file)->Commit().ok());
+  ASSERT_EQ(file->Write("opaque bytes").value_or(0), 12);
+  ASSERT_TRUE(file->Commit().ok());
   auto opened = File::Open(bytes);
   ASSERT_TRUE(opened.ok()) << opened.status();
   std::array<char, 12> read{};

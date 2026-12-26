@@ -52,9 +52,9 @@ Offset NativePageSize() {
 
 void CreatePrivateDirectory(const std::filesystem::path& path) {
 #if defined(_WIN32)
-  internal::CreationSecurity security;
-  ASSERT_TRUE(security.Initialize(0700).ok());
-  ASSERT_TRUE(CreateDirectoryW(path.c_str(), security.get()))
+  auto security = internal::CreationSecurity::Create(0700U);
+  ASSERT_TRUE(security.ok()) << security.status();
+  ASSERT_TRUE(CreateDirectoryW(path.c_str(), security->get()))
       << "CreateDirectoryW failed: " << GetLastError();
 #else
   ASSERT_TRUE(std::filesystem::create_directory(path));
@@ -183,9 +183,9 @@ TEST(ManagerStandaloneTest, ExitsOnIdleTimeoutAndRejectsPublicDirectory) {
       std::filesystem::temp_directory_path() /
       ("a11-manager-public-" + std::to_string(absl::ToUnixNanos(absl::Now())));
 #if defined(_WIN32)
-  internal::CreationSecurity public_security;
-  ASSERT_TRUE(public_security.Initialize(0755).ok());
-  ASSERT_TRUE(CreateDirectoryW(shared_dir.c_str(), public_security.get()));
+  auto public_security = internal::CreationSecurity::Create(0755U);
+  ASSERT_TRUE(public_security.ok()) << public_security.status();
+  ASSERT_TRUE(CreateDirectoryW(shared_dir.c_str(), public_security->get()));
   auto shared_utf8 =
       internal::FromWindowsPath((shared_dir / L"socket").native());
   ASSERT_TRUE(shared_utf8.ok()) << shared_utf8.status();

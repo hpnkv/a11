@@ -150,7 +150,6 @@ struct Terminal::State {
   std::string write_bytes;
   size_t write_offset = 0;
   std::shared_ptr<State> poll_keep_alive;
-  std::unique_ptr<internal::Pipe> report;
 
   std::atomic<bool> reading{false};
   std::atomic<bool> writing{false};
@@ -551,7 +550,11 @@ struct Terminal::State {
   }
 };
 
-Terminal::Terminal(std::shared_ptr<State> state) : state_(std::move(state)) {}
+Terminal::Terminal(TerminalOptions options, ChildSetup setup)
+    : pending_launch_(PendingLaunch{
+          .options = std::move(options),
+          .setup = std::move(setup),
+      }) {}
 
 void Terminal::ShutdownRuntime() {
   auto& children = State::Children();
@@ -563,6 +566,9 @@ void Terminal::ShutdownRuntime() {
 }
 
 Terminal::~Terminal() {
+  if (!state_) {
+    return;
+  }
   state_->closing.store(true, std::memory_order_release);
   auto state = state_;
   uv::UvExecutor::Instance()
@@ -570,13 +576,13 @@ Terminal::~Terminal() {
       .IgnoreError();
   Signal(SIGKILL).IgnoreError();
   Wait();
-  if (state_->report) {
-    state_->report->Close();
-  }
 }
 
-absl::StatusOr<std::unique_ptr<Terminal>> Terminal::Start(
-    const TerminalOptions& options, ChildSetup setup) {
+absl::Status Terminal::Initialize() {
+  const auto pending = std::move(*pending_launch_);
+  pending_launch_.reset();
+  const TerminalOptions& options = pending.options;
+  const ChildSetup& setup = pending.setup;
   if (setup.restriction) {
     return absl::InvalidArgumentError(
         "Launch restriction belongs to another native host");
@@ -649,7 +655,7 @@ absl::StatusOr<std::unique_ptr<Terminal>> Terminal::Start(
 #endif
 
   auto state = std::make_shared<State>(pid, primary.Release());
-  auto owner = std::unique_ptr<Terminal>(new Terminal(state));
+  state_ = state;
   ABSL_RETURN_IF_ERROR(uv::RunStatusOnUv([state] {
     auto* loop = uv::UvExecutor::Instance().loop()->raw();
     const int fd = state->PrimaryFd();
@@ -664,10 +670,12 @@ absl::StatusOr<std::unique_ptr<Terminal>> Terminal::Start(
     state->CheckExit();
     return absl::OkStatus();
   }));
-  ABSL_ASSIGN_OR_RETURN(state->report,
-                        internal::Pipe::Adopt(report_read.Release(), true));
-  ABSL_ASSIGN_OR_RETURN(const auto failure, state->report->Read().Await());
-  state->report.reset();
+  std::string failure;
+  {
+    A11_CREATE_OR_RETURN(auto report,
+                         internal::Pipe::Create(report_read.Release(), true));
+    ABSL_ASSIGN_OR_RETURN(failure, report->Read().Await());
+  }
   if (!failure.empty()) {
     if (failure.size() != sizeof(int)) {
       return absl::DataLossError("Truncated terminal startup report");
@@ -676,7 +684,7 @@ absl::StatusOr<std::unique_ptr<Terminal>> Terminal::Start(
     std::memcpy(&reason, failure.data(), sizeof(reason));
     return internal::ErrnoStatus(reason, "Cannot execute terminal process");
   }
-  return owner;
+  return absl::OkStatus();
 }
 
 std::int64_t Terminal::pid() const {

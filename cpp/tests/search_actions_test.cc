@@ -83,7 +83,9 @@ TEST(SearchLogs, AuthorizedRetainedViewSharesPayloadAndSupportsStaleIndexes) {
   auto tree = LogTree(entries, {.minimum_level = actions::LogLevel::kWarning,
                                 .channel = "build"});
   ASSERT_TRUE(tree.ok()) << tree.status();
-  a11::search::TrigramBuilder builder;
+  auto builder_result = a11::search::TrigramBuilder::Create();
+  ASSERT_TRUE(builder_result.ok()) << builder_result.status();
+  auto& builder = *builder_result;
   ASSERT_TRUE(a11::search::IndexTree(**tree, builder).complete());
   auto index = builder.Finish();
   ASSERT_TRUE(index.ok());
@@ -113,7 +115,7 @@ TEST(SearchLogs, AuthorizedRetainedViewSharesPayloadAndSupportsStaleIndexes) {
 }
 
 TEST(SearchActions, CapabilitySearchRangeAndIndex) {
-  auto pool = BlockingPool::Create(2);
+  auto pool = BlockingPool::CreateShared(size_t{2});
   ASSERT_TRUE(pool.ok());
   std::shared_ptr<BlockingPool> owned_pool = std::move(*pool);
   auto registry = std::make_shared<actions::ActionRegistry>();
@@ -172,7 +174,7 @@ TEST(SearchActions, CapabilitySearchRangeAndIndex) {
 }
 
 TEST(SearchActions, TreeIndexUsesAuthorizedFactoryAndPublishesSnapshot) {
-  auto pool = BlockingPool::Create(1);
+  auto pool = BlockingPool::CreateShared(size_t{1});
   ASSERT_TRUE(pool.ok());
   std::shared_ptr<BlockingPool> owned = std::move(*pool);
   auto registry = std::make_shared<actions::ActionRegistry>();
@@ -216,7 +218,7 @@ TEST(SearchActions, TreeIndexUsesAuthorizedFactoryAndPublishesSnapshot) {
 }
 
 TEST(SearchActions, NoImplicitHostFilesystemAccess) {
-  auto pool = BlockingPool::Create(1);
+  auto pool = BlockingPool::CreateShared(size_t{1});
   ASSERT_TRUE(pool.ok());
   std::shared_ptr<BlockingPool> owned = std::move(*pool);
   auto registry = std::make_shared<actions::ActionRegistry>();

@@ -75,9 +75,7 @@ bool HttpConnectionLease::multiplexed() const {
 }
 
 std::shared_ptr<HttpConnectionPool> HttpConnectionPool::Create() {
-  struct Enabler final : HttpConnectionPool {};
-
-  return std::make_shared<Enabler>();
+  return std::shared_ptr<HttpConnectionPool>(new HttpConnectionPool());
 }
 
 const std::shared_ptr<HttpConnectionPool>& HttpConnectionPool::Shared() {

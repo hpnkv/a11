@@ -32,6 +32,7 @@
 #include <utility>
 #include <vector>
 
+#include <absl/base/nullability.h>
 #include <absl/status/status.h>
 #include <absl/status/statusor.h>
 #include <absl/time/time.h>
@@ -108,7 +109,7 @@ struct ChunkStoreReaderOptions {
  * object that can be driven directly, though most code reaches one through a
  * node. State is reference-counted and held via shared_ptr.
  */
-class ChunkStoreReader {
+class ChunkStoreReader : public std::enable_shared_from_this<ChunkStoreReader> {
  public:
   /** @brief
    *    Create a reader over `store`.
@@ -220,26 +221,46 @@ class ChunkStoreReader {
   struct State;
   struct LogicalState;
   struct LogicalHolder;
+  static absl::StatusOr<std::shared_ptr<ChunkStoreReader>> CreateInternal(
+      std::shared_ptr<ChunkStore> store, ChunkStoreReaderOptions options,
+      std::shared_ptr<ReferenceResolver> resolver, bool start_immediately);
+  State* absl_nonnull state();
+  const State* absl_nonnull state() const;
   absl::StatusOr<std::shared_ptr<LogicalChunkStoreReader>> GetLogical();
-  LogicalHolder* GetLogicalHolder();
+  LogicalHolder* absl_nonnull GetLogicalHolder();
   void CancelLogical();
   absl::Status GetLogicalStatus() const;
   std::optional<data::NodeFragment> TryTakeSimpleBuffered();
+  std::optional<absl::StatusOr<std::optional<data::NodeFragment>>>
+  TryNextSync();
 
-  explicit ChunkStoreReader(std::shared_ptr<State> state)
-      : state_(std::move(state)) {}
+  explicit ChunkStoreReader(std::shared_ptr<ReferenceResolver> resolver)
+      : resolver_(std::move(resolver)) {}
 
-  std::shared_ptr<State> state_;
   std::shared_ptr<ReferenceResolver> resolver_;
   std::atomic<LogicalHolder*> logical_holder_ = nullptr;
 };
 
+/// State transferred when escalating an inline logical cursor to a full reader.
+struct LogicalReaderResumeState {
+  std::string mimetype;
+  bool root_final = false;
+};
+
 /// Logical read cursor backed by one raw reader and a reference traversal.
-class LogicalChunkStoreReader {
+class LogicalChunkStoreReader
+    : public std::enable_shared_from_this<LogicalChunkStoreReader> {
  public:
   static absl::StatusOr<std::shared_ptr<LogicalChunkStoreReader>> Create(
       std::shared_ptr<ChunkStore> store, ChunkStoreReaderOptions options,
       std::shared_ptr<ReferenceResolver> resolver = nullptr);
+  static absl::StatusOr<std::shared_ptr<LogicalChunkStoreReader>>
+  CreateWithResumeState(std::shared_ptr<ChunkStore> store,
+                        ChunkStoreReaderOptions options,
+                        std::shared_ptr<ReferenceResolver> resolver,
+                        LogicalReaderResumeState resume_state);
+
+  ~LogicalChunkStoreReader() = default;
 
   void Cancel();
   absl::Status GetStatus() const;
@@ -250,11 +271,11 @@ class LogicalChunkStoreReader {
       size_t limit, absl::Duration timeout = absl::InfiniteDuration());
 
  private:
-  explicit LogicalChunkStoreReader(
-      std::shared_ptr<ChunkStoreReader::LogicalState> state)
-      : state_(std::move(state)) {}
+  friend struct ChunkStoreReader::LogicalState;
+  ChunkStoreReader::LogicalState* absl_nonnull state();
+  const ChunkStoreReader::LogicalState* absl_nonnull state() const;
 
-  std::shared_ptr<ChunkStoreReader::LogicalState> state_;
+  LogicalChunkStoreReader() = default;
 };
 
 }  // namespace a11::stores

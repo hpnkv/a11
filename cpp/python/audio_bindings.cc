@@ -36,6 +36,8 @@
 #include "a11/actions/action.h"
 #include "a11/actions/registry.h"
 #include "a11/actions/schema.h"
+#include "a11/concurrency/future.h"
+#include "a11/data/serializable.h"
 #include "a11/io/internal/native_path.h"
 #include "a11/json_codec.h"
 #include "python/bindings.h"
@@ -222,15 +224,15 @@ std::shared_ptr<audio::SpeechRecognizer> CreateSpeechRecognizer(
     py::gil_scoped_release release;
     switch (source_kind) {
       case SourceKind::kDefault:
-        recognizer = audio::SpeechRecognizer::Create(std::move(model),
-                                                     std::move(options));
+        recognizer = audio::SpeechRecognizer::CreateShared(std::move(model),
+                                                           std::move(options));
         break;
       case SourceKind::kInput:
-        recognizer = audio::SpeechRecognizer::Create(
+        recognizer = audio::SpeechRecognizer::CreateShared(
             std::move(model), std::move(input), std::move(options));
         break;
       case SourceKind::kSubscription:
-        recognizer = audio::SpeechRecognizer::Create(
+        recognizer = audio::SpeechRecognizer::CreateShared(
             std::move(model), std::move(subscription), std::move(options));
         break;
     }

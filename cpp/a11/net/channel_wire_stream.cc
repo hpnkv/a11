@@ -17,7 +17,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <memory>
 #include <optional>
 #include <string>
@@ -25,6 +24,7 @@
 
 #include <absl/base/thread_annotations.h>
 #include <absl/cleanup/cleanup.h>
+#include <absl/container/inlined_vector.h>
 #include <absl/status/status.h>
 #include <absl/status/status_macros.h>
 #include <absl/status/statusor.h>
@@ -43,6 +43,7 @@
 #include "a11/obs/span.h"
 #include "a11/obs/tracer.h"
 #include "a11/status.h"
+#include "a11/stores/internal/chunk_store_common.h"
 #include "thread/boost_primitives.h"
 #include "thread/fiber.h"
 #include "thread/select.h"
@@ -82,19 +83,47 @@ struct ChannelWireStream::State {
         startup_promise(std::make_shared<a11::Promise<a11::Unit>>()),
         startup_future(startup_promise->future()),
         drain_promise(std::make_shared<a11::Promise<a11::Unit>>()),
-        drain_future(drain_promise->future()),
-        changed(std::make_shared<thread::PermanentEvent>()) {}
+        drain_future(drain_promise->future()) {}
 
   ~State() {
-    std::shared_ptr<thread::PermanentEvent> event;
+    std::shared_ptr<thread::PermanentEvent> flush;
+    std::shared_ptr<thread::PermanentEvent> room;
     {
       thread::MutexLock lock(&mu);
-      event = changed;
+      flush = std::exchange(flush_event, nullptr);
+      room = std::exchange(room_event, nullptr);
+      outbound_cv.SignalAll();
+      incoming_cv.SignalAll();
+      timing_cv.SignalAll();
     }
-    event->Notify();
+    if (flush != nullptr) {
+      flush->Notify();
+    }
+    if (room != nullptr) {
+      room->Notify();
+    }
+  }
+
+  std::shared_ptr<thread::PermanentEvent> EnsureFlushEventLocked()
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu) {
+    if (flush_event == nullptr) {
+      flush_event = std::make_shared<thread::PermanentEvent>();
+    }
+    return flush_event;
+  }
+
+  std::shared_ptr<thread::PermanentEvent> EnsureRoomEventLocked()
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu) {
+    if (room_event == nullptr) {
+      room_event = std::make_shared<thread::PermanentEvent>();
+    }
+    return room_event;
   }
 
   mutable thread::Mutex mu;
+  thread::CondVar outbound_cv;
+  thread::CondVar incoming_cv;
+  thread::CondVar timing_cv;
   const std::shared_ptr<internal::BinaryChannel> channel;
   const std::string id;
   const ChannelEndpointRole role;
@@ -112,6 +141,7 @@ struct ChannelWireStream::State {
   // either Sender, or the thread that called Send and took the fast path.
   bool sending ABSL_GUARDED_BY(mu) = false;
   size_t flush_waiters ABSL_GUARDED_BY(mu) = 0;
+  std::uint64_t buffered_low_generation ABSL_GUARDED_BY(mu) = 0;
   bool channel_closed ABSL_GUARDED_BY(mu) = false;
   bool finished ABSL_GUARDED_BY(mu) = false;
   bool done_called ABSL_GUARDED_BY(mu) = false;
@@ -121,15 +151,18 @@ struct ChannelWireStream::State {
   bool remote_aborted ABSL_GUARDED_BY(mu) = false;
   absl::Status status ABSL_GUARDED_BY(mu);
   std::optional<data::ByteMap> trailers ABSL_GUARDED_BY(mu);
-  std::deque<Outbound> outgoing ABSL_GUARDED_BY(mu);
-  std::deque<std::string> incoming ABSL_GUARDED_BY(mu);
+  stores::internal::CompactFifo<Outbound> outgoing ABSL_GUARDED_BY(mu);
+  stores::internal::SmallFifo<std::string, 1> incoming ABSL_GUARDED_BY(mu);
   size_t incoming_bytes ABSL_GUARDED_BY(mu) = 0;
   std::uint64_t next_outgoing_message_id ABSL_GUARDED_BY(mu) = 1;
   const std::shared_ptr<a11::Promise<a11::Unit>> startup_promise;
   const a11::Task startup_future;
   const std::shared_ptr<a11::Promise<a11::Unit>> drain_promise;
   const a11::Task drain_future;
-  std::shared_ptr<thread::PermanentEvent> changed ABSL_GUARDED_BY(mu);
+  // Lazily allocated only when a cancellable waiter blocks in
+  // FlushOutgoingMessages() or ReceivePacket() backpressure.
+  std::shared_ptr<thread::PermanentEvent> flush_event ABSL_GUARDED_BY(mu);
+  std::shared_ptr<thread::PermanentEvent> room_event ABSL_GUARDED_BY(mu);
   // Span covering this endpoint; its trace is pinned to the stream id.
   obs::Span span ABSL_GUARDED_BY(mu);
 };
@@ -179,13 +212,22 @@ ChannelWireStream::~ChannelWireStream() {
 }
 
 void ChannelWireStream::Notify(const std::shared_ptr<State>& state) {
-  std::shared_ptr<thread::PermanentEvent> event;
+  std::shared_ptr<thread::PermanentEvent> flush;
+  std::shared_ptr<thread::PermanentEvent> room;
   {
     thread::MutexLock lock(&state->mu);
-    event = std::exchange(state->changed,
-                          std::make_shared<thread::PermanentEvent>());
+    flush = std::exchange(state->flush_event, nullptr);
+    room = std::exchange(state->room_event, nullptr);
+    state->outbound_cv.SignalAll();
+    state->incoming_cv.SignalAll();
+    state->timing_cv.SignalAll();
   }
-  event->Notify();
+  if (flush != nullptr) {
+    flush->Notify();
+  }
+  if (room != nullptr) {
+    room->Notify();
+  }
 }
 
 absl::Status ChannelWireStream::Send(data::WireMessage message) {
@@ -241,6 +283,7 @@ absl::Status ChannelWireStream::Send(data::WireMessage message) {
             State::Outbound{.message = std::move(message),
                             .end = end,
                             .message_id = message_id});
+        state_->outbound_cv.SignalAll();
         queued = true;
       }
     }
@@ -253,7 +296,6 @@ absl::Status ChannelWireStream::Send(data::WireMessage message) {
     return absl::OkStatus();
   }
   if (queued) {
-    Notify(state_);
     return absl::OkStatus();
   }
   ForceAbort(state_,
@@ -313,9 +355,9 @@ a11::Task ChannelWireStream::StartEndpoint(bool accept, OnMessage on_message,
                 thread::MutexLock lock(&state->mu);
                 state->open = true;
                 state->last_activity = absl::Now();
+                state->outbound_cv.SignalAll();
               }
               (void)state->startup_promise->SetValue(a11::Unit{});
-              ChannelWireStream::Notify(state);
             }
           },
       .on_message =
@@ -363,7 +405,16 @@ a11::Task ChannelWireStream::StartEndpoint(bool accept, OnMessage on_message,
       .on_buffered_amount_low =
           [weak]() {
             if (std::shared_ptr<State> state = weak.lock(); state != nullptr) {
-              ChannelWireStream::Notify(state);
+              std::shared_ptr<thread::PermanentEvent> flush;
+              {
+                thread::MutexLock lock(&state->mu);
+                ++state->buffered_low_generation;
+                state->outbound_cv.SignalAll();
+                flush = std::exchange(state->flush_event, nullptr);
+              }
+              if (flush != nullptr) {
+                flush->Notify();
+              }
             }
           },
       .on_message_async = [weak](std::string packet) -> a11::Task {
@@ -400,11 +451,11 @@ a11::Task ChannelWireStream::StartEndpoint(bool accept, OnMessage on_message,
         state_->deadline <= absl::Now() || state_->local_end == End::kAbort;
     if (*already_open) {
       state_->open = true;
+      state_->outbound_cv.SignalAll();
     }
   }
   if (*already_open) {
     (void)state_->startup_promise->SetValue(a11::Unit{});
-    Notify(state_);
   }
   if (expired) {
     ForceAbort(state_,
@@ -478,7 +529,7 @@ a11::Task ChannelWireStream::FlushOutgoingMessages() {
         if (state->finished) {
           return state->status;
         }
-        changed = state->changed;
+        changed = state->EnsureFlushEventLocked();
         pending = state->sending || !state->outgoing.empty();
       }
       if (!pending) {
@@ -538,8 +589,8 @@ absl::Status ChannelWireStream::SetDeadline(absl::Time deadline) {
     thread::MutexLock lock(&state_->mu);
     state_->deadline = deadline;
     expired = deadline <= absl::Now() && !state_->finished;
+    state_->timing_cv.SignalAll();
   }
-  Notify(state_);
   if (expired) {
     ForceAbort(state_,
                absl::DeadlineExceededError("WireStream deadline exceeded"),
@@ -596,14 +647,19 @@ void ChannelWireStream::Sender(const std::shared_ptr<State>& state) {
     Claim& operator=(const Claim&) = delete;
 
     ~Claim() {
-      bool more = false;
+      std::shared_ptr<thread::PermanentEvent> flush;
       {
         thread::MutexLock lock(&state_->mu);
         state_->sending = false;
-        more = !state_->outgoing.empty() || state_->flush_waiters != 0;
+        if (!state_->outgoing.empty()) {
+          state_->outbound_cv.SignalAll();
+        }
+        if (state_->flush_waiters != 0) {
+          flush = std::exchange(state_->flush_event, nullptr);
+        }
       }
-      if (more) {
-        Notify(state_);
+      if (flush != nullptr) {
+        flush->Notify();
       }
     }
 
@@ -612,58 +668,49 @@ void ChannelWireStream::Sender(const std::shared_ptr<State>& state) {
   };
 
   while (true) {
-    std::shared_ptr<thread::PermanentEvent> changed;
     State::Outbound outbound;
-    bool has_outbound = false;
     {
       thread::MutexLock lock(&state->mu);
+      while (!state->finished &&
+             !(state->started && state->open && !state->outgoing.empty() &&
+               !state->sending)) {
+        state->outbound_cv.Wait(&state->mu);
+      }
       if (state->finished) {
         return;
       }
-      if (state->started && state->open && !state->outgoing.empty() &&
-          !state->sending) {
-        outbound = std::move(state->outgoing.front());
-        state->outgoing.pop_front();
-        state->sending = true;
-        has_outbound = true;
-        // Fold in whatever is already waiting behind it.
-        if (outbound.end == End::kNone &&
-            outbound.message.ApproxBytes() < kMergeCeilingBytes) {
-          size_t approximate = outbound.message.ApproxBytes();
-          while (!state->outgoing.empty()) {
-            const State::Outbound& next = state->outgoing.front();
-            if (next.end != End::kNone ||
-                next.message.headers != outbound.message.headers) {
-              break;
-            }
-            const size_t addition = next.message.ApproxBytes();
-            if (approximate + addition > kMergeCeilingBytes) {
-              break;
-            }
-            approximate += addition;
-            State::Outbound merged = std::move(state->outgoing.front());
-            state->outgoing.pop_front();
-            auto& fragments = outbound.message.node_fragments;
-            fragments.insert(
-                fragments.end(),
-                std::make_move_iterator(merged.message.node_fragments.begin()),
-                std::make_move_iterator(merged.message.node_fragments.end()));
-            auto& actions = outbound.message.actions;
-            actions.insert(
-                actions.end(),
-                std::make_move_iterator(merged.message.actions.begin()),
-                std::make_move_iterator(merged.message.actions.end()));
+      outbound = std::move(state->outgoing.front());
+      state->outgoing.pop_front();
+      state->sending = true;
+      // Fold in whatever is already waiting behind it.
+      if (outbound.end == End::kNone &&
+          outbound.message.ApproxBytes() < kMergeCeilingBytes) {
+        size_t approximate = outbound.message.ApproxBytes();
+        while (!state->outgoing.empty()) {
+          const State::Outbound& next = state->outgoing.front();
+          if (next.end != End::kNone ||
+              next.message.headers != outbound.message.headers) {
+            break;
           }
+          const size_t addition = next.message.ApproxBytes();
+          if (approximate + addition > kMergeCeilingBytes) {
+            break;
+          }
+          approximate += addition;
+          State::Outbound merged = std::move(state->outgoing.front());
+          state->outgoing.pop_front();
+          auto& fragments = outbound.message.node_fragments;
+          fragments.insert(
+              fragments.end(),
+              std::make_move_iterator(merged.message.node_fragments.begin()),
+              std::make_move_iterator(merged.message.node_fragments.end()));
+          auto& actions = outbound.message.actions;
+          actions.insert(
+              actions.end(),
+              std::make_move_iterator(merged.message.actions.begin()),
+              std::make_move_iterator(merged.message.actions.end()));
         }
-      } else {
-        changed = state->changed;
       }
-    }
-    if (!has_outbound) {
-      if (thread::Select({thread::OnCancel(), changed->OnEvent()}) == 0) {
-        return;
-      }
-      continue;
     }
     // Releases the claim however this iteration ends -- written, abandoned on
     // an encode failure, or returning for good.
@@ -677,9 +724,10 @@ void ChannelWireStream::Sender(const std::shared_ptr<State>& state) {
         Finish(state, encoded.status());
         return;
       }
-      absl::StatusOr<std::vector<std::string>> packets =
-          SplitOwnedBytesIntoPackets(std::move(*encoded), outbound.message_id,
-                                     state->framing.split_size);
+      absl::StatusOr<absl::InlinedVector<std::string, 1>> packets =
+          SplitOwnedBytesIntoPacketsInline(std::move(*encoded),
+                                           outbound.message_id,
+                                           state->framing.split_size);
       if (!packets.ok()) {
         Finish(state, packets.status());
         return;
@@ -697,13 +745,13 @@ void ChannelWireStream::Sender(const std::shared_ptr<State>& state) {
       // Send only accepts packets into a transport queue. Wait for that queue
       // to drain before publishing the terminal message as sent.
       while (true) {
-        std::shared_ptr<thread::PermanentEvent> drain_changed;
+        std::uint64_t low_generation = 0;
         {
           thread::MutexLock lock(&state->mu);
           if (state->finished) {
             return;
           }
-          drain_changed = state->changed;
+          low_generation = state->buffered_low_generation;
         }
         absl::StatusOr<size_t> buffered_amount =
             state->channel->BufferedAmount();
@@ -714,9 +762,12 @@ void ChannelWireStream::Sender(const std::shared_ptr<State>& state) {
         if (*buffered_amount == 0) {
           break;
         }
-        if (thread::Select({thread::OnCancel(), drain_changed->OnEvent()}) ==
-            0) {
+        thread::MutexLock lock(&state->mu);
+        if (state->finished) {
           return;
+        }
+        if (state->buffered_low_generation == low_generation) {
+          state->outbound_cv.Wait(&state->mu);
         }
       }
       {
@@ -775,13 +826,13 @@ absl::Status ChannelWireStream::ReceivePacket(
         if (state->options.message_timeout != absl::InfiniteDuration()) {
           state->last_activity = absl::Now();
         }
+        state->incoming_cv.SignalAll();
         admitted = true;
       } else {
-        changed = state->changed;
+        changed = state->EnsureRoomEventLocked();
       }
     }
     if (admitted) {
-      Notify(state);
       return absl::OkStatus();
     }
     // One reassembled message is retained by this reader. Await capacity
@@ -795,31 +846,25 @@ absl::Status ChannelWireStream::ReceivePacket(
 
 void ChannelWireStream::Receiver(const std::shared_ptr<State>& state) {
   while (true) {
-    std::shared_ptr<thread::PermanentEvent> changed;
     std::string bytes;
-    bool has_message = false;
+    std::shared_ptr<thread::PermanentEvent> room;
     {
       thread::MutexLock lock(&state->mu);
+      while (state->incoming.empty() && !state->finished) {
+        state->incoming_cv.Wait(&state->mu);
+      }
       if (state->finished) {
         return;
       }
-      if (!state->incoming.empty()) {
-        bytes = std::move(state->incoming.front());
-        state->incoming.pop_front();
-        state->incoming_bytes -= bytes.size();
-        has_message = true;
-      } else {
-        changed = state->changed;
-      }
-    }
-    if (!has_message) {
-      if (thread::Select({thread::OnCancel(), changed->OnEvent()}) == 0) {
-        return;
-      }
-      continue;
+      bytes = std::move(state->incoming.front());
+      state->incoming.pop_front();
+      state->incoming_bytes -= bytes.size();
+      room = std::exchange(state->room_event, nullptr);
     }
     // Capacity changes must also wake a transport waiting to admit a packet.
-    Notify(state);
+    if (room != nullptr) {
+      room->Notify();
+    }
     absl::StatusOr<data::WireMessage> message =
         data::WireMessage::FromMsgpack(bytes);
     if (!message.ok()) {
@@ -894,7 +939,6 @@ void ChannelWireStream::WatchTiming(const std::shared_ptr<State>& state) {
   while (true) {
     absl::Time wake;
     bool deadline_first = false;
-    std::shared_ptr<thread::PermanentEvent> changed;
     {
       thread::MutexLock lock(&state->mu);
       if (state->finished) {
@@ -906,15 +950,10 @@ void ChannelWireStream::WatchTiming(const std::shared_ptr<State>& state) {
               : state->last_activity + state->options.message_timeout;
       wake = std::min(state->deadline, inactivity);
       deadline_first = state->deadline <= inactivity;
-      changed = state->changed;
-    }
-    const int selected =
-        thread::SelectUntil(wake, {thread::OnCancel(), changed->OnEvent()});
-    if (selected == 0) {
-      return;
-    }
-    if (selected > 0) {
-      continue;
+      if (wake > absl::Now()) {
+        state->timing_cv.WaitWithDeadline(&state->mu, wake);
+        continue;
+      }
     }
     ForceAbort(state,
                deadline_first
@@ -937,9 +976,9 @@ void ChannelWireStream::DeliverClaimed(const std::shared_ptr<State>& state,
     if (!encoded.ok()) {
       failure = encoded.status();
     } else {
-      absl::StatusOr<std::vector<std::string>> packets =
-          SplitOwnedBytesIntoPackets(std::move(*encoded), message_id,
-                                     state->framing.split_size);
+      absl::StatusOr<absl::InlinedVector<std::string, 1>> packets =
+          SplitOwnedBytesIntoPacketsInline(std::move(*encoded), message_id,
+                                           state->framing.split_size);
       if (!packets.ok()) {
         failure = packets.status();
       } else {
@@ -954,14 +993,19 @@ void ChannelWireStream::DeliverClaimed(const std::shared_ptr<State>& state,
     }
   }
 
-  bool more = false;
+  std::shared_ptr<thread::PermanentEvent> flush;
   {
     thread::MutexLock lock(&state->mu);
     state->sending = false;
-    more = !state->outgoing.empty() || state->flush_waiters != 0;
+    if (!state->outgoing.empty()) {
+      state->outbound_cv.SignalAll();
+    }
+    if (state->flush_waiters != 0) {
+      flush = std::exchange(state->flush_event, nullptr);
+    }
   }
-  if (more) {
-    Notify(state);
+  if (flush != nullptr) {
+    flush->Notify();
   }
   if (!failure.ok()) {
     // Run this off-thread because Finish invokes the stream's on_done callback,

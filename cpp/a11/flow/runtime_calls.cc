@@ -157,18 +157,17 @@ absl::StatusOr<std::shared_ptr<nodes::NodeMap>> Runner::NodeMapNamed(
     return found->second;
   }
   ABSL_ASSIGN_OR_RETURN(std::shared_ptr<nodes::NodeMap> made,
-                        nodes::NodeMap::Create());
+                        nodes::NodeMap::CreateShared());
   node_maps_.emplace(name, made);
   return made;
 }
 
-absl::StatusOr<std::unique_ptr<internal::FrameBlock>> Runner::AcquireFrame(
-    BodyId body) {
+absl::StatusOr<internal::FrameBlockPtr> Runner::AcquireFrame(BodyId body) {
   thread::MutexLock lock(&monitor_->mu());
   return frame_pool_.Acquire(layout_->bodies[body]->storage);
 }
 
-void Runner::ReturnFrame(std::unique_ptr<internal::FrameBlock> frame) {
+void Runner::ReturnFrame(internal::FrameBlockPtr frame) {
   frame->Reset();
   thread::MutexLock lock(&monitor_->mu());
   frame_pool_.Return(std::move(frame));
@@ -198,12 +197,12 @@ absl::StatusOr<const actions::ActionSchema*> Runner::SchemaOf(
     thread::MutexLock lock(&monitor_->mu());
     const auto found = schemas_.find(action);
     if (found != schemas_.end()) {
-      return &*found->second;
+      return found->second.get();
     }
   }
-  auto schema = std::make_unique<actions::ActionSchema>();
-  actions::ActionHandler handler;
-  ABSL_RETURN_IF_ERROR(Resolve(action, schema.get(), &handler));
+  std::shared_ptr<const actions::ActionSchema> schema;
+  std::shared_ptr<const actions::ActionHandler> handler;
+  ABSL_RETURN_IF_ERROR(Resolve(action, &schema, &handler));
   thread::MutexLock lock(&monitor_->mu());
   const auto [at, added] = schemas_.emplace(action, std::move(schema));
   return at->second.get();
@@ -254,9 +253,10 @@ absl::StatusOr<actions::ActionHandler> MakeRuntimeHandler(
       });
 }
 
-absl::Status Runner::Resolve(const std::string& name,
-                             actions::ActionSchema* absl_nonnull schema,
-                             actions::ActionHandler* absl_nonnull handler) {
+absl::Status Runner::Resolve(
+    const std::string& name,
+    std::shared_ptr<const actions::ActionSchema>* absl_nonnull schema,
+    std::shared_ptr<const actions::ActionHandler>* absl_nonnull handler) {
   if (const auto found = bindings_.find(name); found != bindings_.end()) {
     *schema = found->second.first;
     *handler = found->second.second;
@@ -269,12 +269,15 @@ absl::Status Runner::Resolve(const std::string& name,
           absl::StrCat("Ambiguous implementation of '", name, "'."));
     }
     ABSL_ASSIGN_OR_RETURN(
-        *schema, FlowSchema(sibling->implementation.value_or(sibling->plan),
-                            &program_->program()));
+        actions::ActionSchema built_schema,
+        FlowSchema(sibling->implementation.value_or(sibling->plan),
+                   &program_->program()));
+    *schema =
+        std::make_shared<const actions::ActionSchema>(std::move(built_schema));
     // A flow of this program that this flow runs is still the same client's, so
     // its own `call` steps belong on the same stream.
     ABSL_ASSIGN_OR_RETURN(
-        *handler,
+        actions::ActionHandler built_handler,
         MakeRuntimeHandler(program_, *sibling,
                            RunOptions{.transport_stats = transport_stats,
                                       .snapshot = snapshot_,
@@ -282,6 +285,8 @@ absl::Status Runner::Resolve(const std::string& name,
                                       .dispatch_stream = dispatch_stream_,
                                       .frames = frame_budget_->options()},
                            frame_budget_));
+    *handler = std::make_shared<const actions::ActionHandler>(
+        std::move(built_handler));
     bindings_.emplace(name, std::make_pair(*schema, *handler));
     return absl::OkStatus();
   }
@@ -319,11 +324,11 @@ absl::Status Runner::Resolve(const std::string& name,
         program_->Flow(name) != nullptr ? absl::StatusCode::kFailedPrecondition
                                         : absl::StatusCode::kNotFound);
   }
-  ABSL_ASSIGN_OR_RETURN(*schema, registry->GetSchema(wire_name));
+  ABSL_ASSIGN_OR_RETURN(*schema, registry->GetSharedSchema(wire_name));
   // Registered without one: the registry reports that as an error rather than
   // as an empty handler, so asking is how it is found out.
-  if (absl::StatusOr<actions::ActionHandler> found =
-          registry->GetHandler(wire_name);
+  if (absl::StatusOr<std::shared_ptr<const actions::ActionHandler>> found =
+          registry->GetSharedHandler(wire_name);
       found.ok()) {
     *handler = *std::move(found);
   }
@@ -348,8 +353,8 @@ absl::Status Runner::Preflight() {
       if (step.kind != StepKind::kCall || !step.external.empty()) {
         continue;
       }
-      actions::ActionSchema schema;
-      actions::ActionHandler handler;
+      std::shared_ptr<const actions::ActionSchema> schema;
+      std::shared_ptr<const actions::ActionHandler> handler;
       ABSL_RETURN_IF_ERROR(Resolve(step.action, &schema, &handler));
       if (step.mode == "call" && dispatch_stream_ == nullptr &&
           action_->GetStream() == nullptr && action_->GetSession() == nullptr) {
@@ -358,7 +363,7 @@ absl::Status Runner::Preflight() {
                          "': calling requires an attached WireStream or "
                          "Session before execution."));
       }
-      if (step.mode == "run" && !handler) {
+      if (step.mode == "run" && (handler == nullptr || !*handler)) {
         return absl::FailedPreconditionError(absl::StrCat(
             current->plan.name, " says 'run ", step.action, "', but ",
             step.action,
@@ -371,8 +376,8 @@ absl::Status Runner::Preflight() {
       for (const auto direction :
            {syntax::PortDirection::kInput, syntax::PortDirection::kOutput}) {
         const auto& ports = direction == syntax::PortDirection::kInput
-                                ? schema.inputs
-                                : schema.outputs;
+                                ? schema->inputs
+                                : schema->outputs;
         for (const auto& [name, p] : ports) {
           PortPlan port;
           port.name = name;
@@ -477,7 +482,7 @@ absl::Status Runner::Preflight() {
           }
         }
       }
-      for (const auto& [name, h] : schema.headers) {
+      for (const auto& [name, h] : schema->headers) {
         HeaderPlan header;
         header.name = name;
         header.has_default = h.default_value.has_value();
@@ -486,7 +491,7 @@ absl::Status Runner::Preflight() {
         }
         actual.headers.push_back(std::move(header));
       }
-      auto imported_interface = DeclareAction(schema);
+      auto imported_interface = DeclareAction(*schema);
       if (imported_interface.diagnostics.empty()) {
         actual = std::move(imported_interface.interface);
         for (auto& shape : imported_interface.types) {
@@ -510,8 +515,8 @@ absl::Status Runner::Preflight() {
       for (const auto& [key, ref] : step.ports) {
         const graph::Ref& p = current->graph.refs[ref];
         const auto& ports = p.direction == syntax::PortDirection::kInput
-                                ? schema.inputs
-                                : schema.outputs;
+                                ? schema->inputs
+                                : schema->outputs;
         if (ports.find(p.name) == ports.end()) {
           return absl::NotFoundError(absl::StrCat(
               step.action, " has no ",
@@ -585,11 +590,11 @@ absl::Status Runner::StartCall(Scope& scope, StepId step, CallHandle& handle) {
   if (thread::Cancelled() || action_->Cancelled()) {
     return absl::CancelledError("Flow stopped before action activation");
   }
-  actions::ActionSchema schema;
-  actions::ActionHandler handler;
+  std::shared_ptr<const actions::ActionSchema> schema;
+  std::shared_ptr<const actions::ActionHandler> handler;
   ABSL_RETURN_IF_ERROR(Resolve(one.action, &schema, &handler));
   const bool local = one.mode == "run";
-  if (local && handler == nullptr) {
+  if (local && (handler == nullptr || !*handler)) {
     return Fail(
         absl::StrCat(plan().name, " says 'run ", one.action, "', but ",
                      one.action,
@@ -599,8 +604,9 @@ absl::Status Runner::StartCall(Scope& scope, StepId step, CallHandle& handle) {
         absl::StatusCode::kFailedPrecondition);
   }
 
-  ABSL_ASSIGN_OR_RETURN(const std::shared_ptr<actions::Action> nested,
-                        action_->MakeNested(schema));
+  ABSL_ASSIGN_OR_RETURN(
+      const std::shared_ptr<actions::Action> nested,
+      action_->MakeNestedShared(schema, local ? handler : nullptr));
   handle.Adopt(nested);
   scope.work_->OwnAction(nested);
   if (!one.node_map.empty()) {
@@ -613,13 +619,10 @@ absl::Status Runner::StartCall(Scope& scope, StepId step, CallHandle& handle) {
     // hold.
     ABSL_RETURN_IF_ERROR(nested->BindStream(dispatch_stream_));
   }
-  if (local) {
-    ABSL_RETURN_IF_ERROR(nested->BindHandler(handler));
-    if (!one.tee) {
-      // Keep a local step's streams off the wire: the peer that dispatched this
-      // flow asked for its outputs, not for every intermediate node inside it.
-      ABSL_RETURN_IF_ERROR(nested->BindStream(nullptr));
-    }
+  if (local && !one.tee) {
+    // Keep a local step's streams off the wire: the peer that dispatched this
+    // flow asked for its outputs, not for every intermediate node inside it.
+    ABSL_RETURN_IF_ERROR(nested->BindStream(nullptr));
   }
   // `forward headers` first, so an explicit `with` of the same name -- the more
   // specific of the two -- is the one that lands.
@@ -639,52 +642,24 @@ absl::Status Runner::StartCall(Scope& scope, StepId step, CallHandle& handle) {
 
   // Create every port node before the action starts, so a reader that
   // subscribes later still sees the whole stream from its beginning.
-  absl::flat_hash_set<std::string> written;
-  for (const RefId ref : scope.analysis_->destinations) {
-    const graph::Ref& port = graph().refs[ref];
-    if (port.kind == RefKind::kCallPort && port.call == step) {
-      written.insert(port.name);
-    }
-  }
-  absl::flat_hash_set<std::string> read;
-  for (const RefId ref : scope.analysis_->refs) {
-    const graph::Ref& port = graph().refs[ref];
-    if (port.kind == RefKind::kDerived &&
-        (port.stage.name == "read_with" || port.stage.name == "ref")) {
-      const graph::Ref& direct = graph().refs[port.source];
-      if (direct.kind == RefKind::kCallPort && direct.call == step &&
-          direct.direction == syntax::PortDirection::kOutput) {
-        read.insert(direct.name);
-      }
-    }
-    if (port.kind != RefKind::kCallPort || port.call != step) {
-      continue;
-    }
-    if (port.direction != syntax::PortDirection::kOutput) {
-      continue;
-    }
-    const auto readers = scope.analysis_->readers.find(ref);
-    if (readers != scope.analysis_->readers.end() && readers->second > 0) {
-      read.insert(port.name);
-    }
-  }
+  const RuntimeLayouts::CallPortUsage& port_usage = layout_->call_ports[step];
+  const bool keep_open = persistent() && scope.body_ == graph().root;
   std::vector<NodePtr> unclosed;
-  for (const auto& [name, declared] : schema.inputs) {
+  for (const auto& [name, declared] : schema->inputs) {
     ABSL_ASSIGN_OR_RETURN(const NodePtr node,
                           nested->GetInput(name, std::nullopt));
     handle.RetainPort(name, syntax::PortDirection::kInput, node);
-    if (!written.contains(name) && declared.autofills.empty() &&
-        !(persistent() && scope.body_ == graph().root)) {
+    if (!keep_open && declared.autofills.empty() &&
+        !port_usage.written_inputs.contains(name)) {
       unclosed.push_back(node);
     }
   }
   std::vector<NodePtr> undrained;
-  for (const auto& [name, declared] : schema.outputs) {
+  for (const auto& [name, declared] : schema->outputs) {
     ABSL_ASSIGN_OR_RETURN(const NodePtr node,
                           nested->GetOutput(name, std::nullopt));
     handle.RetainPort(name, syntax::PortDirection::kOutput, node);
-    if (!read.contains(name) &&
-        !(persistent() && scope.body_ == graph().root)) {
+    if (!keep_open && !port_usage.read_outputs.contains(name)) {
       undrained.push_back(node);
     }
   }
@@ -715,7 +690,22 @@ absl::Status Runner::PumpCall(StepId step, CallHandle& handle) {
     nested->Cancel().IgnoreError();
     return one.tolerant ? absl::OkStatus() : start;
   }
-  {
+  if (handle.unclosed.empty() && handle.undrained.empty()) {
+    absl::Status status = AwaitCall(one, handle);
+    if (status.ok()) {
+      thread::MutexLock lock(&monitor_->mu());
+      if (!monitor_->status().ok()) {
+        status = monitor_->status();
+      } else if (thread::Cancelled()) {
+        status = absl::CancelledError("Flow task cancelled");
+      }
+    }
+    handle.Done();
+    if (!status.ok()) {
+      const absl::Status error = handle.error();
+      return absl::IsDeadlineExceeded(error) && !one.tolerant ? error : status;
+    }
+  } else {
     Group group(*monitor_);
     for (const NodePtr& node : handle.unclosed) {
       group.Spawn([node]() -> absl::Status { return CloseNode(node); });

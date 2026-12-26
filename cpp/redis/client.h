@@ -32,8 +32,10 @@
 #include <absl/status/status.h>
 #include <absl/status/statusor.h>
 #include <absl/time/time.h>
+#include <absl/types/span.h>
 
 #include "a11/concurrency/future.h"
+#include "a11/factory.h"
 #include "redis/reply.h"
 
 namespace a11::redis {
@@ -112,12 +114,20 @@ class Subscription {
  * `BLPOP` or `XREAD BLOCK` should not be issued through it. Use Subscribe for
  * responsive invalidation waits and ordinary non-blocking commands for state.
  */
-class Client : public std::enable_shared_from_this<Client> {
+class Client : public std::enable_shared_from_this<Client>,
+               public a11::Factory<Client> {
+  friend class a11::Factory<Client>;
+
  public:
+  using a11::Factory<Client>::Create;
+  using a11::Factory<Client>::CreateUnique;
+  using a11::Factory<Client>::CreateShared;
+
   struct Impl;
 
   /** Validate options, start connecting, and return the client immediately. */
-  static absl::StatusOr<std::shared_ptr<Client>> Create(ClientOptions options);
+  static absl::StatusOr<std::shared_ptr<Client>> CreateShared(
+      ClientOptions options);
 
   Client(const Client&) = delete;
   Client& operator=(const Client&) = delete;
@@ -151,6 +161,37 @@ class Client : public std::enable_shared_from_this<Client> {
                 absl::InfiniteFuture());
   }
 
+  /**
+   * Execute a cached Lua script by its 40-hex-character SHA-1 digest.
+   */
+  a11::Future<Reply> EvalSha(std::string_view sha1,
+                             absl::Span<const std::string> keys,
+                             std::vector<std::string> arguments,
+                             absl::Time deadline);
+
+  a11::Future<Reply> EvalSha(std::string_view sha1,
+                             absl::Span<const std::string> keys,
+                             std::vector<std::string> arguments) {
+    return EvalSha(sha1, keys, std::move(arguments), absl::InfiniteFuture());
+  }
+
+  /**
+   * Execute a cached Lua script via `EVALSHA`, automatically falling back to
+   * `EVAL` with @p script on `NOSCRIPT` without copying the script text on the
+   * hot path.
+   */
+  a11::Future<Reply> EvalShaWithFallback(
+      std::string_view sha1, std::shared_ptr<const std::string> script,
+      absl::Span<const std::string> keys, std::vector<std::string> arguments,
+      absl::Time deadline);
+
+  a11::Future<Reply> EvalShaWithFallback(
+      std::string_view sha1, std::shared_ptr<const std::string> script,
+      absl::Span<const std::string> keys, std::vector<std::string> arguments) {
+    return EvalShaWithFallback(sha1, std::move(script), keys,
+                               std::move(arguments), absl::InfiniteFuture());
+  }
+
   /** Subscribe and resolve only after Redis acknowledges the subscription. */
   a11::Future<std::shared_ptr<Subscription>> Subscribe(std::string channel,
                                                        absl::Time deadline);
@@ -164,7 +205,9 @@ class Client : public std::enable_shared_from_this<Client> {
 
  private:
   explicit Client(ClientOptions options);
+  absl::Status Initialize();
 
+  ClientOptions init_options_;
   std::shared_ptr<Impl> impl_;
 };
 

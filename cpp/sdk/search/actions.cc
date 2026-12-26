@@ -208,9 +208,10 @@ absl::Status Run(const std::shared_ptr<Action>& action,
                  {"bytes", progress.bytes_read},
                  {"issues", progress.issues}});
       };
-      native::TrigramBuilder index(resources.limits.index);
+      A11_CREATE_OR_RETURN(
+          auto index, native::TrigramBuilder::Create(resources.limits.index));
       const auto result = native::IndexTree(
-          *tree, index, execution, {}, [&](const native::Issue& problem) {
+          *tree, *index, execution, {}, [&](const native::Issue& problem) {
             return output["issues"].PutValue(
                 Json{{"identity", problem.identity},
                      {"path", problem.relative_path},
@@ -218,7 +219,7 @@ absl::Status Run(const std::shared_ptr<Action>& action,
                      {"message", problem.status.message()}});
           });
       ABSL_RETURN_IF_ERROR(result.status);
-      ABSL_ASSIGN_OR_RETURN(auto snapshot, index.Finish(settings.control));
+      ABSL_ASSIGN_OR_RETURN(auto snapshot, index->Finish(settings.control));
       OutputSink sink(output["bytes"]);
       ABSL_RETURN_IF_ERROR(snapshot.Write(sink, settings.control));
       return output["statistics"].PutOnly(
@@ -299,11 +300,12 @@ absl::Status Run(const std::shared_ptr<Action>& action,
         return absl::FailedPreconditionError(
             "Index source requires a stable document ID");
       }
-      native::TrigramBuilder index(resources.limits.index);
+      A11_CREATE_OR_RETURN(
+          auto index, native::TrigramBuilder::Create(resources.limits.index));
       native::IndexSourceOptions index_options;
       index_options.input = transfer;
       const auto indexed = native::IndexSource(
-          *lease.source, index,
+          *lease.source, *index,
           {*lease.id, lease.revision,
            lease.revision.empty() ? native::IndexCoverage::kObserved
                                   : native::IndexCoverage::kImmutable},
@@ -312,7 +314,7 @@ absl::Status Run(const std::shared_ptr<Action>& action,
       if (!indexed.indexed) {
         return absl::ResourceExhaustedError("Incomplete index source");
       }
-      ABSL_ASSIGN_OR_RETURN(auto snapshot, index.Finish(settings.control));
+      ABSL_ASSIGN_OR_RETURN(auto snapshot, index->Finish(settings.control));
       OutputSink sink(output["bytes"]);
       ABSL_RETURN_IF_ERROR(snapshot.Write(sink, settings.control));
       return output["statistics"].PutOnly(

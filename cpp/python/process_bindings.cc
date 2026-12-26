@@ -50,8 +50,7 @@ void BindProcess(pybind11::module_& module) {
               return Submit<std::shared_ptr<Process>>(
                   [options = std::move(
                        options)]() -> absl::StatusOr<std::shared_ptr<Process>> {
-                    ABSL_ASSIGN_OR_RETURN(auto child, Process::Start(options));
-                    return std::shared_ptr<Process>(std::move(child));
+                    return Process::CreateShared(options);
                   });
             });
             return FutureToPython(std::move(future));
@@ -133,8 +132,7 @@ void BindProcess(pybind11::module_& module) {
               return Submit<std::shared_ptr<Terminal>>(
                   [options = std::move(options)]()
                       -> absl::StatusOr<std::shared_ptr<Terminal>> {
-                    ABSL_ASSIGN_OR_RETURN(auto child, Terminal::Start(options));
-                    return std::shared_ptr<Terminal>(std::move(child));
+                    return Terminal::CreateShared(options);
                   });
             });
             return FutureToPython(std::move(future));

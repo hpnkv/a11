@@ -822,7 +822,7 @@ Examples:
                ThrowStatus(absl::InvalidArgumentError(
                    "stream must be a WireStream instance"));
              }
-             return ValueOrThrow(net::WireStreamWithRecv::Create(
+             return ValueOrThrow(net::WireStreamWithRecv::CreateShared(
                  value.cast<std::shared_ptr<net::WireStream>>()));
            }),
            "Wrap a callback-based WireStream in a pull-oriented adapter that "

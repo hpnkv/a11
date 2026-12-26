@@ -46,35 +46,34 @@ Future<std::string> Drain(Process* absl_nonnull process, bool errors = false) {
 TEST(NativeProcessTest, ReusedPipeStoragePreservesOwnedResultsAndDrainsClose) {
   int descriptors[2];
   ASSERT_EQ(::pipe(descriptors), 0);
-  auto reader = internal::Pipe::Adopt(descriptors[0], true);
-  auto writer = internal::Pipe::Adopt(descriptors[1], false);
+  auto reader = internal::Pipe::Create(descriptors[0], true);
+  auto writer = internal::Pipe::Create(descriptors[1], false);
   ASSERT_TRUE(reader.ok());
   ASSERT_TRUE(writer.ok());
-  auto first = (*reader)->Read();
-  ASSERT_TRUE((*writer)->Write("first").Await(absl::Now() + kPatience).ok());
+  auto first = reader->Read();
+  ASSERT_TRUE(writer->Write("first").Await(absl::Now() + kPatience).ok());
   auto retained = first.Await(absl::Now() + kPatience);
   ASSERT_TRUE(retained.ok());
-  ASSERT_TRUE((*writer)->Write("second").Await(absl::Now() + kPatience).ok());
-  auto next = (*reader)->Read().Await(absl::Now() + kPatience);
+  ASSERT_TRUE(writer->Write("second").Await(absl::Now() + kPatience).ok());
+  auto next = reader->Read().Await(absl::Now() + kPatience);
   ASSERT_TRUE(next.ok());
   EXPECT_EQ(*next, "second");
   EXPECT_EQ(*retained, "first");
-  auto pending = (*reader)->Read();
-  EXPECT_TRUE((*reader)->Close().Await(absl::Now() + kPatience).ok());
+  auto pending = reader->Read();
+  EXPECT_TRUE(reader->Close().Await(absl::Now() + kPatience).ok());
   EXPECT_TRUE(
       absl::IsCancelled(pending.Await(absl::Now() + kPatience).status()));
-  EXPECT_TRUE((*reader)->Close().Await(absl::Now() + kPatience).ok());
-  EXPECT_TRUE((*writer)->Close().Await(absl::Now() + kPatience).ok());
+  EXPECT_TRUE(reader->Close().Await(absl::Now() + kPatience).ok());
+  EXPECT_TRUE(writer->Close().Await(absl::Now() + kPatience).ok());
 }
 
 TEST(NativeProcessTest, PreservesBinaryDuplexAndSeparatesErrors) {
-  auto started =
-      Process::Start({.program = "/bin/sh",
-                      .arguments = {"-c", "printf error >&2; cat; exit 7"}});
-  ASSERT_TRUE(started.ok()) << started.status();
-  auto process = std::move(*started);
-  auto output = Drain(process.get());
-  auto errors = Drain(process.get(), true);
+  auto process = Process::Create(
+      Options{.program = "/bin/sh",
+              .arguments = {"-c", "printf error >&2; cat; exit 7"}});
+  ASSERT_TRUE(process.ok()) << process.status();
+  auto output = Drain(&*process);
+  auto errors = Drain(&*process, true);
   const std::string piece("a\0b\xff", 4);
   for (int i = 0; i < 128; ++i) {
     ASSERT_TRUE(process->WriteStdin(piece).Await(absl::Now() + kPatience).ok());
@@ -97,10 +96,9 @@ TEST(NativeProcessTest, PreservesBinaryDuplexAndSeparatesErrors) {
 }
 
 TEST(NativeProcessTest, EofDoesNotMeanExitAndClosedStreamsDoNotBlockWorkers) {
-  auto started = Process::Start(
-      {.program = "/bin/sh", .arguments = {"-c", "exec 1>&- 2>&-; sleep 120"}});
-  ASSERT_TRUE(started.ok()) << started.status();
-  auto process = std::move(*started);
+  auto process = Process::Create(Options{
+      .program = "/bin/sh", .arguments = {"-c", "exec 1>&- 2>&-; sleep 120"}});
+  ASSERT_TRUE(process.ok()) << process.status();
   auto output = process->ReadStdout().Await(absl::Now() + kPatience);
   ASSERT_TRUE(output.ok()) << output.status();
   EXPECT_TRUE(output->empty());
@@ -118,15 +116,14 @@ TEST(NativeProcessTest, EofDoesNotMeanExitAndClosedStreamsDoNotBlockWorkers) {
 }
 
 TEST(NativeProcessTest, SaturatedStdoutAndStderrRemainLossless) {
-  auto started = Process::Start(
-      {.program = "/bin/sh",
-       .arguments = {"-c",
-                     "dd if=/dev/zero bs=65536 count=64 2>/dev/null & dd "
-                     "if=/dev/zero bs=65536 count=64 1>&2 2>/dev/null; wait"}});
-  ASSERT_TRUE(started.ok()) << started.status();
-  auto process = std::move(*started);
-  auto out = Drain(process.get());
-  auto err = Drain(process.get(), true);
+  auto process = Process::Create(Options{
+      .program = "/bin/sh",
+      .arguments = {"-c",
+                    "dd if=/dev/zero bs=65536 count=64 2>/dev/null & dd "
+                    "if=/dev/zero bs=65536 count=64 1>&2 2>/dev/null; wait"}});
+  ASSERT_TRUE(process.ok()) << process.status();
+  auto out = Drain(&*process);
+  auto err = Drain(&*process, true);
   auto bytes = out.Await(absl::Now() + kPatience);
   ASSERT_TRUE(bytes.ok()) << bytes.status();
   EXPECT_EQ(bytes->size(), 4 * 1024 * 1024);
@@ -137,25 +134,27 @@ TEST(NativeProcessTest, SaturatedStdoutAndStderrRemainLossless) {
 }
 
 TEST(NativeProcessTest, DestructionUnblocksFullStdinAndReaps) {
-  auto started = Process::Start(
-      {.program = "/bin/sh", .arguments = {"-c", "trap '' TERM; sleep 120"}});
-  ASSERT_TRUE(started.ok()) << started.status();
-  auto process = std::move(*started);
   Future<Unit> pending;
-  for (int i = 0; i < 64; ++i) {
-    pending = process->WriteStdin(std::string(64 * 1024, 'x'));
-    const auto written = pending.Await(absl::Now() + absl::Milliseconds(20));
-    if (absl::IsDeadlineExceeded(written.status())) {
-      break;
+  Future<Exit> wait;
+  std::int64_t pid = 0;
+  {
+    auto process = Process::Create(Options{
+        .program = "/bin/sh", .arguments = {"-c", "trap '' TERM; sleep 120"}});
+    ASSERT_TRUE(process.ok()) << process.status();
+    for (int i = 0; i < 64; ++i) {
+      pending = process->WriteStdin(std::string(64 * 1024, 'x'));
+      const auto written = pending.Await(absl::Now() + absl::Milliseconds(20));
+      if (absl::IsDeadlineExceeded(written.status())) {
+        break;
+      }
+      ASSERT_TRUE(written.ok()) << written.status();
     }
-    ASSERT_TRUE(written.ok()) << written.status();
+    ASSERT_FALSE(pending.IsReady());
+    EXPECT_EQ(process->WriteStdin("overlap").Await().status().code(),
+              absl::StatusCode::kFailedPrecondition);
+    wait = process->Wait();
+    pid = process->pid();
   }
-  ASSERT_FALSE(pending.IsReady());
-  EXPECT_EQ(process->WriteStdin("overlap").Await().status().code(),
-            absl::StatusCode::kFailedPrecondition);
-  const auto wait = process->Wait();
-  const auto pid = process->pid();
-  process.reset();
   auto exit = wait.Await(absl::Now() + kPatience);
   ASSERT_TRUE(exit.ok()) << exit.status();
   EXPECT_EQ(exit->signal, SIGKILL);
@@ -171,8 +170,8 @@ TEST(NativeProcessTest, CancelledAcquisitionDoesNotStartAChild) {
   auto task = SubmitTask([entered, observed] {
     entered->Notify();
     thread::Select({thread::OnCancel()});
-    auto process = Process::Start(
-        {.program = "/bin/sh", .arguments = {"-c", "sleep 120"}});
+    auto process = Process::Create(
+        Options{.program = "/bin/sh", .arguments = {"-c", "sleep 120"}});
     if (absl::IsCancelled(process.status())) {
       observed->SetValue(Unit{}).IgnoreError();
     } else {
@@ -191,8 +190,8 @@ TEST(NativeProcessTest, CancelledAcquisitionDoesNotStartAChild) {
 TEST(NativeProcessTest, QuietChildrenDoNotConsumeWorkersOrSpin) {
   std::vector<std::unique_ptr<Process>> children;
   for (int i = 0; i < 24; ++i) {
-    auto child = Process::Start(
-        {.program = "/bin/sh", .arguments = {"-c", "sleep 120"}});
+    auto child = Process::CreateUnique(
+        Options{.program = "/bin/sh", .arguments = {"-c", "sleep 120"}});
     ASSERT_TRUE(child.ok()) << child.status();
     children.push_back(std::move(*child));
   }
@@ -222,16 +221,18 @@ TEST(NativeProcessTest, QuietChildrenDoNotConsumeWorkersOrSpin) {
 }
 
 TEST(NativeProcessTest, ReportsStartFailuresAndRejectsOversizedWrites) {
-  EXPECT_EQ(Process::Start({.program = "/a11/no/such/program"}).status().code(),
-            absl::StatusCode::kNotFound);
-  EXPECT_EQ(Process::Start({.program = "/bin/sh", .cwd = "/a11/no/such/folder"})
+  EXPECT_EQ(Process::Create(Options{.program = "/a11/no/such/program"})
                 .status()
                 .code(),
             absl::StatusCode::kNotFound);
-  auto process = Process::Start({.program = "/bin/cat"});
+  EXPECT_EQ(Process::Create(
+                Options{.program = "/bin/sh", .cwd = "/a11/no/such/folder"})
+                .status()
+                .code(),
+            absl::StatusCode::kNotFound);
+  auto process = Process::Create(Options{.program = "/bin/cat"});
   ASSERT_TRUE(process.ok()) << process.status();
-  EXPECT_EQ((*process)
-                ->WriteStdin(std::string(64 * 1024 + 1, 'x'))
+  EXPECT_EQ(process->WriteStdin(std::string(64 * 1024 + 1, 'x'))
                 .Await()
                 .status()
                 .code(),
@@ -253,7 +254,7 @@ TEST(NativeProcessTest,
   options.program = "/bin/true";
   options.cwd = "/";
   options.working_directory = *directory;
-  EXPECT_EQ(Process::Start(options).status().code(),
+  EXPECT_EQ(Process::Create(options).status().code(),
             absl::StatusCode::kInvalidArgument);
   options.working_directory.reset();
   directory->reset();

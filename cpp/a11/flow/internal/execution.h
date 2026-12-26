@@ -165,7 +165,7 @@ class Scope {
   /// body rather than of the pass. See [Runner::AnalysisOf].
   const graph::Analysis* absl_nonnull analysis_ = nullptr;
   internal::FrameObjects<Bus> buses_;
-  absl::flat_hash_map<RefId, std::shared_ptr<SingleSlot>> single_slots_;
+  internal::FrameObjects<SingleSlot> single_slots_;
   internal::FrameObjects<Lazy> lazies_;
   internal::FrameObjects<Buffer> buffers_;
 
@@ -220,7 +220,7 @@ class Scope {
 
   const RuntimeLayouts::Flow& runner_layout() const;
   const RuntimeLayouts::Body* absl_nullable layout_ = nullptr;
-  std::unique_ptr<internal::FrameBlock> frame_;
+  internal::FrameBlockPtr frame_;
   /// One cursor per ref, shared by every value read of it: see [ValueCursor].
   /// On the scope that *owns* the ref, so passes of a loop take turns on the
   /// one view of an outer stream rather than each starting it again.
@@ -325,10 +325,9 @@ class Runner {
 
   const RuntimeLayouts::Flow& layout() const { return *layout_; }
 
-  absl::StatusOr<std::unique_ptr<internal::FrameBlock>> AcquireFrame(
-      BodyId body);
+  absl::StatusOr<internal::FrameBlockPtr> AcquireFrame(BodyId body);
 
-  void ReturnFrame(std::unique_ptr<internal::FrameBlock> frame);
+  void ReturnFrame(internal::FrameBlockPtr frame);
 
   /// An id for a node the flow declared, unique within this run.
   ///
@@ -344,9 +343,10 @@ class Runner {
   /// Such an action can only be `call`ed; what `run` needs is a handler, and
   /// saying `run` without one is an error rather than a quiet trip to the
   /// session.
-  absl::Status Resolve(const std::string& name,
-                       actions::ActionSchema* absl_nonnull schema,
-                       actions::ActionHandler* absl_nonnull handler);
+  absl::Status Resolve(
+      const std::string& name,
+      std::shared_ptr<const actions::ActionSchema>* absl_nonnull schema,
+      std::shared_ptr<const actions::ActionHandler>* absl_nonnull handler);
   absl::Status Preflight();
 
   /// The schema of an action this flow calls, resolved once per run.
@@ -395,12 +395,13 @@ class Runner {
   std::shared_ptr<internal::FrameBudget> frame_budget_;
   internal::FramePool frame_pool_;
   std::shared_ptr<const PersistentEnvironment> environment_;
-  absl::flat_hash_map<std::string, std::unique_ptr<actions::ActionSchema>>
+  absl::flat_hash_map<std::string, std::shared_ptr<const actions::ActionSchema>>
       schemas_;
   /// Bodies whose call ports have been checked; see [PortsChecked].
   absl::flat_hash_set<BodyId> checked_bodies_;
   absl::flat_hash_map<std::string,
-                      std::pair<actions::ActionSchema, actions::ActionHandler>>
+                      std::pair<std::shared_ptr<const actions::ActionSchema>,
+                                std::shared_ptr<const actions::ActionHandler>>>
       bindings_;
 };
 

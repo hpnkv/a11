@@ -40,6 +40,12 @@ namespace a11::flow::internal {
 
 class FrameBlock;
 
+struct FrameBlockDeleter {
+  void operator()(FrameBlock* absl_nullable block) const noexcept;
+};
+
+using FrameBlockPtr = std::unique_ptr<FrameBlock, FrameBlockDeleter>;
+
 // Typed regions are valid only with their originating, immutable layout.
 class FrameLayout {
  public:
@@ -51,6 +57,12 @@ class FrameLayout {
    private:
     friend class FrameLayout;
     friend class FrameBlock;
+
+    struct FrameBlockDeleter {
+      void operator()(FrameBlock* absl_nullable block) const noexcept;
+    };
+
+    using FrameBlockPtr = std::unique_ptr<FrameBlock, FrameBlockDeleter>;
     const FrameLayout* absl_nullable owner = nullptr;
     size_t region = 0;
     size_t offset = 0;
@@ -106,6 +118,12 @@ class FrameLayout {
 
  private:
   friend class FrameBlock;
+
+  struct FrameBlockDeleter {
+    void operator()(FrameBlock* absl_nullable block) const noexcept;
+  };
+
+  using FrameBlockPtr = std::unique_ptr<FrameBlock, FrameBlockDeleter>;
 
   struct Region {
     size_t offset;
@@ -182,12 +200,11 @@ class FrameBudget {
   std::atomic<size_t> reserved_{0};
 };
 
-class FrameBlock {
+class alignas(std::max_align_t) FrameBlock {
  public:
   ~FrameBlock() {
     Reset();
-    ::operator delete(storage_, std::align_val_t(layout_->alignment()));
-    budget_->Release(capacity());
+    budget_->Release(capacity_);
   }
 
   FrameBlock(const FrameBlock&) = delete;
@@ -219,21 +236,67 @@ class FrameBlock {
     }
   }
 
-  size_t capacity() const { return layout_->bytes() + sizeof(FrameBlock); }
+  size_t capacity() const { return capacity_; }
 
  private:
   friend class FramePool;
+  friend struct FrameBlockDeleter;
+
+  struct AllocationSpec {
+    size_t alignment;
+    size_t payload_offset;
+    size_t total_bytes;
+  };
+
+  static std::optional<AllocationSpec> ComputeAllocation(
+      const FrameLayout& layout) {
+    constexpr size_t limit = std::numeric_limits<size_t>::max();
+    const size_t payload_align = layout.alignment();
+    const size_t header_align = std::max(alignof(FrameBlock), payload_align);
+    const size_t padding =
+        (payload_align - (sizeof(FrameBlock) % payload_align)) % payload_align;
+    if (sizeof(FrameBlock) > limit - padding) {
+      return std::nullopt;
+    }
+    const size_t payload_offset = sizeof(FrameBlock) + padding;
+    if (layout.bytes() > limit - payload_offset) {
+      return std::nullopt;
+    }
+    return AllocationSpec{
+        .alignment = header_align,
+        .payload_offset = payload_offset,
+        .total_bytes = payload_offset + layout.bytes(),
+    };
+  }
 
   FrameBlock(const FrameLayout& layout, FrameBudget& budget,
-             void* absl_nonnull storage)
-      : layout_(&layout), budget_(&budget), storage_(storage) {}
+             void* absl_nonnull storage, size_t capacity)
+      : layout_(&layout),
+        budget_(&budget),
+        storage_(storage),
+        capacity_(capacity) {}
+
+  size_t allocation_alignment() const noexcept {
+    return std::max(alignof(FrameBlock), layout_->alignment());
+  }
 
   const FrameLayout* absl_nonnull layout_;
   FrameBudget* absl_nonnull budget_;
   void* absl_nonnull storage_;
+  size_t capacity_;
   size_t constructed_ = 0;
-  std::unique_ptr<FrameBlock> next_;
+  FrameBlockPtr next_;
 };
+
+inline void FrameBlockDeleter::operator()(
+    FrameBlock* absl_nullable block) const noexcept {
+  if (block == nullptr) {
+    return;
+  }
+  const size_t alignment = block->allocation_alignment();
+  block->~FrameBlock();
+  ::operator delete(block, std::align_val_t(alignment));
+}
 
 // A view over lazy objects in a frame, indexed by shared logical metadata.
 template <typename T>
@@ -359,10 +422,9 @@ class FramePool {
 
   ~FramePool() { Trim(); }
 
-  absl::StatusOr<std::unique_ptr<FrameBlock>> Acquire(
-      const FrameLayout& layout) {
+  absl::StatusOr<FrameBlockPtr> Acquire(const FrameLayout& layout) {
     CHECK(layout.sealed());
-    std::unique_ptr<FrameBlock> frame;
+    FrameBlockPtr frame;
     for (auto* link = &cached_; *link != nullptr; link = &(*link)->next_) {
       if ((*link)->layout_ == &layout) {
         frame = std::move(*link);
@@ -376,29 +438,26 @@ class FramePool {
       }
     }
     if (frame == nullptr) {
-      if (layout.bytes() >
-          std::numeric_limits<size_t>::max() - sizeof(FrameBlock)) {
+      const std::optional<FrameBlock::AllocationSpec> spec =
+          FrameBlock::ComputeAllocation(layout);
+      if (!spec.has_value()) {
         return Exhausted();
       }
-      const size_t capacity = layout.bytes() + sizeof(FrameBlock);
+      const size_t capacity = spec->total_bytes;
       if (!budget_->Reserve(capacity)) {
         Trim();
         if (!budget_->Reserve(capacity)) {
           return Exhausted();
         }
       }
-      void* storage = allocate_(
-          layout.bytes(), std::align_val_t(layout.alignment()), std::nothrow);
-      if (storage == nullptr) {
+      void* raw = allocate_(spec->total_bytes,
+                            std::align_val_t(spec->alignment), std::nothrow);
+      if (raw == nullptr) {
         budget_->Release(capacity);
         return Exhausted();
       }
-      frame.reset(new (std::nothrow) FrameBlock(layout, *budget_, storage));
-      if (frame == nullptr) {
-        ::operator delete(storage, std::align_val_t(layout.alignment()));
-        budget_->Release(capacity);
-        return Exhausted();
-      }
+      void* storage = static_cast<std::byte*>(raw) + spec->payload_offset;
+      frame.reset(new (raw) FrameBlock(layout, *budget_, storage, capacity));
       if (Stats() != nullptr) {
         Stats()->allocations.fetch_add(1);
       }
@@ -414,7 +473,7 @@ class FramePool {
     return frame;
   }
 
-  void Return(std::unique_ptr<FrameBlock> frame) {
+  void Return(FrameBlockPtr frame) {
     CHECK_EQ(frame->constructed_, 0);
     const size_t capacity = frame->capacity();
     if (auto* stats = Stats(); stats != nullptr) {
@@ -455,7 +514,7 @@ class FramePool {
 
   std::shared_ptr<FrameBudget> budget_;
   Allocate absl_nonnull allocate_;
-  std::unique_ptr<FrameBlock> cached_;
+  FrameBlockPtr cached_;
   size_t cached_bytes_ = 0;
 };
 

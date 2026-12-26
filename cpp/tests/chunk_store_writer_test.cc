@@ -32,6 +32,7 @@
 #include "a11/net/wire_stream.h"
 #include "a11/net/wire_stream_with_recv.h"
 #include "a11/stores/chunk_store.h"
+#include "a11/stores/internal/chunk_store_common.h"
 #include "a11/stores/local_chunk_store.h"
 #include "thread/boost_primitives.h"
 #include "thread/fiber.h"
@@ -269,7 +270,7 @@ class FailingSendStream final : public net::WireStream {
 };
 
 TEST(ChunkStoreWriterTest, BatchesAndClosesStore) {
-  auto store = *LocalChunkStore::Create("writer");
+  auto store = *LocalChunkStore::CreateShared("writer");
   auto writer = *ChunkStoreWriter::Create(
       store, ChunkStoreWriterOptions{.max_chunks_to_write_at_once = 3});
   auto first = writer->PutChunk(data::Chunk{.data = "a"});
@@ -284,7 +285,7 @@ TEST(ChunkStoreWriterTest, BatchesAndClosesStore) {
 }
 
 TEST(ChunkStoreWriterTest, AdmissionWaitsOnlyWhenBufferIsFull) {
-  auto store = *LocalChunkStore::Create("writer-admission");
+  auto store = *LocalChunkStore::CreateShared("writer-admission");
   auto writer = *ChunkStoreWriter::Create(
       store, ChunkStoreWriterOptions{.num_chunks_to_buffer = 1});
   auto first = writer->EnqueueChunk(data::Chunk{.data = "a"}, std::nullopt,
@@ -302,7 +303,7 @@ TEST(ChunkStoreWriterTest, AdmissionWaitsOnlyWhenBufferIsFull) {
 }
 
 TEST(ChunkStoreWriterTest, OffsetAssignsExplicitSequences) {
-  auto store = *LocalChunkStore::Create("writer-offset");
+  auto store = *LocalChunkStore::CreateShared("writer-offset");
   auto writer =
       *ChunkStoreWriter::Create(store, ChunkStoreWriterOptions{.offset = 7});
   auto first = writer->PutChunk(data::Chunk{.data = "a"});
@@ -313,7 +314,7 @@ TEST(ChunkStoreWriterTest, OffsetAssignsExplicitSequences) {
 }
 
 TEST(ChunkStoreWriterTest, StickyMimetypeCompressesOnlyContiguousWrites) {
-  auto store = *LocalChunkStore::Create("writer-sticky-mimetype");
+  auto store = *LocalChunkStore::CreateShared("writer-sticky-mimetype");
   auto writer = *ChunkStoreWriter::Create(
       store, ChunkStoreWriterOptions{.sticky_mimetype = true});
   const auto chunk = [](std::string value, bool with_details = false) {
@@ -370,7 +371,7 @@ TEST(ChunkStoreWriterTest, StickyMimetypeCompressesOnlyContiguousWrites) {
 }
 
 TEST(ChunkStoreWriterTest, AbortFailsQueuedWritesAndClosesProducer) {
-  auto store = *LocalChunkStore::Create("writer-abort");
+  auto store = *LocalChunkStore::CreateShared("writer-abort");
   auto writer = *ChunkStoreWriter::Create(store);
   writer->EnsureStarted();
   EXPECT_TRUE(
@@ -386,7 +387,7 @@ TEST(ChunkStoreWriterTest, FailedGracefulCloseCanBeRetriedAsAbort) {
   const absl::Status close_failure =
       absl::InternalError("graceful close failed");
   const absl::Status abort_status = absl::DataLossError("producer failed");
-  auto local = *LocalChunkStore::Create("writer-close-retry");
+  auto local = *LocalChunkStore::CreateShared("writer-close-retry");
   auto store = std::make_shared<ControlledCloseStore>(local, close_failure);
   auto writer = *ChunkStoreWriter::Create(store);
 
@@ -401,7 +402,7 @@ TEST(ChunkStoreWriterTest, FailedGracefulCloseCanBeRetriedAsAbort) {
 }
 
 TEST(ChunkStoreWriterTest, AsynchronousCloseNotifiesEveryDrainWaiter) {
-  auto local = *LocalChunkStore::Create("writer-delayed-close");
+  auto local = *LocalChunkStore::CreateShared("writer-delayed-close");
   auto completion = std::make_shared<a11::Promise<absl::Status>>();
   auto store = std::make_shared<ControlledCloseStore>(local, absl::OkStatus(),
                                                       completion);
@@ -425,7 +426,7 @@ TEST(ChunkStoreWriterTest, AsynchronousCloseNotifiesEveryDrainWaiter) {
 }
 
 TEST(ChunkStoreWriterTest, AsynchronousCloseFailureNotifiesDrainWaiters) {
-  auto local = *LocalChunkStore::Create("writer-delayed-close-failure");
+  auto local = *LocalChunkStore::CreateShared("writer-delayed-close-failure");
   auto completion = std::make_shared<a11::Promise<absl::Status>>();
   const auto failure = absl::InternalError("Controlled close failed");
   auto store =
@@ -444,7 +445,7 @@ TEST(ChunkStoreWriterTest, AsynchronousCloseFailureNotifiesDrainWaiters) {
 }
 
 TEST(ChunkStoreWriterTest, AsynchronousAbortPreservesTerminalStatusForDrains) {
-  auto local = *LocalChunkStore::Create("writer-delayed-abort");
+  auto local = *LocalChunkStore::CreateShared("writer-delayed-abort");
   auto completion = std::make_shared<a11::Promise<absl::Status>>();
   const auto terminal = absl::DataLossError("Producer stopped");
   auto store =
@@ -464,7 +465,7 @@ TEST(ChunkStoreWriterTest, AsynchronousAbortPreservesTerminalStatusForDrains) {
 
 TEST(ChunkStoreWriterTest, TeesOnlyStoreConfirmedFragments) {
   auto pair = *net::InProcessWireStream::CreatePair();
-  auto receiver = *net::WireStreamWithRecv::Create(pair.second);
+  auto receiver = *net::WireStreamWithRecv::CreateShared(pair.second);
   ASSERT_TRUE(pair.first
                   ->Start(
                       [](const std::optional<data::WireMessage>&) {
@@ -475,7 +476,7 @@ TEST(ChunkStoreWriterTest, TeesOnlyStoreConfirmedFragments) {
                   .ok());
   ASSERT_TRUE(receiver->Accept().Await().ok());
 
-  auto store = *LocalChunkStore::Create("writer-tee");
+  auto store = *LocalChunkStore::CreateShared("writer-tee");
   auto writer = *ChunkStoreWriter::Create(store);
   ASSERT_TRUE(writer->AttachStream(pair.first).ok());
   auto confirmation =
@@ -496,7 +497,7 @@ TEST(ChunkStoreWriterTest, TeesOnlyStoreConfirmedFragments) {
 }
 
 void CheckSlowTee(bool cancel) {
-  auto store = *LocalChunkStore::Create("slow-tee");
+  auto store = *LocalChunkStore::CreateShared("slow-tee");
   auto writer = *ChunkStoreWriter::Create(
       store, ChunkStoreWriterOptions{.num_chunks_to_buffer = 1});
   auto stream = std::make_shared<CountingSendStream>();
@@ -563,7 +564,7 @@ TEST(ChunkStoreWriterTest, CancellationWakesAdmissionsBehindSlowByteTee) {
 }
 
 TEST(ChunkStoreWriterTest, CancellingOperationWaitersPreservesNormalEof) {
-  auto store = *LocalChunkStore::Create("operation-cancel");
+  auto store = *LocalChunkStore::CreateShared("operation-cancel");
   auto writer = *ChunkStoreWriter::Create(
       store, ChunkStoreWriterOptions{.num_chunks_to_buffer = 1});
   auto stream = std::make_shared<CountingSendStream>();
@@ -628,7 +629,7 @@ TEST(ChunkStoreWriterTest, CancellingOperationWaitersPreservesNormalEof) {
 
 TEST(ChunkStoreWriterTest, LocalTeePreservesObjectWithoutEncoding) {
   auto pair = *net::InProcessWireStream::CreatePair();
-  auto receiver = *net::WireStreamWithRecv::Create(pair.second);
+  auto receiver = *net::WireStreamWithRecv::CreateShared(pair.second);
   ASSERT_TRUE(pair.first
                   ->Start(
                       [](const std::optional<data::WireMessage>&) {
@@ -639,7 +640,7 @@ TEST(ChunkStoreWriterTest, LocalTeePreservesObjectWithoutEncoding) {
                   .ok());
   ASSERT_TRUE(receiver->Accept().Await().ok());
 
-  auto store = *LocalChunkStore::Create("object-tee");
+  auto store = *LocalChunkStore::CreateShared("object-tee");
   auto writer = *ChunkStoreWriter::Create(store);
   ASSERT_TRUE(writer->AttachStream(pair.first).ok());
   auto encodes = std::make_shared<int>(0);
@@ -675,14 +676,14 @@ TEST(ChunkStoreWriterTest, LocalTeePreservesObjectWithoutEncoding) {
 
 TEST(ChunkStoreWriterTest, MixedTeesEncodeOnlyByteDestination) {
   auto pair = *net::InProcessWireStream::CreatePair();
-  auto receiver = *net::WireStreamWithRecv::Create(pair.second);
+  auto receiver = *net::WireStreamWithRecv::CreateShared(pair.second);
   ASSERT_TRUE(pair.first
                   ->Start([](const auto&) { return a11::ReadyTask(); },
                           [] { return a11::ReadyTask(); })
                   .Await()
                   .ok());
   ASSERT_TRUE(receiver->Accept().Await().ok());
-  auto store = *LocalChunkStore::Create("mixed-object-tee");
+  auto store = *LocalChunkStore::CreateShared("mixed-object-tee");
   auto writer = *ChunkStoreWriter::Create(store);
   auto bytes = std::make_shared<CountingSendStream>();
   ASSERT_TRUE(writer->AttachStream(bytes).ok());
@@ -714,7 +715,7 @@ TEST(ChunkStoreWriterTest, MixedTeesEncodeOnlyByteDestination) {
 }
 
 TEST(ChunkStoreWriterTest, ByteTeeEncodingFailurePreservesStoredObject) {
-  auto store = *LocalChunkStore::Create("failed-object-tee");
+  auto store = *LocalChunkStore::CreateShared("failed-object-tee");
   auto writer = *ChunkStoreWriter::Create(store);
   auto bytes = std::make_shared<CountingSendStream>();
   ASSERT_TRUE(writer->AttachStream(bytes).ok());
@@ -737,7 +738,7 @@ TEST(ChunkStoreWriterTest, ByteTeeEncodingFailurePreservesStoredObject) {
 
 TEST(ChunkStoreWriterTest, DrainTeesAClosureMarkerAfterTheData) {
   auto pair = *net::InProcessWireStream::CreatePair();
-  auto receiver = *net::WireStreamWithRecv::Create(pair.second);
+  auto receiver = *net::WireStreamWithRecv::CreateShared(pair.second);
   ASSERT_TRUE(pair.first
                   ->Start(
                       [](const std::optional<data::WireMessage>&) {
@@ -748,7 +749,7 @@ TEST(ChunkStoreWriterTest, DrainTeesAClosureMarkerAfterTheData) {
                   .ok());
   ASSERT_TRUE(receiver->Accept().Await().ok());
 
-  auto store = *LocalChunkStore::Create("writer-close-tee");
+  auto store = *LocalChunkStore::CreateShared("writer-close-tee");
   auto writer = *ChunkStoreWriter::Create(store);
   ASSERT_TRUE(writer->AttachStream(pair.first).ok());
   // Omit a final fragment so the peer receives only the closure marker.
@@ -789,7 +790,7 @@ TEST(ChunkStoreWriterTest, DrainTeesAClosureMarkerAfterTheData) {
 }
 
 TEST(ChunkStoreWriterTest, ClosureMarkerFailureStillClosesTheStore) {
-  auto store = *LocalChunkStore::Create("writer-close-tee-failure");
+  auto store = *LocalChunkStore::CreateShared("writer-close-tee-failure");
   auto writer = *ChunkStoreWriter::Create(store);
   const absl::Status send_failure = absl::UnavailableError("peer is gone");
   ASSERT_TRUE(
@@ -817,7 +818,7 @@ TEST(ChunkStoreWriterTest, ManyWritersShareStacklessPump) {
   writes.reserve(256);
   for (int index = 0; index < 256; ++index) {
     auto store =
-        *LocalChunkStore::Create("writer-pool-" + std::to_string(index));
+        *LocalChunkStore::CreateShared("writer-pool-" + std::to_string(index));
     auto writer = *ChunkStoreWriter::Create(store);
     ASSERT_TRUE(writer->AttachStream(stream).ok());
     writes.push_back(
@@ -834,6 +835,105 @@ TEST(ChunkStoreWriterTest, ManyWritersShareStacklessPump) {
   }
   EXPECT_EQ(stream->sends(), 256U);
   EXPECT_EQ(thread::internal::CreatedFiberCountForTesting(), created);
+}
+
+TEST(CircularFifoTest, SmallFifoInlineSpillWrapGrowAndMoveOnly) {
+  struct MoveOnly {
+    int value;
+
+    explicit MoveOnly(int v) : value(v) {}
+
+    MoveOnly(MoveOnly&& other) noexcept : value(other.value) {
+      other.value = -1;
+    }
+
+    MoveOnly& operator=(MoveOnly&& other) noexcept {
+      value = other.value;
+      other.value = -1;
+      return *this;
+    }
+
+    MoveOnly(const MoveOnly&) = delete;
+    MoveOnly& operator=(const MoveOnly&) = delete;
+  };
+
+  internal::SmallFifo<MoveOnly, 1> fifo;
+  EXPECT_TRUE(fifo.empty());
+  EXPECT_EQ(fifo.size(), 0U);
+
+  // 0 -> 1 -> 0 inline fast path.
+  fifo.emplace_back(10);
+  EXPECT_EQ(fifo.size(), 1U);
+  EXPECT_EQ(fifo.front().value, 10);
+  EXPECT_EQ(fifo[0].value, 10);
+  fifo.pop_front();
+  EXPECT_TRUE(fifo.empty());
+
+  // Spill inline to ring, wrap around, grow while wrapped, and push_front.
+  fifo.emplace_back(1);
+  fifo.emplace_back(2);
+  fifo.emplace_back(3);
+  EXPECT_EQ(fifo.size(), 3U);
+  EXPECT_EQ(fifo.front().value, 1);
+  fifo.pop_front();
+  fifo.pop_front();
+  // Now head_ is non-zero; push enough elements to wrap and trigger GrowRing.
+  for (int i = 4; i <= 20; ++i) {
+    fifo.emplace_back(i);
+  }
+  fifo.push_front(MoveOnly(0));
+  EXPECT_EQ(fifo.size(), 19U);
+  EXPECT_EQ(fifo.front().value, 0);
+  int expected_index = 0;
+  for (const MoveOnly& item : fifo) {
+    const int expected = expected_index == 0 ? 0 : expected_index + 2;
+    EXPECT_EQ(item.value, expected);
+    ++expected_index;
+  }
+  EXPECT_EQ(expected_index, 19);
+
+  // Move construction and clear/reset.
+  internal::SmallFifo<MoveOnly, 1> moved(std::move(fifo));
+  EXPECT_TRUE(fifo.empty());
+  EXPECT_EQ(moved.size(), 19U);
+  EXPECT_EQ(moved.front().value, 0);
+  moved.pop_front();
+  EXPECT_EQ(moved.front().value, 3);
+  moved.clear();
+  EXPECT_TRUE(moved.empty());
+  moved.reset();
+  EXPECT_TRUE(moved.empty());
+}
+
+TEST(CircularFifoTest, CompactFifoWrapPushFrontAndSteadyStateRing) {
+  internal::CompactFifo<int> fifo;
+  EXPECT_TRUE(fifo.empty());
+  EXPECT_EQ(fifo.capacity(), 0U);
+
+  for (int round = 0; round < 64; ++round) {
+    fifo.push_back(round * 2);
+    fifo.push_back(round * 2 + 1);
+    EXPECT_EQ(fifo.front(), round * 2);
+    fifo.pop_front();
+    EXPECT_EQ(fifo.front(), round * 2 + 1);
+    fifo.pop_front();
+  }
+  // Ring never needed to grow beyond initial capacity under steady 2-in/2-out.
+  EXPECT_EQ(fifo.capacity(), 4U);
+
+  fifo.push_back(10);
+  fifo.push_back(20);
+  fifo.push_front(5);
+  fifo.push_front(1);
+  fifo.push_front(0);
+  ASSERT_EQ(fifo.size(), 5U);
+  const std::vector<int> expected = {0, 1, 5, 10, 20};
+  for (size_t i = 0; i < expected.size(); ++i) {
+    EXPECT_EQ(fifo[i], expected[i]);
+  }
+  fifo.reset();
+  EXPECT_EQ(fifo.capacity(), 0U);
+  EXPECT_TRUE(fifo.empty());
 }
 
 }  // namespace

@@ -1204,7 +1204,7 @@ void BindHttp(py::module_& module) {
                   std::shared_ptr<net::Http2Client> client,
                   const py::typing::Optional<py::typing::Iterable<
                       py::typing::Tuple<py::str, py::str>>>& request_headers) {
-                 return ValueOrThrow(net::HttpSseClientWireStream::Create(
+                 return ValueOrThrow(net::HttpSseClientWireStream::CreateShared(
                      std::move(url), std::move(options), std::move(client),
                      ValueOrThrow(HttpHeadersFromPython(request_headers))));
                }),
@@ -1221,7 +1221,7 @@ void BindHttp(py::module_& module) {
              std::shared_ptr<net::Http2Client> client,
              const py::typing::Optional<py::typing::Iterable<
                  py::typing::Tuple<py::str, py::str>>>& request_headers) {
-            return ValueOrThrow(net::HttpSseClientWireStream::Create(
+            return ValueOrThrow(net::HttpSseClientWireStream::CreateShared(
                 std::move(url), std::move(options), std::move(client),
                 ValueOrThrow(HttpHeadersFromPython(request_headers))));
           },

@@ -42,6 +42,7 @@
 
 #include "a11/concurrency/future.h"
 #include "a11/data/types.h"
+#include "a11/factory.h"
 #include "a11/net/describe_endpoint.h"
 #include "a11/net/http2.h"
 #include "a11/net/in_process_wire_stream.h"
@@ -225,8 +226,13 @@ class HttpSseWireStream
   enum class Role { kClient, kServer };
   struct State;
 
+  explicit HttpSseWireStream(Role role) : role_(role) {}
+
   HttpSseWireStream(Role role, InProcessWireStream::Pair pair,
                     std::shared_ptr<State> state);
+
+  void InitializeBase(InProcessWireStream::Pair pair,
+                      std::shared_ptr<State> state);
 
   a11::Task StartEndpoint(bool accept, OnMessage on_message, OnDone on_done);
   a11::Task StartInternalBridge();
@@ -260,27 +266,23 @@ class HttpSseWireStream
  * The transport an agent uses to exchange messages with a remote service over
  * HTTP/2 SSE. The connection opens lazily and runs asynchronously.
  */
-class HttpSseClientWireStream final : public HttpSseWireStream {
+class HttpSseClientWireStream final
+    : public HttpSseWireStream,
+      public a11::Factory<HttpSseClientWireStream> {
+  friend class a11::Factory<HttpSseClientWireStream>;
+
  private:
   struct ClientState;
 
-  struct ConstructorToken {};
+  struct InitParams {
+    std::string url;
+    HttpSseOptions options;
+    std::shared_ptr<Http2Client> client;
+    HttpHeaders request_headers;
+  };
 
  public:
-  /**
-   * @brief Creates a client SSE wire stream connecting to @p url.
-   *
-   * @param url The server URL to connect to.
-   * @param options Endpoint paths and transport tuning.
-   * @param client Optional existing Http2Client to reuse; a new one is created
-   *     when null.
-   * @param request_headers Extra HTTP headers to send on the connect request.
-   * @return The stream, or an error status.
-   */
-  static absl::StatusOr<std::shared_ptr<HttpSseClientWireStream>> Create(
-      std::string_view url, HttpSseOptions options = {},
-      std::shared_ptr<Http2Client> client = nullptr,
-      HttpHeaders request_headers = {});
+  ~HttpSseClientWireStream() override;
 
   /** @return The HTTP/2 client backing this stream (reusable for more
    * streams). */
@@ -295,10 +297,6 @@ class HttpSseClientWireStream final : public HttpSseWireStream {
    */
   [[nodiscard]] SseOutboundDelivery outbound_delivery() const;
 
-  HttpSseClientWireStream(ConstructorToken, InProcessWireStream::Pair pair,
-                          std::shared_ptr<State> state,
-                          std::shared_ptr<ClientState> client_state);
-
  protected:
   a11::Task OpenTransport() override;
   absl::Status Transmit(data::WireMessage message) override;
@@ -306,6 +304,12 @@ class HttpSseClientWireStream final : public HttpSseWireStream {
   void TransportDone() override;
 
  private:
+  explicit HttpSseClientWireStream(
+      std::string_view url, HttpSseOptions options = {},
+      std::shared_ptr<Http2Client> client = nullptr,
+      HttpHeaders request_headers = {});
+  absl::Status Initialize();
+
   static void ReceiveSseLoop(
       const std::shared_ptr<HttpSseClientWireStream>& self);
 
@@ -323,6 +327,7 @@ class HttpSseClientWireStream final : public HttpSseWireStream {
   /// Blocks until every outbound POST handed over so far has completed.
   absl::Status AwaitPostsDelivered();
 
+  std::optional<InitParams> init_params_;
   std::shared_ptr<ClientState> client_state_;
 };
 
@@ -334,20 +339,18 @@ class HttpSseServer;
  * Delivered to an HttpSseServer's OnHttpSseConnect handler (or via
  * WaitForStream) when a client opens an SSE connection.
  */
-class HttpSseServerWireStream final : public HttpSseWireStream {
+class HttpSseServerWireStream final
+    : public HttpSseWireStream,
+      public a11::Factory<HttpSseServerWireStream> {
+  friend class a11::Factory<HttpSseServerWireStream>;
+
  private:
   struct ServerStreamState;
-
-  struct ConstructorToken {};
 
  public:
   /** @return An awaitable that resolves once the stream is fully established
    * and ready for the server to send on. */
   a11::Task Accepted() const;
-
-  HttpSseServerWireStream(ConstructorToken, InProcessWireStream::Pair pair,
-                          std::shared_ptr<State> state,
-                          std::shared_ptr<ServerStreamState> server_state);
 
  protected:
   a11::Task OpenTransport() override;
@@ -356,6 +359,10 @@ class HttpSseServerWireStream final : public HttpSseWireStream {
   void TransportDone() override;
 
  private:
+  HttpSseServerWireStream(InProcessWireStream::Pair pair,
+                          std::shared_ptr<State> state,
+                          std::shared_ptr<ServerStreamState> server_state);
+
   std::shared_ptr<ServerStreamState> server_state_;
 
   friend class HttpSseServer;
@@ -386,7 +393,7 @@ class HttpSseServer : public std::enable_shared_from_this<HttpSseServer> {
       std::string bind_address, std::uint16_t port,
       OnHttpSseConnect on_connect = {}, HttpSseOptions options = {});
 
-  ~HttpSseServer();
+  ~HttpSseServer() = default;
 
   /** @return An awaitable resolving to the next incoming SSE wire stream. */
   a11::Future<std::shared_ptr<HttpSseServerWireStream>> WaitForStream();
@@ -402,8 +409,10 @@ class HttpSseServer : public std::enable_shared_from_this<HttpSseServer> {
  private:
   struct State;
 
-  explicit HttpSseServer(std::shared_ptr<State> state)
-      : state_(std::move(state)) {}
+  HttpSseServer() = default;
+
+  State* absl_nonnull state();
+  const State* absl_nonnull state() const;
 
   static a11::Task HandleRequest(const std::shared_ptr<State>& state,
                                  HttpRequest request,
@@ -418,8 +427,6 @@ class HttpSseServer : public std::enable_shared_from_this<HttpSseServer> {
   static a11::Task HandleMessageStream(
       const std::shared_ptr<State>& state, std::string stream_id,
       HttpRequest request, std::shared_ptr<Http2ResponseWriter> response);
-
-  std::shared_ptr<State> state_;
 
   friend class HttpSseServerWireStream;
 };

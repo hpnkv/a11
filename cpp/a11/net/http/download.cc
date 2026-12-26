@@ -121,13 +121,13 @@ absl::StatusOr<std::filesystem::path> RunDownload(std::string_view url,
   }
 
   ABSL_RETURN_IF_ERROR(EnsureParentDirectory(destination));
-  auto temporary = io::AtomicFile::Create(PathUtf8(destination), 0666);
+  auto temporary = io::AtomicFile::Create(PathUtf8(destination), 0666u);
   if (!temporary.ok()) {
     return absl::UnavailableError(
         absl::StrCat("could not open temporary download for writing: ",
                      temporary.status().message()));
   }
-  auto out = std::move(*temporary);
+  io::AtomicFile& out = *temporary;
 
   EvpContext digest = NewSha1Context();
   if (digest == nullptr) {
@@ -138,7 +138,7 @@ absl::StatusOr<std::filesystem::path> RunDownload(std::string_view url,
     if (EVP_DigestUpdate(digest.get(), chunk.data(), chunk.size()) != 1) {
       return absl::InternalError("SHA-1 update failed");
     }
-    auto status = io::WriteAll(*out, chunk);
+    auto status = io::WriteAll(out, chunk);
     return status.ok()
                ? status
                : absl::UnavailableError("writing the downloaded body failed");
@@ -166,7 +166,7 @@ absl::StatusOr<std::filesystem::path> RunDownload(std::string_view url,
   }
 
   ABSL_RETURN_IF_ERROR(options.fetch.control.Check());
-  const auto published = out->Commit(false);
+  const auto published = out.Commit(false);
   if (!published.ok()) {
     return absl::UnavailableError(absl::StrCat(
         "could not move the download into place: ", published.message()));

@@ -27,8 +27,9 @@ absl::StatusOr<std::shared_ptr<const RuntimeLayouts>> BuildRuntimeLayouts(
     std::vector<RefId> retained;
     if (resolved.plan.entry && RuntimeAccess::RetainsBindings(program)) {
       for (const auto& symbol : resolved.symbols) {
-        if (symbol.ref != kNone && symbol.external.empty() && !symbol.implicit &&
-            graph.refs[symbol.ref].owner == graph.root && symbol.readable) {
+        if (symbol.ref != kNone && symbol.external.empty() &&
+            !symbol.implicit && graph.refs[symbol.ref].owner == graph.root &&
+            symbol.readable) {
           retained.push_back(symbol.ref);
         }
       }
@@ -37,6 +38,7 @@ absl::StatusOr<std::shared_ptr<const RuntimeLayouts>> BuildRuntimeLayouts(
                      retained.end());
     }
     auto& flow = layouts->flows[graph.name];
+    flow.call_ports.resize(graph.steps.size());
     flow.step_slots.resize(graph.steps.size(), kNone);
     flow.step_outcomes.resize(graph.steps.size(), kNone);
     flow.step_winners.resize(graph.steps.size(), kNone);
@@ -111,7 +113,15 @@ absl::StatusOr<std::shared_ptr<const RuntimeLayouts>> BuildRuntimeLayouts(
         if (one.kind == RefKind::kBound || one.kind == RefKind::kStatus ||
             one.kind == RefKind::kWinner) {
           layout->lazies.Add(ref);
-        } else if (singles == nullptr || !singles->refs[ref].eligible) {
+        } else if (singles != nullptr && singles->refs[ref].eligible) {
+          const auto& fact = singles->refs[ref];
+          const bool direct = fact.direct_transfer && readers->second == 1 &&
+                              layout->analysis.materialise.find(ref) ==
+                                  layout->analysis.materialise.end();
+          if (!direct) {
+            layout->single_slots.Add(ref);
+          }
+        } else {
           layout->buses.Add(ref);
           if (layout->analysis.materialise.find(ref) !=
               layout->analysis.materialise.end()) {
@@ -120,10 +130,36 @@ absl::StatusOr<std::shared_ptr<const RuntimeLayouts>> BuildRuntimeLayouts(
         }
       }
       for (const auto ref : layout->analysis.destinations) {
-        if (graph.refs[ref].kind == RefKind::kSink) {
+        const auto& port = graph.refs[ref];
+        if (port.kind == RefKind::kCallPort && port.call != kNone &&
+            graph.steps[port.call].body == id) {
+          flow.call_ports[port.call].written_inputs.insert(port.name);
+        }
+        if (port.kind == RefKind::kSink) {
           layout->writers.Add(ref);
         } else {
           layout->destinations.Add(ref);
+        }
+      }
+      for (const auto ref : layout->analysis.refs) {
+        const auto& port = graph.refs[ref];
+        if (port.kind == RefKind::kDerived &&
+            (port.stage.name == "read_with" || port.stage.name == "ref")) {
+          const auto& direct = graph.refs[port.source];
+          if (direct.kind == RefKind::kCallPort && direct.call != kNone &&
+              graph.steps[direct.call].body == id &&
+              direct.direction == syntax::PortDirection::kOutput) {
+            flow.call_ports[direct.call].read_outputs.insert(direct.name);
+          }
+        }
+        if (port.kind == RefKind::kCallPort && port.call != kNone &&
+            graph.steps[port.call].body == id &&
+            port.direction == syntax::PortDirection::kOutput) {
+          const auto readers = layout->analysis.readers.find(ref);
+          if (readers != layout->analysis.readers.end() &&
+              readers->second > 0) {
+            flow.call_ports[port.call].read_outputs.insert(port.name);
+          }
         }
       }
       for (const auto ref : cursors) {
@@ -160,6 +196,7 @@ absl::StatusOr<std::shared_ptr<const RuntimeLayouts>> BuildRuntimeLayouts(
           layout->storage.Add<bool>(layout->cursors.index.size()));
       ABSL_RETURN_IF_ERROR(layout->calls.Finalize(layout->storage));
       ABSL_RETURN_IF_ERROR(layout->lazies.Finalize(layout->storage));
+      ABSL_RETURN_IF_ERROR(layout->single_slots.Finalize(layout->storage));
       ABSL_RETURN_IF_ERROR(layout->buses.Finalize(layout->storage));
       ABSL_RETURN_IF_ERROR(layout->buffers.Finalize(layout->storage));
       ABSL_RETURN_IF_ERROR(layout->destinations.Finalize(layout->storage));

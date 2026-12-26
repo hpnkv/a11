@@ -313,7 +313,7 @@ struct TrigramBuilder::Impl {
         extractor(bounds.max_document_trigrams, bounds.max_workspace_bytes) {}
 
   IndexLimits limits;
-  absl::Status initialization;
+  std::shared_ptr<const internal::TrigramState> pending_base;
   IndexCoverage coverage = IndexCoverage::kImmutable;
   std::shared_ptr<internal::TrigramState> state =
       std::make_shared<internal::TrigramState>();
@@ -461,20 +461,29 @@ TrigramBuilder::TrigramBuilder(IndexLimits limits)
 
 TrigramBuilder::TrigramBuilder(const TrigramSnapshot& base, IndexLimits limits)
     : impl_(std::make_unique<Impl>(limits)) {
-  if (base.memory_bytes() > limits.max_memory_bytes) {
-    impl_->initialization = internal::BudgetExceeded(IndexBudgetKind::kMemory);
-    return;
+  impl_->pending_base = base.state_;
+}
+
+absl::Status TrigramBuilder::Initialize() {
+  std::shared_ptr<const internal::TrigramState> base_state =
+      std::move(impl_->pending_base);
+  if (base_state == nullptr) {
+    return absl::OkStatus();
   }
-  if (limits.work != nullptr) {
-    const auto entries = internal::SaturatingAdd(base.state_->documents.size(),
-                                                 base.state_->postings.size());
-    impl_->initialization = limits.work->Consume(
-        internal::SaturatingAdd(entries, base.state_->revision_bytes));
-    if (!impl_->initialization.ok()) {
-      return;
-    }
+  const io::Offset base_memory = internal::IndexMemoryCharge(
+      base_state->documents.size(), base_state->postings.size(),
+      base_state->posting_entries, base_state->revision_bytes);
+  if (base_memory > impl_->limits.max_memory_bytes) {
+    return internal::BudgetExceeded(IndexBudgetKind::kMemory);
   }
-  *impl_->state = *base.state_;
+  if (impl_->limits.work != nullptr) {
+    const auto entries = internal::SaturatingAdd(base_state->documents.size(),
+                                                 base_state->postings.size());
+    ABSL_RETURN_IF_ERROR(impl_->limits.work->Consume(
+        internal::SaturatingAdd(entries, base_state->revision_bytes)));
+  }
+  *impl_->state = *base_state;
+  return absl::OkStatus();
 }
 
 TrigramBuilder::~TrigramBuilder() = default;
@@ -483,7 +492,6 @@ TrigramBuilder& TrigramBuilder::operator=(TrigramBuilder&&) noexcept = default;
 
 absl::Status TrigramBuilder::Begin(DocumentId id, std::string revision,
                                    IndexCoverage coverage) {
-  ABSL_RETURN_IF_ERROR(impl_->initialization);
   if (impl_->id) {
     return absl::FailedPreconditionError("Document transaction is active");
   }
@@ -510,7 +518,6 @@ absl::Status TrigramBuilder::Begin(DocumentId id, std::string revision,
 
 absl::Status TrigramBuilder::Append(io::Bytes bytes,
                                     const io::Control& control) {
-  ABSL_RETURN_IF_ERROR(impl_->initialization);
   if (!impl_->id) {
     return absl::FailedPreconditionError("No document transaction");
   }
@@ -518,7 +525,6 @@ absl::Status TrigramBuilder::Append(io::Bytes bytes,
 }
 
 absl::Status TrigramBuilder::Commit(const io::Control& control) {
-  ABSL_RETURN_IF_ERROR(impl_->initialization);
   if (!impl_->id) {
     return absl::FailedPreconditionError("No document transaction");
   }
@@ -535,7 +541,6 @@ absl::Status TrigramBuilder::AddPrepared(DocumentId id, std::string revision,
                                          IndexCoverage coverage,
                                          const io::Control& control,
                                          IndexWorkBudget* work) {
-  ABSL_RETURN_IF_ERROR(impl_->initialization);
   if (impl_->id) {
     return absl::FailedPreconditionError("Document transaction is active");
   }
@@ -553,7 +558,6 @@ absl::Status TrigramBuilder::AddPrepared(DocumentId id, std::string revision,
 
 absl::Status TrigramBuilder::Merge(const TrigramSnapshot& prepared,
                                    const io::Control& control) {
-  ABSL_RETURN_IF_ERROR(impl_->initialization);
   if (impl_->id) {
     return absl::FailedPreconditionError("Document transaction is active");
   }
@@ -603,14 +607,12 @@ bool TrigramBuilder::transaction_active() const {
 bool TrigramBuilder::MatchesRevision(DocumentId id,
                                      std::string_view revision) const {
   const auto found = impl_->state->documents.find(id);
-  return impl_->initialization.ok() && !revision.empty() &&
-         found != impl_->state->documents.end() &&
+  return !revision.empty() && found != impl_->state->documents.end() &&
          found->second.coverage == IndexCoverage::kImmutable &&
          found->second.revision == revision;
 }
 
 absl::Status TrigramBuilder::Remove(DocumentId id) {
-  ABSL_RETURN_IF_ERROR(impl_->initialization);
   if (impl_->id) {
     return absl::FailedPreconditionError("Document transaction is active");
   }
@@ -627,7 +629,6 @@ absl::Status TrigramBuilder::Remove(DocumentId id) {
 
 absl::StatusOr<TrigramSnapshot> TrigramBuilder::Finish(
     const io::Control& control) {
-  ABSL_RETURN_IF_ERROR(impl_->initialization);
   if (impl_->id) {
     return absl::FailedPreconditionError("Document transaction is active");
   }

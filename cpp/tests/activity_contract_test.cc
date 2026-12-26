@@ -30,14 +30,14 @@
 namespace a11 {
 namespace {
 TEST(ExclusiveConsumptionTest, OriginalLogsSurviveReadingButCannotBeReplayed) {
-  auto store = stores::LocalChunkStore::Create("exclusive-log");
+  auto store = stores::LocalChunkStore::CreateShared("exclusive-log");
   ASSERT_TRUE(store.ok());
   stores::ChunkStoreReaderOptions options;
   options.pop_chunks = true;
   options.follow_node_refs = false;
   options.preserve_popped_metadata = false;
   options.num_chunks_to_buffer = 2;
-  auto node = nodes::AsyncNode::Create(*store, nullptr, options);
+  auto node = nodes::AsyncNode::CreateShared(*store, nullptr, options);
   ASSERT_TRUE(node.ok());
   for (std::uint32_t index = 0; index < 1000; ++index) {
     data::Chunk chunk;

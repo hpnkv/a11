@@ -25,13 +25,65 @@ using internal::BuildRuntimeLayouts;
 using internal::Fail;
 using internal::MakeRuntimeHandler;
 
+CompiledProgram::CompiledProgram(a11::InitTag<Mode::kSource>,
+                                 std::string source, std::string source_name,
+                                 const ModuleSources& modules,
+                                 ModuleResolver resolver,
+                                 CompilationLimits limits,
+                                 bool single_item_slots,
+                                 const ModuleImports& imports)
+    : pending_(PendingCompile{.modules = &modules,
+                              .resolver = std::move(resolver),
+                              .limits = limits,
+                              .imports = &imports}),
+      source_(std::move(source)),
+      source_name_(std::move(source_name)),
+      single_item_slots_(single_item_slots) {}
+
+CompiledProgram::CompiledProgram(
+    a11::InitTag<Mode::kBound>, std::string source, std::string source_name,
+    const ModuleSources& modules, ModuleResolver resolver,
+    CompilationLimits limits, bool single_item_slots,
+    absl::Span<const Symbol> bindings, bool retain_bindings,
+    const Program* absl_nullable context, const ModuleImports& imports,
+    const ModuleEnvironment* absl_nullable environment)
+    : pending_(PendingCompile{.modules = &modules,
+                              .resolver = std::move(resolver),
+                              .limits = limits,
+                              .bindings = bindings,
+                              .context = context,
+                              .imports = &imports,
+                              .environment = environment}),
+      source_(std::move(source)),
+      source_name_(std::move(source_name)),
+      single_item_slots_(single_item_slots),
+      retain_bindings_(retain_bindings) {}
+
+CompiledProgram::CompiledProgram(a11::InitTag<Mode::kCell>, std::string source,
+                                 std::string source_name,
+                                 absl::Span<const Symbol> bindings,
+                                 const ModuleEnvironment& modules,
+                                 CompilationLimits limits,
+                                 const Program* absl_nullable context)
+    : pending_(PendingCompile{.modules = &modules.sources,
+                              .resolver = modules.resolver,
+                              .limits = limits,
+                              .bindings = bindings,
+                              .context = context,
+                              .imports = &modules.imports,
+                              .environment = &modules}),
+      source_(std::move(source)),
+      source_name_(std::move(source_name)),
+      single_item_slots_(false),
+      retain_bindings_(true) {}
+
 absl::StatusOr<std::shared_ptr<CompiledProgram>> CompiledProgram::Compile(
     std::string source, std::string source_name, const ModuleSources& modules,
     ModuleResolver resolver, CompilationLimits limits, bool single_item_slots,
     const ModuleImports& imports) {
-  return CompileBound(std::move(source), std::move(source_name), modules,
-                      std::move(resolver), limits, single_item_slots, {}, false,
-                      nullptr, imports);
+  return CreateShared<Mode::kSource>(std::move(source), std::move(source_name),
+                                     modules, std::move(resolver), limits,
+                                     single_item_slots, imports);
 }
 
 absl::StatusOr<std::shared_ptr<CompiledProgram>> CompiledProgram::CompileBound(
@@ -40,31 +92,41 @@ absl::StatusOr<std::shared_ptr<CompiledProgram>> CompiledProgram::CompileBound(
     absl::Span<const Symbol> bindings, bool retain_bindings,
     const Program* absl_nullable context, const ModuleImports& imports,
     const ModuleEnvironment* absl_nullable environment) {
-  CompilationBudget budget(limits);
-  auto compiled = std::shared_ptr<CompiledProgram>(new CompiledProgram());
-  compiled->source_ = std::move(source);
-  compiled->retain_bindings_ = retain_bindings;
-  compiled->source_name_ = std::move(source_name);
-  LinkedModule linked =
-      environment != nullptr
-          ? environment->Link(compiled->source_, compiled->source_name_, limits,
-                              &budget)
-          : LinkModules(compiled->source_, compiled->source_name_, modules,
-                        std::move(resolver), limits, &budget, imports);
-  compiled->linked_source_ = linked.source;
-  compiled->members_ = linked.members;
-  compiled->parsed_ = std::move(linked.parsed);
-  compiled->resolved_ =
-      Resolve(compiled->linked_source_, compiled->parsed_,
-              /*build_graph=*/true, context, limits, &budget, bindings);
-  linked.Locate(compiled->resolved_.diagnostics);
-  compiled->resolved_.program.source_name = compiled->source_name_;
-  if (const Diagnostic* first = compiled->resolved_.FirstError();
-      first != nullptr) {
+  return CreateShared<Mode::kBound>(
+      std::move(source), std::move(source_name), modules, std::move(resolver),
+      limits, single_item_slots, bindings, retain_bindings, context, imports,
+      environment);
+}
+
+absl::Status CompiledProgram::Initialize() {
+  PendingCompile params = std::move(*pending_);
+  pending_.reset();
+  static const ModuleSources kEmptySources;
+  static const ModuleImports kEmptyImports;
+  const ModuleSources& modules =
+      params.modules != nullptr ? *params.modules : kEmptySources;
+  const ModuleImports& imports =
+      params.imports != nullptr ? *params.imports : kEmptyImports;
+  CompilationBudget budget(params.limits);
+  LinkedModule linked = params.environment != nullptr
+                            ? params.environment->Link(source_, source_name_,
+                                                       params.limits, &budget)
+                            : LinkModules(source_, source_name_, modules,
+                                          std::move(params.resolver),
+                                          params.limits, &budget, imports);
+  linked_source_ = linked.source;
+  members_ = linked.members;
+  parsed_ = std::move(linked.parsed);
+  resolved_ = Resolve(linked_source_, parsed_,
+                      /*build_graph=*/true, params.context, params.limits,
+                      &budget, params.bindings);
+  linked.Locate(resolved_.diagnostics);
+  resolved_.program.source_name = source_name_;
+  if (const Diagnostic* first = resolved_.FirstError(); first != nullptr) {
     const auto message =
-        absl::StrCat(!first->source.empty()           ? first->source
-                     : compiled->source_name_.empty() ? "<flow>"
-                                                      : compiled->source_name_,
+        absl::StrCat(!first->source.empty() ? first->source
+                     : source_name_.empty() ? "<flow>"
+                                            : source_name_,
                      ":", first->range.start.line, ":",
                      first->range.start.column, ": ", first->message);
     return a11::MakeStatus(
@@ -73,7 +135,6 @@ absl::StatusOr<std::shared_ptr<CompiledProgram>> CompiledProgram::CompileBound(
             {{{"type", "flow.diagnostic/v1"},
               {"diagnostic", DiagnosticToJsonValue(*first)}}}));
   }
-  compiled->single_item_slots_ = single_item_slots;
   size_t preparation_bytes = 0;
   const auto prepare_text = [&](std::string_view kind, std::string_view text) {
     if (text.size() > 4096 || preparation_bytes + text.size() > 65536 ||
@@ -81,8 +142,7 @@ absl::StatusOr<std::shared_ptr<CompiledProgram>> CompiledProgram::CompileBound(
       return;
     }
     if (kind == "regex" || kind == "matches") {
-      if (compiled->prepared_.regexes.find(text) !=
-          compiled->prepared_.regexes.end()) {
+      if (prepared_.regexes.find(text) != prepared_.regexes.end()) {
         return;
       }
       const auto expression = RegexExpression(text);
@@ -92,13 +152,13 @@ absl::StatusOr<std::shared_ptr<CompiledProgram>> CompiledProgram::CompileBound(
       auto regex = a11::internal::CompileRegex(*expression);
       const size_t cost = text.size() * 4 + 256;
       if (regex.ok() && cost <= 65536 - preparation_bytes) {
-        compiled->prepared_.regexes.emplace(
+        prepared_.regexes.emplace(
             std::string(text),
             std::make_shared<const a11::internal::Regex>(std::move(*regex)));
         preparation_bytes += cost;
       }
-    } else if (kind == "match" && compiled->prepared_.patterns.find(text) ==
-                                      compiled->prepared_.patterns.end()) {
+    } else if (kind == "match" &&
+               prepared_.patterns.find(text) == prepared_.patterns.end()) {
       auto pattern = pattern::Compile(text);
       if (pattern.ok()) {
         const auto cost =
@@ -107,24 +167,23 @@ absl::StatusOr<std::shared_ptr<CompiledProgram>> CompiledProgram::CompileBound(
                 sizeof(pattern::Pattern::Piece) +
             pattern.pattern.holes.capacity() * sizeof(pattern::Hole);
         if (cost <= 65536 - preparation_bytes) {
-          compiled->prepared_.patterns.emplace(std::string(text),
-                                               std::move(pattern.pattern));
+          prepared_.patterns.emplace(std::string(text),
+                                     std::move(pattern.pattern));
           preparation_bytes += cost;
         }
       }
-    } else if (kind == "strformat" && compiled->prepared_.formats.find(text) ==
-                                          compiled->prepared_.formats.end()) {
+    } else if (kind == "strformat" &&
+               prepared_.formats.find(text) == prepared_.formats.end()) {
       auto format = CompileStrformat(text);
       const auto cost =
           text.size() * 4 + format.capacity() * sizeof(FormatPart);
       if (cost <= 65536 - preparation_bytes) {
-        compiled->prepared_.formats.emplace(std::string(text),
-                                            std::move(format));
+        prepared_.formats.emplace(std::string(text), std::move(format));
         preparation_bytes += cost;
       }
     }
   };
-  for (const auto& declaration : compiled->parsed_.flows) {
+  for (const auto& declaration : parsed_.flows) {
     syntax::VisitSubtree(*declaration, [&](const syntax::Node& node) {
       if (!budget.TryOptional()) {
         return;
@@ -150,16 +209,16 @@ absl::StatusOr<std::shared_ptr<CompiledProgram>> CompiledProgram::CompileBound(
       if ((node.kind == syntax::NodeKind::kUnary ||
            node.kind == syntax::NodeKind::kBinary) &&
           node.extent.end - node.extent.start <= 4096 &&
-          compiled->prepared_.folded.size() < 256 &&
+          prepared_.folded.size() < 256 &&
           syntax::IsPureLiteralExpression(node)) {
         auto value = flow::Evaluate(node, {});
         if (value.ok() && value->kind() == Value::Kind::kBool) {
-          compiled->prepared_.folded.emplace(&node, *std::move(value));
+          prepared_.folded.emplace(&node, *std::move(value));
         }
       }
     });
   }
-  for (const auto& flow : compiled->flows()) {
+  for (const auto& flow : flows()) {
     for (const auto& ref : flow.graph.refs) {
       if (ref.kind == graph::RefKind::kDerived) {
         prepare_text(ref.stage.match_regex ? "regex" : ref.stage.name,
@@ -175,17 +234,17 @@ absl::StatusOr<std::shared_ptr<CompiledProgram>> CompiledProgram::CompileBound(
       }
     }
   }
-  if (single_item_slots) {
-    for (const auto& flow : compiled->flows()) {
+  if (single_item_slots_) {
+    for (const auto& flow : flows()) {
       if (flow.plan.interface_only) {
         continue;
       }
-      compiled->single_items_.emplace(flow.graph.name,
-                                      AnalyseSingleItems(flow.graph, &budget));
+      single_items_.emplace(flow.graph.name,
+                            AnalyseSingleItems(flow.graph, &budget));
     }
   }
-  ABSL_ASSIGN_OR_RETURN(compiled->layouts_, BuildRuntimeLayouts(*compiled));
-  return compiled;
+  ABSL_ASSIGN_OR_RETURN(layouts_, BuildRuntimeLayouts(*this));
+  return absl::OkStatus();
 }
 
 const SingleItemAnalysis* CompiledProgram::SingleItems(

@@ -29,8 +29,10 @@
 #define A11_IO_SHM_MANAGER_H_
 
 #include <memory>
+#include <optional>
 #include <string>
 
+#include "a11/factory.h"
 #include "a11/io/source.h"
 
 namespace a11::io {
@@ -65,9 +67,14 @@ class ManagedRegion {
 /// automatic spawning, retries or global process registry. Use a private
 /// manager endpoint. IPC waits can block an OS worker; fiber consumers offload
 /// these administration calls to their blocking resources.
-class SharedMemoryClient
-    : public std::enable_shared_from_this<SharedMemoryClient> {
+class SharedMemoryClient final
+    : public std::enable_shared_from_this<SharedMemoryClient>,
+      public a11::Factory<SharedMemoryClient> {
+  friend class a11::Factory<SharedMemoryClient>;
+
  public:
+  using a11::Factory<SharedMemoryClient>::CreateShared;
+
   static absl::StatusOr<std::shared_ptr<SharedMemoryClient>> Connect(
       std::string_view endpoint, absl::Duration timeout = absl::Seconds(5));
   ~SharedMemoryClient();
@@ -81,9 +88,18 @@ class SharedMemoryClient
  private:
   friend struct ManagedRegion::State;
   struct Impl;
-  explicit SharedMemoryClient(std::unique_ptr<Impl> impl);
+
+  struct PendingConnect {
+    std::string_view endpoint;
+    absl::Duration timeout;
+  };
+
+  SharedMemoryClient(std::string_view endpoint, absl::Duration timeout);
+  absl::Status Initialize();
   absl::StatusOr<ManagedRegion> Acquire(std::string_view request);
   void Release(std::string_view name);
+
+  std::optional<PendingConnect> pending_;
   std::unique_ptr<Impl> impl_;
 };
 

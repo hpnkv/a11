@@ -14,16 +14,28 @@
 
 #include "jvm/bridge.h"
 
+#include <any>
+#include <cstdint>
 #include <deque>
+#include <functional>
 #include <limits>
+#include <string>
+#include <typeinfo>
+#include <utility>
 
 #include <absl/base/no_destructor.h>
 #include <absl/base/thread_annotations.h>
+#include <absl/container/flat_hash_map.h>
 #include <absl/container/flat_hash_set.h>
 #include <absl/log/check.h>
+#include <absl/status/status.h>
+#include <absl/status/status_macros.h>
+#include <absl/status/statusor.h>
 #include <absl/time/clock.h>
+#include <nlohmann/json_fwd.hpp>
 
 #include "a11/json_codec.h"
+#include "a11/status.h"
 #include "thread/boost_primitives.h"
 
 namespace a11::jvm {

@@ -28,6 +28,7 @@
 
 #include <absl/base/thread_annotations.h>
 #include <absl/container/flat_hash_map.h>
+#include <absl/container/inlined_vector.h>
 #include <absl/status/status.h>
 #include <absl/status/status_macros.h>
 #include <absl/status/statusor.h>
@@ -93,6 +94,53 @@ std::string SerializeChunk(std::string_view payload, std::uint64_t transient_id,
   return packet;
 }
 
+template <typename Container>
+absl::StatusOr<Container> SplitBytesIntoContainer(std::string_view bytes,
+                                                  std::uint64_t transient_id,
+                                                  size_t packet_size) {
+  if (packet_size < kMinimumBytePacketSize) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "byte packet_size must be at least ", kMinimumBytePacketSize));
+  }
+  if (bytes.size() <= packet_size - kCompleteMetadataSize) {
+    if (bytes.size() > std::string().max_size() - kCompleteMetadataSize) {
+      return absl::OutOfRangeError("byte packet is too large");
+    }
+    Container packets;
+    packets.reserve(1);
+    packets.push_back(SerializeComplete(bytes, transient_id));
+    return packets;
+  }
+
+  if (packet_size > std::string().max_size()) {
+    return absl::OutOfRangeError("byte packet_size exceeds string capacity");
+  }
+
+  const size_t first_payload_size = packet_size - kFirstChunkMetadataSize;
+  const size_t later_payload_size = packet_size - kChunkMetadataSize;
+  const size_t remaining = bytes.size() - first_payload_size;
+  const size_t later_count =
+      remaining / later_payload_size + (remaining % later_payload_size != 0);
+  if (later_count >= std::numeric_limits<std::uint32_t>::max()) {
+    return absl::OutOfRangeError("byte message requires too many packets");
+  }
+  const auto packet_count = static_cast<std::uint32_t>(later_count + 1);
+
+  Container packets;
+  packets.reserve(packet_count);
+  packets.push_back(SerializeChunk(bytes.substr(0, first_payload_size),
+                                   transient_id, 0, packet_count));
+  size_t offset = first_payload_size;
+  for (std::uint32_t sequence = 1; offset < bytes.size(); ++sequence) {
+    const size_t payload_size =
+        std::min(later_payload_size, bytes.size() - offset);
+    packets.push_back(SerializeChunk(bytes.substr(offset, payload_size),
+                                     transient_id, sequence, std::nullopt));
+    offset += payload_size;
+  }
+  return packets;
+}
+
 }  // namespace
 
 absl::Status ByteChunkingOptions::Validate() const {
@@ -116,47 +164,8 @@ absl::Status ByteChunkingOptions::Validate() const {
 
 absl::StatusOr<std::vector<std::string>> SplitBytesIntoPackets(
     std::string_view bytes, std::uint64_t transient_id, size_t packet_size) {
-  if (packet_size < kMinimumBytePacketSize) {
-    return absl::InvalidArgumentError(absl::StrCat(
-        "byte packet_size must be at least ", kMinimumBytePacketSize));
-  }
-  if (bytes.size() <= packet_size - kCompleteMetadataSize) {
-    if (bytes.size() > std::string().max_size() - kCompleteMetadataSize) {
-      return absl::OutOfRangeError("byte packet is too large");
-    }
-    std::vector<std::string> packets;
-    packets.reserve(1);
-    packets.push_back(SerializeComplete(bytes, transient_id));
-    return packets;
-  }
-
-  if (packet_size > std::string().max_size()) {
-    return absl::OutOfRangeError("byte packet_size exceeds string capacity");
-  }
-
-  const size_t first_payload_size = packet_size - kFirstChunkMetadataSize;
-  const size_t later_payload_size = packet_size - kChunkMetadataSize;
-  const size_t remaining = bytes.size() - first_payload_size;
-  const size_t later_count =
-      remaining / later_payload_size + (remaining % later_payload_size != 0);
-  if (later_count >= std::numeric_limits<std::uint32_t>::max()) {
-    return absl::OutOfRangeError("byte message requires too many packets");
-  }
-  const auto packet_count = static_cast<std::uint32_t>(later_count + 1);
-
-  std::vector<std::string> packets;
-  packets.reserve(packet_count);
-  packets.push_back(SerializeChunk(bytes.substr(0, first_payload_size),
-                                   transient_id, 0, packet_count));
-  size_t offset = first_payload_size;
-  for (std::uint32_t sequence = 1; offset < bytes.size(); ++sequence) {
-    const size_t payload_size =
-        std::min(later_payload_size, bytes.size() - offset);
-    packets.push_back(SerializeChunk(bytes.substr(offset, payload_size),
-                                     transient_id, sequence, std::nullopt));
-    offset += payload_size;
-  }
-  return packets;
+  return SplitBytesIntoContainer<std::vector<std::string>>(bytes, transient_id,
+                                                           packet_size);
 }
 
 namespace {
@@ -230,6 +239,28 @@ absl::StatusOr<std::vector<std::string>> SplitOwnedBytesIntoPackets(
   bytes.push_back(static_cast<char>(BytePacketType::kCompleteBytes));
   std::vector<std::string> packets;
   packets.reserve(1);
+  packets.push_back(std::move(bytes));
+  return packets;
+}
+
+absl::StatusOr<absl::InlinedVector<std::string, 1>>
+SplitOwnedBytesIntoPacketsInline(std::string bytes, std::uint64_t transient_id,
+                                 size_t packet_size) {
+  if (packet_size < kMinimumBytePacketSize) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "byte packet_size must be at least ", kMinimumBytePacketSize));
+  }
+  if (bytes.size() > packet_size - kCompleteMetadataSize) {
+    return SplitBytesIntoContainer<absl::InlinedVector<std::string, 1>>(
+        bytes, transient_id, packet_size);
+  }
+  if (bytes.size() > bytes.max_size() - kCompleteMetadataSize) {
+    return absl::OutOfRangeError("byte packet is too large");
+  }
+  bytes.reserve(bytes.size() + kCompleteMetadataSize);
+  AppendLittleEndian(&bytes, transient_id);
+  bytes.push_back(static_cast<char>(BytePacketType::kCompleteBytes));
+  absl::InlinedVector<std::string, 1> packets;
   packets.push_back(std::move(bytes));
   return packets;
 }

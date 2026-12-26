@@ -190,7 +190,7 @@ void SearchScanSuite(Recorder& out, double scale) {
     auto query = search::Query::Compile(
         "needle", {.kind = search::PatternKind::kLiteral});
     CHECK_OK(query.status());
-    auto pool = BlockingPool::Create(4);
+    auto pool = BlockingPool::Create(size_t{4});
     CHECK_OK(pool.status());
     for (size_t file_bytes : {size_t{64}, size_t{65536}}) {
       constexpr size_t files = 1024;
@@ -205,7 +205,7 @@ void SearchScanSuite(Recorder& out, double scale) {
         search::TreeOptions options;
         options.scan.mode = search::ResultMode::kCount;
         if (parallel) {
-          options.pool = pool->get();
+          options.pool = &*pool;
           options.workers = 4;
           options.ordering = search::Ordering::kUnordered;
         }

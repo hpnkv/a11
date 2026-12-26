@@ -33,6 +33,7 @@
 #include <absl/time/time.h>
 
 #include "a11/concurrency/future.h"
+#include "a11/factory.h"
 #include "sdk/audio/audio_input.h"
 
 namespace a11::sdk::audio {
@@ -144,26 +145,18 @@ using AudioBufferReader = std::function<a11::Future<AudioBuffer>()>;
  * awaited for backpressure, receives nullopt exactly once, and is followed by
  * the awaited done callback.
  */
-class SpeechRecognizer : public std::enable_shared_from_this<SpeechRecognizer> {
+class SpeechRecognizer : public std::enable_shared_from_this<SpeechRecognizer>,
+                         public a11::Factory<SpeechRecognizer> {
+  friend class a11::Factory<SpeechRecognizer>;
+
  public:
-  /// Load @p model and use the system's default audio input.
-  static absl::StatusOr<std::shared_ptr<SpeechRecognizer>> Create(
-      std::string model, SpeechRecognizerOptions options = {});
-
-  /// Load @p model and create a fresh subscription on @p input per run.
-  static absl::StatusOr<std::shared_ptr<SpeechRecognizer>> Create(
-      std::string model, std::shared_ptr<AudioInput> input,
-      SpeechRecognizerOptions options = {});
-
-  /// Load @p model and consume @p subscription for one recognition run.
-  static absl::StatusOr<std::shared_ptr<SpeechRecognizer>> Create(
-      std::string model, std::shared_ptr<AudioSubscription> subscription,
-      SpeechRecognizerOptions options = {});
-
-  /// Load @p model with no audio device; recognition is driven by a
-  /// caller-supplied @ref AudioBufferReader passed to StartStream.
-  static absl::StatusOr<std::shared_ptr<SpeechRecognizer>> CreateForStream(
-      std::string model, SpeechRecognizerOptions options = {});
+  /// Tag selecting stream-only construction with no audio device; recognition
+  /// is driven by a caller-supplied @ref AudioBufferReader passed to
+  /// StartStream:
+  /// `SpeechRecognizer::CreateShared<SpeechRecognizer::Mode::kStream>(model, options)`.
+  enum class Mode {
+    kStream,
+  };
 
   SpeechRecognizer(const SpeechRecognizer&) = delete;
   SpeechRecognizer& operator=(const SpeechRecognizer&) = delete;
@@ -209,18 +202,56 @@ class SpeechRecognizer : public std::enable_shared_from_this<SpeechRecognizer> {
   [[nodiscard]] const SpeechRecognizerOptions& options() const;
 
  private:
-  explicit SpeechRecognizer(
-      std::shared_ptr<internal::SpeechRecognizerState> state);
+  enum class SourceKind {
+    kDefaultInput,
+    kInput,
+    kSubscription,
+    kStream,
+  };
+
+  struct PendingInit {
+    SourceKind kind = SourceKind::kDefaultInput;
+    std::string model;
+    SpeechRecognizerOptions options;
+    std::shared_ptr<AudioInput> input;
+    std::shared_ptr<AudioSubscription> subscription;
+  };
+
+  /// Load @p model and use the system's default audio input.
+  explicit SpeechRecognizer(std::string model,
+                            SpeechRecognizerOptions options = {});
+
+  /// Load @p model and create a fresh subscription on @p input per run.
+  SpeechRecognizer(std::string model, std::shared_ptr<AudioInput> input,
+                   SpeechRecognizerOptions options = {});
+
+  /// Load @p model and consume @p subscription for one recognition run.
+  SpeechRecognizer(std::string model,
+                   std::shared_ptr<AudioSubscription> subscription,
+                   SpeechRecognizerOptions options = {});
+
+  /// Load @p model with no audio device; recognition is driven by a
+  /// caller-supplied @ref AudioBufferReader passed to StartStream.
+  SpeechRecognizer(InitTag<Mode::kStream>, std::string model,
+                   SpeechRecognizerOptions options = {});
+
+  absl::Status Initialize();
+  absl::Status Initialize(InitTag<Mode::kStream>);
+
   // Shared start path; the caller must hold the state mutex.
   a11::Task StartWithReaderLocked(AudioBufferReader reader,
                                   absl::Duration pause_after,
                                   std::function<void()> close_source,
                                   OnTranscription on_transcription,
                                   OnRecognitionDone on_done);
-  absl::Status Run(const AudioBufferReader& reader, absl::Duration pause_after,
-                   const std::function<void()>& close_source,
-                   OnTranscription on_transcription, OnRecognitionDone on_done);
+  static absl::Status Run(internal::SpeechRecognizerState* state,
+                          const AudioBufferReader& reader,
+                          absl::Duration pause_after,
+                          const std::function<void()>& close_source,
+                          OnTranscription on_transcription,
+                          OnRecognitionDone on_done);
 
+  std::optional<PendingInit> pending_;
   std::shared_ptr<internal::SpeechRecognizerState> state_;
 };
 

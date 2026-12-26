@@ -15,8 +15,10 @@
 #ifndef A11_JVM_INTEROP_H_
 #define A11_JVM_INTEROP_H_
 
+#include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <absl/log/check.h>
 #include <jni.h>

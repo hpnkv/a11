@@ -84,10 +84,12 @@ Scope::~Scope() {
         map->Discard(*id, *node).status().IgnoreError();
       }
     };
-    const auto schema = action->GetSchema();
-    for (const auto* ports : {&schema.inputs, &schema.outputs}) {
-      for (const auto& [name, port] : *ports) {
-        discard(name);
+    const auto schema = action->GetSharedSchema();
+    if (schema != nullptr) {
+      for (const auto* ports : {&schema->inputs, &schema->outputs}) {
+        for (const auto& [name, port] : *ports) {
+          discard(name);
+        }
       }
     }
     for (const auto name :
@@ -130,6 +132,7 @@ absl::Status Scope::Prepare() {
   }
   calls_.Bind(*frame_, layout_->calls);
   lazies_.Bind(*frame_, layout_->lazies);
+  single_slots_.Bind(*frame_, layout_->single_slots);
   buses_.Bind(*frame_, layout_->buses);
   buffers_.Bind(*frame_, layout_->buffers);
   destinations_.Bind(*frame_, layout_->destinations);
@@ -212,12 +215,11 @@ absl::Status Scope::Prepare() {
 
       const bool replay =
           analysis_->materialise.find(ref) != analysis_->materialise.end();
-      single_slots_.emplace(
-          ref, std::make_shared<SingleSlot>(
-                   monitor(),
-                   [this, ref](const Sink& sink) { return Produce(ref, sink); },
-                   static_cast<size_t>(count), replay, fact.pump_free,
-                   runner_->transport_stats));
+      single_slots_.Construct(
+          ref, monitor(),
+          [this, ref](const Sink& sink) { return Produce(ref, sink); },
+          static_cast<size_t>(count), replay, fact.pump_free,
+          runner_->transport_stats);
       if (runner_->transport_stats != nullptr) {
         runner_->transport_stats->slots.fetch_add(1, std::memory_order_relaxed);
       }
@@ -710,17 +712,18 @@ absl::Status Scope::Start(Group* absl_nonnull group) {
       return absl::OkStatus();
     });
   }
-  for (const auto& [ref, slot] : single_slots_) {
-    if (slot->replay()) {
-      slot->Wanted();
+  for (auto& [ref, slot] : single_slots_) {
+    SingleSlot* one = &*slot;
+    if (one->replay()) {
+      one->Wanted();
     }
-    if (!slot->inline_producer()) {
-      group->Spawn([this, slot]() -> absl::Status {
+    if (!one->inline_producer()) {
+      group->Spawn([this, one]() -> absl::Status {
         if (runner_->transport_stats != nullptr) {
           runner_->transport_stats->slot_pumps.fetch_add(
               1, std::memory_order_relaxed);
         }
-        return slot->Pump();
+        return one->Pump();
       });
     }
   }

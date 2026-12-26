@@ -476,8 +476,11 @@ struct AcceptSlot {
 };
 
 struct Server {
+  explicit Server(internal::CreationSecurity* absl_nonnull security)
+      : owner_security(security) {}
+
   UniqueHandle iocp;
-  internal::CreationSecurity owner_security;
+  internal::CreationSecurity* absl_nonnull owner_security;
   UserSid self_sid;
   std::wstring pipe_name;
   std::wstring rendezvous_file;
@@ -597,7 +600,7 @@ struct Server {
         pipe_name.c_str(), open_mode,
         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT |
             PIPE_REJECT_REMOTE_CLIENTS,
-        PIPE_UNLIMITED_INSTANCES, 4096, 4096, 0, owner_security.get()));
+        PIPE_UNLIMITED_INSTANCES, 4096, 4096, 0, owner_security->get()));
     if (!pipe.valid()) {
       return a11::internal::WindowsError("Create shared memory manager pipe");
     }
@@ -680,7 +683,7 @@ struct Server {
       std::string name = absl::StrCat("/a11-", suffix);
       const std::wstring section_name = SectionNameFromRegion(name);
       UniqueHandle section(
-          CreateFileMappingW(INVALID_HANDLE_VALUE, owner_security.get(),
+          CreateFileMappingW(INVALID_HANDLE_VALUE, owner_security->get(),
                              PAGE_READWRITE, static_cast<DWORD>(length >> 32U),
                              static_cast<DWORD>(length), section_name.c_str()));
       if (!section.valid()) {
@@ -796,22 +799,30 @@ std::string_view ManagedRegion::name() const {
   return state_ ? std::string_view(state_->name) : std::string_view{};
 }
 
-SharedMemoryClient::SharedMemoryClient(std::unique_ptr<Impl> impl)
-    : impl_(std::move(impl)) {}
+SharedMemoryClient::SharedMemoryClient(std::string_view endpoint,
+                                       absl::Duration timeout)
+    : pending_(PendingConnect{.endpoint = endpoint, .timeout = timeout}) {}
 
 SharedMemoryClient::~SharedMemoryClient() = default;
 
 absl::StatusOr<std::shared_ptr<SharedMemoryClient>> SharedMemoryClient::Connect(
     std::string_view endpoint, absl::Duration timeout) {
-  if (timeout <= absl::ZeroDuration() || timeout > absl::Hours(1)) {
+  return CreateShared(endpoint, timeout);
+}
+
+absl::Status SharedMemoryClient::Initialize() {
+  const PendingConnect params = *pending_;
+  pending_.reset();
+  if (params.timeout <= absl::ZeroDuration() ||
+      params.timeout > absl::Hours(1)) {
     return absl::InvalidArgumentError(
         "Manager timeout must be positive and at most one hour");
   }
   ABSL_ASSIGN_OR_RETURN(UserSid self_sid, CurrentUserSid());
   ABSL_ASSIGN_OR_RETURN(std::wstring pipe_name,
-                        ResolveClientPipeName(endpoint, self_sid.sid()));
+                        ResolveClientPipeName(params.endpoint, self_sid.sid()));
 
-  const absl::Time deadline = absl::Now() + timeout;
+  const absl::Time deadline = absl::Now() + params.timeout;
   UniqueHandle pipe;
   while (true) {
     pipe.Reset(CreateFileW(
@@ -844,13 +855,12 @@ absl::StatusOr<std::shared_ptr<SharedMemoryClient>> SharedMemoryClient::Connect(
   if (!event.valid()) {
     return a11::internal::WindowsError("Create manager I/O event");
   }
-  auto impl = std::make_unique<Impl>();
-  impl->pipe = std::move(pipe);
-  impl->io_event = std::move(event);
-  impl->self_sid = std::move(self_sid);
-  impl->timeout = timeout;
-  return std::shared_ptr<SharedMemoryClient>(
-      new SharedMemoryClient(std::move(impl)));
+  impl_ = std::make_unique<Impl>();
+  impl_->pipe = std::move(pipe);
+  impl_->io_event = std::move(event);
+  impl_->self_sid = std::move(self_sid);
+  impl_->timeout = params.timeout;
+  return absl::OkStatus();
 }
 
 absl::StatusOr<ManagedRegion> SharedMemoryClient::Create(size_t bytes) {
@@ -933,14 +943,15 @@ absl::Status RunSharedMemoryManager(const SharedMemoryManagerOptions& options) {
     return absl::InvalidArgumentError("Invalid manager endpoint");
   }
 
-  Server server;
+  A11_CREATE_OR_RETURN(auto owner_security,
+                       internal::CreationSecurity::Create(0600U));
+  Server server(&*owner_security);
   SYSTEM_INFO system_info{};
   GetSystemInfo(&system_info);
   if (system_info.dwPageSize == 0) {
     return absl::InternalError("Shared memory page size unavailable");
   }
   server.page_size = static_cast<Offset>(system_info.dwPageSize);
-  ABSL_RETURN_IF_ERROR(server.owner_security.Initialize(0600));
   ABSL_ASSIGN_OR_RETURN(server.self_sid, CurrentUserSid());
   server.iocp.Reset(
       CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 1));
@@ -975,7 +986,7 @@ absl::Status RunSharedMemoryManager(const SharedMemoryManagerOptions& options) {
   if (!rendezvous_path.empty()) {
     UniqueHandle file(CreateFileW(
         rendezvous_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
-        server.owner_security.get(), CREATE_NEW,
+        server.owner_security->get(), CREATE_NEW,
         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
     if (!file.valid()) {
       return a11::internal::WindowsError("Create manager endpoint file");

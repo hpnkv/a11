@@ -21,6 +21,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -29,6 +30,7 @@
 #include <absl/status/statusor.h>
 
 #include "a11/concurrency/future.h"
+#include "a11/factory.h"
 #include "a11/process/process.h"
 
 namespace a11::process {
@@ -62,13 +64,13 @@ struct TerminalOptions {
 /// owned process tree once. Destruction closes terminal I/O, terminates any
 /// remaining owned processes, and asynchronously reaps them without blocking
 /// the caller.
-class Terminal {
+class Terminal final : public a11::Factory<Terminal> {
+  friend class a11::Factory<Terminal>;
+
  public:
   /// Stops terminal acquisition and drains owned child exits before runtime
   /// teardown. Safe to call repeatedly.
   static void ShutdownRuntime();
-  static absl::StatusOr<std::unique_ptr<Terminal>> Start(
-      const TerminalOptions& options, ChildSetup setup = {});
   ~Terminal();
   Terminal(const Terminal&) = delete;
   Terminal& operator=(const Terminal&) = delete;
@@ -83,7 +85,15 @@ class Terminal {
 
  private:
   struct State;
-  explicit Terminal(std::shared_ptr<State> state);
+
+  struct PendingLaunch {
+    TerminalOptions options;
+    ChildSetup setup;
+  };
+
+  explicit Terminal(TerminalOptions options, ChildSetup setup = {});
+  absl::Status Initialize();
+  std::optional<PendingLaunch> pending_launch_;
   std::shared_ptr<State> state_;
 };
 

@@ -261,16 +261,15 @@ void IoSuite(Recorder& recorder, double scale) {
                                {"ring_lifecycle", "included"},
                                {"cache", "warm"}}});
     }
-    auto cache =
-        io::RangeCache::Create(*source, {.page_bytes = 65536, .pages = 2});
+    auto cache = io::RangeCache::Create(
+        *source, io::RangeCacheOptions{.page_bytes = 65536, .pages = 2});
     CHECK_OK(cache.status());
     recorder.Add(
         {.suite = "io",
          .name = "cached_window",
          .metrics = Latency(
              [&](std::int64_t i) {
-               auto window =
-                   (*cache)->Window(static_cast<io::Offset>(i) % 65536);
+               auto window = cache->Window(static_cast<io::Offset>(i) % 65536);
                CHECK_OK(window.status());
                observed.fetch_add(window->size(), std::memory_order_relaxed);
              },
@@ -339,7 +338,9 @@ void SearchSuite(Recorder& recorder, double scale) {
       }
     }
   }
-  search::TrigramBuilder builder;
+  auto builder_result = search::TrigramBuilder::Create();
+  CHECK_OK(builder_result.status());
+  auto& builder = *builder_result;
   const auto start = absl::Now();
   for (search::DocumentId id = 0; id < 1000; ++id) {
     CHECK_OK(builder.Begin(id, "v1"));
@@ -404,7 +405,7 @@ void SearchSuite(Recorder& recorder, double scale) {
     CHECK_OK(tree.AddFile("root", std::to_string(id), std::to_string(id),
                           content, 1000 - id, "v1"));
   }
-  auto pool = BlockingPool::Create(4);
+  auto pool = BlockingPool::Create(size_t{4});
   CHECK_OK(pool.status());
   for (bool parallel : {false, true}) {
     recorder.Add(
@@ -412,9 +413,11 @@ void SearchSuite(Recorder& recorder, double scale) {
          .name = "tree_index_prefab",
          .metrics = Throughput(
              [&](std::int64_t) {
-               search::TrigramBuilder built;
+               auto built_result = search::TrigramBuilder::Create();
+               CHECK_OK(built_result.status());
+               auto& built = *built_result;
                search::IndexTreeOptions options;
-               options.pool = parallel ? pool->get() : nullptr;
+               options.pool = parallel ? &*pool : nullptr;
                auto result = search::IndexTree(tree, built, options);
                CHECK(result.complete()) << result.status;
                CHECK_EQ(result.progress.indexed, 1000);
@@ -426,7 +429,9 @@ void SearchSuite(Recorder& recorder, double scale) {
                     {"input_bytes_each", std::to_string(content->size())},
                     {"id_order", "descending"}}});
   }
-  search::TrigramBuilder initial;
+  auto initial_result = search::TrigramBuilder::Create();
+  CHECK_OK(initial_result.status());
+  auto& initial = *initial_result;
   CHECK(search::IndexTree(tree, initial).complete());
   auto existing = initial.Finish();
   CHECK_OK(existing.status());
@@ -435,7 +440,9 @@ void SearchSuite(Recorder& recorder, double scale) {
        .name = "tree_index_unchanged",
        .metrics = Throughput(
            [&](std::int64_t) {
-             search::TrigramBuilder update(*existing);
+             auto update_result = search::TrigramBuilder::Create(*existing);
+             CHECK_OK(update_result.status());
+             auto& update = *update_result;
              auto result = search::IndexTree(tree, update);
              CHECK(result.complete()) << result.status;
              CHECK_EQ(result.progress.reused, 1000);
@@ -446,7 +453,9 @@ void SearchSuite(Recorder& recorder, double scale) {
   io::MemorySource incremental(data);
   search::StreamIndexer incremental_index(
       incremental, {1, "v1", search::IndexCoverage::kImmutable});
-  search::TrigramBuilder incremental_builder;
+  auto incremental_builder_result = search::TrigramBuilder::Create();
+  CHECK_OK(incremental_builder_result.status());
+  auto& incremental_builder = *incremental_builder_result;
   search::IndexWorkBudget slices(0);
   recorder.Add(
       {.suite = "search",
@@ -490,17 +499,8 @@ void SearchFilesSuite(Recorder& recorder, double scale) {
                               .encoding = search::Encoding::kBytes,
                               .whole_word = false});
   CHECK_OK(query.status());
-  for (size_t workers : {size_t{0}, size_t{1}, size_t{4}}) {
-    std::unique_ptr<a11::BlockingPool> pool;
-    search::FilesystemOptions options;
-    options.execution.scan.mode = search::ResultMode::kCount;
-    if (workers != 0) {
-      auto created = a11::BlockingPool::Create(workers);
-      CHECK_OK(created.status());
-      pool = std::move(*created);
-      options.execution.pool = pool.get();
-      options.execution.ordering = search::Ordering::kUnordered;
-    }
+  auto run_with_options = [&](const search::FilesystemOptions& options,
+                              size_t workers) {
     auto verification = search::SearchFiles(root, *query, {}, options);
     CHECK(verification.complete());
     recorder.Add(
@@ -519,6 +519,19 @@ void SearchFilesSuite(Recorder& recorder, double scale) {
                     {"workers", std::to_string(workers)},
                     {"matches", std::to_string(verification.matches)},
                     {"cache", "warm-after-verification"}}});
+  };
+  for (size_t workers : {size_t{0}, size_t{1}, size_t{4}}) {
+    search::FilesystemOptions options;
+    options.execution.scan.mode = search::ResultMode::kCount;
+    if (workers == 0) {
+      run_with_options(options, workers);
+    } else {
+      auto pool = a11::BlockingPool::Create(workers);
+      CHECK_OK(pool.status());
+      options.execution.pool = &*pool;
+      options.execution.ordering = search::Ordering::kUnordered;
+      run_with_options(options, workers);
+    }
   }
 }
 #endif

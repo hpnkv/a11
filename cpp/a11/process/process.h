@@ -21,6 +21,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -30,6 +31,7 @@
 #include <absl/status/statusor.h>
 
 #include "a11/concurrency/future.h"
+#include "a11/factory.h"
 
 namespace a11::process {
 class WorkingDirectory;
@@ -90,13 +92,13 @@ struct Exit {
 /// child; it never waits on the UI thread. Await Wait() for an observed cleanup
 /// result. Cancelling an I/O waiter does not cancel the process; close/destroy
 /// its owner.
-class Process {
+class Process final : public a11::Factory<Process> {
+  friend class a11::Factory<Process>;
+
  public:
-  /// Stops process acquisition and drains owned child exits. Call after Start
+  /// Stops process acquisition and drains owned child exits. Call after Create
   /// calls finish, before unloading a host runtime. Repeated calls are safe.
   static void ShutdownRuntime();
-  static absl::StatusOr<std::unique_ptr<Process>> Start(const Options& options,
-                                                        ChildSetup setup = {});
   ~Process();
   Process(const Process&) = delete;
   Process& operator=(const Process&) = delete;
@@ -112,7 +114,15 @@ class Process {
 
  private:
   struct State;
-  explicit Process(std::shared_ptr<State> state);
+
+  struct PendingLaunch {
+    Options options;
+    ChildSetup setup;
+  };
+
+  explicit Process(Options options, ChildSetup setup = {});
+  absl::Status Initialize();
+  std::optional<PendingLaunch> pending_launch_;
   std::shared_ptr<State> state_;
 };
 

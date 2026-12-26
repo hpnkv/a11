@@ -129,51 +129,52 @@ struct InteractiveSession::Impl {
   }
 };
 
-InteractiveSession::InteractiveSession(std::unique_ptr<Impl> impl)
-    : impl_(std::move(impl)) {}
+InteractiveSession::InteractiveSession(std::shared_ptr<actions::Action> owner,
+                                       RunOptions options,
+                                       InteractiveLimits limits,
+                                       ModuleEnvironment modules)
+    : impl_(std::make_unique<Impl>()) {
+  impl_->owner = std::move(owner);
+  impl_->options = std::move(options);
+  impl_->limits = limits;
+  impl_->modules = std::move(modules);
+}
 
 InteractiveSession::~InteractiveSession() {
   Reset();
 }
 
-absl::StatusOr<std::unique_ptr<InteractiveSession>> InteractiveSession::Create(
-    std::shared_ptr<actions::Action> owner, RunOptions options,
-    InteractiveLimits limits, ModuleEnvironment modules) {
-  if (owner == nullptr || owner->GetRegistry() == nullptr) {
+absl::Status InteractiveSession::Initialize() {
+  if (impl_->owner == nullptr || impl_->owner->GetRegistry() == nullptr) {
     return absl::InvalidArgumentError(
         "An interactive session requires an owner with an action registry.");
   }
-  if (limits.max_submissions == 0 || limits.max_bindings == 0 ||
-      limits.max_source_bytes == 0) {
+  if (impl_->limits.max_submissions == 0 || impl_->limits.max_bindings == 0 ||
+      impl_->limits.max_source_bytes == 0) {
     return absl::InvalidArgumentError("Interactive limits must be positive.");
   }
-  auto impl = std::make_unique<Impl>();
-  impl->owner = std::move(owner);
-  impl->options = std::move(options);
-  if (impl->options.dispatch_stream == nullptr) {
-    impl->options.dispatch_stream = impl->owner->GetStream();
+  if (impl_->options.dispatch_stream == nullptr) {
+    impl_->options.dispatch_stream = impl_->owner->GetStream();
   }
-  if (impl->options.bridge == nullptr) {
-    impl->options.bridge = NativeHostBridge();
+  if (impl_->options.bridge == nullptr) {
+    impl_->options.bridge = NativeHostBridge();
   }
-  impl->limits = limits;
-  impl->modules = std::move(modules);
   // The ordinary compiler below reports host diagnostics with source details.
-  impl->modules.Prepare().IgnoreError();
+  impl_->modules.Prepare().IgnoreError();
   ABSL_ASSIGN_OR_RETURN(
       auto initial,
-      CompiledProgram::Compile("flow {}", "<host>", impl->modules.sources,
-                               impl->modules.resolver, {}, true,
-                               impl->modules.imports));
+      CompiledProgram::Compile("flow {}", "<host>", impl_->modules.sources,
+                               impl_->modules.resolver, {}, true,
+                               impl_->modules.imports));
   for (const auto& flow : initial->flows()) {
     if (flow.plan.interface_only) {
-      impl->module_actions.insert(flow.plan.binding_name);
+      impl_->module_actions.insert(flow.plan.binding_name);
     }
   }
-  impl->registry = impl->owner->GetRegistry()->Copy(false);
-  impl->frames = std::make_shared<internal::FrameBudget>(impl->options.frames);
-  return std::unique_ptr<InteractiveSession>(
-      new InteractiveSession(std::move(impl)));
+  impl_->registry = impl_->owner->GetRegistry()->Copy(false);
+  impl_->frames =
+      std::make_shared<internal::FrameBudget>(impl_->options.frames);
+  return absl::OkStatus();
 }
 
 absl::StatusOr<InteractiveSubmission> InteractiveSession::Submit(
@@ -417,6 +418,9 @@ absl::StatusOr<std::vector<InteractiveValue>> InteractiveSession::Await(
 }
 
 void InteractiveSession::Reset() {
+  if (impl_ == nullptr) {
+    return;
+  }
   std::vector<std::shared_ptr<Cell>> cells;
   {
     thread::MutexLock lock(&impl_->mu);
@@ -425,8 +429,10 @@ void InteractiveSession::Reset() {
     impl_->environment = {};
     impl_->definitions = {};
     impl_->source_bytes = 0;
-    for (const auto& name : impl_->registered) {
-      impl_->registry->Unregister(name).IgnoreError();
+    if (impl_->registry != nullptr) {
+      for (const auto& name : impl_->registered) {
+        impl_->registry->Unregister(name).IgnoreError();
+      }
     }
     impl_->registered.clear();
   }

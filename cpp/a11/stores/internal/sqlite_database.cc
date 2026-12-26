@@ -167,6 +167,48 @@ Registry& GetRegistry() {
 // -------------------------------------------------------------------------
 // SqliteConnection
 
+SqliteConnection::SqliteConnection(std::filesystem::path file,
+                                   SqliteSynchronous synchronous,
+                                   bool read_only)
+    : file_(std::move(file)),
+      synchronous_(synchronous),
+      read_only_(read_only) {}
+
+absl::Status SqliteConnection::Initialize() {
+  ABSL_RETURN_IF_ERROR(EnsureSqliteInitialized());
+  // NOMUTEX: each connection is confined to one thread, so SQLite's own
+  // serialization would be pure overhead.
+  int flags = SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_URI;
+  flags |= read_only_ ? SQLITE_OPEN_READONLY
+                      : (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
+  const std::string encoded_file = PathUtf8(file_);
+  const int code =
+      sqlite3_open_v2(encoded_file.c_str(), &handle_, flags, nullptr);
+  if (code != SQLITE_OK) {
+    return SqliteStatus(handle_, code,
+                        absl::StrCat("Cannot open ", PathUtf8(file_)));
+  }
+
+  // No sqlite3_busy_timeout: it sleeps the calling thread inside sqlite3_step.
+  // Contention is retried at the C++ level instead, where the backoff is
+  // visible and bounded.
+  ABSL_RETURN_IF_ERROR(Execute("PRAGMA busy_timeout=0"));
+  ABSL_RETURN_IF_ERROR(Execute("PRAGMA journal_mode=WAL"));
+  ABSL_RETURN_IF_ERROR(Execute("PRAGMA foreign_keys=ON"));
+  switch (synchronous_) {
+    case SqliteSynchronous::kOff:
+      ABSL_RETURN_IF_ERROR(Execute("PRAGMA synchronous=OFF"));
+      break;
+    case SqliteSynchronous::kNormal:
+      ABSL_RETURN_IF_ERROR(Execute("PRAGMA synchronous=NORMAL"));
+      break;
+    case SqliteSynchronous::kFull:
+      ABSL_RETURN_IF_ERROR(Execute("PRAGMA synchronous=FULL"));
+      break;
+  }
+  return absl::OkStatus();
+}
+
 SqliteConnection::~SqliteConnection() {
   for (auto& [sql, statement] : statements_) {
     sqlite3_finalize(statement);
@@ -381,7 +423,7 @@ class SqliteDatabase::Workers {
 // -------------------------------------------------------------------------
 // SqliteDatabase
 
-SqliteDatabase::SqliteDatabase(ConstructorToken, std::filesystem::path root,
+SqliteDatabase::SqliteDatabase(std::filesystem::path root,
                                SqliteDatabaseOptions options)
     : root_(std::move(root)),
       options_(options),
@@ -430,52 +472,16 @@ absl::StatusOr<std::shared_ptr<SqliteDatabase>> SqliteDatabase::Open(
     registry.databases.erase(found);
   }
 
-  auto database =
-      std::make_shared<SqliteDatabase>(ConstructorToken{}, canonical, options);
-  ABSL_RETURN_IF_ERROR(database->Initialize());
+  ABSL_ASSIGN_OR_RETURN(std::shared_ptr<SqliteDatabase> database,
+                        CreateShared(canonical, options));
   registry.databases.emplace(key, database);
   return database;
 }
 
 absl::StatusOr<std::unique_ptr<SqliteConnection>>
 SqliteDatabase::OpenConnection(bool read_only) const {
-  const std::filesystem::path file = root_ / "store.sqlite";
-  // NOMUTEX: each connection is confined to one thread, so SQLite's own
-  // serialization would be pure overhead.
-  int flags = SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_URI;
-  flags |= read_only ? SQLITE_OPEN_READONLY
-                     : (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
-  sqlite3* handle = nullptr;
-  const std::string encoded_file = PathUtf8(file);
-  const int code =
-      sqlite3_open_v2(encoded_file.c_str(), &handle, flags, nullptr);
-  if (code != SQLITE_OK) {
-    absl::Status status = SqliteStatus(
-        handle, code, absl::StrCat("Cannot open ", PathUtf8(file)));
-    sqlite3_close_v2(handle);
-    return status;
-  }
-  auto connection =
-      std::unique_ptr<SqliteConnection>(new SqliteConnection(handle));
-
-  // No sqlite3_busy_timeout: it sleeps the calling thread inside sqlite3_step.
-  // Contention is retried at the C++ level instead, where the backoff is
-  // visible and bounded.
-  ABSL_RETURN_IF_ERROR(connection->Execute("PRAGMA busy_timeout=0"));
-  ABSL_RETURN_IF_ERROR(connection->Execute("PRAGMA journal_mode=WAL"));
-  ABSL_RETURN_IF_ERROR(connection->Execute("PRAGMA foreign_keys=ON"));
-  switch (options_.synchronous) {
-    case SqliteSynchronous::kOff:
-      ABSL_RETURN_IF_ERROR(connection->Execute("PRAGMA synchronous=OFF"));
-      break;
-    case SqliteSynchronous::kNormal:
-      ABSL_RETURN_IF_ERROR(connection->Execute("PRAGMA synchronous=NORMAL"));
-      break;
-    case SqliteSynchronous::kFull:
-      ABSL_RETURN_IF_ERROR(connection->Execute("PRAGMA synchronous=FULL"));
-      break;
-  }
-  return connection;
+  return SqliteConnection::CreateUnique(root_ / "store.sqlite",
+                                        options_.synchronous, read_only);
 }
 
 absl::Status SqliteDatabase::ApplySchema(SqliteConnection& connection) {
@@ -629,6 +635,7 @@ absl::Status SqliteDatabase::RunWrite(
               status = touched.status();
             }
             if (!status.ok()) {
+              connection.ResetAll();
               connection.Execute("ROLLBACK").IgnoreError();
             }
           }
@@ -636,6 +643,7 @@ absl::Status SqliteDatabase::RunWrite(
             outcome.status = std::move(status);
             break;
           }
+          connection.ResetAll();
           // Another process holds the write lock. Yield this worker thread
           // briefly rather than spinning inside SQLite.
           std::this_thread::sleep_for(

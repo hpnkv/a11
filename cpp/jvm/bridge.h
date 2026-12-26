@@ -24,6 +24,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <typeinfo>
 #include <utility>
 #include <vector>
 
@@ -36,6 +37,7 @@
 
 #include "a11/concurrency/future.h"
 #include "a11/data/json.h"
+#include "a11/data/types.h"
 #include "a11/status.h"
 #include "jvm/value_reference.h"
 

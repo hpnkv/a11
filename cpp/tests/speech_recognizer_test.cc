@@ -53,5 +53,26 @@ TEST(SpeechRecognizerOptionsTest, SileroThresholdOnlyCheckedWithModel) {
   EXPECT_TRUE(options.Validate().ok());
 }
 
+TEST(SpeechRecognizerFactoryTest, RejectsInvalidArgumentsAndMissingModels) {
+  auto missing_stream =
+      SpeechRecognizer::CreateShared<SpeechRecognizer::Mode::kStream>(
+          "/tmp/a11-nonexistent-whisper-model.bin");
+  EXPECT_EQ(missing_stream.status().code(), absl::StatusCode::kNotFound);
+
+  auto empty_stream =
+      SpeechRecognizer::CreateShared<SpeechRecognizer::Mode::kStream>("");
+  EXPECT_EQ(empty_stream.status().code(), absl::StatusCode::kInvalidArgument);
+
+  std::shared_ptr<AudioInput> null_input;
+  auto bad_input = SpeechRecognizer::CreateShared("model.bin", null_input);
+  EXPECT_EQ(bad_input.status().code(), absl::StatusCode::kInvalidArgument);
+
+  std::shared_ptr<AudioSubscription> null_subscription;
+  auto bad_subscription =
+      SpeechRecognizer::CreateShared("model.bin", null_subscription);
+  EXPECT_EQ(bad_subscription.status().code(),
+            absl::StatusCode::kInvalidArgument);
+}
+
 }  // namespace
 }  // namespace a11::sdk::audio

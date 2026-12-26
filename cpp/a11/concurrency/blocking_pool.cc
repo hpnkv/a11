@@ -30,22 +30,20 @@ namespace {
 thread_local const BlockingPool* absl_nullable current_pool = nullptr;
 }
 
-absl::StatusOr<std::unique_ptr<BlockingPool>> BlockingPool::Create(
-    size_t workers, size_t queue_capacity) {
-  if (workers == 0 || workers > 256 || queue_capacity == 0) {
+absl::Status BlockingPool::Initialize() {
+  if (requested_workers_ == 0 || requested_workers_ > 256 || capacity_ == 0) {
     return absl::InvalidArgumentError(
         "Pool requires 1..256 workers and a queue");
   }
-  auto pool = std::unique_ptr<BlockingPool>(new BlockingPool(queue_capacity));
-  pool->workers_.reserve(workers);
+  workers_.reserve(requested_workers_);
   try {
-    for (size_t i = 0; i < workers; ++i) {
-      pool->workers_.emplace_back([ptr = pool.get()] { ptr->Run(); });
+    for (size_t i = 0; i < requested_workers_; ++i) {
+      workers_.emplace_back([this] { Run(); });
     }
   } catch (const std::system_error& error) {
     return absl::ResourceExhaustedError(error.what());
   }
-  return pool;
+  return absl::OkStatus();
 }
 
 BlockingPool::~BlockingPool() {

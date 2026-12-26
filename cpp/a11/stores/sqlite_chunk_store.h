@@ -35,6 +35,7 @@
 
 #include "a11/concurrency/future.h"
 #include "a11/data/types.h"
+#include "a11/factory.h"
 #include "a11/stores/chunk_store.h"
 #include "a11/stores/internal/sqlite_database.h"
 
@@ -95,11 +96,15 @@ class SQLiteChunkStoreFactory;
  * separate blob files. Node references index targets, offsets, and lengths.
  * Mutations use `BEGIN IMMEDIATE` transactions. Readers wait on per-node
  * generation events, with optional polling for cross-process writes. */
-class SQLiteChunkStore final : public ChunkStore {
- private:
-  struct ConstructorToken {};
+class SQLiteChunkStore final : public ChunkStore,
+                               public a11::Factory<SQLiteChunkStore> {
+  friend class a11::Factory<SQLiteChunkStore>;
 
  public:
+  using a11::Factory<SQLiteChunkStore>::Create;
+  using a11::Factory<SQLiteChunkStore>::CreateUnique;
+  using a11::Factory<SQLiteChunkStore>::CreateShared;
+
   /**
    * @brief Create a store for @p node_id under the process-default root.
    *
@@ -108,7 +113,7 @@ class SQLiteChunkStore final : public ChunkStore {
    * @return
    *   The store, or an error if the id or storage root is unusable.
    */
-  static absl::StatusOr<std::shared_ptr<SQLiteChunkStore>> Create(
+  static absl::StatusOr<std::shared_ptr<SQLiteChunkStore>> CreateShared(
       std::string node_id);
 
   /**
@@ -121,7 +126,7 @@ class SQLiteChunkStore final : public ChunkStore {
    * @return
    *   The store, or an error if the id or storage root is unusable.
    */
-  static absl::StatusOr<std::shared_ptr<SQLiteChunkStore>> Create(
+  static absl::StatusOr<std::shared_ptr<SQLiteChunkStore>> CreateShared(
       std::string node_id, std::string root);
 
   /**
@@ -136,7 +141,7 @@ class SQLiteChunkStore final : public ChunkStore {
    * @return
    *   The store, or an error if the id, root or options are unusable.
    */
-  static absl::StatusOr<std::shared_ptr<SQLiteChunkStore>> Create(
+  static absl::StatusOr<std::shared_ptr<SQLiteChunkStore>> CreateShared(
       std::string node_id, const std::string& root,
       SQLiteChunkStoreOptions options);
 
@@ -194,15 +199,20 @@ class SQLiteChunkStore final : public ChunkStore {
   /** The storage root this store reads and writes under. */
   [[nodiscard]] std::string root() const;
 
-  SQLiteChunkStore(ConstructorToken, std::string node_id,
+ private:
+  explicit SQLiteChunkStore(std::string node_id);
+  SQLiteChunkStore(std::string node_id, std::string root);
+  SQLiteChunkStore(std::string node_id, std::string root,
+                   SQLiteChunkStoreOptions options);
+
+  SQLiteChunkStore(std::string node_id,
                    std::shared_ptr<internal::SqliteDatabase> database,
                    SQLiteChunkStoreOptions options)
       : node_id_(std::move(node_id)),
         database_(std::move(database)),
         options_(std::move(options)) {}
 
- private:
-  friend class SQLiteChunkStoreFactory;
+  absl::Status Initialize();
 
   enum class ReadKind { kSequence, kArrivalOrder };
 
@@ -210,18 +220,23 @@ class SQLiteChunkStore final : public ChunkStore {
                                        absl::Time deadline);
 
   const std::string node_id_;
-  const std::shared_ptr<internal::SqliteDatabase> database_;
-  const SQLiteChunkStoreOptions options_;
+  std::shared_ptr<internal::SqliteDatabase> database_;
+  SQLiteChunkStoreOptions options_;
+  std::optional<std::string> init_root_;
+  bool load_env_options_ = false;
 };
 
 /** Creates SQLiteChunkStores that share one database per root.
  * Pass `AsChunkStoreFactory()` to a `NodeMap` or `AsyncNode` to use this store.
  */
-class SQLiteChunkStoreFactory {
- private:
-  struct ConstructorToken {};
+class SQLiteChunkStoreFactory : public a11::Factory<SQLiteChunkStoreFactory> {
+  friend class a11::Factory<SQLiteChunkStoreFactory>;
 
  public:
+  using a11::Factory<SQLiteChunkStoreFactory>::Create;
+  using a11::Factory<SQLiteChunkStoreFactory>::CreateUnique;
+  using a11::Factory<SQLiteChunkStoreFactory>::CreateShared;
+
   /**
    * @brief Create a factory rooted at @p root with an explicit policy.
    *
@@ -232,17 +247,18 @@ class SQLiteChunkStoreFactory {
    * @return
    *   The factory, or an error when the root or options are unusable.
    */
-  static absl::StatusOr<std::shared_ptr<SQLiteChunkStoreFactory>> Create(
+  static absl::StatusOr<std::shared_ptr<SQLiteChunkStoreFactory>> CreateShared(
       const std::string& root, SQLiteChunkStoreOptions options);
 
   /** Create a factory rooted at @p root with the environment/default policy. */
-  static absl::StatusOr<std::shared_ptr<SQLiteChunkStoreFactory>> Create(
+  static absl::StatusOr<std::shared_ptr<SQLiteChunkStoreFactory>> CreateShared(
       const std::string& root);
 
   /**
    * Create a factory at the default root with the environment/default policy.
    */
-  static absl::StatusOr<std::shared_ptr<SQLiteChunkStoreFactory>> Create();
+  static absl::StatusOr<std::shared_ptr<SQLiteChunkStoreFactory>>
+  CreateShared();
 
   /**
    * @brief The process-wide default storage root.
@@ -276,14 +292,17 @@ class SQLiteChunkStoreFactory {
   /** Delete unreferenced blob files older than the configured grace period. */
   a11::Future<size_t> SweepOrphanBlobs();
 
-  SQLiteChunkStoreFactory(ConstructorToken,
-                          std::shared_ptr<internal::SqliteDatabase> database,
-                          SQLiteChunkStoreOptions options)
-      : database_(std::move(database)), options_(std::move(options)) {}
-
  private:
-  const std::shared_ptr<internal::SqliteDatabase> database_;
-  const SQLiteChunkStoreOptions options_;
+  SQLiteChunkStoreFactory();
+  explicit SQLiteChunkStoreFactory(std::string root);
+  SQLiteChunkStoreFactory(std::string root, SQLiteChunkStoreOptions options);
+
+  absl::Status Initialize();
+
+  std::shared_ptr<internal::SqliteDatabase> database_;
+  SQLiteChunkStoreOptions options_;
+  std::string init_root_;
+  bool load_env_options_ = false;
 };
 
 }  // namespace a11::stores

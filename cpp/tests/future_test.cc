@@ -17,6 +17,7 @@
 #include <memory>
 #include <optional>
 #include <thread>
+#include <variant>
 #include <vector>
 
 #include <absl/cleanup/cleanup.h>
@@ -292,6 +293,122 @@ TEST(FutureTest, CallableCapturesAreReleasedBeforeCompletionObservation) {
     }
     EXPECT_TRUE(cleaned);
   }
+}
+
+TEST(FutureTest, InlineReadyFuturesWorkAcrossAllOperations) {
+  Future<int> ready = ReadyFuture<int>(42);
+  EXPECT_TRUE(ready.valid());
+  EXPECT_TRUE(ready.IsReady());
+  EXPECT_TRUE(ready.Cancel().ok());
+  EXPECT_EQ(thread::SelectUntil(absl::Now(), {ready.OnReadyCase()}), 0);
+  const absl::StatusOr<int> value = ready.Await(absl::InfinitePast());
+  ASSERT_TRUE(value.ok()) << value.status();
+  EXPECT_EQ(*value, 42);
+
+  int observed = 0;
+  ready.OnReady([&observed](const absl::StatusOr<int>& result) {
+    ASSERT_TRUE(result.ok());
+    observed = *result;
+  });
+  EXPECT_EQ(observed, 42);
+
+  const Future<int> copied = ready;
+  EXPECT_TRUE(copied.valid());
+  EXPECT_EQ(*copied.Await(), 42);
+
+  const Future<int> continued =
+      Then(ready, [](const absl::StatusOr<int>& result) -> absl::StatusOr<int> {
+        ABSL_RETURN_IF_ERROR(result.status());
+        return *result + 1;
+      });
+  EXPECT_TRUE(continued.IsReady());
+  EXPECT_EQ(*continued.Await(), 43);
+
+  Future<int> moved = std::move(ready);
+  EXPECT_FALSE(ready.valid());
+  EXPECT_FALSE(ready.IsReady());
+  EXPECT_EQ(ready.Await().status().code(),
+            absl::StatusCode::kFailedPrecondition);
+  EXPECT_TRUE(moved.valid());
+  EXPECT_EQ(*moved.Await(), 42);
+
+  const Future<int> completed_err =
+      CompletedFuture<int>(absl::NotFoundError("missing"));
+  EXPECT_TRUE(completed_err.valid());
+  EXPECT_TRUE(completed_err.IsReady());
+  EXPECT_EQ(completed_err.Await().status().code(), absl::StatusCode::kNotFound);
+
+  const Future<int> failed =
+      FailedFuture<int>(absl::PermissionDeniedError("denied"));
+  EXPECT_TRUE(failed.valid());
+  EXPECT_TRUE(failed.IsReady());
+  EXPECT_TRUE(failed.Cancel().ok());
+  EXPECT_EQ(thread::Select({failed.OnReadyCase()}), 0);
+  EXPECT_EQ(failed.Await().status().code(),
+            absl::StatusCode::kPermissionDenied);
+
+  const Future<absl::Status> status_data =
+      ReadyFuture<absl::Status>(absl::NotFoundError("payload"));
+  ASSERT_TRUE(status_data.Await().ok());
+  EXPECT_EQ(status_data.Await()->code(), absl::StatusCode::kNotFound);
+
+  const Future<absl::Status> status_err =
+      FailedFuture<absl::Status>(absl::DataLossError("outer"));
+  EXPECT_EQ(status_err.Await().status().code(), absl::StatusCode::kDataLoss);
+
+  const Task ready_task = ReadyTask();
+  EXPECT_TRUE(ready_task.valid());
+  EXPECT_TRUE(ready_task.IsReady());
+  EXPECT_TRUE(ready_task.Await().ok());
+
+  const Task failed_task = FailedTask(absl::AbortedError("stopped"));
+  EXPECT_TRUE(failed_task.valid());
+  EXPECT_TRUE(failed_task.IsReady());
+  EXPECT_EQ(failed_task.Await().status().code(), absl::StatusCode::kAborted);
+
+  const Future<std::monostate> mono = ReadyFuture(std::monostate{});
+  EXPECT_TRUE(mono.valid());
+  EXPECT_TRUE(mono.IsReady());
+  EXPECT_TRUE(mono.Await().ok());
+}
+
+TEST(FutureTest, SubmitTaskAndCancellationHookBehaveAsExpected) {
+  auto payload = std::make_shared<int>(99);
+  const std::weak_ptr<int> weak = payload;
+  std::atomic<bool> cleaned = false;
+  Task ok_task = SubmitTask([payload = std::move(payload)]() -> absl::Status {
+    EXPECT_EQ(*payload, 99);
+    return absl::OkStatus();
+  });
+  ok_task.OnReady([&](const absl::StatusOr<Unit>&) {
+    cleaned.store(weak.expired(), std::memory_order_release);
+  });
+  EXPECT_TRUE(ok_task.Await(absl::Now() + absl::Seconds(5)).ok());
+  EXPECT_TRUE(weak.expired());
+  const absl::Time limit = absl::Now() + absl::Seconds(5);
+  while (!cleaned.load(std::memory_order_acquire) && absl::Now() < limit) {
+    thread::SleepFor(absl::Milliseconds(1));
+  }
+  EXPECT_TRUE(cleaned.load(std::memory_order_acquire));
+
+  Task err_task = SubmitTask(
+      []() -> absl::Status { return absl::InvalidArgumentError("bad"); });
+  EXPECT_EQ(err_task.Await(absl::Now() + absl::Seconds(5)).status().code(),
+            absl::StatusCode::kInvalidArgument);
+
+  std::atomic<bool> hook_called = false;
+  Promise<Unit> gate;
+  const Task gate_future = gate.future();
+  Future<int> hooked = SubmitWithCancellationHook<int>(
+      [gate_future]() -> absl::StatusOr<int> {
+        ABSL_RETURN_IF_ERROR(gate_future.Await().status());
+        return 1;
+      },
+      [&hook_called]() { hook_called.store(true, std::memory_order_release); });
+  ASSERT_TRUE(hooked.Cancel().ok());
+  EXPECT_TRUE(hook_called.load(std::memory_order_acquire));
+  EXPECT_EQ(hooked.Await(absl::Now() + absl::Seconds(5)).status().code(),
+            absl::StatusCode::kCancelled);
 }
 
 TEST(FutureTest, ConcurrentMigratingFiberStacksHaveIndependentLifetime) {

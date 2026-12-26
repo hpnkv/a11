@@ -532,83 +532,79 @@ absl::Status RunWriteFile(const std::shared_ptr<Action>& action,
     }
   }
 
-  std::unique_ptr<io::AtomicFile> atomic;
-  io::File file;
-  if (settings.atomic) {
-    ABSL_ASSIGN_OR_RETURN(
-        atomic, io::AtomicFile::Create(PathUtf8(path),
-                                       static_cast<unsigned>(settings.mode)));
-  } else {
-    ABSL_ASSIGN_OR_RETURN(file,
-                          OpenWritable(path, settings.append,
-                                       static_cast<unsigned>(settings.mode)));
-  }
-  io::Sink* sink = atomic ? static_cast<io::Sink*>(atomic.get()) : &file;
-  const auto give_up = [&](const absl::Status& reason) -> absl::Status {
-    atomic.reset();
-    file.Close().IgnoreError();
+  std::uint64_t written = 0;
+  auto write_all = [&](io::Sink* sink) -> absl::Status {
+    while (true) {
+      if (const absl::Status stopped = stop->Check(); !stopped.ok()) {
+        return stopped;
+      }
+      absl::StatusOr<std::optional<data::Chunk>> chunk =
+          content->NextChunk().Await();
+      if (!chunk.ok()) {
+        return chunk.status();
+      }
+      if (!chunk->has_value() || (*chunk)->IsNull()) {
+        return absl::OkStatus();
+      }
+      absl::StatusOr<std::string> bytes = BytesOfChunk(**chunk);
+      if (!bytes.ok()) {
+        return bytes.status();
+      }
+      const std::string& payload = *bytes;
+      if (payload.empty()) {
+        continue;
+      }
+      if (settings.max_bytes != 0 &&
+          written + payload.size() > settings.max_bytes) {
+        return absl::ResourceExhaustedError(
+            absl::StrCat("this write allows ", settings.max_bytes,
+                         " bytes and the content is longer"));
+      }
+      std::size_t at = 0;
+      while (at < payload.size()) {
+        const auto put = sink->Write(std::string_view(payload).substr(at));
+        if (!put.ok()) {
+          return put.status();
+        }
+        if (*put == 0) {
+          return absl::UnavailableError("File write made no progress");
+        }
+        at += *put;
+      }
+      written += payload.size();
+    }
+  };
+  const auto finish_error = [&](const absl::Status& reason) -> absl::Status {
     stop->Join();
     outputs.Abort(reason).IgnoreError();
     return reason;
   };
 
-  std::uint64_t written = 0;
-  while (true) {
-    if (const absl::Status stopped = stop->Check(); !stopped.ok()) {
-      return give_up(stopped);
-    }
-    absl::StatusOr<std::optional<data::Chunk>> chunk =
-        content->NextChunk().Await();
-    if (!chunk.ok()) {
-      return give_up(chunk.status());
-    }
-    if (!chunk->has_value() || (*chunk)->IsNull()) {
-      break;
-    }
-    absl::StatusOr<std::string> bytes = BytesOfChunk(**chunk);
-    if (!bytes.ok()) {
-      return give_up(bytes.status());
-    }
-    const std::string& payload = *bytes;
-    if (payload.empty()) {
-      continue;
-    }
-    if (settings.max_bytes != 0 &&
-        written + payload.size() > settings.max_bytes) {
-      return give_up(absl::ResourceExhaustedError(
-          absl::StrCat("this write allows ", settings.max_bytes,
-                       " bytes and the content is longer")));
-    }
-    std::size_t at = 0;
-    while (at < payload.size()) {
-      const auto put = sink->Write(std::string_view(payload).substr(at));
-      if (!put.ok()) {
-        return give_up(put.status());
-      }
-      if (*put == 0) {
-        return give_up(absl::UnavailableError("File write made no progress"));
-      }
-      at += *put;
-    }
-    written += payload.size();
-  }
-
-  if (atomic) {
-    const auto published = atomic->Commit(settings.sync);
-    if (!published.ok()) {
-      return give_up(published);
+  absl::Status write_status;
+  if (settings.atomic) {
+    A11_CREATE_OR_RETURN(
+        auto atomic, io::AtomicFile::Create(
+                         PathUtf8(path), static_cast<unsigned>(settings.mode)));
+    write_status = write_all(&*atomic);
+    if (write_status.ok()) {
+      write_status = atomic->Commit(settings.sync);
     }
   } else {
-    if (settings.sync) {
-      const auto flushed = file.Sync();
-      if (!flushed.ok()) {
-        return give_up(flushed);
-      }
+    ABSL_ASSIGN_OR_RETURN(io::File file,
+                          OpenWritable(path, settings.append,
+                                       static_cast<unsigned>(settings.mode)));
+    write_status = write_all(&file);
+    if (write_status.ok() && settings.sync) {
+      write_status = file.Sync();
     }
-    const auto closed = file.Close();
-    if (!closed.ok()) {
-      return give_up(closed);
+    if (write_status.ok()) {
+      write_status = file.Close();
+    } else {
+      file.Close().IgnoreError();
     }
+  }
+  if (!write_status.ok()) {
+    return finish_error(write_status);
   }
 
   stop->Join();

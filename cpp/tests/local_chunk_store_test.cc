@@ -42,7 +42,7 @@ data::NodeFragment Fragment(std::uint32_t seq, bool final = false) {
 
 TEST(LocalChunkStoreTest, PreservesSequenceAndArrivalOrder) {
   absl::StatusOr<std::shared_ptr<LocalChunkStore>> created =
-      LocalChunkStore::Create("test");
+      LocalChunkStore::CreateShared("test");
   ASSERT_TRUE(created.ok());
   const std::shared_ptr<LocalChunkStore>& store = *created;
   absl::StatusOr<std::vector<std::uint32_t>> sequences =
@@ -67,7 +67,7 @@ TEST(LocalChunkStoreTest, PreservesSequenceAndArrivalOrder) {
 }
 
 TEST(LocalChunkStoreTest, ArrivalOrderSpansBatches) {
-  auto store = *LocalChunkStore::Create("arrival-batches");
+  auto store = *LocalChunkStore::CreateShared("arrival-batches");
   ASSERT_TRUE(store
                   ->PutMany({Fragment(9), Fragment(3), Fragment(8), Fragment(0),
                              Fragment(7)})
@@ -90,7 +90,7 @@ TEST(LocalChunkStoreTest, ArrivalOrderSpansBatches) {
 }
 
 TEST(LocalChunkStoreTest, CloseWakesBlockedRead) {
-  auto created = LocalChunkStore::Create("test");
+  auto created = LocalChunkStore::CreateShared("test");
   ASSERT_TRUE(created.ok());
   const std::shared_ptr<LocalChunkStore>& store = *created;
   auto pending = store->Get(7, absl::Now() + absl::Seconds(5));
@@ -100,7 +100,7 @@ TEST(LocalChunkStoreTest, CloseWakesBlockedRead) {
 }
 
 TEST(LocalChunkStoreTest, NextWakesAfterWriteAndClose) {
-  auto store = *LocalChunkStore::Create("next-wakeup");
+  auto store = *LocalChunkStore::CreateShared("next-wakeup");
   auto first = store->Next(absl::Now() + absl::Seconds(5), 1);
   EXPECT_FALSE(first.IsReady());
   thread::SleepFor(absl::Milliseconds(1));
@@ -122,7 +122,7 @@ TEST(LocalChunkStoreTest, NextWakesAfterWriteAndClose) {
 }
 
 TEST(LocalChunkStoreTest, NextWakesAfterEarlierWaitTimesOut) {
-  auto store = *LocalChunkStore::Create("next-after-timeout");
+  auto store = *LocalChunkStore::CreateShared("next-after-timeout");
   auto expired = store->Next(absl::Now() + absl::Milliseconds(1), 1)
                      .Await(absl::Now() + absl::Seconds(5));
   EXPECT_TRUE(absl::IsDeadlineExceeded(expired.status()));
@@ -137,7 +137,7 @@ TEST(LocalChunkStoreTest, NextWakesAfterEarlierWaitTimesOut) {
 }
 
 TEST(LocalChunkStoreTest, CancellationWakesBlockedReadAndStoreRemainsUsable) {
-  auto store = *LocalChunkStore::Create("cancel-read");
+  auto store = *LocalChunkStore::CreateShared("cancel-read");
   a11::Future<data::NodeFragment> pending = store->Get(0);
   thread::SleepFor(absl::Milliseconds(1));
   ASSERT_TRUE(pending.Cancel().ok());
@@ -152,7 +152,7 @@ TEST(LocalChunkStoreTest, CancellationWakesBlockedReadAndStoreRemainsUsable) {
 }
 
 TEST(LocalChunkStoreTest, ClearLeavesTombstone) {
-  auto created = LocalChunkStore::Create("test");
+  auto created = LocalChunkStore::CreateShared("test");
   ASSERT_TRUE(created.ok());
   const std::shared_ptr<LocalChunkStore>& store = *created;
   ASSERT_TRUE(store->Put(Fragment(0, true)).Await().ok());
@@ -165,7 +165,7 @@ TEST(LocalChunkStoreTest, ClearLeavesTombstone) {
 }
 
 TEST(LocalChunkStoreTest, ClearTransfersObjectOwnershipOutOfTheStore) {
-  auto created = LocalChunkStore::Create("object-clear");
+  auto created = LocalChunkStore::CreateShared("object-clear");
   ASSERT_TRUE(created.ok());
   auto chunk = data::MakeChunkObject(
       std::string(1024 * 1024, 'x'), "bytes", std::string(data::kBytesMimetype),
@@ -196,7 +196,7 @@ TEST(LocalChunkStoreTest, ClearTransfersObjectOwnershipOutOfTheStore) {
 }
 
 TEST(LocalChunkStoreTest, ClearReleasesLargeBytePayloadCapacity) {
-  auto created = LocalChunkStore::Create("byte-clear");
+  auto created = LocalChunkStore::CreateShared("byte-clear");
   ASSERT_TRUE(created.ok());
   std::string bytes(1024 * 1024, 'x');
   ASSERT_TRUE((*created)
@@ -229,7 +229,7 @@ TEST(LocalChunkStoreTest, ClearReleasesLargeBytePayloadCapacity) {
 }
 
 TEST(LocalChunkStoreTest, ClearedHistoryPreservesMetadataAndBothOrders) {
-  auto store = *LocalChunkStore::Create("cleared-history");
+  auto store = *LocalChunkStore::CreateShared("cleared-history");
   constexpr std::uint32_t count = 512;
   std::vector<data::NodeFragment> batch;
   for (std::uint32_t arrival = 0; arrival < count; ++arrival) {
@@ -283,7 +283,7 @@ TEST(LocalChunkStoreTest, ClearedHistoryPreservesMetadataAndBothOrders) {
 }
 
 TEST(LocalChunkStoreTest, ClearedSlotsStillConstrainSequenceAssignment) {
-  auto store = *LocalChunkStore::Create("cleared-sequences");
+  auto store = *LocalChunkStore::CreateShared("cleared-sequences");
   ASSERT_TRUE(store->Put(Fragment(1)).Await().ok());
   ASSERT_TRUE(store->ClearData(1).Await().ok());
   auto implicit = Fragment(0);
@@ -299,7 +299,7 @@ TEST(LocalChunkStoreTest, ClearedSlotsStillConstrainSequenceAssignment) {
 }
 
 TEST(LocalChunkStoreTest, LongConsumedStreamRetainsHistoricalReadsAndWakeups) {
-  auto store = *LocalChunkStore::Create("long-consumed-stream");
+  auto store = *LocalChunkStore::CreateShared("long-consumed-stream");
   constexpr std::uint32_t count = 8192;
   for (std::uint32_t seq = 0; seq < count; ++seq) {
     ASSERT_TRUE(store->Put(Fragment(seq)).Await().ok());
@@ -330,7 +330,7 @@ TEST(LocalChunkStoreTest, LongConsumedStreamRetainsHistoricalReadsAndWakeups) {
 }
 
 TEST(LocalChunkStoreTest, ClearedRangesPreserveReferencesAndSequenceBoundary) {
-  auto store = *LocalChunkStore::Create("cleared-boundary");
+  auto store = *LocalChunkStore::CreateShared("cleared-boundary");
   constexpr auto last = std::numeric_limits<std::uint32_t>::max();
   ASSERT_TRUE(
       store->PutMany({Fragment(last - 1), Fragment(last, true)}).Await().ok());

@@ -153,13 +153,13 @@ absl::StatusOr<Peers> ConnectedPeers(size_t index) {
   std::shared_ptr<Service> service;
   if (use_bare_session) {
     ABSL_ASSIGN_OR_RETURN(
-        server, Session::Create(absl::StrCat("server-", index), {}, {}, {}, {},
-                                nullptr, registry));
+        server, Session::CreateShared(absl::StrCat("server-", index), {}, {},
+                                      {}, {}, nullptr, registry));
   } else {
-    ABSL_ASSIGN_OR_RETURN(service, Service::Create(registry));
+    ABSL_ASSIGN_OR_RETURN(service, Service::CreateShared(registry));
   }
   ABSL_ASSIGN_OR_RETURN(std::shared_ptr<Session> client,
-                        Session::Create(absl::StrCat("client-", index)));
+                        Session::CreateShared(absl::StrCat("client-", index)));
   ABSL_ASSIGN_OR_RETURN(net::InProcessWireStream::Pair pair,
                         net::InProcessWireStream::CreatePair());
   ABSL_ASSIGN_OR_RETURN(a11::Task started,

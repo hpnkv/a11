@@ -23,8 +23,7 @@ struct ReadyReference {
 
 class SingleSlot::Subscription : public Reader {
  public:
-  explicit Subscription(std::shared_ptr<SingleSlot> slot)
-      : slot_(std::move(slot)) {}
+  explicit Subscription(SingleSlot& slot) : slot_(&slot) {}
 
   ~Subscription() override { Stop(); }
 
@@ -82,7 +81,7 @@ class SingleSlot::Subscription : public Reader {
     return ItemPtr{};
   }
 
-  std::shared_ptr<SingleSlot> slot_;
+  SingleSlot* absl_nonnull slot_;
   bool consumed_ = false;
   bool stopped_ = false;
 };
@@ -98,10 +97,15 @@ class BusReader : public Reader {
   absl::StatusOr<ItemPtr> NextUntil(absl::Time deadline) override;
 
   absl::Status NextMany(std::vector<ItemPtr>& out, size_t limit) override;
+  absl::Status NextMany(absl::InlinedVector<ItemPtr, kQueueDepth>& out,
+                        size_t limit) override;
 
   void Stop() override;
 
  private:
+  template <typename Batch>
+  absl::Status NextManyImpl(Batch& out, size_t limit);
+
   Bus* absl_nonnull bus_;
   Slot* absl_nonnull slot_;
 };
@@ -182,31 +186,6 @@ class ReplayReader : public Reader {
   bool stopped_ = false;
 };
 
-struct Item::DecodeState {
-  thread::Mutex mu;
-  absl::StatusOr<Value> result;
-  bool ready = false;
-};
-
-Item::~Item() {
-  delete state_.load(std::memory_order_acquire);
-}
-
-Item::DecodeState* Item::State() const {
-  DecodeState* existing = state_.load(std::memory_order_acquire);
-  if (existing != nullptr) {
-    return existing;
-  }
-  auto created = std::make_unique<DecodeState>();
-  DecodeState* expected = nullptr;
-  if (state_.compare_exchange_strong(expected, created.get(),
-                                     std::memory_order_acq_rel,
-                                     std::memory_order_acquire)) {
-    return created.release();
-  }
-  return expected;
-}
-
 ItemPtr Item::OfChunk(data::Chunk chunk) {
   auto item = std::make_shared<Item>();
   item->chunk_ = std::move(chunk);
@@ -286,42 +265,47 @@ std::string Item::Mimetype() const {
 }
 
 absl::StatusOr<Value> Item::Read(HostBridge* absl_nonnull bridge) const {
-  DecodeState* state = State();
-  thread::MutexLock lock(&state->mu);
-  if (!state->ready) {
+  thread::MutexLock lock(&decode_mu_);
+  if (!decoded_.has_value()) {
     if (!chunk_.has_value()) {
-      state->result = Value::Null();
+      decoded_.emplace(Value::Null());
     } else {
-      state->result = bridge->FromChunk(*chunk_);
+      decoded_.emplace(bridge->FromChunk(*chunk_));
     }
-    state->ready = true;
+    decoded_ready_.store(true, std::memory_order_release);
   }
-  return state->result;
+  return *decoded_;
 }
 
 bool Item::NeedsDecoding() const {
   if (!chunk_.has_value()) {
     return false;
   }
-  DecodeState* state = state_.load(std::memory_order_acquire);
-  if (state == nullptr) {
-    return true;
-  }
-  thread::MutexLock lock(&state->mu);
-  return !state->ready;
+  return !decoded_ready_.load(std::memory_order_acquire);
 }
 
 void Item::Prime(absl::StatusOr<Value> result) const {
-  DecodeState* state = State();
-  thread::MutexLock lock(&state->mu);
-  if (state->ready) {
+  thread::MutexLock lock(&decode_mu_);
+  if (decoded_.has_value()) {
     return;
   }
-  state->result = std::move(result);
-  state->ready = true;
+  decoded_.emplace(std::move(result));
+  decoded_ready_.store(true, std::memory_order_release);
 }
 
 absl::Status Reader::NextMany(std::vector<ItemPtr>& out, size_t limit) {
+  if (limit == 0) {
+    return absl::OkStatus();
+  }
+  ABSL_ASSIGN_OR_RETURN(ItemPtr item, Next());
+  if (item != nullptr) {
+    out.push_back(std::move(item));
+  }
+  return absl::OkStatus();
+}
+
+absl::Status Reader::NextMany(absl::InlinedVector<ItemPtr, kQueueDepth>& out,
+                              size_t limit) {
   if (limit == 0) {
     return absl::OkStatus();
   }
@@ -340,6 +324,14 @@ absl::StatusOr<ItemPtr> ListReader::Next() {
 }
 
 absl::Status ListReader::NextMany(std::vector<ItemPtr>& out, size_t limit) {
+  while (at_ < items_.size() && limit-- > 0) {
+    out.push_back(items_[at_++]);
+  }
+  return absl::OkStatus();
+}
+
+absl::Status ListReader::NextMany(
+    absl::InlinedVector<ItemPtr, kQueueDepth>& out, size_t limit) {
   while (at_ < items_.size() && limit-- > 0) {
     out.push_back(items_[at_++]);
   }
@@ -542,7 +534,8 @@ absl::StatusOr<ItemPtr> BusReader::NextUntil(absl::Time deadline) {
   return ItemPtr{};
 }
 
-absl::Status BusReader::NextMany(std::vector<ItemPtr>& out, size_t limit) {
+template <typename Batch>
+absl::Status BusReader::NextManyImpl(Batch& out, size_t limit) {
   if (limit == 0) {
     return absl::OkStatus();
   }
@@ -569,6 +562,15 @@ absl::Status BusReader::NextMany(std::vector<ItemPtr>& out, size_t limit) {
     bus_->moved().Wake();
   }
   return absl::OkStatus();
+}
+
+absl::Status BusReader::NextMany(std::vector<ItemPtr>& out, size_t limit) {
+  return NextManyImpl(out, limit);
+}
+
+absl::Status BusReader::NextMany(absl::InlinedVector<ItemPtr, kQueueDepth>& out,
+                                 size_t limit) {
+  return NextManyImpl(out, limit);
 }
 
 void BusReader::Stop() {
@@ -724,7 +726,7 @@ absl::StatusOr<ReaderPtr> SingleSlot::Take() {
     return absl::InternalError(
         "Single-item transport has no subscription left.");
   }
-  return ReaderPtr(new Subscription(shared_from_this()));
+  return ReaderPtr(new Subscription(*this));
 }
 
 absl::StatusOr<ReaderPtr> Bus::Take() {

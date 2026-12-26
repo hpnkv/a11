@@ -235,6 +235,10 @@ const SandboxAvailability& Availability() {
   return probed;
 }
 
+Sandbox::Sandbox(const Capabilities& capabilities, std::string_view program)
+    : pending_(
+          PendingPrepare{.capabilities = &capabilities, .program = program}) {}
+
 Sandbox::~Sandbox() {
 #if defined(__linux__)
   if (ruleset_fd_ >= 0) {
@@ -246,14 +250,21 @@ Sandbox::~Sandbox() {
 
 absl::StatusOr<std::shared_ptr<Sandbox>> Sandbox::Prepare(
     const Capabilities& capabilities, std::string_view program) {
-  auto sandbox = std::shared_ptr<Sandbox>(new Sandbox());
+  return CreateShared(capabilities, program);
+}
+
+absl::Status Sandbox::Initialize() {
+  const PendingPrepare params = *pending_;
+  pending_.reset();
+  const Capabilities& capabilities = *params.capabilities;
+  const std::string_view program = params.program;
   const ProcessPolicy& process = capabilities.process;
   const FilesystemPolicy& filesystem = capabilities.filesystem;
 
   const bool wanted = process.sandbox != SandboxRequest::kNever;
   if (!wanted) {
-    sandbox->description_ = "not requested";
-    return sandbox;
+    description_ = "not requested";
+    return absl::OkStatus();
   }
   // No filesystem roots are available for an unrestricted policy.
   if (filesystem.unrestricted || filesystem.roots.empty()) {
@@ -263,8 +274,8 @@ absl::StatusOr<std::shared_ptr<Sandbox>> Sandbox::Prepare(
           "names no roots to confine the child to; set roots, or set "
           "sandbox: preferred");
     }
-    sandbox->description_ = "no roots to confine to";
-    return sandbox;
+    description_ = "no roots to confine to";
+    return absl::OkStatus();
   }
 
   const SandboxAvailability& available = Availability();
@@ -277,20 +288,20 @@ absl::StatusOr<std::shared_ptr<Sandbox>> Sandbox::Prepare(
           "provide one: ",
           available.why_not));
     }
-    sandbox->description_ = absl::StrCat("unavailable: ", available.why_not);
-    return sandbox;
+    description_ = absl::StrCat("unavailable: ", available.why_not);
+    return absl::OkStatus();
   }
 
 #if defined(_WIN32)
-  ABSL_ASSIGN_OR_RETURN(sandbox->restriction_,
+  ABSL_ASSIGN_OR_RETURN(restriction_,
                         internal::PrepareWindowsSandbox(capabilities, program));
-  sandbox->kind_ = SandboxKind::kProcessContainer;
-  sandbox->description_ = absl::StrCat(
+  kind_ = SandboxKind::kProcessContainer;
+  description_ = absl::StrCat(
       "Windows ProcessContainer over ", filesystem.roots.size(), " roots, ",
       filesystem.writable ? "workspace read/write" : "workspace read-only",
       ", ",
       capabilities.network.enabled ? "network allowed" : "network refused");
-  return sandbox;
+  return absl::OkStatus();
 #elif defined(__linux__)
   const int abi = available.abi_version;
   LandlockRulesetAttr attributes{};
@@ -305,10 +316,10 @@ absl::StatusOr<std::shared_ptr<Sandbox>> Sandbox::Prepare(
     return absl::UnavailableError(absl::StrCat(
         "cannot create a Landlock ruleset: ", std::strerror(errno)));
   }
-  sandbox->ruleset_fd_ = static_cast<int>(ruleset);
+  ruleset_fd_ = static_cast<int>(ruleset);
 
-  const auto allow = [&sandbox, abi](std::string_view path,
-                                     std::uint64_t rights) -> absl::Status {
+  const auto allow = [this, abi](std::string_view path,
+                                 std::uint64_t rights) -> absl::Status {
     const int directory_fd =
         ::open(std::string(path).c_str(), O_PATH | O_CLOEXEC | O_DIRECTORY);
     const bool directory = directory_fd >= 0;
@@ -331,8 +342,7 @@ absl::StatusOr<std::shared_ptr<Sandbox>> Sandbox::Prepare(
       return absl::OkStatus();
     }
     rule.parent_fd = file_fd;
-    const long added =
-        AddRule(sandbox->ruleset_fd_, kRuleTypePathBeneath, &rule, 0);
+    const long added = AddRule(ruleset_fd_, kRuleTypePathBeneath, &rule, 0);
     const int reason = errno;
     ::close(file_fd);
     if (added < 0) {
@@ -369,15 +379,15 @@ absl::StatusOr<std::shared_ptr<Sandbox>> Sandbox::Prepare(
   if (!program.empty() && program.front() == '/') {
     ABSL_RETURN_IF_ERROR(allow(program, kAccessFsReadFile | kAccessFsExecute));
   }
-  sandbox->kind_ = SandboxKind::kLandlock;
-  sandbox->description_ =
+  kind_ = SandboxKind::kLandlock;
+  description_ =
       absl::StrCat("landlock abi ", abi, " over ", filesystem.roots.size(),
                    filesystem.roots.size() == 1 ? " root" : " roots",
                    filesystem.writable ? " (read/write)" : " (read-only)",
                    available.confines_network && !capabilities.network.enabled
                        ? ", tcp refused"
                        : ", network not confined");
-  return sandbox;
+  return absl::OkStatus();
 
 #elif defined(__APPLE__)
   // Built before the fork, and passed as argv: sandbox_init() allocates, and
@@ -473,9 +483,9 @@ absl::StatusOr<std::shared_ptr<Sandbox>> Sandbox::Prepare(
     lines.push_back(
         absl::StrCat("(deny file-read* ", absl::StrJoin(denied, " "), ")"));
   }
-  sandbox->profile_ = absl::StrJoin(lines, "\n");
-  sandbox->kind_ = SandboxKind::kSeatbelt;
-  sandbox->description_ = absl::StrCat(
+  profile_ = absl::StrJoin(lines, "\n");
+  kind_ = SandboxKind::kSeatbelt;
+  description_ = absl::StrCat(
       "seatbelt over ", filesystem.roots.size(),
       filesystem.roots.size() == 1 ? " root" : " roots", ": ",
       filesystem.writable ? "writes confined" : "workspace read-only", ", ",
@@ -483,9 +493,9 @@ absl::StatusOr<std::shared_ptr<Sandbox>> Sandbox::Prepare(
       capabilities.network.enabled ? ", network allowed" : ", network refused",
       // Include the macOS read limitation in the action's description.
       ", general reads not confined; sensitive user data refused (macOS)");
-  return sandbox;
+  return absl::OkStatus();
 #else
-  return sandbox;
+  return absl::OkStatus();
 #endif
 }
 

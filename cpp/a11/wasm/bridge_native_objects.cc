@@ -506,7 +506,7 @@ absl::StatusOr<a11::service::SessionOptions> ReadSessionOptions(
     if (timeout->is_null()) {
       options.no_stream_timeout = absl::InfiniteDuration();
     } else if (timeout->is_number_unsigned() &&
-               timeout->get<std::uint64_t>() <= 86 '400' 000) {
+               timeout->get<std::uint64_t>() <= 86400000) {
       options.no_stream_timeout =
           absl::Milliseconds(timeout->get<std::uint64_t>());
     } else {
@@ -554,8 +554,7 @@ absl::StatusOr<absl::Time> ReadDeadline(const nlohmann::json& request) {
   if (found == request.end()) {
     return absl::InfiniteFuture();
   }
-  if (!found->is_number_unsigned() ||
-      found->get<std::uint64_t>() > 86 '400' 000) {
+  if (!found->is_number_unsigned() || found->get<std::uint64_t>() > 86400000) {
     return absl::InvalidArgumentError("timeoutMs must be nonnegative");
   }
   return absl::Now() + absl::Milliseconds(found->get<std::uint64_t>());
@@ -1585,7 +1584,7 @@ absl::StatusOr<nlohmann::json> Command(
       absl::Duration timeout = absl::InfiniteDuration();
       if (auto found = request.find("timeoutMs"); found != request.end()) {
         if (!found->is_number_unsigned() ||
-            found->get<std::uint64_t>() > 86 '400' 000) {
+            found->get<std::uint64_t>() > 86400000) {
           return absl::InvalidArgumentError("timeoutMs must be nonnegative");
         }
         timeout = absl::Milliseconds(found->get<std::uint64_t>());
@@ -2034,7 +2033,7 @@ absl::StatusOr<nlohmann::json> Command(
     absl::Time deadline = absl::InfiniteFuture();
     if (auto found = request.find("timeoutMs"); found != request.end()) {
       if (!found->is_number_unsigned() ||
-          found->get<std::uint64_t>() > 86 '400' 000) {
+          found->get<std::uint64_t>() > 86400000) {
         return absl::InvalidArgumentError("timeoutMs must be nonnegative");
       }
       deadline = absl::Now() + absl::Milliseconds(found->get<std::uint64_t>());
@@ -2049,7 +2048,7 @@ absl::StatusOr<nlohmann::json> Command(
     absl::Duration timeout = absl::InfiniteDuration();
     if (auto found = request.find("timeoutMs"); found != request.end()) {
       if (!found->is_number_unsigned() ||
-          found->get<std::uint64_t>() > 86 '400' 000) {
+          found->get<std::uint64_t>() > 86400000) {
         return absl::InvalidArgumentError("timeoutMs must be nonnegative");
       }
       timeout = absl::Milliseconds(found->get<std::uint64_t>());

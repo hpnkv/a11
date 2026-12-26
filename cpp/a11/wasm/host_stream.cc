@@ -40,34 +40,34 @@ absl::Status HostWireEvent(const std::string& id, const char* kind,
   constexpr int kInternalCode = static_cast<int>(absl::StatusCode::kInternal);
   CompletionSignal completion;
   std::array<char, kStatusCapacity> encoded{};
-  MAIN_THREAD_ASYNC_EM_ASM(
-      {
-        const complete = status => {
-          let value;
-          try {
-            value = JSON.stringify(status);
-          } catch {
-            value = JSON.stringify({
-              code: $5,
-              message: 'Wire callback status could not be serialized'
-            });
-          }
-          if (typeof value != = 'string' || lengthBytesUTF8(value) >= $4) {
-            value = JSON.stringify({
-              code: $5,
-              message: 'Wire callback status exceeds the bridge limit'
-            });
-          }
-          stringToUTF8(value, $3, $4);
-          globalThis.__a11WasmCompletion($6);
-        };
+  // clang-format off
+  MAIN_THREAD_ASYNC_EM_ASM({
+    const complete = status => {
+      let value;
+      try {
+        value = JSON.stringify(status);
+      } catch {
+        value = JSON.stringify({
+          code: $5,
+          message: 'Wire callback status could not be serialized'
+        });
+      }
+      if (typeof value !== 'string' || lengthBytesUTF8(value) >= $4) {
+        value = JSON.stringify({
+          code: $5,
+          message: 'Wire callback status exceeds the bridge limit'
+        });
+      }
+      stringToUTF8(value, $3, $4);
+      globalThis.__a11WasmCompletion($6);
+    };
     Promise.resolve().then(() => globalThis.__a11WasmWireEvent(
       UTF8ToString($0), UTF8ToString($1),
       JSON.parse(UTF8ToString($2)))).then(complete,
       error => complete({code: $5, message: String(error?.message ?? error)}));
-      },
-      id.c_str(), kind, payload.c_str(), encoded.data(), encoded.size(),
-      kInternalCode, &completion);
+  }, id.c_str(), kind, payload.c_str(), encoded.data(), encoded.size(),
+     kInternalCode, &completion);
+  // clang-format on
   completion.Wait();
   ABSL_ASSIGN_OR_RETURN(auto value,
                         a11::ParseJson(encoded.data(), "host wire status"));

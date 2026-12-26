@@ -63,9 +63,9 @@ absl::Status HostInvokeCallback(const std::string& callback_id,
   a11::wasm::CompletionSignal completion;
   std::atomic<int> code{kInternalCode};
   std::array<char, kMessageCapacity> message{};
-  MAIN_THREAD_ASYNC_EM_ASM(
-      {
-        const complete = (result) => {
+  // clang-format off
+  MAIN_THREAD_ASYNC_EM_ASM({
+    const complete = (result) => {
       let code = Number.isInteger(result?.code) ? result.code : $6;
       let encoded;
       try {
@@ -78,10 +78,13 @@ absl::Status HostInvokeCallback(const std::string& callback_id,
           details: []
         });
       }
-      if (typeof encoded != = "string") {
+      if (typeof encoded !== "string") {
         code = $6;
-        encoded = JSON.stringify(
-            {code, message: "Host callback returned no status", details: []});
+        encoded = JSON.stringify({
+          code,
+          message: "Host callback returned no status",
+          details: []
+        });
       }
       if (lengthBytesUTF8(encoded) >= $5) {
         code = $7;
@@ -94,16 +97,16 @@ absl::Status HostInvokeCallback(const std::string& callback_id,
       stringToUTF8(encoded, $4, $5);
       Atomics.store(HEAP32, $3 >> 2, code);
       globalThis.__a11WasmCompletion($2);
-        };
+    };
     Promise.resolve().then(() => ($8
       ? globalThis.__a11WasmInvokeSession
       : globalThis.__a11WasmInvokeAction)(
       UTF8ToString($0), UTF8ToString($1), UTF8ToString($9))).then(complete,
       error => complete({code: $6, message: String(error?.message ?? error)}));
-      },
-      callback_id.c_str(), payload.c_str(), &completion, &code, message.data(),
-      message.size(), kInternalCode, kResourceExhaustedCode, session_callback,
-      flow_id.c_str());
+  }, callback_id.c_str(), payload.c_str(), &completion, &code, message.data(),
+     message.size(), kInternalCode, kResourceExhaustedCode, session_callback,
+     flow_id.c_str());
+  // clang-format on
   completion.Wait();
   const int final_code = code.load(std::memory_order_acquire);
   if (final_code < static_cast<int>(absl::StatusCode::kOk) ||

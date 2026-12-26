@@ -38,39 +38,39 @@ absl::StatusOr<nlohmann::json> HostBinaryChannel::Call(
   const std::string kind_text(kind);
   CompletionSignal completion;
   std::array<char, kCapacity> encoded{};
-  MAIN_THREAD_ASYNC_EM_ASM(
-      {
-        const complete = value => {
-          let text;
-          try {
-            text = JSON.stringify(value);
-          } catch {
-            text = JSON.stringify({
-              status: {
-                code: $5,
-                message: 'Binary channel response could not be serialized'
-              }
-            });
+  // clang-format off
+  MAIN_THREAD_ASYNC_EM_ASM({
+    const complete = value => {
+      let text;
+      try {
+        text = JSON.stringify(value);
+      } catch {
+        text = JSON.stringify({
+          status: {
+            code: $5,
+            message: 'Binary channel response could not be serialized'
           }
-          if (typeof text != = 'string' || lengthBytesUTF8(text) >= $4) {
-            text = JSON.stringify({
-              status: {
-                code: $5,
-                message: 'Binary channel response exceeds bridge limit'
-              }
-            });
+        });
+      }
+      if (typeof text !== 'string' || lengthBytesUTF8(text) >= $4) {
+        text = JSON.stringify({
+          status: {
+            code: $5,
+            message: 'Binary channel response exceeds bridge limit'
           }
-          stringToUTF8(text, $3, $4);
-          globalThis.__a11WasmCompletion($6);
-        };
+        });
+      }
+      stringToUTF8(text, $3, $4);
+      globalThis.__a11WasmCompletion($6);
+    };
     Promise.resolve().then(() => globalThis.__a11WasmBinaryEvent(
       UTF8ToString($0), UTF8ToString($1),
       JSON.parse(UTF8ToString($2)))).then(complete,
       error => complete({status: {code: $5,
         message: String(error?.message ?? error)}}));
-      },
-      id_.c_str(), kind_text.c_str(), encoded_payload.c_str(), encoded.data(),
-      encoded.size(), kInternalCode, &completion);
+  }, id_.c_str(), kind_text.c_str(), encoded_payload.c_str(), encoded.data(),
+     encoded.size(), kInternalCode, &completion);
+  // clang-format on
   completion.Wait();
   ABSL_ASSIGN_OR_RETURN(auto answer,
                         a11::ParseJson(encoded.data(), "binary channel reply"));

@@ -14,17 +14,7 @@
  * limitations under the License.
  */
 
-/**
- * Which strings are flows, and where they start.
- *
- * The other place an off-by-one does real damage: every diagnostic, completion and
- * hover inside a fragment is placed by adding the fragment's start offset, so a
- * span that is one character out puts every squiggle in the file one character out.
- *
- * The rule is the one the JetBrains injector uses — a string whose first real word
- * is `flow`, followed by a name and a `{` — so the same fragment is recognised in
- * both editors, and prose merely mentioning a flow is recognised in neither.
- */
+/** Check Flow fragment offsets in string literals outside VS Code. */
 
 import assert from 'node:assert/strict';
 import {test} from 'node:test';

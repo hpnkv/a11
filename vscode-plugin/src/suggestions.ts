@@ -15,18 +15,8 @@
  */
 
 /**
- * The review flow's findings, on the ranges they are about.
- *
- * A flow the extension ships (`flows/suggest-fixes.flow`) reviews a file and
- * writes two streams: a comment about a range, and a patch that fixes it. Each
- * record arrives here through the webview bridge and is put on the range it
- * names, so the reader sees it where the problem is rather than in a list
- * somewhere else.
- *
- * JetBrains renders the same data in a custom gutter popup. VS Code uses a
- * diagnostic hover for the comment and a code action for the patch. Each
- * frontend uses its platform's native presentation while preserving the shared
- * suggestion data.
+ * Show review comments from `suggest-fixes.flow` as diagnostics and
+ * offer matching patches as code actions.
  */
 
 import * as vscode from 'vscode';

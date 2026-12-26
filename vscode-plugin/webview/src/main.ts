@@ -15,16 +15,8 @@
  */
 
 /**
- * The VSCode host: this bundle's entry point, and the only file here that knows it
- * is running inside a webview.
- *
- * Everything the panel shows is `../../../webview`, shared with the JetBrains
- * plugin. What is host-specific is the channel. A `JBCefJsQuery` is
- * request/response and needs no adapter at all; a webview has two one-way message
- * streams, so a call and its answer have to be paired up. That pairing is the whole
- * of this file, and it is why there are two small host files rather than one with a
- * flag in it — the shape of the channel really is different, and a shared adapter
- * would be a shared abstraction over one case each.
+ * Connect the webview to VS Code over `postMessage`. Match each response
+ * to the pending request by ID.
  */
 
 import {hello, setHost, type HostBridge, type HighlightNote} from '../../../webview/src/bridge.js';

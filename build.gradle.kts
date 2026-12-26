@@ -17,18 +17,16 @@
 plugins { base }
 
 val kotlinLibrary = gradle.includedBuild("a11-kotlin")
-val intellijPlugin = gradle.includedBuild("a11-clion-plugin")
 val kotlinEcho = gradle.includedBuild("a11-websocket-echo-kotlin")
 
 tasks.assemble {
     dependsOn(
         kotlinLibrary.task(":assemble"),
-        intellijPlugin.task(":assemble"),
         kotlinEcho.task(":installDist"),
     )
 }
 
-tasks.check { dependsOn(kotlinLibrary.task(":check"), intellijPlugin.task(":check")) }
+tasks.check { dependsOn(kotlinLibrary.task(":check")) }
 
 tasks.register("kotlinFormat") {
     group = "formatting"

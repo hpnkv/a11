@@ -15,19 +15,8 @@
  */
 
 /**
- * The chat and the action explorer, as webview views.
- *
- * The UI is `../../webview`, shared with the JetBrains plugin: the same chat, the
- * same explorer, the same conversation list. What is here is this editor's half of
- * the bridge — the six methods behind which the shared UI hides its host — carried
- * over `postMessage`.
- *
- * **Why a correlation id.** The JetBrains host answers a call directly, because a
- * `JBCefJsQuery` is request/response. A webview channel is one-way messages in each
- * direction, so a call and its answer have to be paired up: the page sends
- * `{id, method, args}` and this answers `{id, ok, value}`. That pairing is the only
- * thing the VSCode adapter adds, and it is why the two hosts have separate adapter
- * files rather than one with a flag in it.
+ * Route webview requests to VS Code. Each `postMessage` reply includes
+ * the request ID so concurrent calls can finish in any order.
  */
 
 import * as fs from 'node:fs';
@@ -135,8 +124,6 @@ export class A11ViewProvider implements vscode.WebviewViewProvider {
       const value = await this.dispatch(call);
       await webview.postMessage({id: call.id, ok: true, value});
     } catch (error) {
-      // The page's wrappers reject with this, exactly as the JetBrains query's
-      // failure channel does, so the shared UI's error handling is unchanged.
       await webview.postMessage({
         id: call.id,
         ok: false,
@@ -145,10 +132,7 @@ export class A11ViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  /**
-   * One bridge method. Each answers a JSON *string*, which is what the shared
-   * wrappers parse — the same contract the JetBrains bridge has.
-   */
+  /** Return the requested Flow source or a JSON-encoded bridge response. */
   private async dispatch(call: Call): Promise<string> {
     if (call.method === 'runAction' || call.method === 'getConfig') {
       this.gateway.ensureConnected();
@@ -211,14 +195,7 @@ export class A11ViewProvider implements vscode.WebviewViewProvider {
     return fs.readFileSync(file, 'utf8');
   }
 
-  /**
-   * The page: the shared `index.html`, with its theme variables filled in from
-   * this editor's and its script pointed at the bundle.
-   *
-   * `%%THEME_VARS%%` is the seam the shared HTML leaves for a host — the JetBrains
-   * side substitutes the IDE's look-and-feel there, and this substitutes VSCode's
-   * own CSS variables, so one stylesheet reads as native in both.
-   */
+  /** Insert VS Code theme variables and the bundled webview script. */
   private html(webview: vscode.Webview): string {
     const file = path.join(this.context.extensionPath, 'dist', 'index.html');
     const template = fs.readFileSync(file, 'utf8');

@@ -46,9 +46,6 @@ so the highlighter cannot quietly fall behind the language.
 
 ## Other editors
 
-IntelliJ IDEs are covered by the A11 plugin in
-[`intellij-plugin/`](../../intellij-plugin), which highlights `.flow` files and
-also flows written inside string literals. See [`../README.md`](../README.md).
-
-The language's tables live in `a11/flow/parser.py` and `a11/flow/plan.py`, which
-is where any further highlighter should take its word lists from.
+The [VS Code extension](../../vscode-plugin/) highlights `.flow` files and
+Flow inside string literals. See [editor support](../README.md) for the
+native generator and the commands that update the grammars.

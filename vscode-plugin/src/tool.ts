@@ -15,18 +15,8 @@
  */
 
 /**
- * Finding `a11-flow`, the binary that *is* the language.
- *
- * Nothing in this extension knows what a flow means. The lexer, parser, resolver,
- * inspector, formatter, completer and the scanner that reads a project's own
- * actions are all `cpp/a11/flow/`, and this extension runs them. So the whole of
- * the "language support" here is a language client plus the wiring below, and a
- * stage added to the grammar is a stage this extension colours, completes and
- * checks with no change at all.
- *
- * The same three places the JetBrains plugin looks, in the same order, so the two
- * behave alike on one machine: the extension's own `bin/<os>-<arch>/`, then the
- * `a11.flow.toolPath` setting, then the `PATH`.
+ * An explicit `a11.flow.toolPath` overrides discovery. Otherwise check
+ * the bundled platform binary and then PATH.
  */
 
 import * as fs from 'node:fs';

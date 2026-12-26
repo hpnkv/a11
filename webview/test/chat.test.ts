@@ -122,7 +122,6 @@ test('the general-Gateway fallback identifies the actual IDE', () => {
 
   assert.match(prompt, /embedded in the user's IDE/);
   assert.match(prompt, /IDE: Cursor 2\.0/);
-  assert.doesNotMatch(prompt, /JetBrains IDE/);
 });
 
 test('report_completion renders as a structured completion report', () => {

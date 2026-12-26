@@ -31,8 +31,7 @@ import pathlib
 from a11.gateway import conversations
 from a11.sdk.llm_context.config import LlmContextServices
 
-#: Where a gateway listens unless told otherwise, and where a client looks for
-#: one. Shared with the IntelliJ plugin's default setting.
+#: Default address for the gateway and its clients.
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_A11_PORT = 8011
 DEFAULT_PATH = "/a11"

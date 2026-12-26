@@ -15,25 +15,8 @@
  */
 
 /**
- * Flows written inside another language's string literals.
- *
- * **Why this exists.** Most flows do not
- * live in `.flow` files. A flow is meant to
- * travel as text, so it is usually written where it is handed over:
- * `flow.loads("""...""")` in Python, a
- * template literal in TypeScript. An editor
- * that only understood `.flow` would understand almost none of the flows
- * anybody writes.
- *
- * JetBrains uses `MultiHostInjector` to expose fragments as injected language
- * documents. VS Code has no equivalent, so an injection grammar highlights the
- * fragment while this module sends its text to the language service and rebases
- * returned offsets into the host document.
- *
- * **The rule for what counts.** The same
- * one the JetBrains injector uses: a string
- * whose first real word is `flow`, followed by a name and a `{`. Prose merely
- * mentioning a flow is not one, in either editor.
+ * The injection grammar colours Flow in strings. This adapter sends each
+ * fragment to the language service and rebases offsets into the document.
  */
 
 import * as vscode from 'vscode';

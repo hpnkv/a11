@@ -76,10 +76,7 @@ set(A11_FLOW_RUNTIME_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/values.cc
     PARENT_SCOPE)
 
-# The standalone tool: the language, a command line and two protocols, linking
-# nothing the library above does not. This is what an editor that cannot embed
-# Python runs, and what the IntelliJ plugin bundles instead of carrying a lexer,
-# a parser and an inspector of its own.
+# The standalone tool exposes the native language through the CLI, JSON and LSP.
 set(A11_FLOW_TOOL_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/tool/lsp.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/tool/main.cc

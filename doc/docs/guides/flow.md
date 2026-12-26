@@ -223,7 +223,7 @@ node back as `history` on the next turn.
 ## The complete flow
 
 ```a11flow
---8<-- "intellij-plugin/src/main/resources/flows/interact-on-full-sentence.flow"
+--8<-- "vscode-plugin/flows/interact-on-full-sentence.flow"
 ```
 
 The document records where each step runs, how values move between steps, which
@@ -467,9 +467,7 @@ Three of those files need nothing but the toy actions beside them; the other
 three — `assistant.flow`, `ops.flow` and `dictate.flow` — compose what a real
 `a11 gateway run` serves.
 
-For writing flows: editor support is in
-[`editors/`](https://github.com/hpnkv/a11/tree/main/editors), and the
-[A11 plugin for JetBrains IDEs](https://github.com/hpnkv/a11/tree/main/intellij-plugin)
+The [A11 extension for VS Code](https://github.com/hpnkv/a11/tree/main/vscode-plugin)
 highlights `.flow` files and Flow source inside string literals. [Checking flows
 from a toolchain](flow-tooling.md) documents machine-readable responses for CI
 and editor integrations.

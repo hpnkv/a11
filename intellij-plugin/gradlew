@@ -1,3 +1,0 @@
-#!/bin/sh
-# Use the repository's shared Gradle wrapper; keep the caller's working directory.
-exec "$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)/gradlew" "$@"

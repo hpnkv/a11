@@ -17,7 +17,7 @@
 /**
  * The webview chat client owns the A11 WebSocket to `a11 gateway` and drives
  * chat turns. The TypeScript library connects directly to the gateway URL in
- * settings; the Kotlin plugin does not broker or start the service.
+ * settings.
  *
  * On first use it opens the socket, builds the IDE-tool registry (so the
  * gateway can reverse-dispatch tool calls), announces the tools via

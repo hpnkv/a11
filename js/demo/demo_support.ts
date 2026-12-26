@@ -15,15 +15,8 @@
  */
 
 /**
- * What the four guide demos that talk to `a11.demos.web_demos_server` all need:
- * a WebSocket session, the backend toolbar (provider, model, key, base URL),
- * one chat turn against `interact_with_llm`, the registry a page serves, and a
- * few DOM helpers.
- *
- * The demos share this turn lifecycle while presenting different results such
- * as reports, canvas updates, and images. It is a compact version of the
- * IntelliJ webview sequence in
- * `intellij-plugin/webview/src/a11client.ts`.
+ * The guide demos share a WebSocket session, provider controls, a tool
+ * registry and helpers for streaming a turn through `interact_with_llm`.
  */
 
 import {

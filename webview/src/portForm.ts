@@ -15,16 +15,8 @@
  */
 
 /**
- * Build input widgets for an action's ports from their JSON Schema.
- *
- * Kotlin ships each port's schema in its descriptor (`ActionPortSchema.jsonSchema`
- * — the Kotlin stand-in for the Python port's `typeinfo`), which is exactly the
- * contract the model is given. Rendering a form from it means the action explorer
- * asks for the same fields the model would fill, with the schema's descriptions
- * as inline help. A port with no schema falls back to a highlighted JSON editor.
- *
- * A unary port takes one value; a streaming port shows a list with an "add"
- * button, one entry per value the caller wants to put on the node.
+ * Render one input per unary port and a list for streaming ports. A port
+ * without a usable schema falls back to the JSON editor.
  */
 
 import {

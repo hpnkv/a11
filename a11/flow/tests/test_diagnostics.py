@@ -14,10 +14,9 @@
 
 """The diagnostic shape and the formats external toolchains read.
 
-These are contract tests: the envelopes are what an editor, a CI annotator and a
-future VSCode extension parse, so their field names and their meanings are pinned
-here and by `testdata/flow/codes.json`. The C++ half of the same contract is
-checked by `cpp/tests/flow_emit_json_test.cc`, against the same golden table.
+The VS Code extension and CI annotators read these envelopes. This suite and
+`cpp/tests/flow_emit_json_test.cc` check the diagnostic codes against
+`testdata/flow/codes.json`.
 """
 
 from __future__ import annotations
@@ -79,14 +78,7 @@ def test_an_offset_and_a_line_column_are_the_same_place():
 
 
 def test_the_index_counts_bytes_and_says_so():
-    """The distinction every ASCII test file hides, and the one that mattered.
-
-    An offset in this language is a byte offset; a Python ``str`` is indexed by
-    code point. They agree until the first character outside ASCII, at which point
-    an index built over the string disagrees with the native compiler about where
-    every later token is -- which is exactly how the IntelliJ plugin came to colour
-    `suggest-fixes.flow` a column to the left of itself.
-    """
+    """Flow offsets count UTF-8 bytes and columns count code points."""
     source = 'flow t {\n  describe "a \u00a7 and an \U0001f642"\n  in q: string\n}\n'
     index = diag.LineIndex(source)
     assert index.length == len(source.encode("utf-8")) > len(source)

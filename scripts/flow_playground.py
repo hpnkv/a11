@@ -73,11 +73,10 @@ DEFAULT_BASE_URL: dict[str, str] = {"ollama": "http://localhost:11434"}
 
 # --- The flow -----------------------------------------------------------------
 
-# The composition itself, kept with the other flows the IDE plugin bundles so
-# there is one copy on disk that both this script and the plugin read.
+# The playground and the VS Code extension use the same Flow source.
 FLOW_PATH = (
     pathlib.Path(__file__).resolve().parent.parent
-    / "intellij-plugin/src/main/resources/flows/interact-on-full-sentence.flow"
+    / "vscode-plugin/flows/interact-on-full-sentence.flow"
 )
 FLOW_SOURCE = FLOW_PATH.read_text(encoding="utf-8")
 

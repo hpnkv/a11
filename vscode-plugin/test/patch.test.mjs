@@ -14,16 +14,7 @@
  * limitations under the License.
  */
 
-/**
- * The patch algorithm, which is the one piece of real logic in this extension and
- * the one whose failure mode is expensive: a fuzzy match silently rewrites the
- * wrong lines.
- *
- * Every case here is a decision `Patch.kt` makes, so the two editors agree about
- * what a given diff does to a given file. These run in plain Node with no editor,
- * because the algorithm is text in and text out — the VSCode-shaped part is a
- * single `WorkspaceEdit` around it, which the integration test covers.
- */
+/** Check unified diff placement and rejection without launching VS Code. */
 
 import assert from 'node:assert/strict';
 import {test} from 'node:test';

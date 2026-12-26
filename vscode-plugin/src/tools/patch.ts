@@ -15,19 +15,9 @@
  */
 
 /**
- * Applies a unified diff to a file using its context.
- *
- * This implements the same matching rules and test cases as
- * `intellij-plugin/.../tools/Patch.kt`. The editor document APIs require
- * separate TypeScript and Kotlin implementations.
- *
- * The implementation follows three constraints shared with the Kotlin version:
- *
- * - Hunks use context, with the `@@` line number tried first as a hint.
- * - Every hunk must match before any edit is applied. Mismatch errors include
- *   the current file text.
- * - Context lines without a leading marker and block-indented markers are
- *   accepted when their text matches the file.
+ * Match each hunk by context, using its line number as a hint. Accept
+ * unmarked context and indented markers when the text matches. Validate
+ * every hunk before applying a single workspace edit.
  */
 
 /** One line of a diff: what it does, and the text either way of reading it. */

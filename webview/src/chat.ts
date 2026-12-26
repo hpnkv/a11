@@ -969,13 +969,7 @@ export class ChatView {
     this.historyButton.classList.toggle('active', open);
   }
 
-  /**
-   * Start a fresh conversation.
-   *
-   * Public because an editor may offer this as a command of its own as well as a
-   * button in the page -- VSCode's palette, a JetBrains action -- and both should
-   * be the same action rather than two that drift.
-   */
+  /** Start a conversation from the page button or the editor command. */
   newChat(): void {
     this.startNewChat();
   }

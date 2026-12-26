@@ -49,24 +49,17 @@ a11/libexec/a11-web-render-webkit
 **/.gradle/
 **/.gradle-user-home/
 **/.kotlin/
-**/.intellijPlatform/
+
 # tools/vcpkg was recorded as a gitlink with no .gitmodules entry and nothing in
 # the build referencing it, which made every recursive clone (and any CI
 # checkout asking for submodules) fail on "No url found for submodule path".
 # Untracked now; keep a stray local checkout out of git's way.
 tools/vcpkg/
 
-# Gradle builds these webview resources from the shared UI sources.
-/intellij-plugin/src/main/resources/webview/app.js
-/intellij-plugin/src/main/resources/webview/app.js.map
-/intellij-plugin/src/main/resources/webview/index.html
-/intellij-plugin/bin/
-
 vscode-plugin/dist/
 vscode-plugin/node_modules/
 
-# The shared webview is built with npm; pnpm 11 creates these policy files when
-# invoked there, but they are not inputs to either IDE distribution.
+# The VS Code webview uses npm. Exclude local pnpm policy files.
 /webview/pnpm-lock.yaml
 /webview/pnpm-workspace.yaml
 

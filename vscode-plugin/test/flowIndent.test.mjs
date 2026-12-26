@@ -14,16 +14,7 @@
  * limitations under the License.
  */
 
-/**
- * The indent Enter lands on, inside a flow.
- *
- * Text in, text out, with no editor running: what it answers depends only on
- * the punctuation before the caret, which `flowIndent.ts` reads without a
- * language server, on purpose -- `provideOnTypeFormattingEdits` runs
- * synchronously right after Enter, and a request to the server has no place
- * there. Kept in step with `FlowEnterHandlerTest.kt` on the JetBrains side,
- * since both editors are meant to agree.
- */
+/** Check indentation after Enter in a Flow block without launching VS Code. */
 
 import assert from 'node:assert/strict';
 import {test} from 'node:test';

@@ -184,8 +184,7 @@ row families are `continuation_fanin`, `continuation_loop` and
 Native language tests: 351 passed. Runtime/value/schema tests: 222 passed with
 single-item slots disabled, and 222 with them enabled. The three Flow CTest
 targets, installed-CMake smoke test and header canary pass. Public Flow, CLI,
-SDK and gateway checks: 370 passed, one skipped. IntelliJ: 114 tests passed;
-the 0.7.23 archive embeds the current macOS arm64 native tool.
+SDK and gateway checks: 370 passed, one skipped.
 Null/EOF ordering and tolerated broadcast feeding each pass 500 repetitions
 with single-item slots disabled and another 500 with them enabled.
 

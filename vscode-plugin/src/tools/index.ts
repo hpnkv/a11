@@ -15,21 +15,9 @@
  */
 
 /**
- * The tools this editor exposes to the model.
- *
- * The same ten names, the same descriptions and the same coordinate conventions as
- * `IdeTools.kt` in the JetBrains plugin, implemented in TypeScript against VS Code APIs.
- * What is shared is the tool schema, name list, and parameter conventions.
- * thing worth sharing — the descriptor JSON, which is the contract the model and
- * the UI both read, and which this file is the single source of on this side.
- *
- * Two conventions carried over exactly, because a mismatch would be silent:
- *
- * * **Lines are 0-based and `end_line` is inclusive.** A highlight's own numbers
- *   read back the lines it sits on with `ide__read_file` and no arithmetic.
- * * **An output flagged `user_facing` is the run log**, written for the person
- *   watching and never part of the tool result. The gateway's LLM tool runner is
- *   what holds it back; this side only has to flag it.
+ * The webview and model use the same VS Code tool descriptors.
+ * Lines are zero-based and `end_line` is inclusive. Tool narration is
+ * delivered separately from the result sent to the model.
  */
 
 import * as path from 'node:path';
@@ -108,13 +96,7 @@ function activeDocument(): vscode.TextDocument | undefined {
   return vscode.window.activeTextEditor?.document;
 }
 
-/**
- * `given` as an absolute path.
- *
- * A tool may be given an absolute path or one relative to the workspace, exactly
- * as the JetBrains tools accept both: a model that read a path out of a diagnostic
- * has whichever the diagnostic carried.
- */
+/** Resolve an absolute or relative path within the workspace roots. */
 function resolvePath(given: string): string | undefined {
   if (!given) return undefined;
   const roots = vscode.workspace.workspaceFolders ?? [];
@@ -337,7 +319,7 @@ function selectionTool(): Tool {
   };
 }
 
-/** VSCode's symbol kinds, as the names the JetBrains tool reports. */
+/** Map VS Code symbol kinds to tool result names. */
 function symbolKindName(kind: vscode.SymbolKind): string {
   return vscode.SymbolKind[kind]?.toLowerCase() ?? 'unknown';
 }

@@ -3,10 +3,6 @@
 The [A11 Flow](../doc/docs/guides/flow.md) language, and an AI chat that can call
 tools backed by your editor — powered by [A11](https://github.com/hpnkv/a11).
 
-This is the second client of one language, not a second implementation of it. The
-[JetBrains plugin](../intellij-plugin) is the first, and the two share everything
-it makes sense to share: the whole language, and the whole chat UI.
-
 ## The A11 Flow language
 
 Each native Flow declaration has an A11 gutter marker and a Run with A11 code
@@ -124,8 +120,7 @@ An **A11** container in the activity bar with two views:
   with arbitrary JSON input, independent of the model and the gateway. Good for
   seeing what a tool actually returns.
 
-Ten tools, the same ten the JetBrains plugin has and with the same names,
-descriptions and coordinate conventions: `ide__get_active_file`,
+The ten editor tools are `ide__get_active_file`,
 `ide__get_open_editors`, `ide__get_selection`, `ide__get_file_symbols`,
 `ide__read_file`, `ide__apply_patch`, `ide__get_error_highlights`,
 `ide__rename_symbol`, `ide__find_file`, `ide__search_project`.
@@ -142,46 +137,30 @@ by the numbers in their `@@` header, and a hunk that does not match is refused w
 what is there instead: nothing is applied on a near miss, because a fuzzy match is
 how a tool silently rewrites the wrong lines.
 
-## What is shared with the JetBrains plugin, and what is not
+## Extension components
 
-**Shared, in [`../webview`](../webview).** The whole UI: the chat, the action
-explorer, the conversation list, the markdown renderer, the forms built from a port
-schema, and the `index.html` they are styled by. It is ordinary browser code behind
-six methods — `listActions`, `runAction`, `getConfig`, `readFlow`,
-`suggestOnHighlight`, `clearSuggestions` — and each editor implements those its own
-way. That seam is why one UI serves two editors.
-
-**Shared, in `cpp/a11/flow/`.** The language, and the scanner. Both editors run the
-same binary and read the same versioned envelopes
-([the formats](../doc/docs/guides/flow-tooling.md)).
-
-**Deliberately not shared.** Three things, and in each case forcing it would mean
-shipping something worse:
-
-- **The IDE tools.** `IdeTools.kt` is Kotlin against the IntelliJ platform;
-  `src/tools/` is TypeScript against VSCode's. There is no version of "reuse" here
-  that is not either running a JVM inside an extension or pretending two editors
-  have one API. What *is* shared is the descriptor JSON, which is the contract the
-  model and the UI read.
-- **The patch algorithm.** Same decisions, same test cases, two implementations,
-  because it is written against two different document APIs. The test fixtures in
-  `test/patch.test.mjs` are the cases `Patch.kt` makes.
-- **Embedded flows.** The JetBrains plugin registers a `MultiHostInjector` and the
-  platform then treats a fragment as a real document. VSCode has no equivalent, so
-  this extension colours fragments with an injection grammar and asks the language
-  about them as text, translating offsets by where the fragment starts. Same
-  capability, each platform's own means.
-
-The suggestion highlights are the fourth: the JetBrains side renders a popup of its
-own, and here a review comment is a diagnostic and its patch is a code action —
-same information, this editor's own affordance.
+- [The webview](../webview/) renders chat, conversations, the action explorer
+  and the Flow runner. [The extension host](src/views.ts) answers requests
+  over `postMessage`.
+- [Editor tools](src/tools/) use the VS Code workspace and document APIs.
+  Review comments appear as diagnostics and patches as code actions.
+- [The native Flow service](../cpp/a11/flow/) provides language analysis
+  and workspace scanning. The extension maps diagnostics for embedded
+  flows back into the host document using the
+  [tooling formats](../doc/docs/guides/flow-tooling.md).
 
 ## Build & run
 
 Prerequisites: **Node.js ≥ 20**, and a Python env with `a11` installed for the
 gateway (`pip install "a11-kit[llm]"` plus `websockets`).
 
+From the repository root, build the local A11 client and install the
+webview dependencies before bundling the extension.
+
 ```sh
+npm --prefix js ci
+npm --prefix js run build
+npm --prefix webview ci
 cd vscode-plugin
 npm ci
 npm run build          # both bundles, plus the generated grammars and index.html
@@ -256,9 +235,4 @@ Under **A11** in the settings UI:
 - What a *word means* is tested in `cpp/tests/` — one lexer, one set of
   expectations — so nothing here re-tests the language.
 
-## Status
-
-The language half is exercised end to end. The chat path follows the same
-Session/Action semantics the JetBrains plugin's tests prove and the TypeScript
-library's own tests cover, but exercising it against a real model needs a provider
-API key.
+Testing chat with a live model requires a provider API key.

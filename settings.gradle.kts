@@ -18,6 +18,4 @@ rootProject.name = "a11"
 
 includeBuild("kotlin") { name = "a11-kotlin" }
 
-includeBuild("intellij-plugin") { name = "a11-clion-plugin" }
-
 includeBuild("examples/010-websocket-echo-kotlin") { name = "a11-websocket-echo-kotlin" }

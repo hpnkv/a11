@@ -86,9 +86,9 @@ and its activity message. The model response appears above the log.
 <script type="module" src="../assets/browser-tools.js"></script>
 
 The page is
-[`js/demo/browser_tools.ts`](https://github.com/hpnkv/a11/blob/main/js/demo/browser_tools.ts). The IntelliJ plugin's
-webview does the same thing with the IDE's editor and index instead of a scene — see
-`intellij-plugin/webview/src/ideTools.ts`.
+[`js/demo/browser_tools.ts`](https://github.com/hpnkv/a11/blob/main/js/demo/browser_tools.ts).
+The [VS Code extension](https://github.com/hpnkv/a11/blob/main/vscode-plugin/src/tools/index.ts)
+exposes editor and workspace operations as tools.
 
 ## 1. Define model arguments as ports
 

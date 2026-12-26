@@ -44,7 +44,7 @@
   highlighter, the parser, the resolver, the inspector, the formatter, the
   completion **and the runtime** are native, and every surface is a frontend over
   them — the `a11 flow` CLI, the `a11._native.flow` bindings, the standalone
-  `a11-flow` binary, and the IntelliJ plugin. Nothing about the language is
+  `a11-flow` binary, and the VS Code extension. Nothing about the language is
   implemented in Python: `a11/flow/plan.py` and `a11/flow/runtime.py` are glue over
   `a11._native.flow`, and `flow.loads` is the strict door onto it.
     - The point of the move is that there is **one** implementation of each language

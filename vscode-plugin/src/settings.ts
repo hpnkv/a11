@@ -14,17 +14,7 @@
  * limitations under the License.
  */
 
-/**
- * What the page needs to reach the gateway and a provider.
- *
- * The extension holds the API key; the gateway holds no provider configuration of
- * its own. That is the same arrangement the JetBrains plugin has, and the same
- * reason: the key belongs to the person at the editor, so it lives in the editor's
- * own secret store rather than in a service anybody on the machine can reach.
- *
- * `context.secrets` is this editor's `PasswordSafe`: backed by the OS keychain, and
- * never in `settings.json` where it would end up in a dotfiles repository.
- */
+/** Read gateway and provider settings. SecretStorage holds the API key. */
 
 import * as vscode from 'vscode';
 import {listDescriptors} from './tools/index.js';
@@ -66,11 +56,7 @@ export interface A11Config {
 }
 
 /**
- * A gateway URL, completed.
- *
- * A bare `host:port` is accepted and finished, as the JetBrains setting is: a
- * person who typed what they see in `a11 gateway`'s own output should not have to
- * know the scheme or the path.
+ * Complete a bare `host:port` with the gateway's scheme and default path.
  */
 export function completeUrl(given: string): string {
   const trimmed = given.trim();

@@ -21,7 +21,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>A11</title>
   <style>
-    /* Theme variables; Kotlin overrides these from the IDE look-and-feel. */
+    /* The host supplies theme overrides. */
     :root {
       color-scheme: var(--a11-color-scheme, dark);
       --a11-bg: var(--a11-host-bg, light-dark(#f6f8fa, #0d1117));
@@ -1490,10 +1490,5 @@
 </head>
 <body>
   <div id="app"></div>
-  <!-- View selector + JS↔Kotlin bridge, substituted by A11WebView.kt. -->
-  <script>window.__A11_VIEW = "%%VIEW%%";</script>
-  <script>%%BRIDGE_JS%%</script>
-  <!-- The app bundle (esbuild IIFE), inlined by A11WebView.kt. -->
-  <script>%%APP_JS%%</script>
 </body>
 </html>

@@ -88,7 +88,7 @@ markdown_extensions:
   - pymdownx.details
   - pymdownx.snippets:
       # Lets guides embed files from the checkout verbatim -- the runnable
-      # programs under examples/, the flows under intellij-plugin/. Written
+      # programs under examples/, the flows under vscode-plugin/. Written
       # relative to this file; hooks/snippet_paths.py makes it absolute, because
       # pymdownx resolves it against the shell's cwd and not against the config.
       base_path:

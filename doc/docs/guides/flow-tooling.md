@@ -205,11 +205,8 @@ is called.
 `port-name` uses resolved bindings to distinguish ports from local variables,
 including shadowed names. Parsed declarations refine type positions and import
 aliases. Incomplete input retains lexical classifications where resolution is
-unavailable. The IntelliJ plugin renders port declarations, references, call
-argument labels and called output ports with italic emphasis. `builtin-type`
-uses the keyword palette for the entire standard type spelling, including
-its `std::` qualifier; custom
-types retain the class palette. Namespace qualifiers have their own role.
+unavailable. `builtin-type` includes the `std::` qualifier of a standard type.
+Namespace qualifiers have their own role.
 
 `lexical` contains the token's lexical type (`word`, `->`, `{`), while `kind`
 contains its semantic role. Clients that tokenize locally can use both fields.
@@ -557,14 +554,10 @@ Generated directories such as `.next`, `.vscode-test`, build trees and virtual
 environments are excluded. A limit produces a partial catalogue with the
 corresponding `reached_*_limit` flag set.
 
-The IntelliJ plugin uses separate native connections for project scans and
-editor requests. Waiting for a response or a busy connection checks IDE
-cancellation. A missing response ends the connection after five seconds;
-cancelled requests terminate their process before the connection is reused.
-
-Both editors run this on open and again after a save, and fold the result into
-the context they send. `flow.hover/v1` and `flow.definition/v1` then carry the
-origin through, which is what makes "go to declaration" leave the flow.
+VS Code scans the workspace when the language server starts and again
+when supported source files change. The server includes the origin of each
+action in `flow.hover/v1` and `flow.definition/v1` so a definition can point
+into the project's source code.
 
 ### `flow.vocabulary/v1`
 
@@ -657,10 +650,8 @@ an object, which is how the CLI renders text and SARIF from the same values.
 
 ## Native language services
 
-The language is C++: the lexer, the highlighter, the parser, the resolver, the
-inspector, the formatter, the completion and the runtime. `a11 flow`, `a11-flow`,
-the Python API and the IntelliJ plugin are frontends over it, and these formats are
-the contract between them.
+The CLI, Python API and VS Code extension use the native C++ language
+service for diagnostics, highlighting, formatting and completion.
 
 `a11.flow.loads`, `a11 flow check`, `a11 flow describe`, and the runtime use the
 same native parser and resolver. The resulting graph is the source for
@@ -668,28 +659,17 @@ diagnostics, descriptions, and execution.
 
 ## Editors
 
-Editors can delegate language analysis to the service. The repository contains
-two integrations.
-
-The **IntelliJ plugin** (`intellij-plugin/`) runs one
-`a11-flow serve --protocol json` process per IDE. Kotlin adapts the returned
-tokens, diagnostics, formatting, and completions to IntelliJ APIs. It contains no
-Flow word lists, parser, or resolver.
-
 The **VS Code extension** (`vscode-plugin/`) runs
 `a11-flow serve --protocol lsp` per window through `vscode-languageclient`. The
 server supplies diagnostics, quick fixes, semantic tokens, formatting,
 completion, hover, symbols, and definitions.
 
-Embedded Flow uses editor-specific integration. IntelliJ exposes a string
-literal as an injected-language document through `MultiHostInjector`. VS Code
-uses the generated injection grammar and sends fragment text through
-`a11flow/relay`, translating offsets from the fragment to the host document.
+For Flow in string literals, VS Code uses the generated injection grammar
+and sends fragment text through `a11flow/relay`. The extension translates
+offsets from the fragment to the host document. Without the native tool,
+the generated grammars still provide syntax highlighting.
 
-With no binary for the platform, both colour what they can and say so once.
-
-A definition that *cannot* call out — a static grammar file loaded by a highlighter
-— is **generated**:
+Generate or check the static grammars from the native vocabulary.
 
 ```sh
 a11 flow syntax                        # is the checked-in file current?
@@ -782,11 +762,9 @@ Pass `--source-root DIR` when starting `a11-flow serve` to permit source imports
 under a directory. Repeat it for multiple roots. Without approved roots,
 filesystem imports are disabled. Documents supplied in memory remain available.
 
-VS Code uses the `a11.flow.sourceRoots` array of absolute paths; restart the
-Flow language server after changing it. IntelliJ reads the JVM property
-`a11.flow.sourceRoots` or the `A11_FLOW_SOURCE_ROOTS` environment variable,
-separated with the platform's path separator. Opening a document or workspace
-does not grant import access.
+In VS Code, set `a11.flow.sourceRoots` to an array of absolute paths and
+restart the Flow language server. Opening a document or workspace does
+not grant import access.
 
 The host can set cumulative compilation limits for source bytes, tokens, nesting,
 imports, modules, names, work, and elapsed time. Time limits are cooperative

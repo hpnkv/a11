@@ -608,9 +608,7 @@ set_target_properties(a11_flow_module_codec PROPERTIES EXPORT_NAME flow_module_c
 target_link_libraries(a11_flow_module_codec PUBLIC a11::flow_lang a11::data
         PRIVATE a11::warnings)
 
-# The standalone language tool. Off where only the library is wanted (a wheel
-# build), on by default: an editor that cannot embed Python runs this, and the
-# IntelliJ plugin bundles it per platform instead of carrying language knowledge.
+# The VS Code extension runs the standalone language tool as an LSP server.
 if (A11_BUILD_FLOW_TOOL)
     add_executable(a11_flow_tool ${A11_FLOW_TOOL_SOURCES})
     add_executable(a11::flow_tool ALIAS a11_flow_tool)

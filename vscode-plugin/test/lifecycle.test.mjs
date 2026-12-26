@@ -135,6 +135,7 @@ test('the page is served with a policy in force before anything it governs', () 
   const template = read('dist/index.html');
   assert.match(template, /<head>/, 'index.html has no <head> for the policy to go in');
   assert.match(template, /%%THEME_VARS%%/, 'index.html lost its theme seam');
+  assert.doesNotMatch(template, /<script\b/i, 'the host adds nonce scripts');
 
   const source = read('src/views.ts');
   assert.match(

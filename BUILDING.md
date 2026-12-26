@@ -25,20 +25,17 @@ Run all commands from the repository root.
 
 Install JDK 21 and the native prerequisites below, then open the **repository
 root** in IDEA and load its Gradle build. The root composite imports the Kotlin
-library, IntelliJ plugin, and example 010 together. There is no need to attach
-nested Gradle projects separately. Existing projects can link the root
+library and example 010 together. Existing projects can link the root
 `build.gradle.kts` in the Gradle tool window and reload it.
 
 Use the Gradle wrapper and delegate builds and tests to Gradle. The shared
 `.run/` configurations build the Kotlin projects, run the library checks,
-launch the WebSocket echo, and launch the plugin sandbox. `Main.kt` in example
-010 is also an application entry point. The plugin's `runIde` task launches its
-configured CLion sandbox; the repository can be edited in IDEA.
+and launch the WebSocket echo. `Main.kt` in example 010 is also an
+application entry point.
 
 ```sh
 ./gradlew projects
 ./gradlew :a11-kotlin:check
-./gradlew :a11-clion-plugin:compileKotlin
 ./gradlew :a11-websocket-echo-kotlin:installDist
 ./gradlew :a11-websocket-echo-kotlin:run --console=plain
 ```

@@ -15,24 +15,9 @@
  */
 
 /**
- * Mirror the IDE tools that Kotlin exposes into a TypeScript `ActionRegistry`,
- * so the A11 `Session` can serve the gateway's reverse-dispatched tool calls.
- *
- * Each tool's schema is built dynamically from the Kotlin descriptor (no schema
- * is hard-coded here), and every handler delegates execution back to Kotlin via
- * the bridge — Kotlin remains the single source of truth. This mirrors the
- * Kotlin `IdeTools.buildRegistry()` handler shape (read the declared inputs, run
- * the tool, write its outputs back onto the declared output ports).
- *
- * Narration never reaches the model, and is not a port. A tool returns it under
- * [RUN_LOG_KEY] in its result map, and this writes it with `action.log()`: the
- * log port is not in any schema, so there is nothing for the model's tool result
- * to be built from. The gateway's LLM tool runner reads it separately from the
- * outputs, keeps it out of that result, and files it under the tool call
- * (`a11/sdk/llm_tools/runner.py`) — which is what lets the log be recorded with
- * the conversation, so a replayed transcript shows what a tool did and not merely
- * that it ran. The same values also go to [ToolRunSink], which is what the live UI
- * renders; that path needs no round trip.
+ * Register the editor's tool descriptors in the webview session. Handlers
+ * read declared inputs, dispatch through the host bridge and write the
+ * outputs. Send narration to the action log and the live tool view.
  */
 
 import {
@@ -65,12 +50,7 @@ export interface ToolActivity {
 
 export type ToolRunSink = (run: ToolActivity) => void;
 
-/**
- * The key a tool's result map carries its narration under.
- *
- * A key, not a port. Mirrors `vscode-plugin/src/tools/index.ts` and Kotlin's
- * `IdeTools`; the three have to agree, which is why it is one string named here.
- */
+/** The host returns tool narration under this key. */
 export const RUN_LOG_KEY = 'run_log';
 
 /**
@@ -113,8 +93,7 @@ function toSchema(descriptor: ActionDescriptor): ActionSchema {
     inputs,
     outputs,
   });
-  // Reproduce whatever output-to-JSON mapping Kotlin declared; which port (if
-  // any) carries the whole result is the tool's choice, not a fixed name here.
+  // Each descriptor selects which output carries the whole result.
   for (const [port, field] of Object.entries(descriptor.output_to_json_field ?? {})) {
     if (port in outputs) schema.mapOutputToJson(port, field);
   }
@@ -124,7 +103,7 @@ function toSchema(descriptor: ActionDescriptor): ActionSchema {
 /**
  * Read the tool's declared inputs, keyed by port name: a unary port yields its
  * single value, a streaming port the list of values it carried. Absent and empty
- * ports are left out, so Kotlin sees exactly what the caller sent.
+ * ports are omitted from the host request.
  */
 async function readInputs(
   action: Action,
@@ -156,7 +135,7 @@ async function readInputs(
 }
 
 /**
- * Write Kotlin's outputs onto the ports the descriptor declares: a unary port
+ * Write the editor's outputs to their declared ports. A unary port
  * takes its single value, a streaming port one value per item with the last
  * marked final, and a port the tool had nothing for is simply closed.
  *
@@ -277,14 +256,8 @@ export function buildIdeToolRegistry(
 }
 
 /**
- * Overlay each descriptor's per-port JSON Schema onto the model's tool
- * definitions.
- *
- * A JS `ActionPortSchema` carries only a MIME type, so `ToolAdapter` describes a
- * `request` port as a bare `{"type": "object"}` and the model never learns its
- * fields. Kotlin ships the request DTO's real JSON Schema in the descriptor
- * (`IdeTools.port`), so splice it in here — the Kotlin session path gets the
- * same schemas straight from `ActionPortSchema.jsonSchema`.
+ * Apply the host's per-port JSON Schema to the model's tool definitions
+ * so object inputs include their declared fields.
  */
 export function applyPortSchemas(
   definitions: ToolDefinition[],

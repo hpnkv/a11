@@ -15,17 +15,8 @@
  */
 
 /**
- * Which strings are flows, and where each one's text runs.
- *
- * Its own module, with nothing from the editor in it, because this is where an
- * off-by-one would do real damage and it is a fact about a string: every
- * diagnostic, completion and hover inside a fragment is placed by adding the
- * fragment's start offset, so a span one character out puts every squiggle in the
- * file one character out. Text in, spans out, checkable with no editor running.
- *
- * The rule is the one the JetBrains injector uses — a string whose first real word
- * is `flow`, followed by a name and a `{` — so the same fragment is recognised in
- * both editors, and prose merely mentioning a flow is recognised in neither.
+ * Find embedded Flow source in UTF-16 offsets. Diagnostics, completions
+ * and hover positions share the same fragment start.
  */
 
 const {FLOW_FRAGMENT_PATTERN}: {FLOW_FRAGMENT_PATTERN: string} =

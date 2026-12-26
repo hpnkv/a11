@@ -39,6 +39,7 @@
 #include "a11/stores/chunk_store.h"
 #include "a11/stores/chunk_store_reader.h"
 #include "a11/stores/chunk_store_writer.h"
+#include "a11/stores/local_chunk_store.h"
 #include "python/bindings.h"
 #include "python/casters.h"
 #include "python/interop.h"
@@ -508,6 +509,344 @@ void BindNodes(py::module_& module) {
           },
           "Internal helper: whether the reader options are ordered.")
       .def(
+          "_put_chunk_coro",
+          [](py::handle py_self, data::Chunk chunk,
+             std::optional<std::uint32_t> seq, bool final)
+              -> py::typing::Optional<
+                  py::typing::Union<PyAwaitable<PyFuture<std::uint32_t>>,
+                                    py::tuple>> {
+            py::object loop = TryGetRunningLoop();
+            if (!loop) {
+              return py::none();
+            }
+            auto self = py_self.cast<std::shared_ptr<nodes::AsyncNode>>();
+            absl::StatusOr<std::shared_ptr<stores::ChunkStoreWriter>> writer;
+            stores::ChunkStoreWrite write;
+            std::optional<absl::StatusOr<a11::Unit>> admitted_result;
+            WithoutGil([&] {
+              writer = self->writer();
+              if (!writer.ok()) {
+                return;
+              }
+              write =
+                  (*writer)->EnqueueChunk(std::move(chunk), seq, final, false);
+              if (write.admitted.IsReady()) {
+                admitted_result.emplace(write.admitted.Await());
+                if (!admitted_result->ok()) {
+                  write.confirmation.Cancel().IgnoreError();
+                }
+              }
+            });
+            if (!writer.ok()) {
+              return MakeFastCoroutineError(writer.status());
+            }
+            if (admitted_result.has_value() && !admitted_result->ok()) {
+              return MakeFastCoroutineError(admitted_result->status());
+            }
+            py::object confirmation =
+                write.confirmation.TryGetReady() != nullptr
+                    ? FutureToPython(std::move(write.confirmation))
+                    : future_internal::FutureToPythonNodeFlushingPendingConverted(
+                          loop, py_self, std::move(write.confirmation),
+                          [](const std::uint32_t& value) -> py::object {
+                            return future_internal::DefaultToPython(value);
+                          });
+            if (admitted_result.has_value()) {
+              ScheduleWriterEnsureStarted(py_self, *writer, loop);
+              return MakeFastCoroutineValue(confirmation);
+            }
+            py::object admission = FutureToPython(std::move(write.admitted));
+            return py::make_tuple(std::move(confirmation),
+                                  std::move(admission));
+          },
+          "Internal helper: enqueue a chunk and return a pooled C coroutine "
+          "resolving to the confirmation Future, or (confirmation, admission) "
+          "when backpressured.",
+          py::arg("chunk"), py::arg("seq") = std::nullopt,
+          py::arg("final") = false)
+      .def(
+          "_put_chunks_and_finalize",
+          [](const std::shared_ptr<nodes::AsyncNode>& self,
+             std::vector<data::Chunk> chunks)
+              -> py::typing::Union<PyAwaitable<py::none>, py::tuple> {
+            if (chunks.empty()) {
+              return FutureToFastCoroutine(WithoutGil([&] {
+                return self->Finalize(
+                    nodes::FinalizeOptions{.wait = true, .close = true});
+              }));
+            }
+            size_t pending_index = chunks.size();
+            a11::Future<std::uint32_t> pending_put;
+            a11::Task final_task;
+            absl::Status error;
+            WithoutGil([&] {
+              const size_t last = chunks.size() - 1;
+              for (size_t i = 0; i < last; ++i) {
+                a11::Future<std::uint32_t> put =
+                    self->PutChunk(std::move(chunks[i]));
+                const absl::StatusOr<std::uint32_t>* ready = put.TryGetReady();
+                if (ready == nullptr) {
+                  pending_index = i;
+                  pending_put = std::move(put);
+                  return;
+                }
+                if (!ready->ok()) {
+                  error = ready->status();
+                  return;
+                }
+              }
+              final_task = self->Finalize(
+                  std::move(chunks[last]),
+                  nodes::FinalizeOptions{.wait = true, .close = true});
+            });
+            if (!error.ok()) {
+              return MakeFastCoroutineError(error);
+            }
+            if (pending_index < chunks.size()) {
+              return py::make_tuple(
+                  pending_index, FutureToPython(std::move(pending_put)));
+            }
+            return FutureToFastCoroutine(std::move(final_task));
+          },
+          "Internal helper: write a batch of chunks and finalize with wait.",
+          py::arg("chunks"))
+      .def(
+          "_next_logical_decode_fast",
+          [](const std::shared_ptr<nodes::AsyncNode>& self) -> py::tuple {
+            a11::Future<std::optional<data::NodeFragment>> fut = WithoutGil([&] {
+              return self->NextLogicalFragment(absl::InfiniteDuration());
+            });
+            const absl::StatusOr<std::optional<data::NodeFragment>>* ready =
+                fut.TryGetReady();
+            if (ready == nullptr) {
+              py::object loop = TryGetRunningLoop();
+              if (!loop) {
+                return py::make_tuple(
+                    3, MakeLazyAwaitable(
+                           py::cpp_function([fut = std::move(fut)]() mutable {
+                             return FutureToPython(std::move(fut));
+                           })));
+              }
+              return py::make_tuple(3, FutureToPython(std::move(fut)));
+            }
+            if (!ready->ok()) {
+              ThrowStatus(ready->status());
+            }
+            if (!(*ready)->has_value()) {
+              return py::make_tuple(0);
+            }
+            const data::NodeFragment& frag = ***ready;
+            if (const auto* chunk = std::get_if<data::Chunk>(&frag.data);
+                chunk != nullptr && !chunk->IsNull() && chunk->ref.empty() &&
+                !chunk->HasObject() && !data::IsStatusChunk(*chunk)) {
+              const std::string mime = chunk->GetMimetype();
+              if (!mime.empty()) {
+                return py::make_tuple(
+                    2, py::str(mime),
+                    py::bytes(chunk->data.data(), chunk->data.size()));
+              }
+            }
+            return py::make_tuple(1, py::cast(frag));
+          },
+          "Internal helper: read next logical fragment as (2, mime, bytes) "
+          "when plain, (0,) at EOS, (1, fragment), or (3, future).")
+      .def(
+          "_next_fragment_coro",
+          [](const std::shared_ptr<nodes::AsyncNode>& self,
+             const py::typing::Optional<NativeDuration>& timeout)
+              -> PyAwaitable<std::optional<data::NodeFragment>> {
+            absl::StatusOr<absl::Duration> converted =
+                DurationFromPython(timeout);
+            if (!converted.ok()) {
+              return PyAwaitable<std::optional<data::NodeFragment>>(
+                  MakeFastCoroutineError(converted.status()));
+            }
+            return FutureToFastCoroutine(
+                WithoutGil([&] { return self->NextFragment(*converted); }));
+          },
+          "Internal helper: fast-coroutine next_fragment.",
+          py::arg("timeout") = py::none())
+      .def(
+          "_next_chunk_coro",
+          [](const std::shared_ptr<nodes::AsyncNode>& self,
+             const py::typing::Optional<NativeDuration>& timeout)
+              -> PyAwaitable<std::optional<data::Chunk>> {
+            absl::StatusOr<absl::Duration> converted =
+                DurationFromPython(timeout);
+            if (!converted.ok()) {
+              return PyAwaitable<std::optional<data::Chunk>>(
+                  MakeFastCoroutineError(converted.status()));
+            }
+            return FutureToFastCoroutine(
+                WithoutGil([&] { return self->NextChunk(*converted); }));
+          },
+          "Internal helper: fast-coroutine next_chunk.",
+          py::arg("timeout") = py::none())
+      .def(
+          "_next_fragments_coro",
+          [](const std::shared_ptr<nodes::AsyncNode>& self, size_t limit,
+             const py::typing::Optional<NativeDuration>& timeout)
+              -> PyAwaitable<std::vector<std::optional<data::NodeFragment>>> {
+            absl::StatusOr<absl::Duration> converted =
+                DurationFromPython(timeout);
+            if (!converted.ok()) {
+              return PyAwaitable<
+                  std::vector<std::optional<data::NodeFragment>>>(
+                  MakeFastCoroutineError(converted.status()));
+            }
+            return FutureToFastCoroutine(WithoutGil(
+                [&] { return self->NextFragments(limit, *converted); }));
+          },
+          "Internal helper: fast-coroutine next_fragments.", py::arg("limit"),
+          py::arg("timeout") = py::none())
+      .def(
+          "_finalize_coro",
+          [](const std::shared_ptr<nodes::AsyncNode>& self,
+             const std::optional<data::Chunk>& chunk,
+             std::optional<std::uint32_t> seq, bool wait, bool close) {
+            const nodes::FinalizeOptions options{
+                .wait = wait, .close = close, .seq = seq};
+            return FutureToFastCoroutine(WithoutGil([&] {
+              return chunk.has_value() ? self->Finalize(*chunk, options)
+                                       : self->Finalize(options);
+            }));
+          },
+          "Internal helper: fast-coroutine finalize.",
+          py::arg("chunk") = std::nullopt, py::arg("seq") = std::nullopt,
+          py::arg("wait") = false, py::arg("close") = true)
+      .def(
+          "_close_coro",
+          [](const std::shared_ptr<nodes::AsyncNode>& self) {
+            return FutureToFastCoroutine(
+                WithoutGil([&] { return self->Close(); }));
+          },
+          "Internal helper: fast-coroutine close.")
+      .def(
+          "_consume_logical_fast",
+          [](const std::shared_ptr<nodes::AsyncNode>& self,
+             const py::typing::Optional<NativeDuration>& timeout,
+             bool allow_none, bool want_plain_bytes) -> py::tuple {
+            absl::StatusOr<absl::Duration> converted =
+                DurationFromPython(timeout);
+            if (!converted.ok()) {
+              ThrowStatus(converted.status());
+            }
+            bool ordered = false;
+            a11::Future<std::optional<data::NodeFragment>> pending_fut;
+            bool need_async = false;
+            bool have_first = false;
+            absl::Status sync_error;
+            std::optional<data::NodeFragment> result_fragment;
+            WithoutGil([&] {
+              ordered = self->GetReaderOptions().ordered;
+              if (!ordered) {
+                sync_error = absl::FailedPreconditionError(
+                    "consume() requires an ordered reader.");
+                return;
+              }
+              auto read_next_value =
+                  [&](std::optional<data::NodeFragment>* out) -> bool {
+                while (true) {
+                  a11::Future<std::optional<data::NodeFragment>> fut =
+                      self->NextLogicalFragment(*converted);
+                  const absl::StatusOr<std::optional<data::NodeFragment>>*
+                      ready = fut.TryGetReady();
+                  if (ready == nullptr) {
+                    pending_fut = std::move(fut);
+                    need_async = true;
+                    return false;
+                  }
+                  if (!ready->ok()) {
+                    sync_error = ready->status();
+                    return false;
+                  }
+                  if (!(*ready)->has_value()) {
+                    out->reset();
+                    return true;
+                  }
+                  const data::NodeFragment& frag = ***ready;
+                  absl::StatusOr<const data::Chunk*> chunk = frag.GetChunk();
+                  if (!chunk.ok()) {
+                    sync_error = chunk.status();
+                    return false;
+                  }
+                  if (!(*chunk)->IsNull()) {
+                    *out = frag;
+                    return true;
+                  }
+                  if (!frag.continued) {
+                    out->reset();
+                    return true;
+                  }
+                }
+              };
+              if (!read_next_value(&result_fragment)) {
+                return;
+              }
+              if (!result_fragment.has_value()) {
+                if (!allow_none) {
+                  sync_error = absl::FailedPreconditionError(
+                      "AsyncNode is empty at the current reader offset.");
+                }
+                return;
+              }
+              have_first = true;
+              std::optional<data::NodeFragment> second;
+              if (!read_next_value(&second)) {
+                return;
+              }
+              if (second.has_value()) {
+                sync_error = absl::FailedPreconditionError(
+                    "A consumed node contains more than one logical value.");
+                return;
+              }
+              if (!self->LogicalSawFinal()) {
+                sync_error = absl::FailedPreconditionError(
+                    "A consumed node requires a final fragment.");
+                return;
+              }
+            });
+            if (!sync_error.ok()) {
+              ThrowStatus(sync_error);
+            }
+            if (!need_async) {
+              if (!result_fragment.has_value()) {
+                return py::make_tuple(0, py::none());
+              }
+              if (want_plain_bytes) {
+                if (const auto* chunk =
+                        std::get_if<data::Chunk>(&result_fragment->data);
+                    chunk != nullptr && chunk->ref.empty() &&
+                    !chunk->HasObject() && !data::IsStatusChunk(*chunk)) {
+                  const std::string mime = chunk->GetMimetype();
+                  if (!mime.empty()) {
+                    return py::make_tuple(
+                        2, py::str(mime),
+                        py::bytes(chunk->data.data(), chunk->data.size()));
+                  }
+                }
+              }
+              return py::make_tuple(1, py::cast(std::move(*result_fragment)));
+            }
+            py::object pending_obj;
+            if (!TryGetRunningLoop()) {
+              pending_obj = MakeLazyAwaitable(
+                  py::cpp_function([fut = std::move(pending_fut)]() mutable {
+                    return FutureToPython(std::move(fut));
+                  }));
+            } else {
+              pending_obj = FutureToPython(std::move(pending_fut));
+            }
+            if (have_first && result_fragment.has_value()) {
+              return py::make_tuple(3, py::cast(std::move(*result_fragment)),
+                                    std::move(pending_obj));
+            }
+            return py::make_tuple(3, py::none(), std::move(pending_obj));
+          },
+          "Internal helper: fast-path consume for a ready logical fragment.",
+          py::arg("timeout") = py::none(), py::arg("allow_none") = false,
+          py::arg("want_plain_bytes") = false)
+      .def(
           "_enqueue_chunk",
           [](py::handle py_self, data::Chunk chunk,
              std::optional<std::uint32_t> seq, bool final) {
@@ -572,7 +911,8 @@ void BindNodes(py::module_& module) {
           "_finalize_fast",
           [](const std::shared_ptr<nodes::AsyncNode>& self,
              const std::optional<data::Chunk>& chunk,
-             std::optional<std::uint32_t> seq, bool wait, bool close) {
+             std::optional<std::uint32_t> seq, bool wait, bool close)
+              -> py::typing::Optional<PyFuture<py::none>> {
             const nodes::FinalizeOptions options{
                 .wait = wait, .close = close, .seq = seq};
             return FutureOrValueToPython(WithoutGil([&] {
@@ -585,7 +925,8 @@ void BindNodes(py::module_& module) {
           py::arg("wait") = false, py::arg("close") = true)
       .def(
           "_close_fast",
-          [](const std::shared_ptr<nodes::AsyncNode>& self) {
+          [](const std::shared_ptr<nodes::AsyncNode>& self)
+              -> py::typing::Optional<PyFuture<py::none>> {
             return FutureOrValueToPython(
                 WithoutGil([&] { return self->Close(); }));
           },
@@ -593,7 +934,9 @@ void BindNodes(py::module_& module) {
       .def(
           "_next_fragment_fast",
           [](const std::shared_ptr<nodes::AsyncNode>& self,
-             const py::typing::Optional<NativeDuration>& timeout) {
+             const py::typing::Optional<NativeDuration>& timeout)
+              -> py::typing::Union<std::optional<data::NodeFragment>,
+                                   PyFuture<std::optional<data::NodeFragment>>> {
             absl::StatusOr<absl::Duration> converted =
                 DurationFromPython(timeout);
             if (!converted.ok()) {
@@ -607,7 +950,9 @@ void BindNodes(py::module_& module) {
       .def(
           "_next_chunk_fast",
           [](const std::shared_ptr<nodes::AsyncNode>& self,
-             const py::typing::Optional<NativeDuration>& timeout) {
+             const py::typing::Optional<NativeDuration>& timeout)
+              -> py::typing::Union<std::optional<data::Chunk>,
+                                   PyFuture<std::optional<data::Chunk>>> {
             absl::StatusOr<absl::Duration> converted =
                 DurationFromPython(timeout);
             if (!converted.ok()) {
@@ -621,7 +966,9 @@ void BindNodes(py::module_& module) {
       .def(
           "_next_logical_fragment_fast",
           [](const std::shared_ptr<nodes::AsyncNode>& self,
-             const py::typing::Optional<NativeDuration>& timeout) {
+             const py::typing::Optional<NativeDuration>& timeout)
+              -> py::typing::Union<std::optional<data::NodeFragment>,
+                                   PyFuture<std::optional<data::NodeFragment>>> {
             absl::StatusOr<absl::Duration> converted =
                 DurationFromPython(timeout);
             if (!converted.ok()) {
@@ -635,7 +982,10 @@ void BindNodes(py::module_& module) {
       .def(
           "_next_logical_fragments_fast",
           [](const std::shared_ptr<nodes::AsyncNode>& self, size_t limit,
-             const py::typing::Optional<NativeDuration>& timeout) {
+             const py::typing::Optional<NativeDuration>& timeout)
+              -> py::typing::Union<
+                  std::vector<std::optional<data::NodeFragment>>,
+                  PyFuture<std::vector<std::optional<data::NodeFragment>>>> {
             absl::StatusOr<absl::Duration> converted =
                 DurationFromPython(timeout);
             if (!converted.ok()) {
@@ -899,6 +1249,17 @@ void BindNodes(py::module_& module) {
           [](nodes::AsyncNode& self) { WithoutGil([&] { self.Cancel(); }); },
           "Cancels both the reader and the writer, tearing down all pending "
           "streaming operations on the node at once.");
+
+  module.def(
+      "_create_local_async_node",
+      [](std::string node_id) {
+        std::shared_ptr<stores::LocalChunkStore> store = ValueOrThrow(
+            stores::LocalChunkStore::CreateShared(std::move(node_id)));
+        return ValueOrThrow(nodes::AsyncNode::CreateShared(std::move(store)));
+      },
+      "Internal helper: create a default AsyncNode backed by a "
+      "LocalChunkStore.",
+      py::arg("node_id"));
 }
 
 }  // namespace a11::python

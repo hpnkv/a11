@@ -359,5 +359,319 @@ TEST(LocalChunkStoreTest, ClearedRangesPreserveReferencesAndSequenceBoundary) {
   EXPECT_TRUE(absl::IsDataLoss(store->Get(4).Await().status()));
 }
 
+TEST(LocalChunkStoreTest, DefaultRetentionPolicyIsReplayable) {
+  auto store = *LocalChunkStore::CreateShared("default-replayable");
+  EXPECT_EQ(store->GetRetentionPolicy(), RetentionPolicy::kReplayable);
+  ASSERT_TRUE(
+      store->PutMany({Fragment(0), Fragment(1), Fragment(2), Fragment(3, true)})
+          .Await()
+          .ok());
+  store->ConsumeThrough(2);
+  EXPECT_EQ(store->LivePayloadCount(), 4);
+  for (std::uint32_t seq = 0; seq < 4; ++seq) {
+    auto got = store->Get(seq).Await();
+    ASSERT_TRUE(got.ok()) << got.status();
+    EXPECT_EQ(std::get<data::Chunk>(got->data).data, std::to_string(seq));
+  }
+}
+
+TEST(LocalChunkStoreTest, ConsumeOnceReleasesPayloadsAndWakesGapWaiters) {
+  auto store = *LocalChunkStore::CreateShared("consume-once-store");
+  store->SetRetentionPolicy(RetentionPolicy::kConsumeOnce);
+  EXPECT_EQ(store->GetRetentionPolicy(), RetentionPolicy::kConsumeOnce);
+
+  auto registry = std::make_shared<data::SerializationRegistry>(true);
+  auto obj0 =
+      data::MakeChunkObject(std::string(1024, 'a'), "bytes",
+                            std::string(data::kBytesMimetype), registry);
+  auto obj2 =
+      data::MakeChunkObject(std::string(1024, 'c'), "bytes",
+                            std::string(data::kBytesMimetype), registry);
+  std::weak_ptr<const data::ChunkObject> held0 = obj0.object;
+  std::weak_ptr<const data::ChunkObject> held2 = obj2.object;
+
+  ASSERT_TRUE(
+      store
+          ->PutMany({data::NodeFragment{
+                         .data = std::move(obj0), .seq = 0, .continued = true},
+                     Fragment(1),
+                     data::NodeFragment{
+                         .data = std::move(obj2), .seq = 2, .continued = true},
+                     Fragment(4)})
+          .Await()
+          .ok());
+  EXPECT_EQ(store->LivePayloadCount(), 4);
+  EXPECT_FALSE(held0.expired());
+  EXPECT_FALSE(held2.expired());
+
+  // Waiter on gap seq 3 must wake once ConsumeThrough advances past 3.
+  auto gap_waiter = store->Get(3, absl::Now() + absl::Seconds(5));
+  ASSERT_FALSE(gap_waiter.IsReady());
+
+  store->ConsumeThrough(2);
+  EXPECT_TRUE(held0.expired());
+  EXPECT_TRUE(held2.expired());
+  EXPECT_EQ(store->LivePayloadCount(), 1);
+  EXPECT_TRUE(absl::IsFailedPrecondition(store->Get(0).Await().status()));
+  EXPECT_TRUE(absl::IsFailedPrecondition(store->Get(1).Await().status()));
+  EXPECT_TRUE(absl::IsFailedPrecondition(store->Get(2).Await().status()));
+  EXPECT_TRUE(
+      absl::IsFailedPrecondition(store->GetByArrivalOrder(0).Await().status()));
+  EXPECT_TRUE(
+      absl::IsFailedPrecondition(store->Put(Fragment(1)).Await().status()));
+  EXPECT_FALSE(gap_waiter.IsReady());
+
+  // Older watermark is an idempotent no-op; seq 4 remains readable.
+  store->ConsumeThrough(1);
+  auto seq4 = store->Get(4).Await();
+  ASSERT_TRUE(seq4.ok()) << seq4.status();
+  EXPECT_EQ(std::get<data::Chunk>(seq4->data).data, "4");
+
+  store->ConsumeThrough(3);
+  auto woken = gap_waiter.Await(absl::Now() + absl::Seconds(5));
+  EXPECT_TRUE(absl::IsFailedPrecondition(woken.status())) << woken.status();
+
+  store->ConsumeThrough(4);
+  EXPECT_EQ(store->LivePayloadCount(), 0);
+}
+
+TEST(LocalChunkStoreTest, ConsumeOnceCompactsOutOfOrderArrivalsAndClearedRuns) {
+  auto store = *LocalChunkStore::CreateShared("consume-once-compact");
+  store->SetRetentionPolicy(RetentionPolicy::kConsumeOnce);
+
+  constexpr std::uint32_t kPairs = 256;
+  for (std::uint32_t pair = 0; pair < kPairs; ++pair) {
+    const std::uint32_t first = pair * 2;
+    ASSERT_TRUE(
+        store->PutMany({Fragment(first + 1), Fragment(first)}).Await().ok());
+    if (pair == 0) {
+      ASSERT_TRUE(store->ClearData(0).Await().ok());
+      ASSERT_TRUE(store->ClearData(1).Await().ok());
+    }
+    store->ConsumeThrough(first + 1);
+    EXPECT_EQ(store->LivePayloadCount(), 0);
+  }
+  EXPECT_TRUE(absl::IsFailedPrecondition(store->Get(0).Await().status()));
+  EXPECT_TRUE(
+      absl::IsFailedPrecondition(store->GetByArrivalOrder(0).Await().status()));
+  EXPECT_TRUE(absl::IsFailedPrecondition(
+      store->GetSeqForArrivalOrder(0).Await().status()));
+
+  ASSERT_TRUE(store->Put(Fragment(kPairs * 2, true)).Await().ok());
+  EXPECT_EQ(store->LivePayloadCount(), 1);
+  auto tail = store->GetByArrivalOrder(kPairs * 2).Await();
+  ASSERT_TRUE(tail.ok()) << tail.status();
+  EXPECT_EQ(tail->seq, kPairs * 2);
+}
+
+TEST(LocalChunkStoreTest, ConsumeOnceNextReclaimsStreamedPayloads) {
+  auto store = *LocalChunkStore::CreateShared("consume-once-next");
+  store->SetRetentionPolicy(RetentionPolicy::kConsumeOnce);
+
+  constexpr std::uint32_t kCount = 1024;
+  constexpr std::uint32_t kBatch = 32;
+  std::uint32_t seen = 0;
+  for (std::uint32_t base = 0; base < kCount; base += kBatch) {
+    std::vector<data::NodeFragment> batch;
+    batch.reserve(kBatch);
+    for (std::uint32_t offset = 0; offset < kBatch; ++offset) {
+      const std::uint32_t seq = base + offset;
+      batch.push_back(Fragment(seq, seq + 1 == kCount));
+    }
+    ASSERT_TRUE(store->PutMany(std::move(batch)).Await().ok());
+    auto read = store->Next(absl::Now() + absl::Seconds(5), kBatch).Await();
+    ASSERT_TRUE(read.ok()) << read.status();
+    for (const auto& item : *read) {
+      if (!item.has_value()) {
+        continue;
+      }
+      EXPECT_EQ(item->seq, seen);
+      ++seen;
+    }
+    EXPECT_EQ(store->LivePayloadCount(), 0);
+  }
+  EXPECT_EQ(seen, kCount);
+  EXPECT_EQ(*store->Size().Await(), kCount);
+  EXPECT_TRUE(absl::IsFailedPrecondition(store->Get(0).Await().status()));
+}
+
+TEST(LocalChunkStoreTest, CompactFootprintBounds) {
+  EXPECT_LE(sizeof(data::Chunk), 80U);
+  EXPECT_LE(sizeof(data::NodeRef), 64U);
+  EXPECT_LE(sizeof(data::NodeFragment), 128U);
+  EXPECT_LE(sizeof(LocalChunkStore), 216U);
+}
+
+TEST(LocalChunkStoreTest, BoxedOptionalValueSemantics) {
+  data::BoxedOptional<data::ChunkMetadata> empty;
+  EXPECT_FALSE(empty.has_value());
+  EXPECT_FALSE(static_cast<bool>(empty));
+  EXPECT_EQ(empty, std::nullopt);
+  EXPECT_EQ(std::nullopt, empty);
+  EXPECT_EQ(empty, std::optional<data::ChunkMetadata>{});
+  EXPECT_EQ(
+      empty.value_or(data::ChunkMetadata{.mimetype = "fallback"}).mimetype,
+      "fallback");
+
+  data::ChunkMetadata meta{.mimetype = "text/plain"};
+  ASSERT_TRUE(meta.SetAttribute("k", "v").ok());
+  data::BoxedOptional<data::ChunkMetadata> boxed(meta);
+  ASSERT_TRUE(boxed.has_value());
+  EXPECT_EQ(boxed, meta);
+  EXPECT_EQ(meta, boxed);
+  EXPECT_EQ(boxed, std::optional<data::ChunkMetadata>(meta));
+  EXPECT_NE(boxed, std::nullopt);
+
+  // Copy is independent (deep copy).
+  data::BoxedOptional<data::ChunkMetadata> copied = boxed;
+  EXPECT_EQ(copied, boxed);
+  copied->mimetype = "application/json";
+  EXPECT_NE(copied, boxed);
+  EXPECT_EQ(boxed->mimetype, "text/plain");
+  EXPECT_EQ(copied->mimetype, "application/json");
+
+  // Implicit conversion to std::optional<T> and assignment from optional / {}.
+  std::optional<data::ChunkMetadata> as_opt = boxed;
+  ASSERT_TRUE(as_opt.has_value());
+  EXPECT_EQ(*as_opt, meta);
+
+  copied = std::move(as_opt);
+  EXPECT_EQ(copied, boxed);
+
+  data::BoxedOptional<data::ChunkMetadata> moved = std::move(copied);
+  EXPECT_EQ(moved, boxed);
+
+  moved = {};
+  EXPECT_FALSE(moved.has_value());
+  moved.emplace(data::ChunkMetadata{.mimetype = "image/png"});
+  ASSERT_TRUE(moved.has_value());
+  EXPECT_EQ(moved->mimetype, "image/png");
+  moved.reset();
+  EXPECT_FALSE(moved.has_value());
+
+  // Boxed NodeRef::storage round-trips cleanly.
+  data::NodeRef ref{
+      .id = "n",
+      .offset = 2,
+      .length = 5,
+      .storage = data::StorageIdentity{.id = "durable"},
+  };
+  data::NodeRef ref_copy = ref;
+  EXPECT_EQ(ref, ref_copy);
+  ref_copy.storage->id = "other";
+  EXPECT_NE(ref, ref_copy);
+  EXPECT_EQ(ref.storage->id, "durable");
+}
+
+TEST(LocalChunkStoreTest, BoxedNodeRefInlineAndOverflowAndForget) {
+  auto store = *LocalChunkStore::CreateShared("boxed-noderef");
+  const data::NodeRef ref0{
+      .id = "target0",
+      .offset = 0,
+      .length = 3,
+      .storage = data::StorageIdentity{.id = "s0"},
+  };
+  const data::NodeRef ref1{
+      .id = "target1",
+      .offset = 4,
+      .length = std::nullopt,
+      .storage = std::nullopt,
+  };
+  ASSERT_TRUE(
+      store->Put(data::NodeFragment{.data = ref0, .seq = 0, .continued = true})
+          .Await()
+          .ok());
+  ASSERT_TRUE(
+      store->Put(data::NodeFragment{.data = ref1, .seq = 1, .continued = false})
+          .Await()
+          .ok());
+  EXPECT_EQ(store->LivePayloadCount(), 2U);
+
+  auto got0 = store->Get(0).Await();
+  ASSERT_TRUE(got0.ok()) << got0.status();
+  EXPECT_EQ(std::get<data::NodeRef>(got0->data), ref0);
+  EXPECT_TRUE(got0->continued);
+
+  auto got1 = store->GetByArrivalOrder(1).Await();
+  ASSERT_TRUE(got1.ok()) << got1.status();
+  EXPECT_EQ(std::get<data::NodeRef>(got1->data), ref1);
+  EXPECT_FALSE(got1->continued);
+
+  auto forgotten = store->ForgetData(0).Await();
+  ASSERT_TRUE(forgotten.ok()) << forgotten.status();
+  EXPECT_EQ(std::get<data::NodeRef>(forgotten->data), ref0);
+  EXPECT_EQ(store->LivePayloadCount(), 1U);
+}
+
+TEST(LocalChunkStoreTest, SequentialThenOutOfOrderTransitionsArrivalRuns) {
+  auto store = *LocalChunkStore::CreateShared("seq-to-ooo");
+  // First two puts stay on the sequential fast path (arrival == seq).
+  ASSERT_TRUE(store->Put(Fragment(0)).Await().ok());
+  ASSERT_TRUE(store->Put(Fragment(1)).Await().ok());
+  EXPECT_EQ(*store->GetSeqForArrivalOrder(0).Await(), 0U);
+  EXPECT_EQ(*store->GetSeqForArrivalOrder(1).Await(), 1U);
+
+  // Out-of-order put materializes the sequential prefix + new run in ColdState.
+  ASSERT_TRUE(store->Put(Fragment(4)).Await().ok());
+  ASSERT_TRUE(store->Put(Fragment(5, true)).Await().ok());
+  ASSERT_TRUE(store->Put(Fragment(2)).Await().ok());
+  ASSERT_TRUE(store->Put(Fragment(3)).Await().ok());
+
+  const std::vector<std::uint32_t> expected_order{0, 1, 4, 5, 2, 3};
+  for (size_t arrival = 0; arrival < expected_order.size(); ++arrival) {
+    EXPECT_EQ(*store->GetSeqForArrivalOrder(arrival).Await(),
+              expected_order[arrival]);
+    auto frag = store->GetByArrivalOrder(arrival).Await();
+    ASSERT_TRUE(frag.ok()) << frag.status();
+    EXPECT_EQ(frag->seq, expected_order[arrival]);
+  }
+}
+
+TEST(LocalChunkStoreTest, StacklessNextHandlesPartialCancelAndTimeout) {
+  auto store = *LocalChunkStore::CreateShared("stackless-next");
+
+  // Partial collection followed by cancellation returns already-collected items.
+  ASSERT_TRUE(store->Put(Fragment(0)).Await().ok());
+  auto pending_cancel = store->Next(absl::InfiniteFuture(), 3);
+  EXPECT_FALSE(pending_cancel.IsReady());
+  ASSERT_TRUE(pending_cancel.Cancel().ok());
+  auto cancelled_result = pending_cancel.Await(absl::Now() + absl::Seconds(5));
+  ASSERT_TRUE(cancelled_result.ok()) << cancelled_result.status();
+  ASSERT_EQ(cancelled_result->size(), 1U);
+  ASSERT_TRUE((*cancelled_result)[0].has_value());
+  EXPECT_EQ((*cancelled_result)[0]->seq, 0U);
+
+  // Empty wait followed by cancellation yields CancelledError.
+  auto empty_cancel = store->Next(absl::InfiniteFuture(), 2);
+  EXPECT_FALSE(empty_cancel.IsReady());
+  ASSERT_TRUE(empty_cancel.Cancel().ok());
+  EXPECT_TRUE(absl::IsCancelled(
+      empty_cancel.Await(absl::Now() + absl::Seconds(5)).status()));
+
+  // Partial collection followed by deadline expiry returns collected items.
+  ASSERT_TRUE(store->Put(Fragment(1)).Await().ok());
+  auto partial_timeout = store->Next(absl::Now() + absl::Milliseconds(10), 3);
+  auto timeout_result = partial_timeout.Await(absl::Now() + absl::Seconds(5));
+  ASSERT_TRUE(timeout_result.ok()) << timeout_result.status();
+  ASSERT_EQ(timeout_result->size(), 1U);
+  ASSERT_TRUE((*timeout_result)[0].has_value());
+  EXPECT_EQ((*timeout_result)[0]->seq, 1U);
+
+  // Full batch wakeup across multiple puts.
+  auto multi = store->Next(absl::Now() + absl::Seconds(5), 2);
+  EXPECT_FALSE(multi.IsReady());
+  ASSERT_TRUE(store->Put(Fragment(2)).Await().ok());
+  EXPECT_FALSE(multi.IsReady());
+  ASSERT_TRUE(store->Put(Fragment(3, true)).Await().ok());
+  auto completed = multi.Await(absl::Now() + absl::Seconds(5));
+  ASSERT_TRUE(completed.ok()) << completed.status();
+  ASSERT_EQ(completed->size(), 3U);
+  ASSERT_TRUE((*completed)[0].has_value());
+  ASSERT_TRUE((*completed)[1].has_value());
+  EXPECT_EQ((*completed)[0]->seq, 2U);
+  EXPECT_EQ((*completed)[1]->seq, 3U);
+  EXPECT_FALSE((*completed)[2].has_value());
+}
+
 }  // namespace
 }  // namespace a11::stores

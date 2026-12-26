@@ -105,9 +105,12 @@ struct ChunkStoreReaderOptions {
  *
  * A reader pulls `data::NodeFragment` values out of a store, prefetching ahead
  * into a bounded buffer per its `ChunkStoreReaderOptions`. A background pump
- * fetches fragments; callers await Next() to consume them. It is a first-class
- * object that can be driven directly, though most code reaches one through a
- * node. State is reference-counted and held via shared_ptr.
+ * fetches fragments; callers await Next() to consume them. Ordered,
+ * non-popping readers starting at offset zero automatically notify
+ * `ChunkStore::ConsumeThrough()` after delivering fragments when the store
+ * uses `RetentionPolicy::kConsumeOnce`. It is a first-class object that can be
+ * driven directly, though most code reaches one through a node. State is
+ * reference-counted and held via shared_ptr.
  */
 class ChunkStoreReader : public std::enable_shared_from_this<ChunkStoreReader> {
  public:

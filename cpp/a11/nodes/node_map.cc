@@ -32,8 +32,30 @@
 #include "a11/stores/chunk_store.h"
 #include "a11/stores/local_chunk_store.h"
 #include "thread/boost_primitives.h"
+#include "thread/internal/spinlock.h"
 
 namespace a11::nodes {
+
+size_t NodeMap::NodeIdHash::operator()(
+    const std::shared_ptr<AsyncNode>& node) const {
+  return absl::HashOf(node->NodeMapKey());
+}
+
+bool NodeMap::NodeIdEq::operator()(
+    const std::shared_ptr<AsyncNode>& lhs,
+    const std::shared_ptr<AsyncNode>& rhs) const {
+  return lhs->NodeMapKey() == rhs->NodeMapKey();
+}
+
+bool NodeMap::NodeIdEq::operator()(const std::shared_ptr<AsyncNode>& lhs,
+                                   std::string_view rhs) const {
+  return lhs->NodeMapKey() == rhs;
+}
+
+bool NodeMap::NodeIdEq::operator()(
+    std::string_view lhs, const std::shared_ptr<AsyncNode>& rhs) const {
+  return lhs == rhs->NodeMapKey();
+}
 
 NodeMap::NodeMap(ChunkStoreFactory factory,
                  std::optional<data::StorageIdentity> storage)
@@ -43,6 +65,8 @@ NodeMap::NodeMap(ChunkStoreFactory factory,
     : factory_(factory ? internal::GuardFactory(std::move(factory))
                        : ChunkStoreFactory{}),
       storage_(std::move(storage)) {}
+
+NodeMap::~NodeMap() = default;
 
 absl::Status NodeMap::Initialize() {
   if (storage_.has_value()) {
@@ -70,26 +94,25 @@ absl::StatusOr<std::shared_ptr<NodeMap>> NodeMap::CreateShared(
 // NOLINTNEXTLINE(performance-unnecessary-value-param)
 absl::StatusOr<std::shared_ptr<AsyncNode>> NodeMap::Get(std::string node_id) {
   ABSL_RETURN_IF_ERROR(data::ValidateName(node_id));
+  Shard* const shard = ShardFor(node_id);
   {
-    thread::MutexLock lock(&mu_);
-    const auto found = nodes_.find(node_id);
-    if (found != nodes_.end()) {
-      return found->second.node;
+    thread::internal::SpinLockGuard lock(&shard->mu);
+    const auto found = shard->nodes.find(node_id);
+    if (found != shard->nodes.end()) {
+      return *found;
     }
-    if (!retained_refs_.empty()) {
-      const auto retained = retained_refs_.find(node_id);
-      if (retained != retained_refs_.end()) {
+    if (!shard->retained_refs.empty()) {
+      const auto retained = shard->retained_refs.find(node_id);
+      if (retained != shard->retained_refs.end()) {
         return retained->second;
       }
     }
   }
 
   // A factory may cross a language boundary. Never invoke it while holding
-  // the map mutex: Python callbacks in particular may re-enter this NodeMap.
+  // any shard lock: Python callbacks in particular may re-enter this NodeMap.
   // The factory was guarded when this NodeMap adopted it; see the constructor.
-  std::unique_ptr<std::string> owned_key;
-  std::string_view key_view;
-  std::shared_ptr<stores::ChunkStore> store;
+  std::shared_ptr<AsyncNode> node;
   if (factory_) {
     absl::StatusOr<std::shared_ptr<stores::ChunkStore>> created =
         factory_(node_id);
@@ -99,58 +122,50 @@ absl::StatusOr<std::shared_ptr<AsyncNode>> NodeMap::Get(std::string node_id) {
     if (*created == nullptr) {
       return absl::InternalError("chunk-store factory returned null");
     }
-    store = std::move(*created);
-    owned_key = std::make_unique<std::string>(std::move(node_id));
-    key_view = *owned_key;
+    ABSL_ASSIGN_OR_RETURN(node, AsyncNode::CreateSharedWithMapKey(
+                                    std::move(*created), std::move(node_id)));
   } else {
-    // Move node_id once into LocalChunkStore and borrow its immutable view as
-    // the map key (kept alive by the entry's shared_ptr<AsyncNode>).
+    // Move node_id once into LocalChunkStore; AsyncNode::NodeMapKey() borrows
+    // its immutable id_view() directly with zero secondary key allocation.
     std::shared_ptr<stores::LocalChunkStore> local =
         stores::LocalChunkStore::CreateSharedValidated(std::move(node_id));
-    key_view = local->id_view();
-    store = std::move(local);
+    ABSL_ASSIGN_OR_RETURN(node, AsyncNode::CreateSharedLocal(std::move(local)));
   }
-  ABSL_ASSIGN_OR_RETURN(std::shared_ptr<AsyncNode> node,
-                        AsyncNode::CreateShared(std::move(store)));
   node->SetOwner(shared_from_this());
+  std::shared_ptr<AsyncNode> winner;
   {
-    thread::MutexLock lock(&mu_);
-    const auto iterator =
-        nodes_
-            .emplace(key_view, NodeEntry{.owned_key = std::move(owned_key),
-                                         .node = std::move(node)})
-            .first;
-    // Two callers may race through the factory. The first published node is
-    // authoritative; the unused store remains privately owned and is safely
-    // destroyed after this call.
-    return iterator->second.node;
+    thread::internal::SpinLockGuard lock(&shard->mu);
+    // Keep `node` alive on the stack until after unlocking so a losing race
+    // destroys its private node outside the spinlock.
+    const auto iterator = shard->nodes.emplace(node).first;
+    winner = *iterator;
   }
+  return winner;
 }
 
 absl::StatusOr<std::shared_ptr<AsyncNode>> NodeMap::GetIfExists(
     std::string_view node_id) const {
   ABSL_RETURN_IF_ERROR(data::ValidateName(node_id));
-  thread::MutexLock lock(&mu_);
-  const auto found = nodes_.find(node_id);
-  if (found != nodes_.end()) {
-    return found->second.node;
+  const Shard* const shard = ShardFor(node_id);
+  thread::internal::SpinLockGuard lock(&shard->mu);
+  const auto found = shard->nodes.find(node_id);
+  if (found != shard->nodes.end()) {
+    return *found;
   }
-  if (retained_refs_.empty()) {
+  if (shard->retained_refs.empty()) {
     return std::shared_ptr<AsyncNode>();
   }
-  const auto retained = retained_refs_.find(node_id);
-  return retained == retained_refs_.end() ? std::shared_ptr<AsyncNode>()
-                                          : retained->second;
+  const auto retained = shard->retained_refs.find(node_id);
+  return retained == shard->retained_refs.end() ? std::shared_ptr<AsyncNode>()
+                                                : retained->second;
 }
 
 void NodeMap::SetAllowLazyReadResolution(bool allowed) {
-  thread::MutexLock lock(&mu_);
-  allow_lazy_read_resolution_ = allowed;
+  allow_lazy_read_resolution_.store(allowed, std::memory_order_release);
 }
 
 bool NodeMap::AllowsLazyReadResolution() const {
-  thread::MutexLock lock(&mu_);
-  return allow_lazy_read_resolution_;
+  return allow_lazy_read_resolution_.load(std::memory_order_acquire);
 }
 
 // NOLINTNEXTLINE(performance-unnecessary-value-param)
@@ -209,9 +224,10 @@ absl::StatusOr<std::shared_ptr<AsyncNode>> NodeMap::Resolve(
   if (!reference.storage.has_value() ||
       (storage_.has_value() && reference.storage->id == storage_->id)) {
     {
-      thread::MutexLock lock(&mu_);
-      const auto retained = retained_refs_.find(reference.id);
-      if (retained != retained_refs_.end()) {
+      Shard* const shard = ShardFor(reference.id);
+      thread::internal::SpinLockGuard lock(&shard->mu);
+      const auto retained = shard->retained_refs.find(reference.id);
+      if (retained != shard->retained_refs.end()) {
         return retained->second;
       }
     }
@@ -262,9 +278,10 @@ absl::StatusOr<std::shared_ptr<AsyncNode>> NodeMap::ResolveForRead(
   const auto existing =
       [&](NodeMap* map) -> absl::StatusOr<std::shared_ptr<AsyncNode>> {
     {
-      thread::MutexLock lock(&map->mu_);
-      const auto retained = map->retained_refs_.find(reference.id);
-      if (retained != map->retained_refs_.end()) {
+      Shard* const shard = map->ShardFor(reference.id);
+      thread::internal::SpinLockGuard lock(&shard->mu);
+      const auto retained = shard->retained_refs.find(reference.id);
+      if (retained != shard->retained_refs.end()) {
         return retained->second;
       }
     }
@@ -354,8 +371,10 @@ absl::StatusOr<std::shared_ptr<AsyncNode>> NodeMap::ImportReference(
   ABSL_ASSIGN_OR_RETURN(auto node, source->Resolve(reference));
   ABSL_RETURN_IF_ERROR(Insert(node));
   {
-    thread::MutexLock lock(&mu_);
-    const auto [found, inserted] = retained_refs_.emplace(reference.id, node);
+    Shard* const shard = ShardFor(reference.id);
+    thread::internal::SpinLockGuard lock(&shard->mu);
+    const auto [found, inserted] =
+        shard->retained_refs.emplace(reference.id, node);
     if (!inserted && found->second != node) {
       return absl::AlreadyExistsError(
           "A different node has this referenced id");
@@ -368,17 +387,18 @@ absl::Status NodeMap::Insert(const std::shared_ptr<AsyncNode>& node) {
   if (node == nullptr) {
     return absl::InvalidArgumentError("node must not be null");
   }
-  ABSL_ASSIGN_OR_RETURN(std::string id, node->GetId());
-  auto owned_key = std::make_unique<std::string>(std::move(id));
-  const std::string_view key_view = *owned_key;
-  thread::MutexLock lock(&mu_);
-  const auto retained = retained_refs_.find(key_view);
-  if (retained != retained_refs_.end() && retained->second != node) {
+  const std::string_view key_view = node->NodeMapKey();
+  if (key_view.empty()) {
+    return absl::InternalError("AsyncNode has no NodeMap key");
+  }
+  Shard* const shard = ShardFor(key_view);
+  thread::internal::SpinLockGuard lock(&shard->mu);
+  const auto retained = shard->retained_refs.find(key_view);
+  if (retained != shard->retained_refs.end() && retained->second != node) {
     return absl::AlreadyExistsError("A different node has this referenced id");
   }
-  const auto [found, inserted] = nodes_.emplace(
-      key_view, NodeEntry{.owned_key = std::move(owned_key), .node = node});
-  if (!inserted && found->second.node != node) {
+  const auto [found, inserted] = shard->nodes.emplace(node);
+  if (!inserted && *found != node) {
     return absl::AlreadyExistsError("A different node has this id");
   }
   return absl::OkStatus();
@@ -387,22 +407,27 @@ absl::Status NodeMap::Insert(const std::shared_ptr<AsyncNode>& node) {
 absl::StatusOr<std::shared_ptr<AsyncNode>> NodeMap::Discard(
     std::string_view node_id, const std::shared_ptr<AsyncNode>& expected) {
   ABSL_RETURN_IF_ERROR(data::ValidateName(node_id));
-  thread::MutexLock lock(&mu_);
-  const auto found = nodes_.find(node_id);
-  if (found == nodes_.end() ||
-      (expected != nullptr && found->second.node != expected)) {
-    return std::shared_ptr<AsyncNode>();
+  Shard* const shard = ShardFor(node_id);
+  std::shared_ptr<AsyncNode> result;
+  {
+    thread::internal::SpinLockGuard lock(&shard->mu);
+    const auto found = shard->nodes.find(node_id);
+    if (found == shard->nodes.end() ||
+        (expected != nullptr && *found != expected)) {
+      return std::shared_ptr<AsyncNode>();
+    }
+    // Retain a strong reference on the stack before erasing so the node is
+    // never destroyed while holding the shard spinlock.
+    result = *found;
+    shard->nodes.erase(found);
   }
-  std::shared_ptr<AsyncNode> result = std::move(found->second.node);
-  std::unique_ptr<std::string> keep_key = std::move(found->second.owned_key);
-  nodes_.erase(found);
-  (void)keep_key;
   return result;
 }
 
 bool NodeMap::Contains(std::string_view node_id) const {
-  thread::MutexLock lock(&mu_);
-  return nodes_.find(node_id) != nodes_.end();
+  const Shard* const shard = ShardFor(node_id);
+  thread::internal::SpinLockGuard lock(&shard->mu);
+  return shard->nodes.find(node_id) != shard->nodes.end();
 }
 
 a11::Task NodeMap::Retire(std::string_view node_id, absl::Time deadline) {
@@ -459,18 +484,20 @@ a11::Task NodeMap::Retire(std::string_view node_id, absl::Time deadline) {
 }
 
 size_t NodeMap::Size() const {
-  thread::MutexLock lock(&mu_);
-  return nodes_.size();
+  size_t total = 0;
+  for (const Shard& shard : shards_) {
+    thread::internal::SpinLockGuard lock(&shard.mu);
+    total += shard.nodes.size();
+  }
+  return total;
 }
 
 std::vector<std::string> NodeMap::Ids() const {
   std::vector<std::string> ids;
-  {
-    thread::MutexLock lock(&mu_);
-    ids.reserve(nodes_.size());
-    for (const auto& [id, entry] : nodes_) {
-      (void)entry;
-      ids.emplace_back(id);
+  for (const Shard& shard : shards_) {
+    thread::internal::SpinLockGuard lock(&shard.mu);
+    for (const std::shared_ptr<AsyncNode>& node : shard.nodes) {
+      ids.emplace_back(node->NodeMapKey());
     }
   }
   std::sort(ids.begin(), ids.end());

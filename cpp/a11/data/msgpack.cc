@@ -50,12 +50,26 @@ absl::Status Need(size_t position, size_t count, size_t total) {
 }
 
 absl::StatusOr<std::uint64_t> ReadUnsigned(std::string_view bytes,
-                                           size_t* position, size_t width) {
+                                           size_t* absl_nonnull position,
+                                           size_t width) {
   ABSL_RETURN_IF_ERROR(Need(*position, width, bytes.size()));
+  const std::string_view slice = bytes.substr(*position, width);
   std::uint64_t result = 0;
-  for (size_t index = 0; index < width; ++index) {
-    result =
-        (result << 8U) | static_cast<unsigned char>(bytes[*position + index]);
+  switch (width) {
+    case 1:
+      result = static_cast<unsigned char>(slice[0]);
+      break;
+    case 2:
+      result = io::LoadBigEndian<std::uint16_t>(slice);
+      break;
+    case 4:
+      result = io::LoadBigEndian<std::uint32_t>(slice);
+      break;
+    case 8:
+      result = io::LoadBigEndian<std::uint64_t>(slice);
+      break;
+    default:
+      return absl::InternalError("Unsupported MessagePack integer width");
   }
   *position += width;
   return result;
@@ -445,7 +459,7 @@ absl::Status MsgpackWriter::PackArrayHeader(size_t length) {
   if (length > std::numeric_limits<std::uint32_t>::max()) {
     return absl::OutOfRangeError("MessagePack array is too large");
   }
-  const size_t header_size = length < 16U ? 1 : length <= 65535U ? 3 : 5;
+  const size_t header_size = ArrayHeaderSize(length);
   if (!Reserve(header_size)) {
     return absl::OutOfRangeError("MessagePack record is too large");
   }
@@ -465,7 +479,7 @@ absl::Status MsgpackWriter::PackMapHeader(size_t length) {
   if (length > std::numeric_limits<std::uint32_t>::max()) {
     return absl::OutOfRangeError("MessagePack map is too large");
   }
-  const size_t header_size = length < 16U ? 1 : length <= 65535U ? 3 : 5;
+  const size_t header_size = MapHeaderSize(length);
   if (!Reserve(header_size)) {
     return absl::OutOfRangeError("MessagePack record is too large");
   }
@@ -481,12 +495,62 @@ absl::Status MsgpackWriter::PackMapHeader(size_t length) {
   return absl::OkStatus();
 }
 
+absl::Status MsgpackWriter::PackBinaryHeader(size_t size) {
+  if (size > std::numeric_limits<std::uint32_t>::max()) {
+    return absl::OutOfRangeError("MessagePack binary is too large");
+  }
+  const size_t header_size = BinaryHeaderSize(size);
+  if (!Reserve(header_size)) {
+    return absl::OutOfRangeError("MessagePack record is too large");
+  }
+  if (size <= std::numeric_limits<std::uint8_t>::max()) {
+    AppendByte(bytes_, 0xc4U);
+    AppendByte(bytes_, static_cast<std::uint8_t>(size));
+  } else if (size <= std::numeric_limits<std::uint16_t>::max()) {
+    AppendByte(bytes_, 0xc5U);
+    AppendBigEndian(bytes_, static_cast<std::uint16_t>(size));
+  } else {
+    AppendByte(bytes_, 0xc6U);
+    AppendBigEndian(bytes_, static_cast<std::uint32_t>(size));
+  }
+  return absl::OkStatus();
+}
+
 absl::Status MsgpackWriter::PackRecord(
     absl::FunctionRef<absl::Status(MsgpackWriter* absl_nonnull)> encode) {
   ScratchBytes scratch;
   A11_CREATE_OR_RETURN(auto child, MsgpackWriter::Create(&scratch.get()));
   ABSL_RETURN_IF_ERROR(encode(&*child));
   return PackBinary(scratch.get());
+}
+
+absl::Status MsgpackWriter::PackRecordWithSize(
+    size_t record_size,
+    absl::FunctionRef<absl::Status(MsgpackWriter* absl_nonnull)> encode) {
+  if (record_size > std::numeric_limits<std::uint32_t>::max()) {
+    return absl::OutOfRangeError("MessagePack binary is too large");
+  }
+  const size_t header_size = BinaryHeaderSize(record_size);
+  if (record_size > bytes_->max_size() - header_size ||
+      !Reserve(header_size + record_size)) {
+    return absl::OutOfRangeError("MessagePack record is too large");
+  }
+  const size_t checkpoint = bytes_->size();
+  ABSL_RETURN_IF_ERROR(PackBinaryHeader(record_size));
+  const size_t payload_start = bytes_->size();
+  absl::Status status = encode(this);
+  if (!status.ok()) {
+    bytes_->resize(checkpoint);
+    return status;
+  }
+  const size_t written = bytes_->size() - payload_start;
+  if (written != record_size) {
+    bytes_->resize(checkpoint);
+    return absl::InternalError(absl::StrCat("MessagePack nested record wrote ",
+                                            written, " bytes, expected ",
+                                            record_size));
+  }
+  return absl::OkStatus();
 }
 
 absl::StatusOr<nlohmann::json> MsgpackReader::Read() {

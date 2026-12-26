@@ -71,11 +71,28 @@ LastRunningLoopCache& LastRunningLoop() {
   return *cache;
 }
 
+struct FastCoroutineObject {
+  PyObject_HEAD PyObject* absl_nullable value;
+  PyObject* absl_nullable exc;
+  PyObject* absl_nullable pending_future;
+  PyObject* absl_nullable pending_iter;
+  FastCoroutineObject* absl_nullable next_free;
+  bool done;
+};
+
+constexpr size_t kMaxFastCoroPoolSize = 64;
+
+std::atomic<bool>& GlobalRegistryBuiltinOnlyFlag() {
+  static absl::NoDestructor<std::atomic<bool>> flag{false};
+  return *flag;
+}
+
 struct CachedAsyncio {
   PyObject* absl_nullable get_running_loop = nullptr;
   PyObject* absl_nullable create_native_future = nullptr;
   PyObject* absl_nullable complete_future = nullptr;
   PyObject* absl_nullable schedule_awaitable_threadsafe = nullptr;
+  PyObject* absl_nullable await_lazy_future = nullptr;
   PyObject* absl_nullable invoke_async = nullptr;
   PyObject* absl_nullable run_call_direct = nullptr;
   PyObject* absl_nullable run_awaitable_direct = nullptr;
@@ -92,10 +109,15 @@ struct CachedAsyncio {
   PyObject* absl_nullable writer_flushing_future_type = nullptr;
   PyObject* absl_nullable node_flushing_future_type = nullptr;
   PyObject* absl_nullable name_on_cancel = nullptr;
+  PyObject* absl_nullable name_on_await = nullptr;
+  PyObject* absl_nullable name_throw = nullptr;
   PyObject* absl_nullable standard_loop_type = nullptr;
   unsigned int standard_loop_type_version = 0;
   bool fast_future_init_attempted = false;
   bool fast_future_ready = false;
+
+  FastCoroutineObject* absl_nullable fast_coro_pool = nullptr;
+  size_t fast_coro_pool_count = 0;
 
   PyObject* absl_nullable cancelled_error = nullptr;
   PyObject* absl_nullable status_exception = nullptr;
@@ -130,6 +152,12 @@ struct CachedAsyncio {
   void ClearWithGilHeld() {
     shutdown = true;
     fast_future_ready = false;
+    while (fast_coro_pool != nullptr) {
+      FastCoroutineObject* node = fast_coro_pool;
+      fast_coro_pool = node->next_free;
+      PyObject_Del(reinterpret_cast<PyObject*>(node));
+    }
+    fast_coro_pool_count = 0;
     LoopCompletionQueue::ClearRegistryWithGilHeld();
     {
       LastRunningLoopCache& fast = LastRunningLoop();
@@ -154,6 +182,7 @@ struct CachedAsyncio {
     Py_CLEAR(create_native_future);
     Py_CLEAR(complete_future);
     Py_CLEAR(schedule_awaitable_threadsafe);
+    Py_CLEAR(await_lazy_future);
     Py_CLEAR(invoke_async);
     Py_CLEAR(run_call_direct);
     Py_CLEAR(run_awaitable_direct);
@@ -170,6 +199,8 @@ struct CachedAsyncio {
     Py_CLEAR(writer_flushing_future_type);
     Py_CLEAR(node_flushing_future_type);
     Py_CLEAR(name_on_cancel);
+    Py_CLEAR(name_on_await);
+    Py_CLEAR(name_throw);
     Py_CLEAR(standard_loop_type);
     standard_loop_type_version = 0;
     Py_CLEAR(cancelled_error);
@@ -254,6 +285,7 @@ bool EnsureFastFutureSupport(CachedAsyncio* absl_nonnull cache) {
     cache->futures_module = futures_mod.inc_ref().ptr();
     cache->name_Future = PyUnicode_InternFromString("Future");
     cache->name_on_cancel = PyUnicode_InternFromString("_on_cancel");
+    cache->name_on_await = PyUnicode_InternFromString("_on_await");
     if (cache->name_create_future == nullptr) {
       cache->name_create_future = PyUnicode_InternFromString("create_future");
     }
@@ -274,7 +306,7 @@ bool EnsureFastFutureSupport(CachedAsyncio* absl_nonnull cache) {
         cache->asyncio_future_type != nullptr &&
         cache->base_create_future != nullptr &&
         cache->futures_module != nullptr && cache->name_Future != nullptr &&
-        cache->name_on_cancel != nullptr &&
+        cache->name_on_cancel != nullptr && cache->name_on_await != nullptr &&
         cache->name_create_future != nullptr &&
         cache->kwnames_loop != nullptr && cache->future_set_result != nullptr &&
         cache->future_set_exception != nullptr &&
@@ -509,6 +541,328 @@ PyObject* absl_nullable MakeCancelFlagList() {
   PyList_SET_ITEM(list, 0, Py_NewRef(Py_False));
   return list;
 }
+
+void SetStopIterationValue(PyObject* absl_nonnull value) {
+  if (value == Py_None) {
+    PyErr_SetNone(PyExc_StopIteration);
+    return;
+  }
+  if (!PyTuple_Check(value) &&
+      !PyObject_TypeCheck(
+          value, reinterpret_cast<PyTypeObject*>(PyExc_BaseException))) {
+    PyErr_SetObject(PyExc_StopIteration, value);
+    return;
+  }
+  PyObject* stop = PyObject_CallOneArg(PyExc_StopIteration, value);
+  if (stop != nullptr) {
+    PyErr_SetObject(PyExc_StopIteration, stop);
+    Py_DECREF(stop);
+  }
+}
+
+PyObject* absl_nullable EnsureFastCoroPendingIter(
+    FastCoroutineObject* absl_nonnull self) {
+  if (self->pending_iter != nullptr) {
+    return self->pending_iter;
+  }
+  PyObject* fut = self->pending_future;
+  if (fut == nullptr) {
+    return nullptr;
+  }
+  PyAsyncMethods* am = Py_TYPE(fut)->tp_as_async;
+  PyObject* iter = nullptr;
+  if (am != nullptr && am->am_await != nullptr) {
+    iter = am->am_await(fut);
+  } else {
+    iter = PyObject_GetIter(fut);
+  }
+  if (iter == nullptr) {
+    return nullptr;
+  }
+  self->pending_iter = iter;
+  return iter;
+}
+
+PyObject* absl_nullable FastCoroStep(FastCoroutineObject* absl_nonnull self,
+                                     PyObject* absl_nonnull arg) {
+  if (self->done) {
+    PyErr_SetString(PyExc_RuntimeError,
+                    "cannot reuse already awaited coroutine");
+    return nullptr;
+  }
+  if (self->pending_future == nullptr) {
+    self->done = true;
+    if (self->exc != nullptr) {
+      PyObject* exc = self->exc;
+      self->exc = nullptr;
+      Py_CLEAR(self->value);
+      PyErr_SetObject(reinterpret_cast<PyObject*>(Py_TYPE(exc)), exc);
+      Py_DECREF(exc);
+      return nullptr;
+    }
+    PyObject* val = self->value != nullptr ? self->value : Py_NewRef(Py_None);
+    self->value = nullptr;
+    SetStopIterationValue(val);
+    Py_DECREF(val);
+    return nullptr;
+  }
+
+  PyObject* iter = EnsureFastCoroPendingIter(self);
+  if (iter == nullptr) {
+    self->done = true;
+    Py_CLEAR(self->pending_future);
+    return nullptr;
+  }
+  PyObject* result = nullptr;
+  const PySendResult status = PyIter_Send(iter, arg, &result);
+  if (status == PYGEN_NEXT) {
+    return result;
+  }
+  self->done = true;
+  Py_CLEAR(self->pending_iter);
+  Py_CLEAR(self->pending_future);
+  if (status == PYGEN_RETURN) {
+    SetStopIterationValue(result);
+    Py_DECREF(result);
+    return nullptr;
+  }
+  return nullptr;
+}
+
+PyObject* absl_nullable FastCoroIter(PyObject* raw) {
+  return Py_NewRef(raw);
+}
+
+PyObject* absl_nullable FastCoroIterNext(PyObject* raw) {
+  return FastCoroStep(reinterpret_cast<FastCoroutineObject*>(raw), Py_None);
+}
+
+PyObject* absl_nullable FastCoroSend(PyObject* raw, PyObject* arg) {
+  return FastCoroStep(reinterpret_cast<FastCoroutineObject*>(raw), arg);
+}
+
+PyObject* absl_nullable FastCoroThrow(PyObject* raw, PyObject* const* args,
+                                      Py_ssize_t nargs) {
+  auto* self = reinterpret_cast<FastCoroutineObject*>(raw);
+  if (nargs < 1 || nargs > 3) {
+    PyErr_SetString(PyExc_TypeError, "throw() expects 1 to 3 arguments");
+    return nullptr;
+  }
+  if (self->pending_iter != nullptr && !self->done) {
+    bool owned_name = false;
+    PyObject* throw_name =
+        GetOrInternName(&AsyncioCache().name_throw, "throw", &owned_name);
+    if (throw_name == nullptr) {
+      return nullptr;
+    }
+    PyObject* call_args[4] = {self->pending_iter, nullptr, nullptr, nullptr};
+    for (Py_ssize_t i = 0; i < nargs; ++i) {
+      call_args[i + 1] = args[i];
+    }
+    PyObject* res = PyObject_VectorcallMethod(
+        throw_name, call_args, static_cast<size_t>(nargs + 1), nullptr);
+    if (owned_name) {
+      Py_DECREF(throw_name);
+    }
+    if (res != nullptr) {
+      return res;
+    }
+    self->done = true;
+    Py_CLEAR(self->pending_iter);
+    Py_CLEAR(self->pending_future);
+    return nullptr;
+  }
+
+  self->done = true;
+  Py_CLEAR(self->value);
+  Py_CLEAR(self->exc);
+  Py_CLEAR(self->pending_iter);
+  Py_CLEAR(self->pending_future);
+
+  PyObject* typ = args[0];
+  PyObject* val = nargs >= 2 ? args[1] : Py_None;
+  PyObject* tb = nargs >= 3 ? args[2] : Py_None;
+  if (PyExceptionInstance_Check(typ)) {
+    if (val != Py_None) {
+      PyErr_SetString(PyExc_TypeError,
+                      "instance exception may not have a separate value");
+      return nullptr;
+    }
+    val = typ;
+    typ = reinterpret_cast<PyObject*>(Py_TYPE(typ));
+  } else if (!PyExceptionClass_Check(typ)) {
+    PyErr_SetString(
+        PyExc_TypeError,
+        "exceptions must be classes or instances deriving from BaseException");
+    return nullptr;
+  }
+  Py_INCREF(typ);
+  Py_INCREF(val);
+  if (tb == Py_None) {
+    tb = nullptr;
+  } else {
+    Py_INCREF(tb);
+  }
+  PyErr_NormalizeException(&typ, &val, &tb);
+  if (tb != nullptr) {
+    PyException_SetTraceback(val, tb);
+  }
+  PyErr_Restore(typ, val, tb);
+  return nullptr;
+}
+
+PyObject* absl_nullable FastCoroClose(PyObject* raw, PyObject* /*unused*/) {
+  auto* self = reinterpret_cast<FastCoroutineObject*>(raw);
+  if (self->pending_iter != nullptr) {
+    CloseCoroutineQuietly(self->pending_iter);
+  }
+  self->done = true;
+  Py_CLEAR(self->value);
+  Py_CLEAR(self->exc);
+  Py_CLEAR(self->pending_iter);
+  Py_CLEAR(self->pending_future);
+  Py_RETURN_NONE;
+}
+
+void FastCoroDealloc(PyObject* raw) {
+  auto* self = reinterpret_cast<FastCoroutineObject*>(raw);
+  Py_CLEAR(self->value);
+  Py_CLEAR(self->exc);
+  Py_CLEAR(self->pending_iter);
+  Py_CLEAR(self->pending_future);
+  CachedAsyncio& cache = AsyncioCache();
+  if (!cache.shutdown && cache.fast_coro_pool_count < kMaxFastCoroPoolSize) {
+    self->next_free = cache.fast_coro_pool;
+    cache.fast_coro_pool = self;
+    ++cache.fast_coro_pool_count;
+    return;
+  }
+  PyObject_Del(raw);
+}
+
+PyTypeObject* FastCoroutineType() {
+  static PyAsyncMethods async_methods = [] {
+    PyAsyncMethods am{};
+    am.am_await = FastCoroIter;
+    return am;
+  }();
+  static PyMethodDef methods[] = {
+      {"send", FastCoroSend, METH_O, "Send a value into the coroutine."},
+      {"throw",
+       reinterpret_cast<PyCFunction>(
+           reinterpret_cast<void (*)()>(FastCoroThrow)),
+       METH_FASTCALL, "Raise an exception in the coroutine."},
+      {"close", FastCoroClose, METH_NOARGS, "Close the coroutine."},
+      {nullptr, nullptr, 0, nullptr},
+  };
+  static PyTypeObject type = [] {
+    PyTypeObject t{};
+    t.ob_base = PyVarObject_HEAD_INIT(nullptr, 0) t.tp_name =
+        "a11._native._FastCoroutine";
+    t.tp_basicsize = sizeof(FastCoroutineObject);
+    t.tp_dealloc = FastCoroDealloc;
+    t.tp_as_async = &async_methods;
+    t.tp_flags = Py_TPFLAGS_DEFAULT;
+    t.tp_iter = FastCoroIter;
+    t.tp_iternext = FastCoroIterNext;
+    t.tp_methods = methods;
+    return t;
+  }();
+  static bool ready = false;
+  if (!ready) {
+    if (PyType_Ready(&type) < 0) {
+      throw py::error_already_set();
+    }
+    ready = true;
+    try {
+      py::module_::import("collections.abc")
+          .attr("Coroutine")
+          .attr("register")(py::reinterpret_borrow<py::object>(
+              reinterpret_cast<PyObject*>(&type)));
+    } catch (const py::error_already_set&) {
+      PyErr_Clear();
+    }
+    EnsureAsyncioAtexit(&AsyncioCache());
+  }
+  return &type;
+}
+
+FastCoroutineObject* absl_nonnull AllocFastCoroutine() {
+  CachedAsyncio& cache = AsyncioCache();
+  FastCoroutineObject* obj = cache.fast_coro_pool;
+  if (obj != nullptr) {
+    cache.fast_coro_pool = obj->next_free;
+    --cache.fast_coro_pool_count;
+    obj->next_free = nullptr;
+    Py_SET_REFCNT(reinterpret_cast<PyObject*>(obj), 1);
+  } else {
+    obj = PyObject_New(FastCoroutineObject, FastCoroutineType());
+    if (obj == nullptr) {
+      throw py::error_already_set();
+    }
+    obj->next_free = nullptr;
+  }
+  obj->value = nullptr;
+  obj->exc = nullptr;
+  obj->pending_future = nullptr;
+  obj->pending_iter = nullptr;
+  obj->done = false;
+  return obj;
+}
+
+}  // namespace
+
+bool IsGlobalRegistryBuiltinOnly() noexcept {
+  return GlobalRegistryBuiltinOnlyFlag().load(std::memory_order_acquire);
+}
+
+void SetGlobalRegistryBuiltinOnly(bool builtin_only) noexcept {
+  GlobalRegistryBuiltinOnlyFlag().store(builtin_only,
+                                        std::memory_order_release);
+}
+
+py::object MakeFastCoroutineValue(py::handle value) {
+  FastCoroutineObject* obj = AllocFastCoroutine();
+  obj->value = Py_NewRef(value.ptr());
+  return py::reinterpret_steal<py::object>(reinterpret_cast<PyObject*>(obj));
+}
+
+py::object MakeFastCoroutineValueSteal(PyObject* absl_nonnull value) {
+  FastCoroutineObject* obj = AllocFastCoroutine();
+  obj->value = value;
+  return py::reinterpret_steal<py::object>(reinterpret_cast<PyObject*>(obj));
+}
+
+py::object MakeFastCoroutineError(const absl::Status& status) {
+  py::object exc = StatusException(status);
+  FastCoroutineObject* obj = AllocFastCoroutine();
+  obj->exc = exc.release().ptr();
+  return py::reinterpret_steal<py::object>(reinterpret_cast<PyObject*>(obj));
+}
+
+py::object MakeFastCoroutineException(py::handle exception) {
+  FastCoroutineObject* obj = AllocFastCoroutine();
+  obj->exc = Py_NewRef(exception.ptr());
+  return py::reinterpret_steal<py::object>(reinterpret_cast<PyObject*>(obj));
+}
+
+py::object MakeFastCoroutinePending(py::handle pending_future) {
+  FastCoroutineObject* obj = AllocFastCoroutine();
+  obj->pending_future = Py_NewRef(pending_future.ptr());
+  return py::reinterpret_steal<py::object>(reinterpret_cast<PyObject*>(obj));
+}
+
+py::object MakeFastCoroutineStopAsyncIteration() {
+  PyObject* exc = PyObject_CallNoArgs(PyExc_StopAsyncIteration);
+  if (exc == nullptr) {
+    throw py::error_already_set();
+  }
+  FastCoroutineObject* obj = AllocFastCoroutine();
+  obj->exc = exc;
+  return py::reinterpret_steal<py::object>(reinterpret_cast<PyObject*>(obj));
+}
+
+namespace {
 
 absl::StatusCode CanonicalStatusCode(int value) {
   if (value < static_cast<int>(absl::StatusCode::kOk) ||
@@ -1803,6 +2157,39 @@ py::object GetRunningLoop() {
   return py::reinterpret_steal<py::object>(res);
 }
 
+py::object TryGetRunningLoop() {
+  CachedAsyncio& cache = AsyncioCache();
+  PyObject* fn_ptr = nullptr;
+  py::object fn_holder;
+  if (!InterpreterIsGoingAway() && !cache.shutdown &&
+      cache.get_running_loop != nullptr) {
+    fn_ptr = cache.get_running_loop;
+  } else {
+    fn_holder = CachedAttr(&AsyncioCache().get_running_loop, "asyncio",
+                           "get_running_loop");
+    fn_ptr = fn_holder.ptr();
+  }
+  PyObject* res = PyObject_CallNoArgs(fn_ptr);
+  if (res == nullptr) {
+    if (PyErr_ExceptionMatches(PyExc_RuntimeError)) {
+      PyErr_Clear();
+      return py::object();
+    }
+    throw py::error_already_set();
+  }
+  return py::reinterpret_steal<py::object>(res);
+}
+
+py::object MakeLazyAwaitable(py::object factory) {
+  py::object helper = CachedAttr(&AsyncioCache().await_lazy_future,
+                                 "a11._asyncio", "_await_lazy_future");
+  PyObject* res = PyObject_CallOneArg(helper.ptr(), factory.ptr());
+  if (res == nullptr) {
+    throw py::error_already_set();
+  }
+  return py::reinterpret_steal<py::object>(res);
+}
+
 namespace future_internal {
 
 namespace {
@@ -1941,6 +2328,26 @@ py::object CreateNativeFuture(py::handle loop, py::handle on_cancel) {
     throw py::error_already_set();
   }
   return py::reinterpret_steal<py::object>(res);
+}
+
+py::object CreateNodeFlushingNativeFuture(py::handle loop, py::handle on_cancel,
+                                          py::handle node) {
+  CachedAsyncio& cache = AsyncioCache();
+  if (!InterpreterIsGoingAway() && !cache.shutdown &&
+      EnsureFastFutureSupport(&cache)) {
+    PyObject* args[3] = {loop.ptr(), on_cancel.ptr(), node.ptr()};
+    PyObject* res =
+        PyObject_Vectorcall(cache.node_flushing_future_type, args, 3, nullptr);
+    if (res == nullptr) {
+      throw py::error_already_set();
+    }
+    return py::reinterpret_steal<py::object>(res);
+  }
+  py::object future = CreateNativeFuture(loop, on_cancel);
+  static PyObject* flush_helper = nullptr;
+  CachedImportAttr(&flush_helper, "a11._asyncio",
+                   "_flush_node_before_awaiting")(future, node);
+  return future;
 }
 
 py::object CreatePlainFuture(py::handle loop) {

@@ -36,9 +36,13 @@
 #ifndef A11_DATA_TYPES_H_
 #define A11_DATA_TYPES_H_
 
+#include <concepts>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -56,6 +60,187 @@ class MsgpackWriter;
 using Bytes = std::string;
 /** @brief String-keyed map of byte values (headers, attributes, etc.). */
 using ByteMap = absl::flat_hash_map<std::string, Bytes>;
+
+/**
+ * @brief Value-semantics optional storing its payload out-of-line on the heap.
+ *
+ * Keeps rarely populated, large optional fields (such as Chunk::metadata and
+ * NodeRef::storage) to a single pointer inline while preserving value copying,
+ * equality, and std::optional-compatible accessors.
+ */
+template <typename T>
+class BoxedOptional {
+ public:
+  using value_type = T;
+
+  constexpr BoxedOptional() noexcept = default;
+
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  constexpr BoxedOptional(std::nullopt_t) noexcept {}
+
+  BoxedOptional(const BoxedOptional& other)
+      : ptr_(other.ptr_ != nullptr ? std::make_unique<T>(*other.ptr_)
+                                   : nullptr) {}
+
+  BoxedOptional(BoxedOptional&&) noexcept = default;
+
+  template <typename U>
+  requires std::same_as<std::remove_cvref_t<U>, T>
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  BoxedOptional(U&& value)
+      : ptr_(std::make_unique<T>(std::forward<U>(value))) {}
+
+  template <typename U>
+  requires std::same_as<std::remove_cvref_t<U>, std::optional<T>>
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  BoxedOptional(U&& other)
+      : ptr_(other.has_value() ? std::make_unique<T>(*std::forward<U>(other))
+                               : nullptr) {}
+
+  ~BoxedOptional() = default;
+
+  BoxedOptional& operator=(std::nullopt_t) noexcept {
+    ptr_.reset();
+    return *this;
+  }
+
+  BoxedOptional& operator=(const BoxedOptional& other) {
+    if (this == &other) {
+      return *this;
+    }
+    if (other.ptr_ == nullptr) {
+      ptr_.reset();
+    } else if (ptr_ != nullptr) {
+      *ptr_ = *other.ptr_;
+    } else {
+      ptr_ = std::make_unique<T>(*other.ptr_);
+    }
+    return *this;
+  }
+
+  BoxedOptional& operator=(BoxedOptional&&) noexcept = default;
+
+  template <typename U>
+  requires std::same_as<std::remove_cvref_t<U>, T> BoxedOptional& operator=(
+      U&& value) {
+    if (ptr_ != nullptr) {
+      *ptr_ = std::forward<U>(value);
+    } else {
+      ptr_ = std::make_unique<T>(std::forward<U>(value));
+    }
+    return *this;
+  }
+
+  template <typename U>
+  requires std::same_as<std::remove_cvref_t<U>, std::optional<T>> BoxedOptional&
+  operator=(U&& other) {
+    if (!other.has_value()) {
+      ptr_.reset();
+    } else if (ptr_ != nullptr) {
+      *ptr_ = *std::forward<U>(other);
+    } else {
+      ptr_ = std::make_unique<T>(*std::forward<U>(other));
+    }
+    return *this;
+  }
+
+  [[nodiscard]] bool has_value() const noexcept { return ptr_ != nullptr; }
+
+  explicit operator bool() const noexcept { return ptr_ != nullptr; }
+
+  T& operator*() & noexcept { return *ptr_; }
+
+  const T& operator*() const& noexcept { return *ptr_; }
+
+  T&& operator*() && noexcept { return std::move(*ptr_); }
+
+  const T&& operator*() const&& noexcept { return std::move(*ptr_); }
+
+  T* absl_nonnull operator->() noexcept { return ptr_.get(); }
+
+  const T* absl_nonnull operator->() const noexcept { return ptr_.get(); }
+
+  T& value() & noexcept { return *ptr_; }
+
+  const T& value() const& noexcept { return *ptr_; }
+
+  T&& value() && noexcept { return std::move(*ptr_); }
+
+  const T&& value() const&& noexcept { return std::move(*ptr_); }
+
+  template <typename U>
+  T value_or(U&& default_value) const& {
+    return ptr_ != nullptr ? *ptr_
+                           : static_cast<T>(std::forward<U>(default_value));
+  }
+
+  template <typename U>
+  T value_or(U&& default_value) && {
+    return ptr_ != nullptr ? std::move(*ptr_)
+                           : static_cast<T>(std::forward<U>(default_value));
+  }
+
+  template <typename... Args>
+  T& emplace(Args&&... args) {
+    ptr_ = std::make_unique<T>(std::forward<Args>(args)...);
+    return *ptr_;
+  }
+
+  void reset() noexcept { ptr_.reset(); }
+
+  void swap(BoxedOptional& other) noexcept { ptr_.swap(other.ptr_); }
+
+  [[nodiscard]] std::optional<T> to_optional() const {
+    if (ptr_ == nullptr) {
+      return std::nullopt;
+    }
+    return *ptr_;
+  }
+
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  operator std::optional<T>() const { return to_optional(); }
+
+  friend bool operator==(const BoxedOptional& lhs, const BoxedOptional& rhs) {
+    if (lhs.ptr_ == nullptr && rhs.ptr_ == nullptr) {
+      return true;
+    }
+    if (lhs.ptr_ == nullptr || rhs.ptr_ == nullptr) {
+      return false;
+    }
+    return *lhs.ptr_ == *rhs.ptr_;
+  }
+
+  friend bool operator==(const BoxedOptional& lhs, std::nullopt_t) noexcept {
+    return lhs.ptr_ == nullptr;
+  }
+
+  friend bool operator==(const BoxedOptional& lhs, const T& rhs) {
+    return lhs.ptr_ != nullptr && *lhs.ptr_ == rhs;
+  }
+
+  friend bool operator==(const BoxedOptional& lhs,
+                         const std::optional<T>& rhs) {
+    if (lhs.ptr_ == nullptr && !rhs.has_value()) {
+      return true;
+    }
+    if (lhs.ptr_ == nullptr || !rhs.has_value()) {
+      return false;
+    }
+    return *lhs.ptr_ == *rhs;
+  }
+
+  template <typename Sink>
+  friend void AbslStringify(Sink& sink, const BoxedOptional& value) {
+    if (value.ptr_ == nullptr) {
+      sink.Append("nullopt");
+    } else {
+      AbslStringify(sink, *value.ptr_);
+    }
+  }
+
+ private:
+  std::unique_ptr<T> ptr_;
+};
 
 /**
  * @brief Validates an A11 identifier (node/port/action name).
@@ -78,6 +263,8 @@ struct ChunkMetadata {
 
   /// Estimate memory/wire weight for bounded-buffer accounting.
   [[nodiscard]] size_t ApproxBytes() const;
+  /// Exact MessagePack byte length produced by ToMsgpack(), without allocating.
+  [[nodiscard]] size_t EncodedMsgpackSize() const;
   /// Return a concise representation suitable for logs and diagnostics.
   [[nodiscard]] std::string DebugString() const;
   /// Validate metadata before it crosses a store or transport boundary.
@@ -171,7 +358,7 @@ class ChunkObject {
  * getting started.
  */
 struct Chunk {
-  std::optional<ChunkMetadata> metadata{};  ///< Optional payload metadata.
+  BoxedOptional<ChunkMetadata> metadata{};  ///< Optional payload metadata.
   std::string ref{};  ///< Node id this chunk references, if not inline.
   Bytes data{};       ///< Inline byte payload.
   /**
@@ -185,6 +372,10 @@ struct Chunk {
 
   /// Estimate memory/wire weight for bounded-buffer accounting.
   [[nodiscard]] size_t ApproxBytes() const;
+  /// Exact MessagePack byte length of the materialized wire fields produced by
+  /// ToMsgpack(), without allocating. Call Materialize() first for an
+  /// object-carrying chunk.
+  [[nodiscard]] size_t EncodedMsgpackSize() const;
   /// Return a concise representation suitable for logs and diagnostics.
   [[nodiscard]] std::string DebugString() const;
   /** @brief Returns the metadata mimetype, or empty when unset. */
@@ -300,6 +491,11 @@ struct StorageIdentity {
   [[nodiscard]] std::string DebugString() const;
   friend bool operator==(const StorageIdentity&,
                          const StorageIdentity&) = default;
+
+  template <typename Sink>
+  friend void AbslStringify(Sink& sink, const StorageIdentity& value) {
+    sink.Append(value.DebugString());
+  }
 };
 
 /**
@@ -314,11 +510,13 @@ struct NodeRef {
   // 2^32 is a valid length for a full logical node and therefore requires a
   // wider representation than offset and sequence numbers.
   std::optional<std::uint64_t> length;  ///< Optional fragment count.
-  std::optional<StorageIdentity>
+  BoxedOptional<StorageIdentity>
       storage{};  ///< Host-resolved storage identity.
 
   /// Estimate memory/wire weight for bounded-buffer accounting.
   [[nodiscard]] size_t ApproxBytes() const;
+  /// Exact MessagePack byte length produced by ToMsgpack(), without allocating.
+  [[nodiscard]] size_t EncodedMsgpackSize() const;
   /// Return a concise representation suitable for logs and diagnostics.
   [[nodiscard]] std::string DebugString() const;
   /// Validate the referenced node id and requested slice.
@@ -371,6 +569,8 @@ struct NodeFragment {
 
   /// Estimate memory/wire weight for session and transport limits.
   [[nodiscard]] size_t ApproxBytes() const;
+  /// Exact MessagePack byte length produced by ToMsgpack(), without allocating.
+  [[nodiscard]] size_t EncodedMsgpackSize() const;
   /// Return a concise representation suitable for logs and diagnostics.
   [[nodiscard]] std::string DebugString() const;
   /// Validate the node id, payload, sequence, and continuation marker.
@@ -423,6 +623,8 @@ struct Port {
 
   /// Estimate memory/wire weight for session and transport limits.
   [[nodiscard]] size_t ApproxBytes() const;
+  /// Exact MessagePack byte length produced by ToMsgpack(), without allocating.
+  [[nodiscard]] size_t EncodedMsgpackSize() const;
   /// Return a concise representation suitable for logs and diagnostics.
   [[nodiscard]] std::string DebugString() const;
   /// Validate the port name and node id used to bind an action.
@@ -472,6 +674,8 @@ struct ActionMessage {
 
   /// Estimate memory/wire weight for session and transport limits.
   [[nodiscard]] size_t ApproxBytes() const;
+  /// Exact MessagePack byte length produced by ToMsgpack(), without allocating.
+  [[nodiscard]] size_t EncodedMsgpackSize() const;
   /// Return a concise representation suitable for logs and diagnostics.
   [[nodiscard]] std::string DebugString() const;
   /// Validate the invocation id, action name, ports, and headers.
@@ -522,6 +726,8 @@ struct WireMessage {
 
   /// Estimate memory/wire weight before admitting this message to a buffer.
   [[nodiscard]] size_t ApproxBytes() const;
+  /// Exact MessagePack byte length produced by ToMsgpack(), without allocating.
+  [[nodiscard]] size_t EncodedMsgpackSize() const;
   /// Return a concise representation suitable for logs and diagnostics.
   [[nodiscard]] std::string DebugString() const;
   /// Validate every contained fragment, action, and header.

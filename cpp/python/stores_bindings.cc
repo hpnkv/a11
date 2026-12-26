@@ -614,6 +614,92 @@ Examples:
           "size", [](ChunkStore& self) { return StoreFuture(self.Size()); },
           "Await the number of fragments currently in the store.")
       .def(
+          "_fast_get",
+          [](ChunkStore& self, std::uint32_t seq,
+             const py::typing::Optional<NativeTime>& deadline)
+              -> PyAwaitable<data::NodeFragment> {
+            absl::StatusOr<absl::Time> converted = PythonDeadline(deadline);
+            if (!converted.ok()) {
+              return PyAwaitable<data::NodeFragment>(
+                  MakeFastCoroutineError(converted.status()));
+            }
+            return FutureToFastCoroutine(self.Get(seq, *converted));
+          },
+          "Internal helper: fast-coroutine get.", py::arg("seq"),
+          py::arg("deadline") = py::none())
+      .def(
+          "_fast_get_by_arrival_order",
+          [](ChunkStore& self, std::uint64_t arrival_order,
+             const py::typing::Optional<NativeTime>& deadline)
+              -> PyAwaitable<data::NodeFragment> {
+            absl::StatusOr<absl::Time> converted = PythonDeadline(deadline);
+            if (!converted.ok()) {
+              return PyAwaitable<data::NodeFragment>(
+                  MakeFastCoroutineError(converted.status()));
+            }
+            return FutureToFastCoroutine(
+                self.GetByArrivalOrder(arrival_order, *converted));
+          },
+          "Internal helper: fast-coroutine get_by_arrival_order.",
+          py::arg("arrival_order"), py::arg("deadline") = py::none())
+      .def(
+          "_fast_next",
+          [](ChunkStore& self, const py::typing::Optional<NativeTime>& deadline,
+             size_t limit)
+              -> PyAwaitable<std::vector<std::optional<data::NodeFragment>>> {
+            absl::StatusOr<absl::Time> converted = PythonDeadline(deadline);
+            if (!converted.ok()) {
+              return PyAwaitable<
+                  std::vector<std::optional<data::NodeFragment>>>(
+                  MakeFastCoroutineError(converted.status()));
+            }
+            return FutureToFastCoroutine(self.Next(*converted, limit));
+          },
+          "Internal helper: fast-coroutine next.",
+          py::arg("deadline") = py::none(), py::arg("limit") = 1)
+      .def(
+          "_fast_put",
+          [](ChunkStore& self, data::NodeFragment fragment) {
+            return FutureToFastCoroutine(self.Put(std::move(fragment)));
+          },
+          "Internal helper: fast-coroutine put.", py::arg("fragment"))
+      .def(
+          "_fast_put_many",
+          [](ChunkStore& self, std::vector<data::NodeFragment> fragments) {
+            return FutureToFastCoroutine(self.PutMany(std::move(fragments)));
+          },
+          "Internal helper: fast-coroutine put_many.", py::arg("fragments"))
+      .def(
+          "_fast_clear_data",
+          [](ChunkStore& self, std::uint32_t seq) {
+            return FutureToFastCoroutine(self.ClearData(seq));
+          },
+          "Internal helper: fast-coroutine clear_data.", py::arg("seq"))
+      .def(
+          "_fast_get_seq_for_arrival_order",
+          [](ChunkStore& self, std::uint64_t arrival_order) {
+            return FutureToFastCoroutine(
+                self.GetSeqForArrivalOrder(arrival_order));
+          },
+          "Internal helper: fast-coroutine get_seq_for_arrival_order.",
+          py::arg("arrival_order"))
+      .def(
+          "_fast_get_final_seq",
+          [](ChunkStore& self) {
+            return FutureToFastCoroutine(self.GetFinalSeq());
+          },
+          "Internal helper: fast-coroutine get_final_seq.")
+      .def(
+          "_fast_get_write_status",
+          [](ChunkStore& self) {
+            return FutureToFastCoroutine(self.GetWriteStatus());
+          },
+          "Internal helper: fast-coroutine get_write_status.")
+      .def(
+          "_fast_size",
+          [](ChunkStore& self) { return FutureToFastCoroutine(self.Size()); },
+          "Internal helper: fast-coroutine size.")
+      .def(
           "get_id",
           [](const ChunkStore& self) { return ValueOrThrow(self.GetId()); },
           "Return the store's node identifier. Raises if a Python subclass "

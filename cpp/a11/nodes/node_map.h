@@ -28,6 +28,8 @@
 #ifndef A11_NODES_NODE_MAP_H_
 #define A11_NODES_NODE_MAP_H_
 
+#include <array>
+#include <atomic>
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -36,8 +38,11 @@
 #include <string_view>
 #include <vector>
 
+#include <absl/base/nullability.h>
 #include <absl/base/thread_annotations.h>
 #include <absl/container/flat_hash_map.h>
+#include <absl/container/flat_hash_set.h>
+#include <absl/hash/hash.h>
 #include <absl/status/status.h>
 #include <absl/status/statusor.h>
 
@@ -45,6 +50,7 @@
 #include "a11/data/types.h"
 #include "a11/factory.h"
 #include "thread/boost_primitives.h"
+#include "thread/internal/spinlock.h"
 
 namespace a11::stores {
 class ChunkStore;
@@ -88,7 +94,7 @@ class NodeMap : public std::enable_shared_from_this<NodeMap>,
   static absl::StatusOr<std::shared_ptr<NodeMap>> CreateShared(
       ChunkStoreFactory factory = {},
       std::optional<data::StorageIdentity> storage = {});
-  ~NodeMap() = default;
+  ~NodeMap();
 
   /**
    * @brief Return the node for an id, creating it if it does not exist.
@@ -191,27 +197,61 @@ class NodeMap : public std::enable_shared_from_this<NodeMap>,
 
   absl::Status Insert(const std::shared_ptr<AsyncNode>& node);
 
-  struct NodeEntry {
-    // Empty for LocalChunkStore (key view borrows LocalChunkStore::node_id_);
-    // heap-owned only for custom ChunkStore implementations.
-    std::unique_ptr<std::string> owned_key;
-    std::shared_ptr<AsyncNode> node;
+  static constexpr size_t kNumShards = 32;
+  static_assert((kNumShards & (kNumShards - 1)) == 0,
+                "kNumShards must be a power of two");
+
+  struct NodeIdHash {
+    using is_transparent = void;
+
+    size_t operator()(std::string_view key) const { return absl::HashOf(key); }
+
+    size_t operator()(const std::shared_ptr<AsyncNode>& node) const;
   };
+
+  struct NodeIdEq {
+    using is_transparent = void;
+
+    bool operator()(const std::shared_ptr<AsyncNode>& lhs,
+                    const std::shared_ptr<AsyncNode>& rhs) const;
+    bool operator()(const std::shared_ptr<AsyncNode>& lhs,
+                    std::string_view rhs) const;
+    bool operator()(std::string_view lhs,
+                    const std::shared_ptr<AsyncNode>& rhs) const;
+  };
+
+  struct alignas(64) Shard {
+    mutable thread::internal::SpinLock mu;
+    absl::flat_hash_set<std::shared_ptr<AsyncNode>, NodeIdHash, NodeIdEq> nodes
+        ABSL_GUARDED_BY(mu);
+    absl::flat_hash_map<std::string, std::shared_ptr<AsyncNode>> retained_refs
+        ABSL_GUARDED_BY(mu);
+  };
+
+  static size_t ShardIndex(std::string_view node_id) {
+    return absl::HashOf(node_id) & (kNumShards - 1);
+  }
+
+  Shard* absl_nonnull ShardFor(std::string_view node_id) {
+    return &shards_[ShardIndex(node_id)];
+  }
+
+  const Shard* absl_nonnull ShardFor(std::string_view node_id) const {
+    return &shards_[ShardIndex(node_id)];
+  }
 
   const ChunkStoreFactory factory_;
   const std::optional<data::StorageIdentity> storage_;
+  std::atomic<bool> allow_lazy_read_resolution_{false};
   mutable thread::Mutex mu_;
   StorageResolver storage_resolver_ ABSL_GUARDED_BY(mu_);
   std::vector<std::string> accessible_ids_ ABSL_GUARDED_BY(mu_);
-  bool allow_lazy_read_resolution_ ABSL_GUARDED_BY(mu_) = false;
   absl::flat_hash_map<std::string, std::shared_ptr<NodeMap>> storages_
       ABSL_GUARDED_BY(mu_);
   absl::flat_hash_map<
       std::string, absl::flat_hash_map<std::string, std::shared_ptr<AsyncNode>>>
       imported_ ABSL_GUARDED_BY(mu_);
-  absl::flat_hash_map<std::string_view, NodeEntry> nodes_ ABSL_GUARDED_BY(mu_);
-  absl::flat_hash_map<std::string, std::shared_ptr<AsyncNode>> retained_refs_
-      ABSL_GUARDED_BY(mu_);
+  std::array<Shard, kNumShards> shards_;
 };
 
 }  // namespace a11::nodes

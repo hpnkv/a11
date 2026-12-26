@@ -39,7 +39,14 @@
 #include "a11/data/types.h"
 #include "python/bindings.h"
 #include "python/interop.h"
+#include "python/local_chunk_object.h"
 #include "python/native_types.h"
+
+namespace pybind11::detail {
+template <typename T>
+struct type_caster<a11::data::BoxedOptional<T>>
+    : public optional_caster<a11::data::BoxedOptional<T>> {};
+}  // namespace pybind11::detail
 
 namespace a11::python {
 namespace {
@@ -1320,6 +1327,63 @@ void BindData(py::module_& module) {
       },
       "Build a half-close wire message carrying the given trailers.",
       py::arg("trailers") = py::dict());
+  module.def(
+      "_fast_make_chunk",
+      [](std::string mimetype, const py::bytes& data) {
+        char* buf = nullptr;
+        Py_ssize_t len = 0;
+        if (PyBytes_AsStringAndSize(data.ptr(), &buf, &len) < 0) {
+          throw py::error_already_set();
+        }
+        data::Chunk chunk;
+        chunk.metadata.emplace();
+        chunk.metadata->mimetype = std::move(mimetype);
+        chunk.data.assign(buf, static_cast<size_t>(len));
+        return chunk;
+      },
+      "Internal helper: construct a validated Chunk from exact mimetype and "
+      "bytes.",
+      py::arg("mimetype"), py::arg("data"));
+  module.def(
+      "_fast_make_text_chunk",
+      [](const py::str& text) {
+        Py_ssize_t len = 0;
+        const char* utf8 = PyUnicode_AsUTF8AndSize(text.ptr(), &len);
+        if (utf8 == nullptr) {
+          throw py::error_already_set();
+        }
+        data::Chunk chunk;
+        chunk.metadata.emplace();
+        chunk.metadata->mimetype = "text/plain";
+        chunk.data.assign(utf8, static_cast<size_t>(len));
+        return chunk;
+      },
+      "Internal helper: construct a text/plain Chunk directly from a str.",
+      py::arg("text"));
+  module.def(
+      "_fast_chunk_decode_info",
+      [](data::Chunk& chunk)
+          -> py::typing::Optional<py::typing::Tuple<py::str, py::bytes>> {
+        if (!chunk.ref.empty() || data::IsStatusChunk(chunk) ||
+            PythonObjectIn(chunk) != nullptr) {
+          return py::none();
+        }
+        if (chunk.HasObject()) {
+          const absl::Status status = chunk.Materialize();
+          if (!status.ok()) {
+            ThrowStatus(status);
+          }
+        }
+        const std::string mimetype = chunk.GetMimetype();
+        if (mimetype.empty()) {
+          return py::none();
+        }
+        return py::make_tuple(py::str(mimetype),
+                              py::bytes(chunk.data.data(), chunk.data.size()));
+      },
+      "Internal helper: return (mimetype, data_bytes) for a plain chunk, or "
+      "None when slow-path decoding is required.",
+      py::arg("chunk"));
 }
 
 }  // namespace a11::python

@@ -257,6 +257,24 @@ class PyFuture : public py::object {
 };
 
 /**
+ * A `collections.abc.Awaitable[T]` (such as a pooled `_FastCoroutine`).
+ */
+template <typename T>
+class PyAwaitable : public py::object {
+  PYBIND11_OBJECT_DEFAULT(PyAwaitable, object, PyObject_Type)
+  using object::object;
+};
+
+/**
+ * An opaque Python `object` annotation for internal helpers without introducing
+ * `typing.Any` into generated stubs.
+ */
+class PyAnyObject : public py::object {
+  PYBIND11_OBJECT_DEFAULT(PyAnyObject, object, PyObject_Type)
+  using object::object;
+};
+
+/**
  * A @c py::object a signature reports as @c T.
  *
  * Annotates a parameter without pybind conversion. The binding handles
@@ -366,6 +384,23 @@ using PyStringMap = py::typing::Dict<py::str, py::str>;
 
 /** A11's header map as Python holds it: @c dict[str,bytes]. */
 using PyByteMap = py::typing::Dict<py::str, py::bytes>;
+
+/// Whether the global Python SerializationRegistry currently has only built-in
+/// codecs installed (no user-registered serializers, deserializers, or custom
+/// type tags). Safe to read from any thread without holding the GIL.
+bool IsGlobalRegistryBuiltinOnly() noexcept;
+void SetGlobalRegistryBuiltinOnly(bool builtin_only) noexcept;
+
+/// Creates a pooled C coroutine (`a11._native._FastCoroutine`, registered with
+/// `collections.abc.Coroutine`) that resolves immediately to @p value without
+/// allocating an `asyncio.Future` or touching the event loop. Caller must hold
+/// the GIL.
+py::object MakeFastCoroutineValue(py::handle value);
+py::object MakeFastCoroutineValueSteal(PyObject* absl_nonnull value);
+py::object MakeFastCoroutineError(const absl::Status& status);
+py::object MakeFastCoroutineException(py::handle exception);
+py::object MakeFastCoroutinePending(py::handle pending_future);
+py::object MakeFastCoroutineStopAsyncIteration();
 
 namespace future_internal {
 
@@ -640,6 +675,31 @@ class PythonReferences {
 };
 
 py::object GetRunningLoop();
+/// Returns the running asyncio loop, or an empty `py::object` if no loop is
+/// running on the calling thread (clears the RuntimeError). Caller must hold
+/// the GIL.
+py::object TryGetRunningLoop();
+/// Returns a lazy coroutine that calls @p factory on the target loop when
+/// awaited (for coroutines created on a worker thread for
+/// `asyncio.run_coroutine_threadsafe`). Caller must hold the GIL.
+py::object MakeLazyAwaitable(py::object factory);
+
+/// Whether the global Python SerializationRegistry currently has only built-in
+/// codecs installed (no user-registered serializers, deserializers, or custom
+/// type tags). Safe to read from any thread without holding the GIL.
+bool IsGlobalRegistryBuiltinOnly() noexcept;
+void SetGlobalRegistryBuiltinOnly(bool builtin_only) noexcept;
+
+/// Creates a pooled C coroutine (`a11._native._FastCoroutine`, registered with
+/// `collections.abc.Coroutine`) that resolves immediately to @p value without
+/// allocating an `asyncio.Future` or touching the event loop. Caller must hold
+/// the GIL.
+py::object MakeFastCoroutineValue(py::handle value);
+py::object MakeFastCoroutineValueSteal(PyObject* absl_nonnull value);
+py::object MakeFastCoroutineError(const absl::Status& status);
+py::object MakeFastCoroutineException(py::handle exception);
+py::object MakeFastCoroutinePending(py::handle pending_future);
+py::object MakeFastCoroutineStopAsyncIteration();
 
 namespace future_internal {
 
@@ -680,6 +740,8 @@ struct NativeCallCompletionObject {
 NativeCallCompletionObject* absl_nonnull AllocNativeCallCompletionObject();
 
 py::object CreateNativeFuture(py::handle loop, py::handle on_cancel);
+py::object CreateNodeFlushingNativeFuture(py::handle loop, py::handle on_cancel,
+                                          py::handle node);
 py::object CreatePlainFuture(py::handle loop);
 py::object CreateResolvedFutureOnRunningLoop(py::handle value);
 py::object CreateFailedFutureOnRunningLoop(const absl::Status& status);
@@ -833,6 +895,24 @@ py::object FutureToPythonPendingConverted(py::handle loop,
   return py_future;
 }
 
+template <typename T, typename Converter>
+py::object FutureToPythonNodeFlushingPendingConverted(py::handle loop,
+                                                      py::handle node,
+                                                      a11::Future<T> future,
+                                                      Converter converter) {
+  py::object on_cancel = MakeNativeFutureCancel(future);
+  py::object py_future = CreateNodeFlushingNativeFuture(loop, on_cancel, node);
+  std::shared_ptr<LoopCompletionQueue> queue =
+      LoopCompletionQueue::ForLoop(loop);
+  auto references =
+      std::make_shared<PythonReferences>(loop, py_future, std::move(queue));
+
+  OnReadyFunctor<T, Converter> on_ready{std::move(references),
+                                        std::move(converter)};
+  WithoutGil([&] { future.OnReady(std::move(on_ready)); });
+  return py_future;
+}
+
 template <typename T>
 struct SharedPromiseAbandonGuard {
   a11::SharedPromise<T> promise;
@@ -924,6 +1004,45 @@ template <typename T>
 PyFuture<future_internal::PayloadType<T>> FutureToPython(
     a11::Future<T> future) {
   return FutureToPythonAs<future_internal::PayloadType<T>>(
+      std::move(future), [](const T& value) -> py::object {
+        return future_internal::DefaultToPython(value);
+      });
+}
+
+/// Converts @p future into a pooled `_FastCoroutine` (registered as a
+/// `collections.abc.Coroutine`). When @p future is already ready, skips
+/// `get_running_loop()` and `_asyncio.Future` allocation completely.
+template <typename T, typename Converter>
+PyAwaitable<future_internal::PayloadType<T>> FutureToFastCoroutineConverted(
+    a11::Future<T> future, Converter converter) {
+  if (const absl::StatusOr<T>* ready = future.TryGetReady(); ready != nullptr) {
+    if (ready->ok()) {
+      py::object value = converter(**ready);
+      return PyAwaitable<future_internal::PayloadType<T>>(
+          MakeFastCoroutineValue(value));
+    }
+    return PyAwaitable<future_internal::PayloadType<T>>(
+        MakeFastCoroutineError(ready->status()));
+  }
+  py::object loop = TryGetRunningLoop();
+  if (!loop) {
+    return PyAwaitable<future_internal::PayloadType<T>>(MakeLazyAwaitable(
+        py::cpp_function([future = std::move(future),
+                          converter = std::move(converter)]() mutable {
+          return FutureToPythonConverted(std::move(future),
+                                         std::move(converter));
+        })));
+  }
+  py::object py_future = future_internal::FutureToPythonPendingConverted(
+      loop, std::move(future), std::move(converter));
+  return PyAwaitable<future_internal::PayloadType<T>>(
+      MakeFastCoroutinePending(py_future));
+}
+
+template <typename T>
+PyAwaitable<future_internal::PayloadType<T>> FutureToFastCoroutine(
+    a11::Future<T> future) {
+  return FutureToFastCoroutineConverted(
       std::move(future), [](const T& value) -> py::object {
         return future_internal::DefaultToPython(value);
       });
@@ -1210,6 +1329,17 @@ template <typename T>
 struct handle_type_name<a11::python::PyFuture<T>> {
   static constexpr auto name =
       const_name("asyncio.Future[") + make_caster<T>::name + const_name("]");
+};
+
+template <typename T>
+struct handle_type_name<a11::python::PyAwaitable<T>> {
+  static constexpr auto name = const_name("collections.abc.Awaitable[") +
+                               make_caster<T>::name + const_name("]");
+};
+
+template <>
+struct handle_type_name<a11::python::PyAnyObject> {
+  static constexpr auto name = const_name("object");
 };
 
 template <typename T>

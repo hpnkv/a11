@@ -14,15 +14,19 @@
 
 #include "a11/nodes/async_node.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <absl/log/log_sink.h>
 #include <absl/log/log_sink_registry.h>
 #include <absl/status/statusor.h>
+#include <absl/strings/str_cat.h>
 #include <absl/time/time.h>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
@@ -31,6 +35,7 @@
 #include "a11/data/serialization.h"
 #include "a11/data/types.h"
 #include "a11/nodes/node_map.h"
+#include "a11/stores/chunk_store.h"
 #include "a11/stores/local_chunk_store.h"
 
 namespace a11::nodes {
@@ -789,6 +794,312 @@ TEST(AsyncNodeDirectWriterFastPath,
   EXPECT_TRUE((*materialized)->WasCancelled());
   EXPECT_TRUE((*materialized)->GetAbortStatus().has_value());
   EXPECT_FALSE((*materialized)->IsWritable());
+}
+
+struct StreamRecord {
+  int index = 0;
+  std::string label;
+
+  friend bool operator==(const StreamRecord&, const StreamRecord&) = default;
+};
+
+inline std::string_view A11SerialTag(data::TypeTag<StreamRecord>) {
+  return "a11.test.StreamRecord";
+}
+
+inline absl::StatusOr<nlohmann::json> A11ToJson(const StreamRecord& value) {
+  return nlohmann::json{{"index", value.index}, {"label", value.label}};
+}
+
+inline absl::StatusOr<StreamRecord> A11FromJson(data::TypeTag<StreamRecord>,
+                                                const nlohmann::json& json) {
+  return StreamRecord{
+      .index = json.value("index", 0),
+      .label = json.value("label", std::string{}),
+  };
+}
+
+std::shared_ptr<data::SerializationRegistry> StreamRecordRegistry() {
+  auto registry = std::make_shared<data::SerializationRegistry>(
+      /*register_defaults=*/true);
+  (void)data::RegisterSerializable<StreamRecord>(*registry);
+  return registry;
+}
+
+TEST(AsyncNodeSyncDecodeTest, NextObjectDecodesWireBytesSynchronously) {
+  std::shared_ptr<data::SerializationRegistry> registry =
+      StreamRecordRegistry();
+  auto store = *stores::LocalChunkStore::CreateShared("sync-wire-decode");
+  auto node = *AsyncNode::CreateShared(store, registry);
+
+  const StreamRecord first_expected{.index = 42, .label = "msgpack-wire"};
+  const StreamRecord second_expected{.index = 99, .label = "json-wire"};
+  absl::StatusOr<data::Chunk> msgpack_chunk =
+      registry->ToChunk(first_expected, data::kMsgpackMimetype);
+  ASSERT_TRUE(msgpack_chunk.ok()) << msgpack_chunk.status();
+  ASSERT_FALSE(msgpack_chunk->HasObject());
+  ASSERT_FALSE(msgpack_chunk->data.empty());
+
+  ASSERT_TRUE(node->PutChunk(std::move(*msgpack_chunk), std::nullopt, false)
+                  .Await()
+                  .ok());
+  ASSERT_TRUE(
+      node->Put(second_expected, std::nullopt, true, data::kJsonMimetype)
+          .Await()
+          .ok());
+
+  // Wire-received bytes are decoded synchronously without spawning a fiber.
+  a11::Future<std::optional<StreamRecord>> first_future =
+      node->NextObject<StreamRecord>();
+  EXPECT_TRUE(first_future.IsReady());
+  absl::StatusOr<std::optional<StreamRecord>> first = first_future.Await();
+  ASSERT_TRUE(first.ok()) << first.status();
+  ASSERT_TRUE(first->has_value());
+  EXPECT_EQ(**first, first_expected);
+
+  a11::Future<std::optional<StreamRecord>> second_future =
+      node->NextObject<StreamRecord>();
+  EXPECT_TRUE(second_future.IsReady());
+  absl::StatusOr<std::optional<StreamRecord>> second = second_future.Await();
+  ASSERT_TRUE(second.ok()) << second.status();
+  ASSERT_TRUE(second->has_value());
+  EXPECT_EQ(**second, second_expected);
+
+  a11::Future<std::optional<StreamRecord>> eof_future =
+      node->NextObject<StreamRecord>();
+  EXPECT_TRUE(eof_future.IsReady());
+  absl::StatusOr<std::optional<StreamRecord>> eof = eof_future.Await();
+  ASSERT_TRUE(eof.ok()) << eof.status();
+  EXPECT_FALSE(eof->has_value());
+
+  // Mismatched in-process ChunkObject fallback also decodes synchronously.
+  Counted::Reset();
+  const std::shared_ptr<AsyncNode> counted = CountedNode();
+  ASSERT_TRUE(counted
+                  ->PutObject<Counted>(Counted{.number = 11},
+                                       "application/json", std::nullopt, true)
+                  .Await()
+                  .ok());
+  a11::Future<std::optional<nlohmann::json>> fallback_future =
+      counted->NextObject<nlohmann::json>();
+  EXPECT_TRUE(fallback_future.IsReady());
+  absl::StatusOr<std::optional<nlohmann::json>> fallback =
+      fallback_future.Await();
+  ASSERT_TRUE(fallback.ok()) << fallback.status();
+  ASSERT_TRUE(fallback->has_value());
+  EXPECT_EQ((*fallback)->value("number", 0), 11);
+  EXPECT_EQ(Counted::encodes, 1);
+}
+
+TEST(AsyncNodeSyncDecodeTest, NextObjectsDecodesMsgpackStreamInBatches) {
+  constexpr int kTotal = 1000;
+  constexpr size_t kBatchSize = 64;
+  std::shared_ptr<data::SerializationRegistry> registry =
+      StreamRecordRegistry();
+  auto store = *stores::LocalChunkStore::CreateShared("batch-msgpack-stream");
+  auto node = *AsyncNode::CreateShared(store, registry);
+
+  for (int index = 0; index < kTotal; ++index) {
+    const StreamRecord record{.index = index,
+                              .label = absl::StrCat("item-", index)};
+    ASSERT_TRUE(node->Put(record, std::nullopt, index + 1 == kTotal,
+                          data::kMsgpackMimetype)
+                    .Await()
+                    .ok());
+  }
+
+  EXPECT_EQ(node->NextObjects<StreamRecord>(0).Await().status().code(),
+            absl::StatusCode::kInvalidArgument);
+
+  std::vector<StreamRecord> decoded;
+  decoded.reserve(kTotal);
+  size_t batch_count = 0;
+  while (true) {
+    a11::Future<std::vector<StreamRecord>> batch_future =
+        node->NextObjects<StreamRecord>(kBatchSize);
+    EXPECT_TRUE(batch_future.IsReady());
+    absl::StatusOr<std::vector<StreamRecord>> batch = batch_future.Await();
+    ASSERT_TRUE(batch.ok()) << batch.status();
+    if (batch->empty()) {
+      break;
+    }
+    EXPECT_LE(batch->size(), kBatchSize);
+    ++batch_count;
+    for (StreamRecord& item : *batch) {
+      decoded.push_back(std::move(item));
+    }
+  }
+
+  EXPECT_EQ(batch_count, (kTotal + kBatchSize - 1) / kBatchSize);
+  ASSERT_EQ(decoded.size(), static_cast<size_t>(kTotal));
+  for (int index = 0; index < kTotal; ++index) {
+    EXPECT_EQ(decoded[static_cast<size_t>(index)].index, index);
+    EXPECT_EQ(decoded[static_cast<size_t>(index)].label,
+              absl::StrCat("item-", index));
+  }
+}
+
+TEST(AsyncNodeRetentionPolicyTest, ConsumeOnceStreamsWithBoundedLivePayloads) {
+  constexpr int kTotal = 20000;
+  constexpr int kWindow = 64;
+
+  auto store = *stores::LocalChunkStore::CreateShared("consume-once-stream");
+  auto node = *AsyncNode::CreateShared(store);
+  EXPECT_EQ(node->GetRetentionPolicy(), stores::RetentionPolicy::kReplayable);
+  node->SetRetentionPolicy(stores::RetentionPolicy::kConsumeOnce);
+  EXPECT_EQ(node->GetRetentionPolicy(), stores::RetentionPolicy::kConsumeOnce);
+  EXPECT_EQ(store->GetRetentionPolicy(), stores::RetentionPolicy::kConsumeOnce);
+
+  size_t max_live_payloads = 0;
+  int received = 0;
+  for (int base = 0; base < kTotal; base += kWindow) {
+    const int batch_end = std::min(base + kWindow, kTotal);
+    for (int index = base; index < batch_end; ++index) {
+      ASSERT_TRUE(
+          node->PutChunk(data::Chunk{.data = absl::StrCat("payload-", index)},
+                         std::nullopt, index + 1 == kTotal)
+              .Await()
+              .ok());
+    }
+    max_live_payloads = std::max(max_live_payloads, store->LivePayloadCount());
+
+    a11::Future<std::vector<std::optional<data::NodeFragment>>> batch_future =
+        node->NextLogicalFragments(static_cast<size_t>(kWindow));
+    ASSERT_TRUE(batch_future.IsReady());
+    absl::StatusOr<std::vector<std::optional<data::NodeFragment>>> batch =
+        batch_future.Await();
+    ASSERT_TRUE(batch.ok()) << batch.status();
+    for (const std::optional<data::NodeFragment>& item : *batch) {
+      if (!item.has_value()) {
+        break;
+      }
+      ASSERT_EQ(std::get<data::Chunk>(item->data).data,
+                absl::StrCat("payload-", received));
+      ++received;
+    }
+    EXPECT_EQ(store->LivePayloadCount(), 0U);
+  }
+
+  EXPECT_EQ(received, kTotal);
+  EXPECT_LE(max_live_payloads, static_cast<size_t>(kWindow));
+  EXPECT_EQ(store->LivePayloadCount(), 0U);
+  absl::StatusOr<std::optional<data::Chunk>> eof = node->NextChunk().Await();
+  ASSERT_TRUE(eof.ok()) << eof.status();
+  EXPECT_FALSE(eof->has_value());
+
+  // Also verify kConsumeOnce remains bounded if the inline cursor escalates to
+  // LogicalChunkStoreReader mid-stream after an async wait.
+  auto escalated_store =
+      *stores::LocalChunkStore::CreateShared("consume-once-escalated");
+  auto escalated_node = *AsyncNode::CreateShared(escalated_store);
+  escalated_node->SetRetentionPolicy(stores::RetentionPolicy::kConsumeOnce);
+  ASSERT_TRUE(
+      escalated_node->PutChunk(data::Chunk{.data = "chunk-0"}).Await().ok());
+  a11::Future<std::optional<data::Chunk>> first = escalated_node->NextChunk();
+  ASSERT_TRUE(first.IsReady());
+  ASSERT_EQ((*first.Await())->data, "chunk-0");
+  EXPECT_EQ(escalated_store->LivePayloadCount(), 0U);
+
+  // Reading before seq 1 exists forces escalation to LogicalChunkStoreReader.
+  a11::Future<std::optional<data::Chunk>> waiting = escalated_node->NextChunk();
+  EXPECT_FALSE(waiting.IsReady());
+  ASSERT_TRUE(
+      escalated_node->PutChunk(data::Chunk{.data = "chunk-1"}).Await().ok());
+  absl::StatusOr<std::optional<data::Chunk>> second =
+      waiting.Await(absl::Now() + absl::Seconds(2));
+  ASSERT_TRUE(second.ok()) << second.status();
+  ASSERT_TRUE(second->has_value());
+  EXPECT_EQ((*second)->data, "chunk-1");
+  EXPECT_EQ(escalated_store->LivePayloadCount(), 0U);
+
+  constexpr int kEscalatedTotal = 200;
+  for (int index = 2; index < kEscalatedTotal; ++index) {
+    ASSERT_TRUE(
+        escalated_node
+            ->PutChunk(data::Chunk{.data = absl::StrCat("chunk-", index)},
+                       std::nullopt, index + 1 == kEscalatedTotal)
+            .Await()
+            .ok());
+    absl::StatusOr<std::optional<data::Chunk>> next =
+        escalated_node->NextChunk().Await(absl::Now() + absl::Seconds(2));
+    ASSERT_TRUE(next.ok()) << next.status();
+    ASSERT_TRUE(next->has_value());
+    EXPECT_EQ((*next)->data, absl::StrCat("chunk-", index));
+    EXPECT_LE(escalated_store->LivePayloadCount(), 2U);
+  }
+  EXPECT_EQ(escalated_store->LivePayloadCount(), 0U);
+}
+
+TEST(AsyncNodeTest, CompactFootprintAndLazySlowStateOptions) {
+  EXPECT_LE(sizeof(AsyncNode), 152U);
+
+  // Default construction uses GlobalSerializationRegistry and default options.
+  auto default_store = *stores::LocalChunkStore::CreateShared("default-opts");
+  auto default_node = *AsyncNode::CreateShared(default_store);
+  EXPECT_EQ(default_node->serialization_registry().get(),
+            &data::GlobalSerializationRegistry());
+  EXPECT_EQ(default_node->GetReaderOptions().num_chunks_to_buffer, 32U);
+  EXPECT_EQ(default_node->GetWriterOptions().max_chunks_to_write_at_once, 8U);
+
+  // Setting non-default options allocates SlowState and preserves values.
+  stores::ChunkStoreReaderOptions custom_read;
+  custom_read.num_chunks_to_buffer = 4;
+  custom_read.sticky_mimetype = true;
+  ASSERT_TRUE(default_node->SetReaderOptions(custom_read).ok());
+  EXPECT_EQ(default_node->GetReaderOptions().num_chunks_to_buffer, 4U);
+  EXPECT_TRUE(default_node->GetReaderOptions().sticky_mimetype);
+
+  stores::ChunkStoreWriterOptions custom_write;
+  custom_write.max_chunks_to_write_at_once = 2;
+  custom_write.sticky_mimetype = true;
+  ASSERT_TRUE(default_node->SetWriterOptions(custom_write).ok());
+  EXPECT_EQ(default_node->GetWriterOptions().max_chunks_to_write_at_once, 2U);
+  EXPECT_TRUE(default_node->GetWriterOptions().sticky_mimetype);
+
+  // Custom SerializationRegistry is retained independently of global registry.
+  auto custom_registry = std::make_shared<data::SerializationRegistry>(false);
+  ASSERT_TRUE(default_node->SetSerializationRegistry(custom_registry).ok());
+  EXPECT_EQ(default_node->serialization_registry(), custom_registry);
+
+  // Resetting reader with new options updates them cleanly.
+  stores::ChunkStoreReaderOptions reset_read;
+  reset_read.num_chunks_to_buffer = 16;
+  ASSERT_TRUE(default_node->ResetReader(reset_read).ok());
+  EXPECT_EQ(default_node->GetReaderOptions().num_chunks_to_buffer, 16U);
+  EXPECT_FALSE(default_node->GetReaderOptions().sticky_mimetype);
+}
+
+TEST(AsyncNodeTest, NodeMapTransparentLookupForLocalAndCustomStores) {
+  // Default LocalChunkStore path borrows LocalChunkStore::id_view().
+  auto local_map = *NodeMap::CreateShared();
+  const std::string long_id =
+      "01234567-89ab-cdef-0123-456789abcdef#output_port_name";
+  auto local_node = *local_map->Get(long_id);
+  EXPECT_TRUE(local_map->Contains(std::string_view(long_id)));
+  EXPECT_EQ(*local_map->GetIfExists(std::string_view(long_id)), local_node);
+  EXPECT_EQ(local_map->Ids(), (std::vector<std::string>{long_id}));
+  EXPECT_EQ(*local_map->Discard(std::string_view(long_id), local_node),
+            local_node);
+  EXPECT_FALSE(local_map->Contains(std::string_view(long_id)));
+
+  // Custom factory path stores key in AsyncNode::SlowState::node_map_key.
+  int factory_calls = 0;
+  auto custom_map = *NodeMap::CreateShared(
+      [&factory_calls](std::string id)
+          -> absl::StatusOr<std::shared_ptr<stores::ChunkStore>> {
+        ++factory_calls;
+        return stores::LocalChunkStore::CreateShared(std::move(id));
+      });
+  auto custom_node = *custom_map->Get(long_id);
+  EXPECT_EQ(factory_calls, 1);
+  EXPECT_TRUE(custom_map->Contains(std::string_view(long_id)));
+  EXPECT_EQ(*custom_map->Get(long_id), custom_node);
+  EXPECT_EQ(factory_calls, 1);
+  EXPECT_EQ(*custom_map->GetIfExists(std::string_view(long_id)), custom_node);
+  EXPECT_EQ(custom_map->Ids(), (std::vector<std::string>{long_id}));
+  EXPECT_EQ(*custom_map->Discard(std::string_view(long_id), custom_node),
+            custom_node);
+  EXPECT_EQ(custom_map->Size(), 0U);
 }
 
 }  // namespace

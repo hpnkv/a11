@@ -103,6 +103,39 @@ PYBIND11_MODULE(_native, module) {
         a11::internal::CallbackScheduler::kDefaultMaxConcurrentTurns;
     return defaults;
   });
+  module.def(
+      "_fast_coro_value",
+      [](const a11::python::PyAnyObject& value)
+          -> a11::python::PyAwaitable<a11::python::PyAnyObject> {
+        return a11::python::PyAwaitable<a11::python::PyAnyObject>(
+            a11::python::MakeFastCoroutineValue(value));
+      },
+      "Internal helper: wrap an already-ready value in a pooled C coroutine.",
+      py::arg("value"));
+  module.def(
+      "_fast_coro_stop_async_iter",
+      []() -> a11::python::PyAwaitable<py::none> {
+        return a11::python::PyAwaitable<py::none>(
+            a11::python::MakeFastCoroutineStopAsyncIteration());
+      },
+      "Internal helper: pooled C coroutine that raises StopAsyncIteration.");
+  module.def(
+      "_fast_coro_pending",
+      [](const a11::python::PyAnyObject& future)
+          -> a11::python::PyAwaitable<a11::python::PyAnyObject> {
+        return a11::python::PyAwaitable<a11::python::PyAnyObject>(
+            a11::python::MakeFastCoroutinePending(future));
+      },
+      "Internal helper: wrap a pending Future in a pooled C coroutine.",
+      py::arg("future"));
+  module.def(
+      "_set_global_registry_builtin_only",
+      [](bool builtin_only) {
+        a11::python::SetGlobalRegistryBuiltinOnly(builtin_only);
+      },
+      "Internal helper: record whether the global SerializationRegistry uses "
+      "built-in codecs only.",
+      py::arg("builtin_only"));
 
   module.def("status_code_from_http", [](int code) {
     return static_cast<int>(a11::StatusCodeFromHttp(code));

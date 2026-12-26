@@ -19,10 +19,10 @@
 #include <cstdio>
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 #include <absl/status/status.h>
 #include <absl/status/status_macros.h>
@@ -38,6 +38,7 @@
 #include "a11/concurrency/future.h"
 #include "a11/io/atomic_file.h"
 #include "a11/io/internal/native_path.h"
+#include "a11/io/read_buffer.h"
 #include "a11/net/http/fetch.h"
 #include "thread/selectables.h"
 
@@ -185,13 +186,16 @@ absl::StatusOr<std::string> FileSha1(const std::filesystem::path& path) {
   }
   // On the heap: this runs on a fiber whose whole stack is 64 KiB, so a buffer
   // of that size as a local would overflow it into the neighbouring stack.
-  std::vector<char> buffer(64 * 1024);
+  io::ReadBuffer buffer;
   while (true) {
-    ABSL_ASSIGN_OR_RETURN(const size_t count, input.Read(buffer));
+    const std::span<char> writable = buffer.Prepare(64 * 1024);
+    ABSL_ASSIGN_OR_RETURN(const size_t count, input.Read(writable));
     if (count == 0) {
       break;
     }
-    if (EVP_DigestUpdate(digest.get(), buffer.data(), count) != 1) {
+    ABSL_RETURN_IF_ERROR(buffer.Commit(count));
+    const std::string_view bytes = buffer.bytes();
+    if (EVP_DigestUpdate(digest.get(), bytes.data(), bytes.size()) != 1) {
       return absl::InternalError("SHA-1 update failed");
     }
   }

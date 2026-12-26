@@ -18,10 +18,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -63,6 +65,7 @@
 #include "a11/uuid.h"
 #include "thread/boost_primitives.h"
 #include "thread/fiber.h"
+#include "thread/internal/spinlock.h"
 
 namespace a11::actions {
 namespace {
@@ -233,21 +236,17 @@ bool HasTraceHeaders(const data::ByteMap& headers) {
          headers.contains(obs::kBaggageHeader);
 }
 
-bool ContainsString(const absl::InlinedVector<std::string, 2>& values,
-                    std::string_view target) {
-  for (const std::string& value : values) {
-    if (value == target) {
-      return true;
+std::optional<size_t> FindInputOrdinal(const ActionSchema& schema,
+                                       std::string_view name) {
+  size_t ordinal = 0;
+  for (const auto& [key, unused] : schema.inputs) {
+    (void)unused;
+    if (key == name) {
+      return ordinal;
     }
+    ++ordinal;
   }
-  return false;
-}
-
-void InsertUniqueString(absl::InlinedVector<std::string, 2>* values,
-                        std::string_view target) {
-  if (!ContainsString(*values, target)) {
-    values->emplace_back(target);
-  }
+  return std::nullopt;
 }
 
 void InsertUniqueNode(
@@ -259,6 +258,190 @@ void InsertUniqueNode(
     }
   }
   nodes->push_back(node);
+}
+
+bool ContainsNode(
+    const absl::InlinedVector<std::shared_ptr<nodes::AsyncNode>, 2>& nodes,
+    const std::shared_ptr<nodes::AsyncNode>& target) {
+  return std::find(nodes.begin(), nodes.end(), target) != nodes.end();
+}
+
+template <typename BindingVector>
+void AddPortBindingFlag(BindingVector* absl_nonnull bindings,
+                        const std::shared_ptr<nodes::AsyncNode>& node,
+                        std::uint8_t flag) {
+  for (auto& entry : *bindings) {
+    if (entry.node == node) {
+      entry.flags |= flag;
+      return;
+    }
+  }
+  bindings->push_back(
+      typename BindingVector::value_type{.node = node, .flags = flag});
+}
+
+template <typename BindingVector, typename DroppedVector>
+void ClearPortBindingFlag(BindingVector* absl_nonnull bindings,
+                          const std::shared_ptr<nodes::AsyncNode>& node,
+                          std::uint8_t flag,
+                          DroppedVector* absl_nullable dropped = nullptr) {
+  for (size_t index = 0; index < bindings->size(); ++index) {
+    if ((*bindings)[index].node == node) {
+      (*bindings)[index].flags &= static_cast<std::uint8_t>(~flag);
+      if ((*bindings)[index].flags == 0u) {
+        if (dropped != nullptr) {
+          dropped->push_back(std::move((*bindings)[index].node));
+        }
+        bindings->erase(bindings->begin() + static_cast<std::ptrdiff_t>(index));
+      }
+      return;
+    }
+  }
+}
+
+template <typename BindingVector, typename DroppedVector>
+void ClearAllPortBindingFlag(BindingVector* absl_nonnull bindings,
+                             std::uint8_t flag,
+                             DroppedVector* absl_nonnull dropped) {
+  size_t write = 0;
+  for (size_t read = 0; read < bindings->size(); ++read) {
+    (*bindings)[read].flags &= static_cast<std::uint8_t>(~flag);
+    if ((*bindings)[read].flags == 0u) {
+      dropped->push_back(std::move((*bindings)[read].node));
+    } else {
+      if (write != read) {
+        (*bindings)[write] = std::move((*bindings)[read]);
+      }
+      ++write;
+    }
+  }
+  bindings->resize(write);
+}
+
+template <typename BindingVector, typename OutVector>
+void CollectPortBindingsWithFlag(const BindingVector& bindings,
+                                 std::uint8_t flag,
+                                 OutVector* absl_nonnull out) {
+  for (const auto& entry : bindings) {
+    if ((entry.flags & flag) != 0u) {
+      out->push_back(entry.node);
+    }
+  }
+}
+
+template <typename BindingVector>
+bool HasAnyPortBindingWithFlag(const BindingVector& bindings,
+                               std::uint8_t flag) {
+  for (const auto& entry : bindings) {
+    if ((entry.flags & flag) != 0u) {
+      return true;
+    }
+  }
+  return false;
+}
+
+template <typename BindingVector>
+size_t CountPortBindingsWithFlag(const BindingVector& bindings,
+                                 std::uint8_t flag) {
+  size_t count = 0;
+  for (const auto& entry : bindings) {
+    if ((entry.flags & flag) != 0u) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+template <typename BindingVector>
+bool HasPortBindingWithFlag(const BindingVector& bindings,
+                            const std::shared_ptr<nodes::AsyncNode>& node,
+                            std::uint8_t flag) {
+  for (const auto& entry : bindings) {
+    if (entry.node == node) {
+      return (entry.flags & flag) != 0u;
+    }
+  }
+  return false;
+}
+
+constexpr size_t kMsgpackFragmentOverheadBytes = 64;
+
+absl::StatusOr<std::vector<data::WireMessage>> PackFragmentsRespectingLimit(
+    data::WireMessage primary, std::vector<data::NodeFragment> extra_fragments,
+    bool preserves_objects, size_t max_single_message_size) {
+  std::vector<data::WireMessage> messages;
+  if (extra_fragments.empty()) {
+    messages.push_back(std::move(primary));
+    return messages;
+  }
+
+  auto fits_limit = [&](const data::WireMessage& candidate,
+                        size_t approx_bytes) -> absl::StatusOr<bool> {
+    if (approx_bytes > max_single_message_size) {
+      return false;
+    }
+    if (preserves_objects) {
+      return true;
+    }
+    const size_t conservative_overhead =
+        kMsgpackFragmentOverheadBytes *
+        (candidate.node_fragments.size() + candidate.actions.size() + 1);
+    if (conservative_overhead <= max_single_message_size - approx_bytes) {
+      return true;
+    }
+    ABSL_ASSIGN_OR_RETURN(data::Bytes encoded, candidate.ToMsgpack());
+    return encoded.size() <= max_single_message_size;
+  };
+
+  size_t current_approx = primary.ApproxBytes();
+  size_t index = 0;
+  while (index < extra_fragments.size()) {
+    const size_t frag_approx = extra_fragments[index].ApproxBytes();
+    const size_t next_approx =
+        frag_approx > std::numeric_limits<size_t>::max() - current_approx
+            ? std::numeric_limits<size_t>::max()
+            : current_approx + frag_approx;
+    primary.node_fragments.push_back(std::move(extra_fragments[index]));
+    ABSL_ASSIGN_OR_RETURN(const bool fits, fits_limit(primary, next_approx));
+    if (fits) {
+      current_approx = next_approx;
+      ++index;
+      continue;
+    }
+    extra_fragments[index] = std::move(primary.node_fragments.back());
+    primary.node_fragments.pop_back();
+    break;
+  }
+  messages.push_back(std::move(primary));
+
+  while (index < extra_fragments.size()) {
+    data::WireMessage overflow;
+    size_t overflow_approx = data::EmptyWireMessageSize();
+    while (index < extra_fragments.size()) {
+      const size_t frag_approx = extra_fragments[index].ApproxBytes();
+      const size_t next_approx =
+          frag_approx > std::numeric_limits<size_t>::max() - overflow_approx
+              ? std::numeric_limits<size_t>::max()
+              : overflow_approx + frag_approx;
+      overflow.node_fragments.push_back(std::move(extra_fragments[index]));
+      if (overflow.node_fragments.size() == 1) {
+        overflow_approx = next_approx;
+        ++index;
+        continue;
+      }
+      ABSL_ASSIGN_OR_RETURN(const bool fits, fits_limit(overflow, next_approx));
+      if (fits) {
+        overflow_approx = next_approx;
+        ++index;
+        continue;
+      }
+      extra_fragments[index] = std::move(overflow.node_fragments.back());
+      overflow.node_fragments.pop_back();
+      break;
+    }
+    messages.push_back(std::move(overflow));
+  }
+  return messages;
 }
 }  // namespace
 
@@ -403,33 +586,55 @@ Action::Action(ActionSchema schema, std::string action_id,
       node_map_(std::move(node_map)),
       stream_(std::move(stream)),
       session_(std::move(session)),
-      registry_(std::move(registry)),
-      max_concurrent_nested_actions_(max_concurrent_nested_actions) {}
+      registry_(std::move(registry)) {
+  if (max_concurrent_nested_actions != kDefaultMaxConcurrentNestedActions) {
+    cold_ = std::make_unique<ColdState>();
+    cold_->max_concurrent_nested_actions = max_concurrent_nested_actions;
+  }
+}
 
 absl::Status Action::Initialize() {
-  if (max_concurrent_nested_actions_ == 0) {
+  std::shared_ptr<const ActionSchema> schema;
+  std::string id;
+  std::shared_ptr<nodes::NodeMap> node_map;
+  std::shared_ptr<service::Session> bound_session;
+  size_t max_nested = kDefaultMaxConcurrentNestedActions;
+  {
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (cold_ != nullptr) {
+      max_nested = cold_->max_concurrent_nested_actions;
+    }
+    schema = schema_;
+    id = id_;
+    node_map = node_map_;
+    bound_session = session_.lock();
+  }
+  if (max_nested == 0) {
     return absl::InvalidArgumentError(
         "Action concurrency limit must be positive");
   }
-  thread::MutexLock lock(&mu_);
-  ABSL_RETURN_IF_ERROR(schema_->Validate());
-  const std::shared_ptr<service::Session> bound_session = session_.lock();
-  if (id_.empty()) {
-    id_ = NewActionId(bound_session);
+  ABSL_RETURN_IF_ERROR(schema->Validate());
+  if (id.empty()) {
+    id = NewActionId(bound_session);
   } else {
-    ABSL_RETURN_IF_ERROR(data::ValidateName(id_));
+    ABSL_RETURN_IF_ERROR(data::ValidateName(id));
   }
-  ABSL_RETURN_IF_ERROR(ValidateDefaultPortIds(id_, *schema_));
-  if (node_map_ == nullptr && bound_session != nullptr) {
-    node_map_ = bound_session->GetNodeMap();
+  ABSL_RETURN_IF_ERROR(ValidateDefaultPortIds(id, *schema));
+  if (node_map == nullptr && bound_session != nullptr) {
+    node_map = bound_session->GetNodeMap();
   }
-  if (node_map_ == nullptr) {
-    ABSL_ASSIGN_OR_RETURN(node_map_, nodes::NodeMap::CreateShared());
+  if (node_map == nullptr) {
+    ABSL_ASSIGN_OR_RETURN(node_map, nodes::NodeMap::CreateShared());
   }
-  has_input_autofills_ = ComputeHasInputAutofills(*schema_);
+  const bool has_autofills = ComputeHasInputAutofills(*schema);
+  thread::internal::SpinLockGuard lock(&mu_);
+  id_ = std::move(id);
+  node_map_ = std::move(node_map);
+  set_flag_locked(kFlagHasInputAutofills, has_autofills);
   for (const auto& [name, header] : schema_->headers) {
     if (header.default_value.has_value()) {
-      headers_.emplace(absl::AsciiStrToLower(name), *header.default_value);
+      EnsureColdStateLocked().headers.emplace(absl::AsciiStrToLower(name),
+                                              *header.default_value);
     }
   }
   return absl::OkStatus();
@@ -443,18 +648,25 @@ Action::Action(InitTag<InitMode::kValidated>,
                const std::shared_ptr<service::Session>& session,
                std::shared_ptr<ActionRegistry> registry,
                size_t max_concurrent_nested_actions)
-    : schema_(std::move(schema)),
+    : flags_(ComputeHasInputAutofills(*schema) ? kFlagHasInputAutofills : 0u),
+      schema_(std::move(schema)),
       handler_(std::move(handler)),
       id_(std::move(id)),
       node_map_(std::move(node_map)),
       stream_(std::move(stream)),
       session_(session),
-      registry_(std::move(registry)),
-      has_input_autofills_(ComputeHasInputAutofills(*schema_)),
-      max_concurrent_nested_actions_(max_concurrent_nested_actions) {
+      registry_(std::move(registry)) {
+  if (max_concurrent_nested_actions != kDefaultMaxConcurrentNestedActions) {
+    cold_ = std::make_unique<ColdState>();
+    cold_->max_concurrent_nested_actions = max_concurrent_nested_actions;
+  }
   for (const auto& [name, header] : schema_->headers) {
     if (header.default_value.has_value()) {
-      headers_.emplace(absl::AsciiStrToLower(name), *header.default_value);
+      if (cold_ == nullptr) {
+        cold_ = std::make_unique<ColdState>();
+      }
+      cold_->headers.emplace(absl::AsciiStrToLower(name),
+                             *header.default_value);
     }
   }
 }
@@ -469,7 +681,7 @@ absl::StatusOr<std::string> Action::MakeNodeId(std::string_view action_id,
 }
 
 std::string Action::GetId() const {
-  thread::MutexLock lock(&mu_);
+  thread::internal::SpinLockGuard lock(&mu_);
   return id_;
 }
 
@@ -478,38 +690,74 @@ absl::Status Action::SetId(std::string action_id) {
   if (!status.ok()) {
     return status;
   }
-  thread::MutexLock lock(&mu_);
-  if (mode_ != Mode::kNone) {
-    return absl::FailedPreconditionError(
-        "Cannot change Action id after it has started");
+  std::unique_ptr<PortOverrides> old_overrides;
+  {
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (mode_locked() != Mode::kNone) {
+      return absl::FailedPreconditionError(
+          "Cannot change Action id after it has started");
+    }
+    ABSL_RETURN_IF_ERROR(ValidateDefaultPortIds(action_id, *schema_));
+    id_ = std::move(action_id);
+    old_overrides = std::exchange(port_overrides_, nullptr);
   }
-  ABSL_RETURN_IF_ERROR(ValidateDefaultPortIds(action_id, *schema_));
-  id_ = std::move(action_id);
-  port_overrides_.reset();
   return absl::OkStatus();
 }
 
 ActionSchema Action::GetSchema() const {
-  thread::MutexLock lock(&mu_);
-  return *schema_;
+  std::shared_ptr<const ActionSchema> schema;
+  {
+    thread::internal::SpinLockGuard lock(&mu_);
+    schema = schema_;
+  }
+  return *schema;
 }
 
 std::shared_ptr<const ActionSchema> Action::GetSharedSchema() const {
-  thread::MutexLock lock(&mu_);
+  thread::internal::SpinLockGuard lock(&mu_);
   return schema_;
 }
 
 absl::Status Action::SetSchema(ActionSchema schema) {
   ABSL_RETURN_IF_ERROR(schema.Validate());
-  thread::MutexLock lock(&mu_);
-  if (mode_ != Mode::kNone) {
-    return absl::FailedPreconditionError(
-        "Cannot change Action schema after it has started");
+  std::shared_ptr<const ActionSchema> next_schema =
+      std::make_shared<const ActionSchema>(std::move(schema));
+  const bool has_autofills = ComputeHasInputAutofills(*next_schema);
+  std::shared_ptr<const ActionSchema> old_schema;
+  std::unique_ptr<PortOverrides> old_overrides;
+  {
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (mode_locked() != Mode::kNone) {
+      return absl::FailedPreconditionError(
+          "Cannot change Action schema after it has started");
+    }
+    ABSL_RETURN_IF_ERROR(ValidateDefaultPortIds(id_, *next_schema));
+    absl::InlinedVector<std::string, 4> prev_supplied;
+    if (supplied_inputs_mask_ != 0u) {
+      size_t ordinal = 0;
+      for (const auto& [name, unused] : schema_->inputs) {
+        (void)unused;
+        if (ordinal < 64u &&
+            (supplied_inputs_mask_ & (std::uint64_t{1} << ordinal)) != 0u) {
+          prev_supplied.push_back(name);
+        }
+        ++ordinal;
+      }
+      supplied_inputs_mask_ = 0u;
+    }
+    if (cold_ != nullptr && !cold_->supplied_inputs_overflow.empty()) {
+      for (const std::string& name : cold_->supplied_inputs_overflow) {
+        prev_supplied.push_back(name);
+      }
+      cold_->supplied_inputs_overflow.clear();
+    }
+    old_schema = std::exchange(schema_, std::move(next_schema));
+    set_flag_locked(kFlagHasInputAutofills, has_autofills);
+    old_overrides = std::exchange(port_overrides_, nullptr);
+    for (const std::string& name : prev_supplied) {
+      MarkInputSuppliedLocked(name);
+    }
   }
-  ABSL_RETURN_IF_ERROR(ValidateDefaultPortIds(id_, schema));
-  has_input_autofills_ = ComputeHasInputAutofills(schema);
-  schema_ = std::make_shared<const ActionSchema>(std::move(schema));
-  port_overrides_.reset();
   return absl::OkStatus();
 }
 
@@ -517,20 +765,25 @@ absl::Status Action::BindHandler(ActionHandler handler) {
   if (!handler) {
     return absl::InvalidArgumentError("handler must be callable");
   }
-  thread::MutexLock lock(&mu_);
-  if (mode_ != Mode::kNone) {
-    return absl::FailedPreconditionError(
-        "Cannot change Action handler after it has started");
+  std::shared_ptr<const ActionHandler> next_handler =
+      std::make_shared<const ActionHandler>(
+          internal::GuardHandler(std::move(handler)));
+  std::shared_ptr<const ActionHandler> old_handler;
+  {
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (mode_locked() != Mode::kNone) {
+      return absl::FailedPreconditionError(
+          "Cannot change Action handler after it has started");
+    }
+    old_handler = std::exchange(handler_, std::move(next_handler));
   }
-  handler_ = std::make_shared<const ActionHandler>(
-      internal::GuardHandler(std::move(handler)));
   return absl::OkStatus();
 }
 
 ActionHandler Action::GetHandler() const {
   std::shared_ptr<const ActionHandler> handler;
   {
-    thread::MutexLock lock(&mu_);
+    thread::internal::SpinLockGuard lock(&mu_);
     handler = handler_;
   }
   if (handler == nullptr) {
@@ -542,53 +795,56 @@ ActionHandler Action::GetHandler() const {
 }
 
 bool Action::HasHandler() const {
-  thread::MutexLock lock(&mu_);
+  thread::internal::SpinLockGuard lock(&mu_);
   return handler_ != nullptr;
 }
 
 ActionSettings Action::GetSettings() const {
-  thread::MutexLock lock(&mu_);
-  return settings_;
+  thread::internal::SpinLockGuard lock(&mu_);
+  return settings_locked();
 }
 
 absl::Status Action::SetSettings(ActionSettings settings) {
-  thread::MutexLock lock(&mu_);
-  settings_ = settings;
+  thread::internal::SpinLockGuard lock(&mu_);
+  set_settings_locked(settings);
   return absl::OkStatus();
 }
 
 absl::Status Action::BindStreamsOnInputsByDefault(bool bind) {
-  thread::MutexLock lock(&mu_);
-  settings_.bind_streams_on_inputs_by_default = bind;
+  thread::internal::SpinLockGuard lock(&mu_);
+  set_bind_streams_on_inputs_locked(bind);
   return absl::OkStatus();
 }
 
 absl::Status Action::BindStreamsOnOutputsByDefault(bool bind) {
-  thread::MutexLock lock(&mu_);
-  settings_.bind_streams_on_outputs_by_default = bind;
+  thread::internal::SpinLockGuard lock(&mu_);
+  set_bind_streams_on_outputs_locked(bind);
   return absl::OkStatus();
 }
 
 absl::Status Action::ClearInputsAfterRun(bool clear) {
-  thread::MutexLock lock(&mu_);
-  settings_.clear_inputs_after_run = clear;
+  thread::internal::SpinLockGuard lock(&mu_);
+  set_flag_locked(kFlagClearInputsAfterRun, clear);
   return absl::OkStatus();
 }
 
 absl::Status Action::ClearOutputsAfterRun(bool clear) {
-  thread::MutexLock lock(&mu_);
-  settings_.clear_outputs_after_run = clear;
+  thread::internal::SpinLockGuard lock(&mu_);
+  set_flag_locked(kFlagClearOutputsAfterRun, clear);
   return absl::OkStatus();
 }
 
 absl::Status Action::BindNodeMap(std::shared_ptr<nodes::NodeMap> node_map) {
-  thread::MutexLock lock(&mu_);
-  node_map_ = std::move(node_map);
+  std::shared_ptr<nodes::NodeMap> previous;
+  {
+    thread::internal::SpinLockGuard lock(&mu_);
+    previous = std::exchange(node_map_, std::move(node_map));
+  }
   return absl::OkStatus();
 }
 
 std::shared_ptr<nodes::NodeMap> Action::GetNodeMap() const {
-  thread::MutexLock lock(&mu_);
+  thread::internal::SpinLockGuard lock(&mu_);
   return node_map_;
 }
 
@@ -599,17 +855,20 @@ absl::Status Action::BindStream(std::shared_ptr<net::WireStream> stream) {
   std::vector<std::shared_ptr<nodes::AsyncNode>> nodes;
   bool cancelled_call = false;
   {
-    thread::MutexLock lock(&mu_);
+    thread::internal::SpinLockGuard lock(&mu_);
     previous = stream_;
-    previous_registry = reference_mirrors_;
+    previous_registry = cold_ != nullptr ? cold_->reference_mirrors : nullptr;
     if (previous == stream) {
       return absl::OkStatus();
     }
-    cancelled_call = mode_ == Mode::kCall && cancel_requested_;
-    nodes.assign(stream_bound_nodes_.begin(), stream_bound_nodes_.end());
-    if (mode_ == Mode::kRun && parent_.expired()) {
-      const auto found = headers_.find(kStreamStorageHeader);
-      if (found != headers_.end()) {
+    cancelled_call =
+        mode_locked() == Mode::kCall && flag_locked(kFlagCancelRequested);
+    CollectPortBindingsWithFlag(port_bindings_, PortBinding::kStreamBound,
+                                &nodes);
+    if (mode_locked() == Mode::kRun && cold_ != nullptr &&
+        cold_->parent.expired()) {
+      const auto found = cold_->headers.find(kStreamStorageHeader);
+      if (found != cold_->headers.end()) {
         for (const auto id : absl::StrSplit(found->second, ',')) {
           if (!id.empty()) {
             direct.emplace_back(id);
@@ -662,18 +921,25 @@ absl::Status Action::BindStream(std::shared_ptr<net::WireStream> stream) {
     rebound.push_back(node);
   }
   bool cancel_peer = false;
+  std::shared_ptr<net::WireStream> old_stream;
+  std::shared_ptr<ReferenceMirrorRegistry> old_registry;
+  absl::InlinedVector<std::shared_ptr<nodes::AsyncNode>, 2> dropped_nodes;
   {
-    thread::MutexLock lock(&mu_);
+    thread::internal::SpinLockGuard lock(&mu_);
     if (stream_ != previous) {
       return absl::AbortedError("Action stream changed concurrently");
     }
-    stream_ = std::move(stream);
-    reference_mirrors_ = std::move(next_registry);
-    if (cancelled_call) {
-      stream_bound_nodes_.clear();
+    old_stream = std::exchange(stream_, std::move(stream));
+    if (next_registry != nullptr || cold_ != nullptr) {
+      old_registry = std::exchange(EnsureColdStateLocked().reference_mirrors,
+                                   std::move(next_registry));
     }
-    cancel_peer =
-        stream_ != nullptr && mode_ == Mode::kCall && cancel_requested_;
+    if (cancelled_call) {
+      ClearAllPortBindingFlag(&port_bindings_, PortBinding::kStreamBound,
+                              &dropped_nodes);
+    }
+    cancel_peer = stream_ != nullptr && mode_locked() == Mode::kCall &&
+                  flag_locked(kFlagCancelRequested);
   }
   // A cancellation can be lost with its former physical stream. Repeat only
   // that idempotent control message on the same logical Session; a retired
@@ -682,18 +948,21 @@ absl::Status Action::BindStream(std::shared_ptr<net::WireStream> stream) {
 }
 
 std::shared_ptr<net::WireStream> Action::GetStream() const {
-  thread::MutexLock lock(&mu_);
+  thread::internal::SpinLockGuard lock(&mu_);
   return stream_;
 }
 
 absl::Status Action::BindRegistry(std::shared_ptr<ActionRegistry> registry) {
-  thread::MutexLock lock(&mu_);
-  registry_ = std::move(registry);
+  std::shared_ptr<ActionRegistry> previous;
+  {
+    thread::internal::SpinLockGuard lock(&mu_);
+    previous = std::exchange(registry_, std::move(registry));
+  }
   return absl::OkStatus();
 }
 
 std::shared_ptr<ActionRegistry> Action::GetRegistry() const {
-  thread::MutexLock lock(&mu_);
+  thread::internal::SpinLockGuard lock(&mu_);
   return registry_;
 }
 
@@ -701,19 +970,23 @@ absl::Status Action::BindSession(
     const std::shared_ptr<service::Session>& session) {
   std::shared_ptr<service::Session> previous_tracked;
   {
-    thread::MutexLock lock(&mu_);
-    if (session_.lock() == session) {
+    thread::internal::SpinLockGuard lock(&mu_);
+    std::shared_ptr<service::Session> current = session_.lock();
+    if (current == session) {
       return absl::OkStatus();
     }
-    previous_tracked = tracked_session_.lock();
+    if (flag_locked(kFlagTrackedInSession)) {
+      previous_tracked = std::move(current);
+    }
   }
   if (previous_tracked != nullptr && session != nullptr) {
     ABSL_RETURN_IF_ERROR(session->TrackAction(shared_from_this()));
   }
   {
-    thread::MutexLock lock(&mu_);
+    thread::internal::SpinLockGuard lock(&mu_);
     session_ = session;
-    tracked_session_ = previous_tracked != nullptr ? session : nullptr;
+    set_flag_locked(kFlagTrackedInSession,
+                    previous_tracked != nullptr && session != nullptr);
   }
   if (previous_tracked != nullptr) {
     previous_tracked->UntrackAction(shared_from_this());
@@ -722,7 +995,7 @@ absl::Status Action::BindSession(
 }
 
 std::shared_ptr<service::Session> Action::GetSession() const {
-  thread::MutexLock lock(&mu_);
+  thread::internal::SpinLockGuard lock(&mu_);
   return session_.lock();
 }
 
@@ -731,22 +1004,26 @@ absl::Status Action::BindVerifiedAuthorization(
   if (authorization == nullptr) {
     return absl::InvalidArgumentError("authorization must not be null");
   }
-  thread::MutexLock lock(&mu_);
-  verified_authorization_ = std::move(authorization);
+  std::shared_ptr<const VerifiedAuthorization> previous;
+  {
+    thread::internal::SpinLockGuard lock(&mu_);
+    previous = std::exchange(EnsureColdStateLocked().verified_authorization,
+                             std::move(authorization));
+  }
   return absl::OkStatus();
 }
 
 std::shared_ptr<const VerifiedAuthorization> Action::GetVerifiedAuthorization()
     const {
-  thread::MutexLock lock(&mu_);
-  return verified_authorization_;
+  thread::internal::SpinLockGuard lock(&mu_);
+  return cold_ != nullptr ? cold_->verified_authorization : nullptr;
 }
 
 absl::StatusOr<std::shared_ptr<nodes::AsyncNode>> Action::GetNode(
     std::string node_id) {
   std::shared_ptr<nodes::NodeMap> node_map;
   {
-    thread::MutexLock lock(&mu_);
+    thread::internal::SpinLockGuard lock(&mu_);
     node_map = node_map_;
   }
   if (node_map == nullptr) {
@@ -761,51 +1038,63 @@ absl::StatusOr<std::shared_ptr<nodes::AsyncNode>> Action::GetInput(
   std::shared_ptr<nodes::NodeMap> node_map;
   bool bind = false;
   {
-    thread::MutexLock lock(&mu_);
+    thread::internal::SpinLockGuard lock(&mu_);
     if (schema_->inputs.find(name) == schema_->inputs.end()) {
       ABSL_RETURN_IF_ERROR(data::ValidateName(name));
       return absl::NotFoundError(
           absl::StrCat("Action input '", name, "' is not mapped"));
     }
-    if (mode_ == Mode::kNone && !mapped_inputs_) {
-      InsertUniqueString(&supplied_inputs_, name);
+    if (mode_locked() == Mode::kNone && !flag_locked(kFlagMappedInputs)) {
+      MarkInputSuppliedLocked(name);
     }
     node_id = InputIdLocked(name);
     node_map = node_map_;
     bind = bind_stream.value_or(
-        settings_.bind_streams_on_inputs_by_default.value_or(mode_ !=
-                                                             Mode::kRun));
+        bind_streams_on_inputs_locked().value_or(mode_locked() != Mode::kRun));
   }
   if (node_map == nullptr) {
     return absl::FailedPreconditionError("Action has no NodeMap");
   }
   ABSL_ASSIGN_OR_RETURN(std::shared_ptr<nodes::AsyncNode> node,
                         node_map->Get(std::move(node_id)));
+  const bool sync_fast_path = node->GetChunkStore()->SupportsSyncFastPath();
   bool has_stream = false;
+  bool defer_bind = false;
+  absl::InlinedVector<std::shared_ptr<nodes::AsyncNode>, 1> dropped;
   {
-    thread::MutexLock lock(&mu_);
-    InsertUniqueNode(&input_nodes_, node);
-    has_stream = bind && stream_ != nullptr;
+    thread::internal::SpinLockGuard lock(&mu_);
+    AddPortBindingFlag(&port_bindings_, node, PortBinding::kInput);
+    if (!bind) {
+      ClearPortBindingFlag(&port_bindings_, node,
+                           PortBinding::kDeferredInputBind, &dropped);
+    } else if (mode_locked() == Mode::kNone && !bind_stream.has_value() &&
+               sync_fast_path) {
+      AddPortBindingFlag(&port_bindings_, node,
+                         PortBinding::kDeferredInputBind);
+      defer_bind = true;
+    } else {
+      has_stream = stream_ != nullptr;
+    }
   }
-  if (has_stream) {
+  if (!defer_bind && has_stream) {
     ABSL_RETURN_IF_ERROR(AttachStreamIfRequested(node, true));
   }
   return node;
 }
 
 absl::StatusOr<bool> Action::InputWasSupplied(std::string_view name) const {
-  thread::MutexLock lock(&mu_);
+  thread::internal::SpinLockGuard lock(&mu_);
   const auto port = schema_->inputs.find(name);
   if (port == schema_->inputs.end()) {
     return absl::NotFoundError("Unknown Action input");
   }
-  return ContainsString(supplied_inputs_, name) ||
-         (!mapped_inputs_ && port->second.required);
+  return IsInputSuppliedLocked(name) ||
+         (!flag_locked(kFlagMappedInputs) && port->second.required);
 }
 
 std::shared_ptr<Action> Action::GetParent() const {
-  thread::MutexLock lock(&mu_);
-  return parent_.lock();
+  thread::internal::SpinLockGuard lock(&mu_);
+  return cold_ != nullptr ? cold_->parent.lock() : nullptr;
 }
 
 absl::StatusOr<std::shared_ptr<nodes::AsyncNode>> Action::GetOutput(
@@ -814,7 +1103,7 @@ absl::StatusOr<std::shared_ptr<nodes::AsyncNode>> Action::GetOutput(
   std::shared_ptr<nodes::NodeMap> node_map;
   bool bind = false;
   {
-    thread::MutexLock lock(&mu_);
+    thread::internal::SpinLockGuard lock(&mu_);
     if (!IsOutputPortLocked(name)) {
       ABSL_RETURN_IF_ERROR(data::ValidateName(name));
       return absl::NotFoundError(
@@ -823,30 +1112,65 @@ absl::StatusOr<std::shared_ptr<nodes::AsyncNode>> Action::GetOutput(
     node_id = OutputIdLocked(name);
     node_map = node_map_;
     bind = bind_stream.value_or(
-        settings_.bind_streams_on_outputs_by_default.value_or(mode_ ==
-                                                              Mode::kRun));
+        bind_streams_on_outputs_locked().value_or(mode_locked() == Mode::kRun));
   }
   if (node_map == nullptr) {
     return absl::FailedPreconditionError("Action has no NodeMap");
   }
   ABSL_ASSIGN_OR_RETURN(std::shared_ptr<nodes::AsyncNode> node,
                         node_map->Get(std::move(node_id)));
+  const bool sync_fast_path = node->GetChunkStore()->SupportsSyncFastPath();
+  const bool is_status_port = (name == kActionStatusOutput);
+  const bool is_dispatch_status_port = (name == kActionDispatchStatusOutput);
   bool finished = false;
+  bool materialize_status = false;
   bool has_stream = false;
+  bool defer_bind = false;
   absl::Status final_status;
   {
-    thread::MutexLock lock(&mu_);
-    InsertUniqueNode(&output_nodes_, node);
-    finished = outputs_finished_;
-    if (finished) {
-      final_status = outputs_final_status_;
+    thread::internal::SpinLockGuard lock(&mu_);
+    AddPortBindingFlag(&port_bindings_, node, PortBinding::kOutput);
+    if (is_status_port) {
+      set_flag_locked(kFlagStatusNodeRequested, true);
+      if (flag_locked(kFlagHasCompletionStatus)) {
+        materialize_status = true;
+        final_status = completion_status_;
+      }
+    } else if (is_dispatch_status_port) {
+      if (dispatch_ != nullptr && dispatch_->status.has_value()) {
+        materialize_status = true;
+        final_status = *dispatch_->status;
+      }
+    } else {
+      finished = flag_locked(kFlagOutputsFinished);
+      if (finished) {
+        final_status = outputs_final_status_;
+      }
     }
-    has_stream = bind && stream_ != nullptr;
+    if (bind && !finished && !materialize_status && stream_ != nullptr) {
+      if (coalesce_ != nullptr && !bind_stream.has_value() &&
+          std::this_thread::get_id() == coalesce_->thread_id &&
+          thread::GetPerThreadFiberPtr() == coalesce_->fiber &&
+          sync_fast_path) {
+        InsertUniqueNode(&coalesce_->deferred_output_stream_binds, node);
+        defer_bind = true;
+      } else {
+        has_stream = true;
+      }
+    }
   }
-  if (has_stream) {
+  if (defer_bind) {
+    ABSL_RETURN_IF_ERROR(node->writer().status());
+  } else if (has_stream) {
     ABSL_RETURN_IF_ERROR(AttachStreamIfRequested(node, true));
   }
-  if (finished) {
+  if (materialize_status) {
+    ABSL_RETURN_IF_ERROR(MaterializeStatusNode(node, final_status));
+    if (is_status_port) {
+      thread::internal::SpinLockGuard lock(&mu_);
+      set_flag_locked(kFlagStatusNodeWritten, true);
+    }
+  } else if (finished) {
     // The Action has already closed its outputs, so this one will never be
     // written.
     ABSL_RETURN_IF_ERROR(CloseUnwrittenOutput(node, final_status));
@@ -869,12 +1193,35 @@ absl::Status Action::CloseUnwrittenOutput(
   return node->AbortWithStatus(status).Await().status();
 }
 
+absl::Status Action::MaterializeStatusNode(
+    const std::shared_ptr<nodes::AsyncNode>& node, const absl::Status& status) {
+  const absl::StatusOr<bool> writable = node->IsWritable().Await();
+  if (!writable.ok()) {
+    return writable.status();
+  }
+  if (!*writable) {
+    return absl::OkStatus();
+  }
+  ABSL_ASSIGN_OR_RETURN(data::Chunk chunk, StatusToChunk(status));
+  const absl::Status finalized =
+      node->Finalize(std::move(chunk), {.wait = true, .close = true, .seq = 0})
+          .Await()
+          .status();
+  if (!finalized.ok() && absl::IsFailedPrecondition(finalized)) {
+    const absl::StatusOr<bool> still_writable = node->IsWritable().Await();
+    if (still_writable.ok() && !*still_writable) {
+      return absl::OkStatus();
+    }
+  }
+  return finalized;
+}
+
 absl::StatusOr<std::shared_ptr<nodes::AsyncNode>> Action::GetPort(
     std::string_view name) {
   bool input = false;
   bool output = false;
   {
-    thread::MutexLock lock(&mu_);
+    thread::internal::SpinLockGuard lock(&mu_);
     input = schema_->inputs.find(name) != schema_->inputs.end();
     output = IsOutputPortLocked(name);
   }
@@ -892,7 +1239,7 @@ absl::StatusOr<std::shared_ptr<nodes::AsyncNode>> Action::GetPort(
 }
 
 bool Action::ContainsPort(std::string_view name) const {
-  thread::MutexLock lock(&mu_);
+  thread::internal::SpinLockGuard lock(&mu_);
   return schema_->inputs.find(name) != schema_->inputs.end() ||
          IsOutputPortLocked(name);
 }
@@ -907,8 +1254,8 @@ absl::Status Action::Log(data::Chunk chunk, const LogOptions& options) {
 
 absl::StatusOr<std::shared_ptr<nodes::AsyncNode>> Action::GetLogNode() {
   {
-    thread::MutexLock lock(&mu_);
-    log_claimed_ = true;
+    thread::internal::SpinLockGuard lock(&mu_);
+    set_flag_locked(kFlagLogClaimed, true);
   }
   return GetOutput(std::string(kActionLogOutput), /*bind_stream=*/false);
 }
@@ -959,17 +1306,17 @@ absl::Status Action::WriteLog(data::Chunk chunk, const LogOptions& options) {
   bool finished = false;
   bool readable = false;
   {
-    thread::MutexLock lock(&mu_);
+    thread::internal::SpinLockGuard lock(&mu_);
     // A log port belongs to the running handler, including for remote calls.
-    if (mode_ != Mode::kRun) {
+    if (mode_locked() != Mode::kRun) {
       return absl::FailedPreconditionError(
           "Only a running Action may log; a caller logs on its own action");
     }
     action_name = schema_->name;
     action_id = id_;
-    parent = parent_.lock();
-    claimed = log_claimed_;
-    finished = outputs_finished_;
+    parent = cold_ != nullptr ? cold_->parent.lock() : nullptr;
+    claimed = flag_locked(kFlagLogClaimed);
+    finished = flag_locked(kFlagOutputsFinished);
     // Avoid buffering an unclaimed local log port. Peers mirror the node and
     // therefore count as readers.
     readable = claimed || stream_ != nullptr || !session_.expired();
@@ -1012,9 +1359,9 @@ absl::Status Action::WriteLog(data::Chunk chunk, const LogOptions& options) {
   bool finished_now = false;
   absl::Status final_status;
   {
-    thread::MutexLock lock(&mu_);
-    InsertUniqueNode(&output_nodes_, *node);
-    finished_now = outputs_finished_;
+    thread::internal::SpinLockGuard lock(&mu_);
+    AddPortBindingFlag(&port_bindings_, *node, PortBinding::kOutput);
+    finished_now = flag_locked(kFlagOutputsFinished);
     final_status = outputs_final_status_;
   }
   // Close a log node created after FinishOutputNodes published the outcome.
@@ -1032,14 +1379,19 @@ absl::Status Action::WriteLog(data::Chunk chunk, const LogOptions& options) {
 }
 
 data::ActionMessage Action::GetActionMessage() const {
-  thread::MutexLock lock(&mu_);
+  thread::internal::SpinLockGuard lock(&mu_);
   data::ActionMessage result{.id = id_, .name = schema_->name};
-  result.headers = headers_;
+  if (cold_ != nullptr && !cold_->headers.empty()) {
+    result.headers = cold_->headers;
+  }
   result.inputs.reserve(schema_->inputs.size());
   result.outputs.reserve(schema_->outputs.size());
+  const bool mapped = flag_locked(kFlagMappedInputs);
+  size_t ordinal = 0;
   for (const auto& [name, port] : schema_->inputs) {
-    if (!ContainsString(supplied_inputs_, name) &&
-        (mapped_inputs_ || !port.required)) {
+    const bool supplied = IsInputSuppliedAtLocked(ordinal, name);
+    ++ordinal;
+    if (!supplied && (mapped || !port.required)) {
       continue;
     }
     result.inputs.push_back(
@@ -1059,8 +1411,8 @@ absl::Status Action::MapPortsFromMessage(const data::ActionMessage& message) {
 
 absl::Status Action::MapPortsFromValidatedMessage(
     const data::ActionMessage& message) {
-  thread::MutexLock lock(&mu_);
-  if (mode_ != Mode::kNone) {
+  thread::internal::SpinLockGuard lock(&mu_);
+  if (mode_locked() != Mode::kNone) {
     return absl::FailedPreconditionError(
         "Cannot remap Action ports after it has started");
   }
@@ -1068,12 +1420,15 @@ absl::Status Action::MapPortsFromValidatedMessage(
       ValidateMessagePorts(message.inputs, schema_->inputs, "input"));
   ABSL_RETURN_IF_ERROR(
       ValidateMessagePorts(message.outputs, schema_->outputs, "output"));
-  supplied_inputs_.clear();
-  mapped_inputs_ = true;
+  supplied_inputs_mask_ = 0u;
+  if (cold_ != nullptr) {
+    cold_->supplied_inputs_overflow.clear();
+  }
+  set_flag_locked(kFlagMappedInputs, true);
   for (const data::Port& port : message.inputs) {
-    supplied_inputs_.push_back(port.name);
+    MarkInputSuppliedLocked(port.name);
     if (IsDefaultPortId(port.id, id_, port.name)) {
-      if (port_overrides_.has_value()) {
+      if (port_overrides_ != nullptr) {
         port_overrides_->inputs.erase(port.name);
       }
     } else {
@@ -1082,7 +1437,7 @@ absl::Status Action::MapPortsFromValidatedMessage(
   }
   for (const data::Port& port : message.outputs) {
     if (IsDefaultPortId(port.id, id_, port.name)) {
-      if (port_overrides_.has_value()) {
+      if (port_overrides_ != nullptr) {
         port_overrides_->outputs.erase(port.name);
       }
     } else {
@@ -1093,17 +1448,20 @@ absl::Status Action::MapPortsFromValidatedMessage(
 }
 
 data::ByteMap Action::Headers() const {
-  thread::MutexLock lock(&mu_);
-  return headers_;
+  thread::internal::SpinLockGuard lock(&mu_);
+  return cold_ != nullptr ? cold_->headers : data::ByteMap{};
 }
 
 absl::StatusOr<std::optional<data::Bytes>> Action::GetHeader(
     std::string_view name) const {
   ABSL_RETURN_IF_ERROR(data::ValidateName(name));
   const std::string folded = absl::AsciiStrToLower(name);
-  thread::MutexLock lock(&mu_);
-  const auto found = headers_.find(folded);
-  if (found == headers_.end()) {
+  thread::internal::SpinLockGuard lock(&mu_);
+  if (cold_ == nullptr) {
+    return std::nullopt;
+  }
+  const auto found = cold_->headers.find(folded);
+  if (found == cold_->headers.end()) {
     return std::nullopt;
   }
   return std::optional(found->second);
@@ -1113,21 +1471,27 @@ bool Action::HasHeader(std::string_view name) const {
   if (!data::ValidateName(name).ok()) {
     return false;
   }
-  thread::MutexLock lock(&mu_);
-  return headers_.find(absl::AsciiStrToLower(name)) != headers_.end();
+  const std::string folded = absl::AsciiStrToLower(name);
+  thread::internal::SpinLockGuard lock(&mu_);
+  return cold_ != nullptr && cold_->headers.contains(folded);
 }
 
 absl::Status Action::SetHeader(std::string_view name, data::Bytes value) {
   ABSL_RETURN_IF_ERROR(data::ValidateName(name));
-  thread::MutexLock lock(&mu_);
-  headers_.insert_or_assign(absl::AsciiStrToLower(name), std::move(value));
+  std::string folded = absl::AsciiStrToLower(name);
+  thread::internal::SpinLockGuard lock(&mu_);
+  EnsureColdStateLocked().headers.insert_or_assign(std::move(folded),
+                                                   std::move(value));
   return absl::OkStatus();
 }
 
 absl::Status Action::RemoveHeader(std::string_view name) {
   ABSL_RETURN_IF_ERROR(data::ValidateName(name));
-  thread::MutexLock lock(&mu_);
-  headers_.erase(absl::AsciiStrToLower(name));
+  const std::string folded = absl::AsciiStrToLower(name);
+  thread::internal::SpinLockGuard lock(&mu_);
+  if (cold_ != nullptr) {
+    cold_->headers.erase(folded);
+  }
   return absl::OkStatus();
 }
 
@@ -1148,11 +1512,11 @@ absl::Status Action::ForwardHeadersWithPrefix(
   }
   data::ByteMap headers;
   {
-    thread::MutexLock lock(&mu_);
-    if (headers_.empty()) {
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (cold_ == nullptr || cold_->headers.empty()) {
       return absl::OkStatus();
     }
-    headers = headers_;
+    headers = cold_->headers;
   }
   const std::string folded = absl::AsciiStrToLower(prefix);
   for (const auto& [name, value] : headers) {
@@ -1169,47 +1533,62 @@ absl::StatusOr<std::shared_ptr<Action>> Action::MakeNestedInternal(
     bool forward_headers) {
   std::shared_ptr<nodes::NodeMap> node_map;
   std::shared_ptr<net::WireStream> stream;
-  std::shared_ptr<service::Session> session;
+  std::shared_ptr<service::Session> bound_session;
   std::shared_ptr<ActionRegistry> registry;
   std::shared_ptr<ActionLimiter> limiter;
   std::shared_ptr<const VerifiedAuthorization> verified_authorization;
+  size_t max_nested = kDefaultMaxConcurrentNestedActions;
   {
-    thread::MutexLock lock(&mu_);
-    std::shared_ptr<service::Session> bound_session = session_.lock();
+    thread::internal::SpinLockGuard lock(&mu_);
+    bound_session = session_.lock();
     node_map = propagate_io ? node_map_ : nullptr;
     stream = propagate_io ? stream_ : nullptr;
-    session = propagate_io ? bound_session : nullptr;
     registry = registry_;
-    if (bound_session != nullptr) {
-      limiter = bound_session->GetActionLimiter(true);
-    } else {
-      if (nested_limiter_ == nullptr) {
-        ABSL_ASSIGN_OR_RETURN(
-            std::shared_ptr<ActionLimiter> created,
-            ActionLimiter::Create(max_concurrent_nested_actions_));
-        nested_limiter_ = std::move(created);
-      }
-      limiter = nested_limiter_;
+    if (cold_ != nullptr) {
+      limiter = cold_->nested_limiter;
+      max_nested = cold_->max_concurrent_nested_actions;
+      verified_authorization =
+          propagate_io ? cold_->verified_authorization : nullptr;
     }
-    verified_authorization = propagate_io ? verified_authorization_ : nullptr;
   }
+  if (bound_session != nullptr) {
+    limiter = bound_session->GetActionLimiter(true);
+  } else if (limiter == nullptr) {
+    ABSL_ASSIGN_OR_RETURN(std::shared_ptr<ActionLimiter> created,
+                          ActionLimiter::Create(max_nested));
+    std::shared_ptr<ActionLimiter> extra;
+    {
+      thread::internal::SpinLockGuard lock(&mu_);
+      ColdState& cold = EnsureColdStateLocked();
+      if (cold.nested_limiter == nullptr) {
+        cold.nested_limiter = created;
+        limiter = std::move(created);
+      } else {
+        limiter = cold.nested_limiter;
+        extra = std::move(created);
+      }
+    }
+  }
+  std::shared_ptr<service::Session> session =
+      propagate_io ? std::move(bound_session) : nullptr;
   ABSL_ASSIGN_OR_RETURN(
       std::shared_ptr<Action> child,
       Action::CreateValidated(std::move(schema), {}, std::move(handler),
                               std::move(node_map), std::move(stream),
                               std::move(session), std::move(registry)));
   {
-    thread::MutexLock child_lock(&child->mu_);
-    child->nested_limiter_ = std::move(limiter);
-    child->parent_ = shared_from_this();
-    child->verified_authorization_ = std::move(verified_authorization);
+    thread::internal::SpinLockGuard child_lock(&child->mu_);
+    ColdState& child_cold = child->EnsureColdStateLocked();
+    child_cold.nested_limiter = std::move(limiter);
+    child_cold.parent = shared_from_this();
+    child_cold.verified_authorization = std::move(verified_authorization);
   }
   if (forward_headers) {
     ABSL_RETURN_IF_ERROR(ForwardHeadersWithPrefix(child));
   }
   {
-    thread::MutexLock lock(&mu_);
-    children_.insert(child);
+    thread::internal::SpinLockGuard lock(&mu_);
+    EnsureColdStateLocked().children.insert(child);
   }
   return child;
 }
@@ -1258,33 +1637,33 @@ absl::StatusOr<std::shared_ptr<Action>> Action::Run() {
   bool has_autofills = false;
   bool needs_span = false;
   {
-    thread::MutexLock lock(&mu_);
+    thread::internal::SpinLockGuard lock(&mu_);
     if (handler_ == nullptr) {
       return absl::FailedPreconditionError("Action handler has not been set");
     }
     ABSL_RETURN_IF_ERROR(BeginLocked(Mode::kRun));
     session = session_.lock();
-    const bool has_parent = !parent_.expired();
+    const bool has_parent = cold_ != nullptr && !cold_->parent.expired();
     nested = has_parent;
-    nested_limiter = nested_limiter_;
-    has_autofills = has_input_autofills_;
-    if (!span_.IsRecording()) {
-      needs_span = has_parent ? obs::IsConfigured() : HasTraceHeaders(headers_);
+    nested_limiter = cold_ != nullptr ? cold_->nested_limiter : nullptr;
+    has_autofills = flag_locked(kFlagHasInputAutofills);
+    if (span_ == nullptr || !span_->IsRecording()) {
+      needs_span = has_parent ? obs::IsConfigured() : HasTraceHeadersLocked();
     }
   }
   if (needs_span) {
     if (absl::Status span_status = StartActionSpan(Mode::kRun);
         !span_status.ok()) {
-      thread::MutexLock lock(&mu_);
-      mode_ = Mode::kNone;
+      thread::internal::SpinLockGuard lock(&mu_);
+      set_mode_locked(Mode::kNone);
       return span_status;
     }
   }
   std::shared_ptr<ActionLimiter> limiter;
   if (session != nullptr) {
     if (absl::Status status = TrackInSession(session); !status.ok()) {
-      thread::MutexLock lock(&mu_);
-      mode_ = Mode::kNone;
+      thread::internal::SpinLockGuard lock(&mu_);
+      set_mode_locked(Mode::kNone);
       return status;
     }
     limiter = session->GetActionLimiter(nested);
@@ -1305,25 +1684,27 @@ absl::StatusOr<std::shared_ptr<Action>> Action::Run() {
     }
   }
 
+  const a11::Task task =
+      a11::SubmitTask([self, limiter]() mutable -> absl::Status {
+        self->RunHandler(limiter);
+        return absl::OkStatus();
+      });
+  bool should_cancel = false;
+  a11::Task old_task;
   {
-    const a11::Task task =
-        a11::SubmitTask([self, limiter]() mutable -> absl::Status {
-          self->RunHandler(limiter);
-          return absl::OkStatus();
-        });
-
-    thread::MutexLock lock(&mu_);
-    task_ = task;
-    if (cancel_requested_) {
-      task_.Cancel().IgnoreError();
-    }
+    thread::internal::SpinLockGuard lock(&mu_);
+    old_task = std::exchange(task_, task);
+    should_cancel = flag_locked(kFlagCancelRequested);
+  }
+  if (should_cancel) {
+    task.Cancel().IgnoreError();
   }
   return self;
 }
 
 bool Action::HasInputAutofills() const {
-  thread::MutexLock lock(&mu_);
-  return has_input_autofills_;
+  thread::internal::SpinLockGuard lock(&mu_);
+  return flag_locked(kFlagHasInputAutofills);
 }
 
 absl::StatusOr<std::shared_ptr<Action>> Action::RunHandlerWithoutFiber(
@@ -1333,11 +1714,14 @@ absl::StatusOr<std::shared_ptr<Action>> Action::RunHandlerWithoutFiber(
   std::shared_ptr<const ActionHandler> handler;
   bool cancelled = false;
   {
-    thread::MutexLock lock(&mu_);
+    thread::internal::SpinLockGuard lock(&mu_);
     handler = handler_;
-    cancelled = cancel_requested_;
-    acquired_limiter_ = std::move(acquired_limiter);
-    acquired_permit_ = std::move(acquired_permit);
+    cancelled = flag_locked(kFlagCancelRequested);
+    if (acquired_limiter != nullptr) {
+      ColdState& cold = EnsureColdStateLocked();
+      cold.acquired_limiter = std::move(acquired_limiter);
+      cold.acquired_permit = std::move(acquired_permit);
+    }
   }
   if (cancelled) {
     ReleaseAcquiredLimiter();
@@ -1353,12 +1737,15 @@ absl::StatusOr<std::shared_ptr<Action>> Action::RunHandlerWithoutFiber(
 
   const a11::Task task = (*handler)(self);
 
+  bool should_cancel = false;
+  a11::Task old_task;
   {
-    thread::MutexLock lock(&mu_);
-    task_ = task;
-    if (cancel_requested_) {
-      task_.Cancel().IgnoreError();
-    }
+    thread::internal::SpinLockGuard lock(&mu_);
+    old_task = std::exchange(task_, task);
+    should_cancel = flag_locked(kFlagCancelRequested);
+  }
+  if (should_cancel) {
+    task.Cancel().IgnoreError();
   }
 
   if (task.IsReady()) {
@@ -1386,9 +1773,11 @@ void Action::ReleaseAcquiredLimiter() {
   std::shared_ptr<ActionLimiter> limiter;
   a11::Semaphore::Permit permit;
   {
-    thread::MutexLock lock(&mu_);
-    permit = std::move(acquired_permit_);
-    limiter = std::exchange(acquired_limiter_, nullptr);
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (cold_ != nullptr) {
+      permit = std::move(cold_->acquired_permit);
+      limiter = std::exchange(cold_->acquired_limiter, nullptr);
+    }
   }
   permit.Release();
 }
@@ -1396,15 +1785,15 @@ void Action::ReleaseAcquiredLimiter() {
 a11::Future<std::shared_ptr<Action>> Action::Call(data::ByteMap wire_headers) {
   std::shared_ptr<nodes::AsyncNode> dispatch_receipt;
   const auto fail_call = [this, &dispatch_receipt](absl::Status status) {
-    std::optional<DispatchState> dispatch;
+    std::unique_ptr<DispatchState> dispatch;
+    absl::InlinedVector<std::shared_ptr<nodes::AsyncNode>, 1> dropped;
     {
-      thread::MutexLock lock(&mu_);
-      mode_ = Mode::kNone;
-      dispatch = std::exchange(dispatch_, std::nullopt);
+      thread::internal::SpinLockGuard lock(&mu_);
+      set_mode_locked(Mode::kNone);
+      dispatch = std::exchange(dispatch_, nullptr);
       if (dispatch_receipt != nullptr) {
-        output_nodes_.erase(std::remove(output_nodes_.begin(),
-                                        output_nodes_.end(), dispatch_receipt),
-                            output_nodes_.end());
+        ClearPortBindingFlag(&port_bindings_, dispatch_receipt,
+                             PortBinding::kOutput, &dropped);
       }
     }
     if (dispatch_receipt != nullptr) {
@@ -1431,15 +1820,17 @@ a11::Future<std::shared_ptr<Action>> Action::Call(data::ByteMap wire_headers) {
   {
     // Propagate this call's span context to the callee through the action's
     // headers, which travel inside the ActionMessage built below.
-    thread::MutexLock lock(&mu_);
-    span_.InjectContext(headers_).IgnoreError();
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (span_ != nullptr) {
+      span_->InjectContext(EnsureColdStateLocked().headers).IgnoreError();
+    }
   }
   if (const auto node_map = GetNodeMap(); node_map != nullptr) {
     const auto accessible = node_map->StorageIds();
     if (!accessible.empty()) {
-      thread::MutexLock lock(&mu_);
-      headers_.try_emplace(std::string(kStreamStorageHeader),
-                           absl::StrJoin(accessible, ","));
+      thread::internal::SpinLockGuard lock(&mu_);
+      EnsureColdStateLocked().headers.try_emplace(
+          std::string(kStreamStorageHeader), absl::StrJoin(accessible, ","));
     }
   }
   // Publish the receipt before dispatch so opted-in cleanup cannot race its
@@ -1451,7 +1842,7 @@ a11::Future<std::shared_ptr<Action>> Action::Call(data::ByteMap wire_headers) {
     }
     std::string receipt_id;
     {
-      thread::MutexLock lock(&mu_);
+      thread::internal::SpinLockGuard lock(&mu_);
       receipt_id = OutputIdLocked(kActionDispatchStatusOutput);
     }
     const auto existing = nodes->GetIfExists(receipt_id);
@@ -1474,22 +1865,217 @@ a11::Future<std::shared_ptr<Action>> Action::Call(data::ByteMap wire_headers) {
       return fail_call(status);
     }
   }
-  data::WireMessage wire{.node_fragments = CollectAutofillFragments(),
-                         .actions = {GetActionMessage()},
-                         .headers = std::move(*headers)};
+  data::WireMessage primary{.node_fragments = CollectAutofillFragments(),
+                            .actions = {GetActionMessage()},
+                            .headers = std::move(*headers)};
   const std::shared_ptr<net::WireStream> stream = GetStream();
+
+  absl::InlinedVector<std::shared_ptr<nodes::AsyncNode>, 2> deferred_inputs;
+  bool bind_inputs_by_default = true;
+  {
+    thread::internal::SpinLockGuard lock(&mu_);
+    bind_inputs_by_default = bind_streams_on_inputs_locked().value_or(true);
+    if (bind_inputs_by_default) {
+      CollectPortBindingsWithFlag(
+          port_bindings_, PortBinding::kDeferredInputBind, &deferred_inputs);
+    }
+  }
+
+  std::vector<std::shared_ptr<nodes::AsyncNode>> newly_attached;
+  std::vector<data::NodeFragment> piggybacked;
+  const auto rollback_call = [&](absl::Status error) {
+    if (stream != nullptr) {
+      for (const auto& attached : newly_attached) {
+        attached->DetachStream(stream).IgnoreError();
+      }
+    }
+    UntrackFromSession();
+    return fail_call(std::move(error));
+  };
+
+  if (stream != nullptr && !deferred_inputs.empty()) {
+    const bool preserves_objects = stream->PreservesObjects();
+    std::shared_ptr<ReferenceMirrorRegistry> mirror_registry;
+    auto ensure_mirrors = [&]() -> std::shared_ptr<ReferenceMirrorRegistry> {
+      if (mirror_registry == nullptr) {
+        mirror_registry = MirrorRegistry();
+      }
+      return mirror_registry;
+    };
+    auto prepare_fragment =
+        [&](data::NodeFragment* absl_nonnull fragment,
+            const std::shared_ptr<nodes::NodeMap>& source_map) -> absl::Status {
+      if (auto* reference = std::get_if<data::NodeRef>(&fragment->data)) {
+        ABSL_ASSIGN_OR_RETURN(
+            data::NodeRef rewritten,
+            ensure_mirrors()->Rewrite(*reference, source_map));
+        fragment->data = std::move(rewritten);
+        return absl::OkStatus();
+      }
+      if (!preserves_objects) {
+        if (auto* chunk = std::get_if<data::Chunk>(&fragment->data)) {
+          return chunk->Materialize();
+        }
+      }
+      return absl::OkStatus();
+    };
+    auto is_autofilled = [&](std::string_view id) {
+      for (const data::NodeFragment& autofill : primary.node_fragments) {
+        if (autofill.id == id) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    for (const auto& node : deferred_inputs) {
+      const absl::StatusOr<std::string> node_id = node->GetId();
+      if (!node_id.ok()) {
+        return rollback_call(node_id.status());
+      }
+      if (is_autofilled(*node_id)) {
+        continue;
+      }
+      const std::shared_ptr<stores::ChunkStore> store = node->GetChunkStore();
+      const std::optional<std::optional<absl::Status>> write_status =
+          store->TryGetWriteStatusSync();
+      if (write_status.has_value() && write_status->has_value() &&
+          (*write_status)->ok()) {
+        // Store is already cleanly closed: read all stored fragments directly
+        // without allocating a ChunkStoreWriter or attaching the stream.
+        const std::shared_ptr<nodes::NodeMap> source_map = node->Owner();
+        for (std::uint64_t arrival = 0;; ++arrival) {
+          std::optional<absl::StatusOr<data::NodeFragment>> fetched =
+              store->TryGetByArrivalOrderSync(arrival);
+          if (!fetched.has_value()) {
+            break;
+          }
+          if (!fetched->ok()) {
+            if (absl::IsNotFound(fetched->status())) {
+              break;
+            }
+            return rollback_call(fetched->status());
+          }
+          data::NodeFragment fragment = *std::move(*fetched);
+          if (const absl::Status prepared =
+                  prepare_fragment(&fragment, source_map);
+              !prepared.ok()) {
+            return rollback_call(prepared);
+          }
+          piggybacked.push_back(std::move(fragment));
+        }
+        absl::StatusOr<data::Chunk> close_chunk =
+            data::MakeStatusChunk(absl::OkStatus(), /*closing=*/true);
+        if (!close_chunk.ok()) {
+          return rollback_call(close_chunk.status());
+        }
+        piggybacked.push_back(data::NodeFragment{
+            .id = *node_id,
+            .data = *std::move(close_chunk),
+            .seq = 0,
+            .continued = false,
+        });
+      } else if (write_status.has_value() && !write_status->has_value()) {
+        // Store is still open: atomically snapshot any pre-written fragments
+        // and attach the stream so subsequent writes mirror without gaps.
+        absl::StatusOr<std::shared_ptr<stores::ChunkStoreWriter>> writer =
+            node->writer();
+        if (!writer.ok()) {
+          return rollback_call(writer.status());
+        }
+        const std::shared_ptr<ReferenceMirrorRegistry> registry =
+            ensure_mirrors();
+        std::weak_ptr<nodes::NodeMap> source_map_weak = node->Owner();
+        absl::StatusOr<stores::ChunkStoreWriter::AttachedSnapshot> snapshot =
+            (*writer)->AttachStreamAndSnapshotExisting(
+                stream,
+                [registry, source_map_weak](const data::NodeRef& reference)
+                    -> absl::StatusOr<data::NodeRef> {
+                  return registry->Rewrite(reference, source_map_weak.lock());
+                });
+        if (!snapshot.ok()) {
+          return rollback_call(snapshot.status());
+        }
+        if (snapshot->stream_attached) {
+          newly_attached.push_back(node);
+        }
+        const std::shared_ptr<nodes::NodeMap> source_map = node->Owner();
+        for (data::NodeFragment& fragment : snapshot->fragments) {
+          if (const absl::Status prepared =
+                  prepare_fragment(&fragment, source_map);
+              !prepared.ok()) {
+            return rollback_call(prepared);
+          }
+          piggybacked.push_back(std::move(fragment));
+        }
+        if (snapshot->closed_status.has_value() &&
+            snapshot->closed_status->ok()) {
+          absl::StatusOr<data::Chunk> close_chunk =
+              data::MakeStatusChunk(absl::OkStatus(), /*closing=*/true);
+          if (!close_chunk.ok()) {
+            return rollback_call(close_chunk.status());
+          }
+          piggybacked.push_back(data::NodeFragment{
+              .id = *node_id,
+              .data = *std::move(close_chunk),
+              .seq = 0,
+              .continued = false,
+          });
+        }
+      } else {
+        if (const absl::Status attached =
+                AttachStreamIfRequested(node, /*bind=*/true);
+            !attached.ok()) {
+          return rollback_call(attached);
+        }
+        newly_attached.push_back(node);
+      }
+    }
+  }
+
+  const size_t max_single_message_size = session != nullptr
+                                             ? session->MaxSingleMessageSize()
+                                             : net::kMaxSingleMessageSize;
+  absl::StatusOr<std::vector<data::WireMessage>> outgoing =
+      PackFragmentsRespectingLimit(
+          std::move(primary), std::move(piggybacked),
+          stream != nullptr && stream->PreservesObjects(),
+          max_single_message_size);
+  if (!outgoing.ok()) {
+    return rollback_call(outgoing.status());
+  }
+
   if (stream != nullptr) {
-    status = stream->Send(std::move(wire));
+    for (data::WireMessage& wire : *outgoing) {
+      status = stream->Send(std::move(wire));
+      if (!status.ok()) {
+        break;
+      }
+    }
   } else if (session != nullptr) {
-    status = session->Send(std::move(wire));
+    for (data::WireMessage& wire : *outgoing) {
+      status = session->Send(std::move(wire));
+      if (!status.ok()) {
+        break;
+      }
+    }
   } else {
     status = absl::FailedPreconditionError(
         "Calling an Action requires an attached WireStream or Session");
   }
 
   if (!status.ok()) {
-    UntrackFromSession();
-    return fail_call(status);
+    return rollback_call(status);
+  }
+
+  absl::InlinedVector<std::shared_ptr<nodes::AsyncNode>, 2> dropped_nodes;
+  {
+    thread::internal::SpinLockGuard lock(&mu_);
+    ClearAllPortBindingFlag(&port_bindings_, PortBinding::kDeferredInputBind,
+                            &dropped_nodes);
+    for (const auto& attached : newly_attached) {
+      AddPortBindingFlag(&port_bindings_, attached, PortBinding::kStreamBound);
+    }
   }
 
   return a11::ReadyFuture(shared_from_this());
@@ -1502,8 +2088,8 @@ a11::Future<absl::Status> Action::WaitForDispatch(absl::Duration timeout) {
   }
   a11::Task dispatched;
   {
-    thread::MutexLock lock(&mu_);
-    if (mode_ != Mode::kCall) {
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (mode_locked() != Mode::kCall) {
       return a11::FailedFuture<absl::Status>(absl::FailedPreconditionError(
           "Only a called Action has a dispatch status"));
     }
@@ -1525,8 +2111,8 @@ a11::Future<absl::Status> Action::WaitForDispatch(absl::Duration timeout) {
       result.AssignStatus(ready.status());
       return result;
     }
-    thread::MutexLock lock(&self->mu_);
-    if (!self->dispatch_.has_value() || !self->dispatch_->status.has_value()) {
+    thread::internal::SpinLockGuard lock(&self->mu_);
+    if (self->dispatch_ == nullptr || !self->dispatch_->status.has_value()) {
       result.AssignStatus(
           absl::InternalError("Dispatch completed without a status"));
       return result;
@@ -1568,32 +2154,56 @@ a11::Future<std::shared_ptr<Action>> Action::Wait(absl::Duration timeout) {
     return a11::FailedFuture<std::shared_ptr<Action>>(
         absl::InvalidArgumentError("timeout must not be negative"));
   }
-  a11::Future<std::shared_ptr<Action>> waited;
+  a11::Task done;
   {
-    thread::MutexLock lock(&mu_);
-    if (mode_ == Mode::kNone) {
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (mode_locked() == Mode::kNone) {
       return a11::FailedFuture<std::shared_ptr<Action>>(
           absl::FailedPreconditionError("Action has not been run or called"));
     }
-    if (completion_status_.has_value()) {
-      if (!completion_status_->ok()) {
-        return a11::FailedFuture<std::shared_ptr<Action>>(*completion_status_);
+    if (flag_locked(kFlagHasCompletionStatus)) {
+      if (!completion_status_.ok()) {
+        return a11::FailedFuture<std::shared_ptr<Action>>(completion_status_);
       }
       return a11::ReadyFuture(shared_from_this());
     }
-    if (!wait_promise_.has_value()) {
-      wait_promise_.emplace();
+    if (!done_promise_.has_value()) {
+      done_promise_.emplace();
     }
-    waited = wait_promise_->future();
+    done = done_promise_->future();
   }
+  std::shared_ptr<Action> self = shared_from_this();
+  auto resolve =
+      [self = std::move(self)](const absl::StatusOr<a11::Unit>& finished)
+      -> absl::StatusOr<std::shared_ptr<Action>> {
+    if (!finished.ok()) {
+      return finished.status();
+    }
+    absl::Status status = self->GetStatus();
+    if (!status.ok()) {
+      return status;
+    }
+    return self;
+  };
   if (timeout == absl::InfiniteDuration()) {
-    return MakeCancellableWaitFuture(std::move(waited));
+    if (done.IsReady()) {
+      return a11::CompletedFuture(resolve(done.Await()));
+    }
+    a11::SharedPromise<std::shared_ptr<Action>> waiter;
+    waiter
+        .SetCancellationCallback([waiter]() {
+          waiter.SetStatus(absl::CancelledError("Action wait cancelled"))
+              .IgnoreError();
+        })
+        .IgnoreError();
+    done.OnReady([waiter, resolve = std::move(resolve)](
+                     const absl::StatusOr<a11::Unit>& finished) mutable {
+      waiter.SetResult(resolve(finished)).IgnoreError();
+    });
+    return waiter.future();
   }
-  return a11::ThenAfterWaiting(
-      std::move(waited), TimeoutDeadline(timeout),
-      [](const absl::StatusOr<std::shared_ptr<Action>>& finished) {
-        return finished;
-      });
+  return a11::ThenAfterWaiting(std::move(done), TimeoutDeadline(timeout),
+                               std::move(resolve));
 }
 
 a11::Task Action::WaitForCleanup(absl::Duration timeout) {
@@ -1603,12 +2213,12 @@ a11::Task Action::WaitForCleanup(absl::Duration timeout) {
   }
   a11::Task cleanup;
   {
-    thread::MutexLock lock(&mu_);
-    if (mode_ == Mode::kNone) {
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (mode_locked() == Mode::kNone) {
       return a11::FailedTask(
           absl::FailedPreconditionError("Action has not been run or called"));
     }
-    if (mode_ == Mode::kCall) {
+    if (mode_locked() == Mode::kCall) {
       if (dispatch_->peer_finished && !dispatch_->cancellation_pending) {
         return a11::ReadyTask();
       }
@@ -1617,7 +2227,7 @@ a11::Task Action::WaitForCleanup(absl::Duration timeout) {
       }
       cleanup = dispatch_->cleanup->future();
     } else {
-      if (completion_status_.has_value()) {
+      if (flag_locked(kFlagHasCompletionStatus)) {
         return a11::ReadyTask();
       }
       if (!done_promise_.has_value()) {
@@ -1637,8 +2247,8 @@ a11::Task Action::WaitForCleanup(absl::Duration timeout) {
 void Action::FinishCallCleanup(bool peer_finished, bool cancellation_finished) {
   std::optional<a11::Promise<a11::Unit>> cleanup;
   {
-    thread::MutexLock lock(&mu_);
-    if (!dispatch_.has_value()) {
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (dispatch_ == nullptr) {
       return;
     }
     dispatch_->peer_finished = dispatch_->peer_finished || peer_finished;
@@ -1663,20 +2273,23 @@ absl::Status Action::Cancel() {
   std::shared_ptr<ActionLimiter> acquired_limiter;
   a11::Semaphore::Permit acquired_permit;
   {
-    thread::MutexLock lock(&mu_);
-    if (completion_status_.has_value() || finishing_ || cancel_requested_) {
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (flag_locked(kFlagHasCompletionStatus) || flag_locked(kFlagFinishing) ||
+        flag_locked(kFlagCancelRequested)) {
       return absl::OkStatus();
     }
-    cancel_requested_ = true;
-    callbacks = cancel_callbacks_;
-    children.assign(children_.begin(), children_.end());
-    mode = mode_;
+    set_flag_locked(kFlagCancelRequested, true);
+    if (cold_ != nullptr) {
+      callbacks = cold_->cancel_callbacks;
+      children.assign(cold_->children.begin(), cold_->children.end());
+      acquired_permit = std::move(cold_->acquired_permit);
+      acquired_limiter = std::exchange(cold_->acquired_limiter, nullptr);
+    }
+    mode = mode_locked();
     if (mode == Mode::kCall) {
       dispatch_->cancellation_pending = true;
     }
     task = task_;
-    acquired_permit = std::move(acquired_permit_);
-    acquired_limiter = std::exchange(acquired_limiter_, nullptr);
   }
   acquired_permit.Release();
   absl::Status first;
@@ -1705,26 +2318,33 @@ absl::Status Action::Cancel() {
     StartFinish(CancelledStatus());
   } else if (mode == Mode::kNone) {
     std::optional<a11::Promise<a11::Unit>> done_promise;
-    std::optional<a11::Promise<std::shared_ptr<Action>>> wait_promise;
     std::shared_ptr<Action> parent;
+    std::shared_ptr<const ActionHandler> released_handler;
+    a11::Task released_task;
+    std::vector<OnActionCancelled> released_callbacks;
     const absl::Status cancelled = CancelledStatus();
     {
-      thread::MutexLock lock(&mu_);
-      mode_ = Mode::kCancelled;
+      thread::internal::SpinLockGuard lock(&mu_);
+      set_mode_locked(Mode::kCancelled);
       completion_status_ = cancelled;
+      set_flag_locked(kFlagHasCompletionStatus, true);
       done_promise = std::exchange(done_promise_, std::nullopt);
-      wait_promise = std::exchange(wait_promise_, std::nullopt);
-      parent = parent_.lock();
-    }
-    if (wait_promise.has_value()) {
-      wait_promise->SetStatus(cancelled).IgnoreError();
+      released_handler = std::exchange(handler_, nullptr);
+      released_task = std::exchange(task_, a11::Task{});
+      if (cold_ != nullptr) {
+        parent = cold_->parent.lock();
+        released_callbacks.swap(cold_->cancel_callbacks);
+      }
     }
     if (done_promise.has_value()) {
       done_promise->SetValue(a11::Unit{}).IgnoreError();
     }
     if (parent != nullptr) {
-      thread::MutexLock lock(&parent->mu_);
-      parent->children_.erase(shared_from_this());
+      std::shared_ptr<Action> self = shared_from_this();
+      thread::internal::SpinLockGuard lock(&parent->mu_);
+      if (parent->cold_ != nullptr) {
+        parent->cold_->children.erase(self);
+      }
     }
   }
   return first;
@@ -1734,83 +2354,87 @@ absl::Status Action::SetOnCancelled(OnActionCancelled callback) {
   if (!callback) {
     return absl::InvalidArgumentError("callback must be callable");
   }
-  thread::MutexLock lock(&mu_);
-  cancel_callbacks_.push_back(internal::GuardOnCancelled(std::move(callback)));
+  OnActionCancelled guarded = internal::GuardOnCancelled(std::move(callback));
+  thread::internal::SpinLockGuard lock(&mu_);
+  EnsureColdStateLocked().cancel_callbacks.push_back(std::move(guarded));
   return absl::OkStatus();
 }
 
 bool Action::IsDone() const {
-  thread::MutexLock lock(&mu_);
-  return completion_status_.has_value();
+  thread::internal::SpinLockGuard lock(&mu_);
+  return flag_locked(kFlagHasCompletionStatus);
 }
 
 bool Action::HasBeenRun() const {
-  thread::MutexLock lock(&mu_);
-  return mode_ == Mode::kRun;
+  thread::internal::SpinLockGuard lock(&mu_);
+  return mode_locked() == Mode::kRun;
 }
 
 bool Action::HasBeenCalled() const {
-  thread::MutexLock lock(&mu_);
-  return mode_ == Mode::kCall;
+  thread::internal::SpinLockGuard lock(&mu_);
+  return mode_locked() == Mode::kCall;
 }
 
 bool Action::Cancelled() const {
-  thread::MutexLock lock(&mu_);
-  return cancel_requested_ ||
-         (completion_status_.has_value() &&
-          completion_status_->code() == absl::StatusCode::kCancelled);
+  thread::internal::SpinLockGuard lock(&mu_);
+  return flag_locked(kFlagCancelRequested) ||
+         (flag_locked(kFlagHasCompletionStatus) &&
+          completion_status_.code() == absl::StatusCode::kCancelled);
 }
 
 absl::Status Action::GetStatus() const {
-  thread::MutexLock lock(&mu_);
-  return completion_status_.value_or(absl::OkStatus());
+  thread::internal::SpinLockGuard lock(&mu_);
+  return flag_locked(kFlagHasCompletionStatus) ? completion_status_
+                                               : absl::OkStatus();
 }
 
 std::optional<absl::Status> Action::GetDispatchStatus() const {
-  thread::MutexLock lock(&mu_);
-  return dispatch_.has_value() ? dispatch_->status : std::nullopt;
+  thread::internal::SpinLockGuard lock(&mu_);
+  return dispatch_ != nullptr ? dispatch_->status : std::nullopt;
 }
 
 absl::Status Action::Begin(Mode mode) {
-  thread::MutexLock lock(&mu_);
+  thread::internal::SpinLockGuard lock(&mu_);
   return BeginLocked(mode);
 }
 
 absl::Status Action::BeginLocked(Mode mode) {
-  if (cancel_requested_) {
+  if (flag_locked(kFlagCancelRequested)) {
     return CancelledStatus();
   }
-  if (mode_ != Mode::kNone) {
+  if (mode_locked() != Mode::kNone) {
     return absl::FailedPreconditionError("Action has already started");
   }
-  if (!headers_.empty()) {
-    const auto stream_scope = headers_.find(kStreamScopeHeader);
-    if (stream_scope != headers_.end()) {
+  if (cold_ != nullptr && !cold_->headers.empty()) {
+    const auto stream_scope = cold_->headers.find(kStreamScopeHeader);
+    if (stream_scope != cold_->headers.end()) {
       ABSL_RETURN_IF_ERROR(data::ValidateName(stream_scope->second));
-      streams_enabled_ = true;
-      if (mode == Mode::kRun && parent_.expired()) {
+      set_flag_locked(kFlagStreamsEnabled, true);
+      if (mode == Mode::kRun && cold_->parent.expired()) {
         EnsurePortOverridesLocked().outputs.insert_or_assign(
             std::string(kActionStreamsOutput), stream_scope->second);
       }
     }
   }
   if (mode == Mode::kCall) {
-    dispatch_.emplace();
+    dispatch_ = std::make_unique<DispatchState>();
   }
-  mode_ = mode;
-  if (mode == Mode::kCall &&
-      (streams_enabled_ ||
-       (!headers_.empty() && headers_.contains(kStreamScopeHeader)))) {
-    streams_enabled_ = true;
-    headers_.insert_or_assign(std::string(kStreamScopeHeader),
-                              OutputIdLocked(kActionStreamsOutput));
+  set_mode_locked(mode);
+  if (mode == Mode::kCall && (flag_locked(kFlagStreamsEnabled) ||
+                              HasHeaderLocked(kStreamScopeHeader))) {
+    set_flag_locked(kFlagStreamsEnabled, true);
+    EnsureColdStateLocked().headers.insert_or_assign(
+        std::string(kStreamScopeHeader), OutputIdLocked(kActionStreamsOutput));
   }
   return absl::OkStatus();
 }
 
 obs::Span Action::MakeChildSpan(std::string_view name, obs::SpanKind kind) {
-  thread::MutexLock lock(&mu_);
-  return obs::Tracer::StartChildSpan(name, kind, span_);
+  thread::internal::SpinLockGuard lock(&mu_);
+  if (span_ == nullptr) {
+    return obs::Span{};
+  }
+  return obs::Tracer::StartChildSpan(name, kind, *span_);
 }
 
 absl::Status Action::StartActionSpan(Mode mode) {
@@ -1819,20 +2443,20 @@ absl::Status Action::StartActionSpan(Mode mode) {
   std::string name;
   std::string id;
   {
-    thread::MutexLock lock(&mu_);
-    if (span_.IsRecording()) {
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (span_ != nullptr && span_->IsRecording()) {
       return absl::OkStatus();
     }
-    parent = parent_.lock();
+    parent = cold_ != nullptr ? cold_->parent.lock() : nullptr;
     if (parent != nullptr) {
       if (!obs::IsConfigured()) {
         return absl::OkStatus();
       }
     } else {
-      if (!HasTraceHeaders(headers_)) {
+      if (!HasTraceHeadersLocked()) {
         return absl::OkStatus();
       }
-      headers = headers_;
+      headers = cold_->headers;
     }
     name = schema_->name;
     id = id_;
@@ -1867,9 +2491,14 @@ absl::Status Action::StartActionSpan(Mode mode) {
     span.SetAttribute("a11.action.mode",
                       (mode == Mode::kCall) ? "call" : "run");
   }
-  {
-    thread::MutexLock lock(&mu_);
-    span_ = std::move(span);
+  if (span.IsRecording() || !span.TraceIdHex().empty()) {
+    std::unique_ptr<obs::Span> boxed =
+        std::make_unique<obs::Span>(std::move(span));
+    std::unique_ptr<obs::Span> previous;
+    {
+      thread::internal::SpinLockGuard lock(&mu_);
+      previous = std::exchange(span_, std::move(boxed));
+    }
   }
   // A nested Call is a call the parent made: record it as an event on the
   // caller's span too (requirement: action calls are registered as events).
@@ -1880,65 +2509,77 @@ absl::Status Action::StartActionSpan(Mode mode) {
 }
 
 void Action::RecordActionCallEvent(std::string_view name, std::string_view id) {
-  thread::MutexLock lock(&mu_);
-  if (!span_.IsRecording()) {
+  thread::internal::SpinLockGuard lock(&mu_);
+  if (span_ == nullptr || !span_->IsRecording()) {
     return;
   }
-  span_.AddEvent("a11.action.call", {{"a11.action.name", std::string(name)},
-                                     {"a11.action.id", std::string(id)}});
+  span_->AddEvent("a11.action.call", {{"a11.action.name", std::string(name)},
+                                      {"a11.action.id", std::string(id)}});
 }
 
 std::string Action::TraceId() const {
-  thread::MutexLock lock(&mu_);
-  return span_.TraceIdHex();
+  thread::internal::SpinLockGuard lock(&mu_);
+  return span_ != nullptr ? span_->TraceIdHex() : std::string{};
 }
 
 std::string Action::SpanId() const {
-  thread::MutexLock lock(&mu_);
-  return span_.SpanIdHex();
+  thread::internal::SpinLockGuard lock(&mu_);
+  return span_ != nullptr ? span_->SpanIdHex() : std::string{};
 }
 
 void Action::SetSpanAttribute(std::string_view key, std::string_view value) {
-  thread::MutexLock lock(&mu_);
-  span_.SetAttribute(key, value);
+  thread::internal::SpinLockGuard lock(&mu_);
+  if (span_ != nullptr) {
+    span_->SetAttribute(key, value);
+  }
 }
 
 void Action::SetSpanAttribute(std::string_view key, std::int64_t value) {
-  thread::MutexLock lock(&mu_);
-  span_.SetAttribute(key, value);
+  thread::internal::SpinLockGuard lock(&mu_);
+  if (span_ != nullptr) {
+    span_->SetAttribute(key, value);
+  }
 }
 
 void Action::SetSpanAttribute(std::string_view key, bool value) {
-  thread::MutexLock lock(&mu_);
-  span_.SetAttribute(key, value);
+  thread::internal::SpinLockGuard lock(&mu_);
+  if (span_ != nullptr) {
+    span_->SetAttribute(key, value);
+  }
 }
 
 void Action::SetSpanAttribute(std::string_view key, double value) {
-  thread::MutexLock lock(&mu_);
-  span_.SetAttribute(key, value);
+  thread::internal::SpinLockGuard lock(&mu_);
+  if (span_ != nullptr) {
+    span_->SetAttribute(key, value);
+  }
 }
 
 void Action::SetSpanName(std::string_view name) {
-  thread::MutexLock lock(&mu_);
-  span_.UpdateName(name);
+  thread::internal::SpinLockGuard lock(&mu_);
+  if (span_ != nullptr) {
+    span_->UpdateName(name);
+  }
 }
 
 void Action::SetSpanStatus(obs::SpanStatus status,
                            std::string_view description) {
-  thread::MutexLock lock(&mu_);
-  span_.SetStatus(status, description);
-  span_status_set_by_user_ = true;
+  thread::internal::SpinLockGuard lock(&mu_);
+  if (span_ != nullptr) {
+    span_->SetStatus(status, description);
+  }
+  set_flag_locked(kFlagSpanStatusSetByUser, true);
 }
 
 void Action::EndActionSpan(const absl::Status& status) {
-  obs::Span span;
+  std::unique_ptr<obs::Span> span;
   {
-    thread::MutexLock lock(&mu_);
-    span = std::move(span_);
+    thread::internal::SpinLockGuard lock(&mu_);
+    span = std::exchange(span_, nullptr);
   }
-  if (span.IsRecording()) {
-    span.SetStatus(status);
-    span.End();
+  if (span != nullptr && span->IsRecording()) {
+    span->SetStatus(status);
+    span->End();
   }
 }
 
@@ -1951,7 +2592,7 @@ bool Action::IsOutputPortLocked(std::string_view name) const {
 }
 
 std::string Action::InputIdLocked(std::string_view name) const {
-  if (port_overrides_.has_value()) {
+  if (port_overrides_ != nullptr) {
     const auto found = port_overrides_->inputs.find(name);
     if (found != port_overrides_->inputs.end()) {
       return found->second;
@@ -1961,7 +2602,7 @@ std::string Action::InputIdLocked(std::string_view name) const {
 }
 
 std::string Action::OutputIdLocked(std::string_view name) const {
-  if (port_overrides_.has_value()) {
+  if (port_overrides_ != nullptr) {
     const auto found = port_overrides_->outputs.find(name);
     if (found != port_overrides_->outputs.end()) {
       return found->second;
@@ -1971,26 +2612,76 @@ std::string Action::OutputIdLocked(std::string_view name) const {
 }
 
 Action::PortOverrides& Action::EnsurePortOverridesLocked() {
-  if (!port_overrides_.has_value()) {
-    port_overrides_.emplace();
+  if (port_overrides_ == nullptr) {
+    port_overrides_ = std::make_unique<PortOverrides>();
   }
   return *port_overrides_;
 }
 
 Action::StreamState& Action::EnsureStreamStateLocked() {
-  if (!stream_state_.has_value()) {
-    stream_state_.emplace();
+  if (stream_state_ == nullptr) {
+    stream_state_ = std::make_unique<StreamState>();
   }
   return *stream_state_;
 }
 
+Action::ColdState& Action::EnsureColdStateLocked() {
+  if (cold_ == nullptr) {
+    cold_ = std::make_unique<ColdState>();
+  }
+  return *cold_;
+}
+
+bool Action::HasHeaderLocked(std::string_view folded_name) const {
+  return cold_ != nullptr && cold_->headers.contains(folded_name);
+}
+
+bool Action::HasTraceHeadersLocked() const {
+  return cold_ != nullptr && HasTraceHeaders(cold_->headers);
+}
+
+void Action::MarkInputSuppliedLocked(std::string_view name) {
+  if (schema_->inputs.size() <= 64u) {
+    if (const std::optional<size_t> ordinal = FindInputOrdinal(*schema_, name);
+        ordinal.has_value()) {
+      supplied_inputs_mask_ |= (std::uint64_t{1} << *ordinal);
+      return;
+    }
+  }
+  EnsureColdStateLocked().supplied_inputs_overflow.emplace(name);
+}
+
+bool Action::IsInputSuppliedLocked(std::string_view name) const {
+  if (schema_->inputs.size() <= 64u) {
+    if (const std::optional<size_t> ordinal = FindInputOrdinal(*schema_, name);
+        ordinal.has_value()) {
+      return (supplied_inputs_mask_ & (std::uint64_t{1} << *ordinal)) != 0u;
+    }
+  }
+  return cold_ != nullptr && cold_->supplied_inputs_overflow.contains(name);
+}
+
+bool Action::IsInputSuppliedAtLocked(size_t ordinal,
+                                     std::string_view name) const {
+  if (schema_->inputs.size() <= 64u && ordinal < 64u) {
+    return (supplied_inputs_mask_ & (std::uint64_t{1} << ordinal)) != 0u;
+  }
+  return cold_ != nullptr && cold_->supplied_inputs_overflow.contains(name);
+}
+
 std::shared_ptr<ReferenceMirrorRegistry> Action::MirrorRegistry() {
-  thread::MutexLock lock(&mu_);
-  if (reference_mirrors_ == nullptr) {
-    std::vector<std::string> direct;
-    if (mode_ == Mode::kRun && parent_.expired()) {
-      const auto found = headers_.find(kStreamStorageHeader);
-      if (found != headers_.end()) {
+  std::shared_ptr<net::WireStream> stream;
+  std::vector<std::string> direct;
+  {
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (cold_ != nullptr && cold_->reference_mirrors != nullptr) {
+      return cold_->reference_mirrors;
+    }
+    stream = stream_;
+    if (mode_locked() == Mode::kRun && cold_ != nullptr &&
+        cold_->parent.expired()) {
+      const auto found = cold_->headers.find(kStreamStorageHeader);
+      if (found != cold_->headers.end()) {
         for (const auto id : absl::StrSplit(found->second, ',')) {
           if (!id.empty()) {
             direct.emplace_back(id);
@@ -1998,10 +2689,21 @@ std::shared_ptr<ReferenceMirrorRegistry> Action::MirrorRegistry() {
         }
       }
     }
-    reference_mirrors_ =
-        std::make_shared<ReferenceMirrorRegistry>(stream_, std::move(direct));
   }
-  return reference_mirrors_;
+  std::shared_ptr<ReferenceMirrorRegistry> created =
+      std::make_shared<ReferenceMirrorRegistry>(std::move(stream),
+                                                std::move(direct));
+  std::shared_ptr<ReferenceMirrorRegistry> extra;
+  {
+    thread::internal::SpinLockGuard lock(&mu_);
+    ColdState& cold = EnsureColdStateLocked();
+    if (cold.reference_mirrors == nullptr) {
+      cold.reference_mirrors = created;
+      return created;
+    }
+    extra = std::move(created);
+    return cold.reference_mirrors;
+  }
 }
 
 absl::Status Action::AttachStreamIfRequested(
@@ -2011,7 +2713,7 @@ absl::Status Action::AttachStreamIfRequested(
   }
   std::shared_ptr<net::WireStream> stream;
   {
-    thread::MutexLock lock(&mu_);
+    thread::internal::SpinLockGuard lock(&mu_);
     stream = stream_;
   }
   if (stream == nullptr) {
@@ -2026,8 +2728,8 @@ absl::Status Action::AttachStreamIfRequested(
         return registry->Rewrite(reference, source_map.lock());
       }));
 
-  thread::MutexLock lock(&mu_);
-  stream_bound_nodes_.insert(node);
+  thread::internal::SpinLockGuard lock(&mu_);
+  AddPortBindingFlag(&port_bindings_, node, PortBinding::kStreamBound);
   return absl::OkStatus();
 }
 
@@ -2065,9 +2767,9 @@ void Action::RunHandler(const std::shared_ptr<ActionLimiter>& limiter) {
     std::shared_ptr<const ActionHandler> handler;
     bool cancelled = false;
     {
-      thread::MutexLock lock(&mu_);
+      thread::internal::SpinLockGuard lock(&mu_);
       handler = handler_;
-      cancelled = cancel_requested_;
+      cancelled = flag_locked(kFlagCancelRequested);
     }
     if (cancelled || thread::Cancelled()) {
       status = CancelledStatus();
@@ -2100,8 +2802,12 @@ absl::Status Action::ApplyInputAutofills() {
       work;
   std::shared_ptr<nodes::NodeMap> node_map;
   {
-    thread::MutexLock lock(&mu_);
-    if (input_autofills_applied_) {
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (flag_locked(kFlagInputAutofillsApplied)) {
+      return absl::OkStatus();
+    }
+    if (!flag_locked(kFlagHasInputAutofills)) {
+      set_flag_locked(kFlagInputAutofillsApplied, true);
       return absl::OkStatus();
     }
     node_map = node_map_;
@@ -2113,8 +2819,8 @@ absl::Status Action::ApplyInputAutofills() {
     }
   }
   if (work.empty()) {
-    thread::MutexLock lock(&mu_);
-    input_autofills_applied_ = true;
+    thread::internal::SpinLockGuard lock(&mu_);
+    set_flag_locked(kFlagInputAutofillsApplied, true);
     return absl::OkStatus();
   }
   if (node_map == nullptr) {
@@ -2154,9 +2860,9 @@ absl::Status Action::ApplyInputAutofills() {
     }
   }
   {
-    thread::MutexLock lock(&mu_);
+    thread::internal::SpinLockGuard lock(&mu_);
     for (const std::shared_ptr<nodes::AsyncNode>& node : nodes) {
-      InsertUniqueNode(&input_nodes_, node);
+      AddPortBindingFlag(&port_bindings_, node, PortBinding::kInput);
     }
   }
 
@@ -2182,15 +2888,15 @@ absl::Status Action::ApplyInputAutofills() {
     });
   }
   ABSL_RETURN_IF_ERROR(a11::RunAllToCompletion(std::move(fills)));
-  thread::MutexLock lock(&mu_);
-  input_autofills_applied_ = true;
+  thread::internal::SpinLockGuard lock(&mu_);
+  set_flag_locked(kFlagInputAutofillsApplied, true);
   return absl::OkStatus();
 }
 
 std::vector<data::NodeFragment> Action::CollectAutofillFragments() const {
   std::vector<data::NodeFragment> fragments;
-  thread::MutexLock lock(&mu_);
-  if (!has_input_autofills_) {
+  thread::internal::SpinLockGuard lock(&mu_);
+  if (!flag_locked(kFlagHasInputAutofills)) {
     return fragments;
   }
   for (const auto& [name, port] : schema_->inputs) {
@@ -2221,8 +2927,633 @@ std::vector<data::NodeFragment> Action::CollectAutofillFragments() const {
   return fragments;
 }
 
+void Action::BeginCoalescedDispatch(std::shared_ptr<net::WireStream> stream,
+                                    size_t max_single_message_size) {
+  std::unique_ptr<CoalesceState> next = std::make_unique<CoalesceState>();
+  next->thread_id = std::this_thread::get_id();
+  next->fiber = thread::GetPerThreadFiberPtr();
+  next->stream = std::move(stream);
+  next->max_message_size = max_single_message_size;
+  std::unique_ptr<CoalesceState> previous;
+  {
+    thread::internal::SpinLockGuard lock(&mu_);
+    previous = std::exchange(coalesce_, std::move(next));
+  }
+}
+
+void Action::AbortCoalescedDispatch() {
+  std::unique_ptr<CoalesceState> previous;
+  {
+    thread::internal::SpinLockGuard lock(&mu_);
+    previous = std::exchange(coalesce_, nullptr);
+  }
+}
+
+bool Action::TryCoalescedInlineFinish() {
+  std::shared_ptr<net::WireStream> stream;
+  std::shared_ptr<nodes::NodeMap> node_map;
+  std::shared_ptr<const ActionSchema> schema;
+  StackId action_id;
+  std::optional<PortOverrides> overrides;
+  absl::InlinedVector<std::shared_ptr<nodes::AsyncNode>, 2> deferred_outputs;
+  size_t max_single_message_size = net::kMaxSingleMessageSize;
+  {
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (coalesce_ == nullptr ||
+        std::this_thread::get_id() != coalesce_->thread_id ||
+        thread::GetPerThreadFiberPtr() != coalesce_->fiber ||
+        stream_ == nullptr || stream_ != coalesce_->stream ||
+        node_map_ == nullptr || flag_locked(kFlagStreamsEnabled) ||
+        stream_state_ != nullptr ||
+        HasAnyPortBindingWithFlag(port_bindings_, PortBinding::kStreamBound) ||
+        (cold_ != nullptr && !cold_->children.empty()) ||
+        HasHeaderLocked(kStreamScopeHeader)) {
+      return false;
+    }
+    stream = stream_;
+    node_map = node_map_;
+    schema = schema_;
+    action_id.Assign(id_);
+    if (port_overrides_ != nullptr) {
+      overrides = *port_overrides_;
+    }
+    deferred_outputs = coalesce_->deferred_output_stream_binds;
+    max_single_message_size = coalesce_->max_message_size;
+  }
+
+  const auto* output_overrides =
+      overrides.has_value() ? &overrides->outputs : nullptr;
+  char port_buf[256];
+  std::string port_overflow;
+
+  absl::StatusOr<data::Chunk> ok_status_chunk = StatusToChunk(absl::OkStatus());
+  if (!ok_status_chunk.ok()) {
+    return false;
+  }
+  absl::StatusOr<data::Chunk> ok_close_chunk =
+      data::MakeStatusChunk(absl::OkStatus(), /*closing=*/true);
+  if (!ok_close_chunk.ok()) {
+    return false;
+  }
+
+  const std::string_view dispatch_id_view =
+      ResolvePortId(output_overrides, action_id.view(),
+                    kActionDispatchStatusOutput, port_buf, &port_overflow);
+  data::WireMessage reply;
+  reply.node_fragments.reserve(schema->outputs.size() * 2 + 4);
+  reply.node_fragments.push_back(data::NodeFragment{
+      .id = std::string(dispatch_id_view),
+      .data = *ok_status_chunk,
+      .seq = 0,
+      .continued = false,
+  });
+
+  const bool preserves_objects = stream->PreservesObjects();
+  size_t approx_bytes = reply.ApproxBytes();
+  absl::InlinedVector<std::shared_ptr<nodes::AsyncNode>, 2> nodes_to_close;
+
+  auto add_approx = [&](size_t added) {
+    if (added > std::numeric_limits<size_t>::max() - approx_bytes) {
+      approx_bytes = std::numeric_limits<size_t>::max();
+    } else {
+      approx_bytes += added;
+    }
+    return approx_bytes <= max_single_message_size;
+  };
+
+  auto inspect_output_port = [&](std::string_view port_name) -> bool {
+    const std::string_view id_view =
+        ResolvePortId(output_overrides, action_id.view(), port_name, port_buf,
+                      &port_overflow);
+    const std::string id(id_view);
+    absl::StatusOr<std::shared_ptr<nodes::AsyncNode>> found =
+        node_map->GetIfExists(id_view);
+    if (!found.ok()) {
+      return false;
+    }
+    if (*found != nullptr) {
+      const std::shared_ptr<nodes::AsyncNode>& node = *found;
+      const std::shared_ptr<stores::ChunkStore> store = node->GetChunkStore();
+      if (!store->SupportsSyncFastPath()) {
+        return false;
+      }
+      const std::optional<std::optional<absl::Status>> write_status =
+          store->TryGetWriteStatusSync();
+      if (!write_status.has_value()) {
+        return false;
+      }
+      if (write_status->has_value() && !(*write_status)->ok()) {
+        return false;
+      }
+      if (ContainsNode(deferred_outputs, node)) {
+        absl::StatusOr<std::shared_ptr<stores::ChunkStoreWriter>> writer =
+            node->writer();
+        if (!writer.ok() || (*writer)->queue_size() != 0) {
+          return false;
+        }
+        for (std::uint64_t arrival = 0;; ++arrival) {
+          std::optional<absl::StatusOr<data::NodeFragment>> fetched =
+              store->TryGetByArrivalOrderSync(arrival);
+          if (!fetched.has_value()) {
+            break;
+          }
+          if (!fetched->ok()) {
+            if (absl::IsNotFound(fetched->status())) {
+              break;
+            }
+            return false;
+          }
+          data::NodeFragment fragment = *std::move(*fetched);
+          if (std::holds_alternative<data::NodeRef>(fragment.data)) {
+            return false;
+          }
+          if (!preserves_objects) {
+            auto* chunk = std::get_if<data::Chunk>(&fragment.data);
+            if (chunk != nullptr && !chunk->Materialize().ok()) {
+              return false;
+            }
+          }
+          if (!add_approx(fragment.ApproxBytes())) {
+            return false;
+          }
+          reply.node_fragments.push_back(std::move(fragment));
+        }
+      }
+      if (!write_status->has_value()) {
+        nodes_to_close.push_back(node);
+      }
+    }
+    data::NodeFragment close_fragment{
+        .id = id,
+        .data = *ok_close_chunk,
+        .seq = 0,
+        .continued = false,
+    };
+    if (!add_approx(close_fragment.ApproxBytes())) {
+      return false;
+    }
+    reply.node_fragments.push_back(std::move(close_fragment));
+    return true;
+  };
+
+  for (const auto& name : schema->outputs | std::views::keys) {
+    if (name == kActionStatusOutput || name == kActionDispatchStatusOutput ||
+        name == kActionStreamsOutput || name == kActionLogOutput) {
+      continue;
+    }
+    if (!inspect_output_port(name)) {
+      return false;
+    }
+  }
+  if (!inspect_output_port(kActionLogOutput)) {
+    return false;
+  }
+
+  const std::string status_id(ResolvePortId(output_overrides, action_id.view(),
+                                            kActionStatusOutput, port_buf,
+                                            &port_overflow));
+  absl::StatusOr<std::shared_ptr<nodes::AsyncNode>> existing_status =
+      node_map->GetIfExists(status_id);
+  if (!existing_status.ok()) {
+    return false;
+  }
+  if (*existing_status != nullptr) {
+    if (!(*existing_status)->GetChunkStore()->SupportsSyncFastPath()) {
+      return false;
+    }
+    a11::Future<bool> writable = (*existing_status)->IsWritable();
+    if (!writable.IsReady()) {
+      return false;
+    }
+    const absl::StatusOr<bool> is_writable = writable.Await();
+    if (!is_writable.ok() || !*is_writable) {
+      return false;
+    }
+  }
+
+  data::NodeFragment status_fragment{
+      .id = status_id,
+      .data = *ok_status_chunk,
+      .seq = 0,
+      .continued = false,
+  };
+  data::NodeFragment status_close_fragment{
+      .id = status_id,
+      .data = *ok_close_chunk,
+      .seq = 0,
+      .continued = false,
+  };
+  if (!add_approx(status_fragment.ApproxBytes()) ||
+      !add_approx(status_close_fragment.ApproxBytes())) {
+    return false;
+  }
+  reply.node_fragments.push_back(std::move(status_fragment));
+  reply.node_fragments.push_back(std::move(status_close_fragment));
+
+  if (!preserves_objects) {
+    const size_t conservative_overhead =
+        kMsgpackFragmentOverheadBytes * (reply.node_fragments.size() + 1);
+    if (conservative_overhead > max_single_message_size - approx_bytes) {
+      absl::StatusOr<data::Bytes> encoded = reply.ToMsgpack();
+      if (!encoded.ok() || encoded->size() > max_single_message_size) {
+        return false;
+      }
+    }
+  }
+
+  // All checks succeeded: commit local node closures and publish reply.
+  for (const auto& node : nodes_to_close) {
+    a11::Task closed = node->Close();
+    if (!closed.IsReady() || !closed.Await().ok()) {
+      return false;
+    }
+  }
+  bool status_written = false;
+  if (*existing_status != nullptr) {
+    a11::Task finalized =
+        (*existing_status)
+            ->Finalize(*ok_status_chunk,
+                       {.wait = true, .close = true, .seq = 0});
+    if (!finalized.IsReady() || !finalized.Await().ok()) {
+      return false;
+    }
+    status_written = true;
+  }
+
+  absl::InlinedVector<std::shared_ptr<nodes::AsyncNode>, 2> cleared_deferred;
+  {
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (coalesce_ == nullptr) {
+      return false;
+    }
+    set_flag_locked(kFlagOutputsFinished, true);
+    outputs_final_status_ = absl::OkStatus();
+    if (status_written) {
+      set_flag_locked(kFlagStatusNodeWritten, true);
+    }
+    cleared_deferred.swap(coalesce_->deferred_output_stream_binds);
+    coalesce_->reply = std::move(reply);
+    coalesce_->finish_ready = true;
+  }
+  return true;
+}
+
+absl::Status Action::FinishCoalescedDispatch(
+    const std::shared_ptr<net::WireStream>& stream) {
+  std::unique_ptr<CoalesceState> coalesce;
+  std::string dispatch_id;
+  {
+    thread::internal::SpinLockGuard lock(&mu_);
+    coalesce = std::exchange(coalesce_, nullptr);
+    if (coalesce == nullptr) {
+      return absl::OkStatus();
+    }
+    if (!coalesce->finish_ready) {
+      dispatch_id = OutputIdLocked(kActionDispatchStatusOutput);
+    }
+  }
+
+  if (coalesce->finish_ready) {
+    const absl::Status sent = stream->Send(std::move(coalesce->reply));
+    CompleteFinishRun(sent.ok() ? absl::OkStatus() : sent);
+    return sent;
+  }
+
+  ABSL_ASSIGN_OR_RETURN(data::Chunk dispatch_chunk,
+                        StatusToChunk(absl::OkStatus()));
+  data::WireMessage report;
+  report.node_fragments.push_back(data::NodeFragment{
+      .id = std::move(dispatch_id),
+      .data = std::move(dispatch_chunk),
+      .seq = 0,
+      .continued = false,
+  });
+
+  std::vector<data::NodeFragment> early_fragments;
+  std::vector<std::shared_ptr<nodes::AsyncNode>> newly_bound;
+  if (!coalesce->deferred_output_stream_binds.empty()) {
+    const bool preserves_objects = stream->PreservesObjects();
+    const std::shared_ptr<ReferenceMirrorRegistry> registry = MirrorRegistry();
+    for (const auto& node : coalesce->deferred_output_stream_binds) {
+      const absl::StatusOr<std::string> node_id = node->GetId();
+      if (!node_id.ok()) {
+        return node_id.status();
+      }
+      absl::StatusOr<std::shared_ptr<stores::ChunkStoreWriter>> writer =
+          node->writer();
+      if (!writer.ok()) {
+        return writer.status();
+      }
+      std::weak_ptr<nodes::NodeMap> source_map_weak = node->Owner();
+      absl::StatusOr<stores::ChunkStoreWriter::AttachedSnapshot> snapshot =
+          (*writer)->AttachStreamAndSnapshotExisting(
+              stream,
+              [registry, source_map_weak](const data::NodeRef& reference)
+                  -> absl::StatusOr<data::NodeRef> {
+                return registry->Rewrite(reference, source_map_weak.lock());
+              });
+      if (!snapshot.ok()) {
+        return snapshot.status();
+      }
+      if (snapshot->stream_attached) {
+        newly_bound.push_back(node);
+      }
+      const std::shared_ptr<nodes::NodeMap> source_map = node->Owner();
+      for (data::NodeFragment& fragment : snapshot->fragments) {
+        if (auto* reference = std::get_if<data::NodeRef>(&fragment.data)) {
+          ABSL_ASSIGN_OR_RETURN(data::NodeRef rewritten,
+                                registry->Rewrite(*reference, source_map));
+          fragment.data = std::move(rewritten);
+        } else if (!preserves_objects) {
+          if (auto* chunk = std::get_if<data::Chunk>(&fragment.data)) {
+            ABSL_RETURN_IF_ERROR(chunk->Materialize());
+          }
+        }
+        early_fragments.push_back(std::move(fragment));
+      }
+      if (snapshot->closed_status.has_value() &&
+          snapshot->closed_status->ok()) {
+        ABSL_ASSIGN_OR_RETURN(
+            data::Chunk close_chunk,
+            data::MakeStatusChunk(absl::OkStatus(), /*closing=*/true));
+        early_fragments.push_back(data::NodeFragment{
+            .id = *node_id,
+            .data = std::move(close_chunk),
+            .seq = 0,
+            .continued = false,
+        });
+      }
+    }
+    if (!newly_bound.empty()) {
+      thread::internal::SpinLockGuard lock(&mu_);
+      for (const auto& node : newly_bound) {
+        AddPortBindingFlag(&port_bindings_, node, PortBinding::kStreamBound);
+      }
+    }
+  }
+
+  ABSL_ASSIGN_OR_RETURN(
+      std::vector<data::WireMessage> messages,
+      PackFragmentsRespectingLimit(
+          std::move(report), std::move(early_fragments),
+          stream->PreservesObjects(), coalesce->max_message_size));
+  absl::Status send_status;
+  for (data::WireMessage& message : messages) {
+    send_status = stream->Send(std::move(message));
+    if (!send_status.ok()) {
+      break;
+    }
+  }
+
+  if (coalesce->deferred_finish_status.has_value()) {
+    std::shared_ptr<Action> self = shared_from_this();
+    a11::Schedule([self, status = std::move(
+                             *coalesce->deferred_finish_status)]() mutable {
+      self->FinishRun(std::move(status)).IgnoreError();
+    });
+  }
+  return send_status;
+}
+
+bool Action::TryCoalescedFinishRun(absl::Status* absl_nonnull final_status) {
+  if (!final_status->ok()) {
+    return false;
+  }
+  std::shared_ptr<net::WireStream> stream;
+  std::shared_ptr<nodes::NodeMap> node_map;
+  std::shared_ptr<const ActionSchema> schema;
+  StackId action_id;
+  std::optional<PortOverrides> overrides;
+  std::vector<std::shared_ptr<nodes::AsyncNode>> bound_nodes;
+  {
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (stream_ == nullptr || node_map_ == nullptr ||
+        flag_locked(kFlagStreamsEnabled) || stream_state_ != nullptr ||
+        (cold_ != nullptr && !cold_->children.empty()) ||
+        HasHeaderLocked(kStreamScopeHeader)) {
+      return false;
+    }
+    stream = stream_;
+    node_map = node_map_;
+    schema = schema_;
+    action_id.Assign(id_);
+    if (port_overrides_ != nullptr) {
+      overrides = *port_overrides_;
+    }
+    CollectPortBindingsWithFlag(port_bindings_, PortBinding::kStreamBound,
+                                &bound_nodes);
+  }
+
+  // Drain every already-stream-bound node so any in-flight data tees are
+  // handed to the stream before close markers and __status__.
+  for (const auto& node : bound_nodes) {
+    const absl::Status drained = node->WaitForBufferToDrain().Await().status();
+    if (!drained.ok()) {
+      *final_status = drained;
+      return false;
+    }
+  }
+
+  {
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (stream_ != stream || flag_locked(kFlagStreamsEnabled) ||
+        stream_state_ != nullptr ||
+        (cold_ != nullptr && !cold_->children.empty())) {
+      return false;
+    }
+    // Check if any new stream-bound node appeared while draining.
+    if (CountPortBindingsWithFlag(port_bindings_, PortBinding::kStreamBound) !=
+        bound_nodes.size()) {
+      return false;
+    }
+    for (const auto& node : bound_nodes) {
+      if (!HasPortBindingWithFlag(port_bindings_, node,
+                                  PortBinding::kStreamBound)) {
+        return false;
+      }
+    }
+    set_flag_locked(kFlagOutputsFinished, true);
+    outputs_final_status_ = absl::OkStatus();
+  }
+
+  // Detach the stream from already-drained output nodes synchronously so local
+  // Close() does not emit individual 1-fragment close WireMessages and
+  // DetachBoundStreamNodes() has no fibers to spawn.
+  absl::flat_hash_set<std::string> already_closed_and_teed;
+  for (const auto& node : bound_nodes) {
+    const absl::StatusOr<std::string> id = node->GetId();
+    const std::optional<std::optional<absl::Status>> write_status =
+        node->GetChunkStore()->TryGetWriteStatusSync();
+    if (id.ok() && write_status.has_value() && write_status->has_value() &&
+        (*write_status)->ok()) {
+      already_closed_and_teed.insert(*id);
+    }
+    node->DetachStream(stream).IgnoreError();
+  }
+  {
+    absl::InlinedVector<std::shared_ptr<nodes::AsyncNode>, 2> dropped;
+    thread::internal::SpinLockGuard lock(&mu_);
+    for (const auto& node : bound_nodes) {
+      ClearPortBindingFlag(&port_bindings_, node, PortBinding::kStreamBound,
+                           &dropped);
+    }
+  }
+
+  absl::StatusOr<data::Chunk> ok_status_chunk = StatusToChunk(absl::OkStatus());
+  if (!ok_status_chunk.ok()) {
+    *final_status = ok_status_chunk.status();
+    return false;
+  }
+  absl::StatusOr<data::Chunk> ok_close_chunk =
+      data::MakeStatusChunk(absl::OkStatus(), /*closing=*/true);
+  if (!ok_close_chunk.ok()) {
+    *final_status = ok_close_chunk.status();
+    return false;
+  }
+
+  const auto* output_overrides =
+      overrides.has_value() ? &overrides->outputs : nullptr;
+  char port_buf[256];
+  std::string port_overflow;
+
+  std::vector<data::NodeFragment> fragments;
+  fragments.reserve(schema->outputs.size() + 3);
+
+  auto finish_port = [&](std::string_view port_name) -> absl::Status {
+    const std::string_view id_view =
+        ResolvePortId(output_overrides, action_id.view(), port_name, port_buf,
+                      &port_overflow);
+    if (already_closed_and_teed.contains(id_view)) {
+      return absl::OkStatus();
+    }
+    const std::string id(id_view);
+    ABSL_ASSIGN_OR_RETURN(std::shared_ptr<nodes::AsyncNode> node,
+                          node_map->GetIfExists(id_view));
+    if (node != nullptr) {
+      ABSL_ASSIGN_OR_RETURN(const bool writable, node->IsWritable().Await());
+      if (writable) {
+        ABSL_RETURN_IF_ERROR(node->Close().Await().status());
+      } else if (node->GetWriterStatus().ok() &&
+                 !node->GetWriterAbortStatus().has_value()) {
+        std::optional<absl::Status> write_status;
+        if (const std::optional<std::optional<absl::Status>> sync_ws =
+                node->GetChunkStore()->TryGetWriteStatusSync();
+            sync_ws.has_value()) {
+          write_status = *sync_ws;
+        } else {
+          absl::StatusOr<std::optional<absl::Status>> async_ws =
+              node->GetChunkStore()->GetWriteStatus().Await();
+          if (async_ws.ok()) {
+            write_status = *std::move(async_ws);
+          }
+        }
+        if (!write_status.has_value()) {
+          // Finalized but not yet closed: close locally so NodeMap::Retire
+          // observes write closure cleanly.
+          ABSL_RETURN_IF_ERROR(node->Close().Await().status());
+        }
+      }
+    }
+    fragments.push_back(data::NodeFragment{
+        .id = id,
+        .data = *ok_close_chunk,
+        .seq = 0,
+        .continued = false,
+    });
+    return absl::OkStatus();
+  };
+
+  for (const auto& name : schema->outputs | std::views::keys) {
+    if (name == kActionStatusOutput || name == kActionDispatchStatusOutput ||
+        name == kActionStreamsOutput || name == kActionLogOutput) {
+      continue;
+    }
+    if (const absl::Status status = finish_port(name); !status.ok()) {
+      *final_status = status;
+      return false;
+    }
+  }
+  if (const absl::Status log_status = finish_port(kActionLogOutput);
+      !log_status.ok()) {
+    *final_status = log_status;
+    return false;
+  }
+
+  const std::string status_id(ResolvePortId(output_overrides, action_id.view(),
+                                            kActionStatusOutput, port_buf,
+                                            &port_overflow));
+  absl::StatusOr<std::shared_ptr<nodes::AsyncNode>> existing_status =
+      node_map->GetIfExists(status_id);
+  if (!existing_status.ok()) {
+    *final_status = existing_status.status();
+    return false;
+  }
+  if (*existing_status != nullptr) {
+    absl::StatusOr<bool> writable = (*existing_status)->IsWritable().Await();
+    if (!writable.ok()) {
+      *final_status = writable.status();
+      return false;
+    }
+    if (!*writable) {
+      *final_status = absl::FailedPreconditionError(
+          "Action status node was already finalized");
+      return false;
+    }
+    const absl::Status finalized =
+        (*existing_status)
+            ->Finalize(*ok_status_chunk,
+                       {.wait = true, .close = true, .seq = 0})
+            .Await()
+            .status();
+    if (!finalized.ok()) {
+      *final_status = finalized;
+      return false;
+    }
+    thread::internal::SpinLockGuard lock(&mu_);
+    set_flag_locked(kFlagStatusNodeWritten, true);
+  }
+
+  fragments.push_back(data::NodeFragment{
+      .id = status_id,
+      .data = *ok_status_chunk,
+      .seq = 0,
+      .continued = false,
+  });
+  fragments.push_back(data::NodeFragment{
+      .id = status_id,
+      .data = *ok_close_chunk,
+      .seq = 0,
+      .continued = false,
+  });
+
+  const std::shared_ptr<service::Session> session = GetSession();
+  const size_t max_single_message_size = session != nullptr
+                                             ? session->MaxSingleMessageSize()
+                                             : net::kMaxSingleMessageSize;
+  absl::StatusOr<std::vector<data::WireMessage>> outgoing =
+      PackFragmentsRespectingLimit(data::WireMessage{}, std::move(fragments),
+                                   stream->PreservesObjects(),
+                                   max_single_message_size);
+  if (!outgoing.ok()) {
+    *final_status = outgoing.status();
+    return false;
+  }
+  for (data::WireMessage& message : *outgoing) {
+    if (message.node_fragments.empty()) {
+      continue;
+    }
+    const absl::Status sent = stream->Send(std::move(message));
+    if (!sent.ok()) {
+      *final_status = sent;
+      return false;
+    }
+  }
+  return true;
+}
+
 void Action::StartFinish(absl::Status status) {
   bool can_try_inline = false;
+  bool coalescing_active = false;
   bool remote = false;
   std::shared_ptr<nodes::NodeMap> node_map;
   std::shared_ptr<const ActionSchema> schema;
@@ -2231,27 +3562,50 @@ void Action::StartFinish(absl::Status status) {
   absl::InlinedVector<std::shared_ptr<nodes::AsyncNode>, 2> tracked_outputs;
   absl::InlinedVector<std::shared_ptr<nodes::AsyncNode>, 4> nodes;
   {
-    thread::MutexLock lock(&mu_);
-    if (finishing_ || completion_status_.has_value()) {
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (flag_locked(kFlagFinishing) || flag_locked(kFlagHasCompletionStatus)) {
       return;
     }
-    finishing_ = true;
-    can_try_inline =
-        status.ok() && stream_ == nullptr && !streams_enabled_ &&
-        !stream_state_.has_value() && stream_bound_nodes_.empty() &&
-        children_.empty() &&
-        (headers_.empty() || !headers_.contains(kStreamScopeHeader));
-    if (can_try_inline) {
-      outputs_finished_ = true;
-      outputs_final_status_ = absl::OkStatus();
-      node_map = node_map_;
-      remote = !session_.expired();
-      schema = schema_;
-      action_id.Assign(id_);
-      if (port_overrides_.has_value()) {
-        overrides = *port_overrides_;
+    set_flag_locked(kFlagFinishing, true);
+    coalescing_active = (coalesce_ != nullptr);
+    if (!coalescing_active) {
+      can_try_inline = status.ok() && stream_ == nullptr &&
+                       !flag_locked(kFlagStreamsEnabled) &&
+                       stream_state_ == nullptr &&
+                       !HasAnyPortBindingWithFlag(port_bindings_,
+                                                  PortBinding::kStreamBound) &&
+                       (cold_ == nullptr || cold_->children.empty()) &&
+                       !HasHeaderLocked(kStreamScopeHeader);
+      if (can_try_inline) {
+        set_flag_locked(kFlagOutputsFinished, true);
+        outputs_final_status_ = absl::OkStatus();
+        node_map = node_map_;
+        remote = !session_.expired();
+        schema = schema_;
+        action_id.Assign(id_);
+        if (port_overrides_ != nullptr) {
+          overrides = *port_overrides_;
+        }
+        CollectPortBindingsWithFlag(port_bindings_, PortBinding::kOutput,
+                                    &tracked_outputs);
       }
-      tracked_outputs = output_nodes_;
+    }
+  }
+
+  if (coalescing_active) {
+    if (status.ok() && TryCoalescedInlineFinish()) {
+      return;
+    }
+    bool deferred = false;
+    {
+      thread::internal::SpinLockGuard lock(&mu_);
+      if (coalesce_ != nullptr) {
+        coalesce_->deferred_finish_status = status;
+        deferred = true;
+      }
+    }
+    if (deferred) {
+      return;
     }
   }
 
@@ -2358,13 +3712,10 @@ void Action::StartFinish(absl::Status status) {
                         port_buf, &port_overflow);
       absl::StatusOr<std::shared_ptr<nodes::AsyncNode>> status_node =
           node_map->GetIfExists(status_id);
-      if (status_node.ok() && *status_node == nullptr) {
-        status_node = node_map->Get(std::string(status_id));
-      }
       if (!status_node.ok()) {
         fell_back = true;
         fallback_status = status_node.status();
-      } else {
+      } else if (*status_node != nullptr) {
         a11::Future<bool> writable = (*status_node)->IsWritable();
         if (!writable.IsReady()) {
           fell_back = true;
@@ -2392,7 +3743,10 @@ void Action::StartFinish(absl::Status status) {
                 a11::Schedule(
                     [self, finalized = std::move(finalized)]() mutable {
                       absl::Status fin_status = finalized.Await().status();
-                      if (!fin_status.ok()) {
+                      if (fin_status.ok()) {
+                        thread::internal::SpinLockGuard lock(&self->mu_);
+                        self->set_flag_locked(kFlagStatusNodeWritten, true);
+                      } else {
                         self->FinishOutputNodes(fin_status).IgnoreError();
                         self->CommunicateStatus(fin_status).IgnoreError();
                       }
@@ -2404,6 +3758,9 @@ void Action::StartFinish(absl::Status status) {
               if (!fin_status.ok()) {
                 fell_back = true;
                 fallback_status = std::move(fin_status);
+              } else {
+                thread::internal::SpinLockGuard lock(&mu_);
+                set_flag_locked(kFlagStatusNodeWritten, true);
               }
             }
           }
@@ -2426,41 +3783,80 @@ void Action::StartFinish(absl::Status status) {
 }
 
 void Action::CompleteFinishRun(absl::Status final_status) {
+  {
+    std::shared_ptr<nodes::NodeMap> late_node_map;
+    std::string late_status_id;
+    {
+      thread::internal::SpinLockGuard lock(&mu_);
+      if (!flag_locked(kFlagStatusNodeWritten) &&
+          flag_locked(kFlagStatusNodeRequested) && node_map_ != nullptr) {
+        late_node_map = node_map_;
+        late_status_id = OutputIdLocked(kActionStatusOutput);
+      }
+    }
+    if (late_node_map != nullptr) {
+      if (auto found = late_node_map->GetIfExists(late_status_id);
+          found.ok() && *found != nullptr) {
+        MaterializeStatusNode(*found, final_status).IgnoreError();
+      }
+      thread::internal::SpinLockGuard lock(&mu_);
+      set_flag_locked(kFlagStatusNodeWritten, true);
+    }
+  }
+
   ReleaseNodesAfterRun().IgnoreError();
 
   std::optional<a11::Promise<a11::Unit>> done_promise;
-  std::optional<a11::Promise<std::shared_ptr<Action>>> wait_promise;
   std::shared_ptr<Action> parent;
-  obs::Span span;
+  std::unique_ptr<obs::Span> span;
+  std::shared_ptr<const ActionHandler> released_handler;
+  a11::Task released_task;
+  std::vector<OnActionCancelled> released_callbacks;
+  std::shared_ptr<nodes::NodeMap> raced_node_map;
+  std::string raced_status_id;
   bool user_status = false;
   {
-    thread::MutexLock lock(&mu_);
+    thread::internal::SpinLockGuard lock(&mu_);
     completion_status_ = final_status;
+    set_flag_locked(kFlagHasCompletionStatus, true);
+    if (!flag_locked(kFlagStatusNodeWritten) &&
+        flag_locked(kFlagStatusNodeRequested) && node_map_ != nullptr) {
+      raced_node_map = node_map_;
+      raced_status_id = OutputIdLocked(kActionStatusOutput);
+    }
     done_promise = std::exchange(done_promise_, std::nullopt);
-    wait_promise = std::exchange(wait_promise_, std::nullopt);
-    parent = parent_.lock();
-    span = std::move(span_);
-    user_status = span_status_set_by_user_;
+    span = std::exchange(span_, nullptr);
+    user_status = flag_locked(kFlagSpanStatusSetByUser);
+    released_handler = std::exchange(handler_, nullptr);
+    released_task = std::exchange(task_, a11::Task{});
+    if (cold_ != nullptr) {
+      parent = cold_->parent.lock();
+      released_callbacks.swap(cold_->cancel_callbacks);
+    }
   }
-  if (span.IsRecording()) {
+  if (raced_node_map != nullptr) {
+    if (auto found = raced_node_map->GetIfExists(raced_status_id);
+        found.ok() && *found != nullptr) {
+      MaterializeStatusNode(*found, final_status).IgnoreError();
+    }
+    thread::internal::SpinLockGuard lock(&mu_);
+    set_flag_locked(kFlagStatusNodeWritten, true);
+  }
+  if (span != nullptr && span->IsRecording()) {
     if (!user_status) {
-      RecordSpanOutcome(span, final_status);
+      RecordSpanOutcome(*span, final_status);
     }
-    span.End();
-  }
-  if (wait_promise.has_value()) {
-    if (final_status.ok()) {
-      wait_promise->SetValue(shared_from_this()).IgnoreError();
-    } else {
-      wait_promise->SetStatus(final_status).IgnoreError();
-    }
+    span->End();
   }
   if (done_promise.has_value()) {
     done_promise->SetValue(a11::Unit{}).IgnoreError();
   }
   if (parent != nullptr) {
-    thread::MutexLock lock(&parent->mu_);
-    parent->children_.erase(shared_from_this());
+    std::shared_ptr<Action> self = shared_from_this();
+    thread::internal::SpinLockGuard lock(&parent->mu_);
+    if (parent->cold_ != nullptr) {
+      parent->cold_->children.erase(self);
+    }
   }
   UntrackFromSession();
 }
@@ -2470,8 +3866,10 @@ absl::Status Action::FinishRun(absl::Status status) {
   if (!final_status.ok()) {
     std::vector<std::shared_ptr<Action>> children;
     {
-      thread::MutexLock lock(&mu_);
-      children.assign(children_.begin(), children_.end());
+      thread::internal::SpinLockGuard lock(&mu_);
+      if (cold_ != nullptr) {
+        children.assign(cold_->children.begin(), cold_->children.end());
+      }
     }
     if (!children.empty()) {
       std::vector<absl::AnyInvocable<absl::Status() &&>> aborts;
@@ -2495,6 +3893,10 @@ absl::Status Action::FinishRun(absl::Status status) {
   }
 
   WaitForStreamChildren().IgnoreError();
+  if (TryCoalescedFinishRun(&final_status)) {
+    CompleteFinishRun(std::move(final_status));
+    return absl::OkStatus();
+  }
   if (const absl::Status output_error = FinishOutputNodes(final_status);
       final_status.ok() && !output_error.ok()) {
     final_status = output_error;
@@ -2503,9 +3905,10 @@ absl::Status Action::FinishRun(absl::Status status) {
   {
     std::vector<std::shared_ptr<nodes::AsyncNode>> streams;
     {
-      thread::MutexLock lock(&mu_);
-      if (streams_enabled_) {
-        streams.assign(stream_bound_nodes_.begin(), stream_bound_nodes_.end());
+      thread::internal::SpinLockGuard lock(&mu_);
+      if (flag_locked(kFlagStreamsEnabled)) {
+        CollectPortBindingsWithFlag(port_bindings_, PortBinding::kStreamBound,
+                                    &streams);
       }
     }
     for (const auto& node : streams) {
@@ -2533,22 +3936,25 @@ absl::Status Action::FinishOutputNodes(const absl::Status& status) {
   bool remote = false;
   bool remote_stream_scope = false;
   absl::flat_hash_set<std::string> direct_stream_ids;
+  absl::InlinedVector<std::shared_ptr<nodes::AsyncNode>, 2> tracked_outputs;
   {
-    thread::MutexLock lock(&mu_);
+    thread::internal::SpinLockGuard lock(&mu_);
     node_map = node_map_;
     remote = stream_ != nullptr || !session_.expired();
-    remote_stream_scope = mode_ == Mode::kRun && parent_.expired();
-    if (stream_state_.has_value()) {
+    remote_stream_scope = mode_locked() == Mode::kRun &&
+                          (cold_ == nullptr || cold_->parent.expired());
+    if (stream_state_ != nullptr) {
       direct_stream_ids = stream_state_->direct_ids;
       ids.insert(stream_state_->owned_ids.begin(),
                  stream_state_->owned_ids.end());
     }
     // Publishing the terminal state and snapshotting the nodes to close under
     // one hold of mu_ is what makes the lazy path safe.
-    outputs_finished_ = true;
+    set_flag_locked(kFlagOutputsFinished, true);
     outputs_final_status_ = status;
+    const bool streams_enabled = flag_locked(kFlagStreamsEnabled);
     for (const auto& name : schema_->outputs | std::views::keys) {
-      if (name == kActionStreamsOutput && !streams_enabled_) {
+      if (name == kActionStreamsOutput && !streams_enabled) {
         continue;
       }
       if (name != kActionStatusOutput && name != kActionDispatchStatusOutput) {
@@ -2557,14 +3963,16 @@ absl::Status Action::FinishOutputNodes(const absl::Status& status) {
     }
     log_id = OutputIdLocked(kActionLogOutput);
     ids.insert(log_id);
-    if (streams_enabled_) {
+    if (streams_enabled) {
       ids.insert(OutputIdLocked(kActionStreamsOutput));
     }
-    for (const auto& node : output_nodes_) {
-      absl::StatusOr<std::string> id = node->GetId();
-      if (id.ok() && ids.find(*id) != ids.end()) {
-        nodes.emplace(*id, node);
-      }
+    CollectPortBindingsWithFlag(port_bindings_, PortBinding::kOutput,
+                                &tracked_outputs);
+  }
+  for (const auto& node : tracked_outputs) {
+    absl::StatusOr<std::string> id = node->GetId();
+    if (id.ok() && ids.find(*id) != ids.end()) {
+      nodes.emplace(*id, node);
     }
   }
   absl::Status first;
@@ -2642,7 +4050,7 @@ absl::Status Action::CommunicateStatus(const absl::Status& status) {
   std::shared_ptr<nodes::NodeMap> node_map;
   std::shared_ptr<net::WireStream> stream;
   {
-    thread::MutexLock lock(&mu_);
+    thread::internal::SpinLockGuard lock(&mu_);
     node_id = OutputIdLocked(kActionStatusOutput);
     node_map = node_map_;
     stream = stream_;
@@ -2654,10 +4062,16 @@ absl::Status Action::CommunicateStatus(const absl::Status& status) {
                                    .node_fragments = {std::move(fragment)}})
                              : absl::OkStatus();
   }
+  // For local runs without a stream, keep __status__ lazy unless it was
+  // already materialized in the NodeMap.
   absl::StatusOr<std::shared_ptr<nodes::AsyncNode>> node =
-      node_map->Get(node_id);
+      stream != nullptr ? node_map->Get(node_id)
+                        : node_map->GetIfExists(node_id);
   if (!node.ok()) {
     return node.status();
+  }
+  if (*node == nullptr) {
+    return absl::OkStatus();
   }
   absl::StatusOr<bool> writable = (*node)->IsWritable().Await();
   if (!writable.ok()) {
@@ -2672,29 +4086,37 @@ absl::Status Action::CommunicateStatus(const absl::Status& status) {
     if (!attached.ok()) {
       return attached;
     }
-    thread::MutexLock lock(&mu_);
-    stream_bound_nodes_.insert(*node);
+    thread::internal::SpinLockGuard lock(&mu_);
+    AddPortBindingFlag(&port_bindings_, *node, PortBinding::kStreamBound);
   }
   absl::StatusOr<std::uint32_t> stored =
       (*node)->PutFragment(std::move(fragment)).Await();
   if (!stored.ok()) {
     return stored.status();
   }
-  return (*node)->Close().Await().status();
+  absl::Status closed = (*node)->Close().Await().status();
+  if (closed.ok()) {
+    thread::internal::SpinLockGuard lock(&mu_);
+    set_flag_locked(kFlagStatusNodeWritten, true);
+  }
+  return closed;
 }
 
 absl::Status Action::AbortInputs(const absl::Status& status) {
   absl::flat_hash_set<std::string> ids;
   absl::flat_hash_set<std::shared_ptr<nodes::AsyncNode>> nodes;
   std::shared_ptr<nodes::NodeMap> node_map;
+  absl::InlinedVector<std::shared_ptr<nodes::AsyncNode>, 2> tracked_inputs;
   {
-    thread::MutexLock lock(&mu_);
+    thread::internal::SpinLockGuard lock(&mu_);
     node_map = node_map_;
     for (const auto& name : schema_->inputs | std::views::keys) {
       ids.insert(InputIdLocked(name));
     }
-    nodes.insert(input_nodes_.begin(), input_nodes_.end());
+    CollectPortBindingsWithFlag(port_bindings_, PortBinding::kInput,
+                                &tracked_inputs);
   }
+  nodes.insert(tracked_inputs.begin(), tracked_inputs.end());
   absl::Status first;
   if (node_map != nullptr) {
     for (const std::string& id : ids) {
@@ -2763,35 +4185,38 @@ absl::Status Action::ReleaseNodesAfterRun() {
   std::shared_ptr<const ActionSchema> schema;
   StackId action_id;
   std::optional<PortOverrides> overrides;
+  absl::InlinedVector<std::shared_ptr<nodes::AsyncNode>, 2> dropped_nodes;
   bool clear_inputs = false;
   bool clear_outputs = false;
   bool receiving_outputs = false;
   bool streams_enabled = false;
   bool absent_log = false;
   {
-    thread::MutexLock lock(&mu_);
+    thread::internal::SpinLockGuard lock(&mu_);
     node_map = node_map_;
-    clear_inputs = settings_.clear_inputs_after_run;
-    clear_outputs = settings_.clear_outputs_after_run;
-    input_nodes_.clear();
-    output_nodes_.clear();
+    clear_inputs = flag_locked(kFlagClearInputsAfterRun);
+    clear_outputs = flag_locked(kFlagClearOutputsAfterRun);
+    ClearAllPortBindingFlag(&port_bindings_,
+                            PortBinding::kInput | PortBinding::kOutput,
+                            &dropped_nodes);
     if (node_map == nullptr || (!clear_inputs && !clear_outputs)) {
       return first;
     }
     schema = schema_;
     action_id.Assign(id_);
-    if (port_overrides_.has_value()) {
+    if (port_overrides_ != nullptr) {
       overrides = *port_overrides_;
     }
     if (clear_outputs) {
-      receiving_outputs = mode_ == Mode::kCall;
-      streams_enabled = streams_enabled_;
+      receiving_outputs = mode_locked() == Mode::kCall;
+      streams_enabled = flag_locked(kFlagStreamsEnabled);
       absent_log =
-          dispatch_.has_value() && dispatch_->status.has_value() &&
+          dispatch_ != nullptr && dispatch_->status.has_value() &&
           !dispatch_->status->ok() && WasDispatchRejected(*dispatch_->status) &&
           schema_->outputs.find(kActionLogOutput) == schema_->outputs.end();
     }
   }
+  dropped_nodes.clear();
 
   char port_buf[256];
   std::string port_overflow;
@@ -2881,15 +4306,17 @@ absl::Status Action::ReleaseNodesAfterRun() {
 absl::Status Action::DetachBoundStreamNodes() {
   std::shared_ptr<net::WireStream> stream;
   std::vector<std::shared_ptr<nodes::AsyncNode>> nodes;
+  absl::InlinedVector<std::shared_ptr<nodes::AsyncNode>, 2> dropped_nodes;
   {
-    thread::MutexLock lock(&mu_);
-    if (stream_ == nullptr || stream_bound_nodes_.empty()) {
-      stream_bound_nodes_.clear();
+    thread::internal::SpinLockGuard lock(&mu_);
+    CollectPortBindingsWithFlag(port_bindings_, PortBinding::kStreamBound,
+                                &nodes);
+    ClearAllPortBindingFlag(&port_bindings_, PortBinding::kStreamBound,
+                            &dropped_nodes);
+    if (stream_ == nullptr || nodes.empty()) {
       return absl::OkStatus();
     }
     stream = stream_;
-    nodes.assign(stream_bound_nodes_.begin(), stream_bound_nodes_.end());
-    stream_bound_nodes_.clear();
   }
   // Writers mirror admitted data in later batches. Each node drains on its own
   // fiber before its stream detaches.
@@ -2922,51 +4349,51 @@ absl::Status Action::SendRemoteCancel() {
 void Action::CompleteCall(const absl::Status& status,
                           bool remove_from_session) {
   std::optional<a11::Promise<a11::Unit>> done_promise;
-  std::optional<a11::Promise<std::shared_ptr<Action>>> wait_promise;
+  std::shared_ptr<Action> parent;
+  std::unique_ptr<obs::Span> span;
+  std::shared_ptr<const ActionHandler> released_handler;
+  a11::Task released_task;
+  std::vector<OnActionCancelled> released_callbacks;
   bool completed = false;
-  obs::Span span;
   bool user_status = false;
   {
-    thread::MutexLock lock(&mu_);
-    if (!completion_status_.has_value()) {
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (!flag_locked(kFlagHasCompletionStatus)) {
       completion_status_ = status;
+      set_flag_locked(kFlagHasCompletionStatus, true);
       done_promise = std::exchange(done_promise_, std::nullopt);
-      wait_promise = std::exchange(wait_promise_, std::nullopt);
       completed = true;
-      span = std::move(span_);
-      user_status = span_status_set_by_user_;
+      span = std::exchange(span_, nullptr);
+      user_status = flag_locked(kFlagSpanStatusSetByUser);
+      released_handler = std::exchange(handler_, nullptr);
+      released_task = std::exchange(task_, a11::Task{});
+      if (cold_ != nullptr) {
+        parent = cold_->parent.lock();
+        released_callbacks.swap(cold_->cancel_callbacks);
+      }
     }
   }
   if (completed) {
-    if (span.IsRecording()) {
+    if (span != nullptr && span->IsRecording()) {
       if (!user_status) {
-        RecordSpanOutcome(span, status);
+        RecordSpanOutcome(*span, status);
       }
-      span.End();
+      span->End();
     }
     if (remove_from_session) {
       ReleaseNodesAfterRun().IgnoreError();
     } else {
       DetachBoundStreamNodes().IgnoreError();
     }
-    if (wait_promise.has_value()) {
-      if (status.ok()) {
-        wait_promise->SetValue(shared_from_this()).IgnoreError();
-      } else {
-        wait_promise->SetStatus(status).IgnoreError();
-      }
-    }
     if (done_promise.has_value()) {
       done_promise->SetValue(a11::Unit{}).IgnoreError();
     }
-    std::shared_ptr<Action> parent;
-    {
-      thread::MutexLock lock(&mu_);
-      parent = parent_.lock();
-    }
     if (parent != nullptr) {
-      thread::MutexLock lock(&parent->mu_);
-      parent->children_.erase(shared_from_this());
+      std::shared_ptr<Action> self = shared_from_this();
+      thread::internal::SpinLockGuard lock(&parent->mu_);
+      if (parent->cold_ != nullptr) {
+        parent->cold_->children.erase(self);
+      }
     }
   }
   if (remove_from_session) {
@@ -2980,13 +4407,13 @@ void Action::AbortLocalCallOutputs(const absl::Status& status) {
   absl::flat_hash_set<std::string> ids;
   std::shared_ptr<nodes::NodeMap> node_map;
   {
-    thread::MutexLock lock(&mu_);
+    thread::internal::SpinLockGuard lock(&mu_);
     node_map = node_map_;
-    if (!outputs_finished_) {
-      outputs_finished_ = true;
+    if (!flag_locked(kFlagOutputsFinished)) {
+      set_flag_locked(kFlagOutputsFinished, true);
       outputs_final_status_ = status;
     }
-    if (stream_state_.has_value()) {
+    if (stream_state_ != nullptr) {
       for (const auto& reference :
            stream_state_->references | std::views::values) {
         ids.insert(reference->node.id);
@@ -3033,8 +4460,8 @@ void Action::AbortLocalCallOutputs(const absl::Status& status) {
 absl::Status Action::TrackInSession(
     const std::shared_ptr<service::Session>& session) {
   {
-    thread::MutexLock lock(&mu_);
-    if (tracked_session_.lock() == session) {
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (flag_locked(kFlagTrackedInSession) && session_.lock() == session) {
       return absl::OkStatus();
     }
   }
@@ -3042,14 +4469,17 @@ absl::Status Action::TrackInSession(
   if (!status.ok()) {
     return status;
   }
-  std::shared_ptr<service::Session> previous;
+  std::shared_ptr<service::Session> untrack;
   {
-    thread::MutexLock lock(&mu_);
-    previous = tracked_session_.lock();
-    tracked_session_ = session;
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (session_.lock() == session) {
+      set_flag_locked(kFlagTrackedInSession, true);
+    } else {
+      untrack = session;
+    }
   }
-  if (previous != nullptr && previous != session) {
-    previous->UntrackAction(shared_from_this());
+  if (untrack != nullptr) {
+    untrack->UntrackAction(shared_from_this());
   }
   return absl::OkStatus();
 }
@@ -3057,9 +4487,12 @@ absl::Status Action::TrackInSession(
 void Action::UntrackFromSession() {
   std::shared_ptr<service::Session> session;
   {
-    thread::MutexLock lock(&mu_);
-    session = tracked_session_.lock();
-    tracked_session_.reset();
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (!flag_locked(kFlagTrackedInSession)) {
+      return;
+    }
+    set_flag_locked(kFlagTrackedInSession, false);
+    session = session_.lock();
   }
   if (session != nullptr) {
     session->UntrackAction(shared_from_this());
@@ -3069,8 +4502,8 @@ void Action::UntrackFromSession() {
 void Action::SetDispatchStatus(absl::Status status) {
   std::optional<a11::Promise<a11::Unit>> promise;
   {
-    thread::MutexLock lock(&mu_);
-    if (mode_ != Mode::kCall || !dispatch_.has_value() ||
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (mode_locked() != Mode::kCall || dispatch_ == nullptr ||
         dispatch_->status.has_value()) {
       return;
     }
@@ -3085,18 +4518,18 @@ void Action::SetCompletionStatus(const absl::Status& status) {
   bool late_after_cancellation = false;
   bool should_complete = false;
   {
-    thread::MutexLock lock(&mu_);
-    if (mode_ != Mode::kCall) {
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (mode_locked() != Mode::kCall) {
       return;
     }
-    if (dispatch_.has_value() && !dispatch_->status.has_value()) {
+    if (dispatch_ != nullptr && !dispatch_->status.has_value()) {
       // A completion that arrives with nothing yet said about the dispatch
       // answers for the dispatch too, and it must not answer OK for a failure.
       dispatch_->status = status.ok() ? absl::OkStatus() : status;
       dispatch.emplace(std::move(dispatch_->promise));
     }
-    if (completion_status_.has_value()) {
-      late_after_cancellation = cancel_requested_;
+    if (flag_locked(kFlagHasCompletionStatus)) {
+      late_after_cancellation = flag_locked(kFlagCancelRequested);
       if (!late_after_cancellation) {
         return;
       }

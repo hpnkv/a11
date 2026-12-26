@@ -30,6 +30,7 @@
 #include <memory>
 #include <optional>
 #include <variant>
+#include <vector>
 
 #include <absl/base/nullability.h>
 #include <absl/status/status.h>
@@ -301,6 +302,21 @@ class ChunkStoreWriter : public std::enable_shared_from_this<ChunkStoreWriter> {
   absl::Status AttachStream(std::shared_ptr<net::WireStream> stream);
   absl::Status AttachStream(std::shared_ptr<net::WireStream> stream,
                             ReferenceRewriter rewrite);
+
+  /// Outcome of AttachStreamAndSnapshotExisting().
+  struct AttachedSnapshot {
+    std::vector<data::NodeFragment> fragments;
+    std::optional<absl::Status> closed_status;
+    bool stream_attached = false;
+  };
+
+  /** @brief
+   *    Atomically snapshot any fragments already persisted in a sync-fast-path
+   *    store and, if the store is not yet closed, attach `stream` so all
+   *    subsequent writes and closure are mirrored without gaps or duplicates.
+   */
+  absl::StatusOr<AttachedSnapshot> AttachStreamAndSnapshotExisting(
+      std::shared_ptr<net::WireStream> stream, ReferenceRewriter rewrite = {});
 
   /** @brief
    *    Stop mirroring fragments to a previously attached wire stream.

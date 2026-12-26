@@ -125,6 +125,13 @@ class _NodeFlushingNativeFuture(_NativeFuture):
 
     __slots__ = ()
 
+    def __init__(
+        self, loop, on_cancel: Callable[[], None], node: Any = None
+    ) -> None:
+        _future_init(self, loop=loop)
+        self._on_cancel = on_cancel
+        self._on_await = node
+
     def __await__(self):
         node, self._on_await = self._on_await, None
         if node is not None and not _future_done(self):
@@ -173,6 +180,12 @@ def _create_native_future(
     loop: asyncio.AbstractEventLoop, on_cancel: Callable[[], None]
 ) -> asyncio.Future[Any]:
     return _NativeFuture(loop, on_cancel)
+
+
+async def _await_lazy_future(factory: Callable[[], asyncio.Future[Any]]) -> Any:
+    """Bind a native Future to the target loop when awaited via threadsafe scheduling."""
+
+    return await factory()
 
 
 async def _invoke_async(function: Callable[..., Awaitable[Any]], *args: Any):

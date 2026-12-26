@@ -46,12 +46,22 @@ from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 from a11 import timing
+from a11._asyncio import _NativeFuture
 from a11._native import flow as _flow
 from a11.actions.action import Action
 from a11.data import types
+from a11.data.serialization import (
+    _NEEDS_THREAD,
+    SerializationRegistry,
+    get_global_serialization_registry,
+)
 from a11.flow.plan import FlowPlan
 from a11.nodes.async_node import AsyncNode
 from a11.status import Status, StatusCode
+
+_INFINITE_DURATION = timing.infinite_duration()
+_native_next_logical_fragments_fast = AsyncNode._next_logical_fragments_fast
+_native_put_chunks_and_finalize = AsyncNode._put_chunks_and_finalize
 
 
 def _fail(message: str, code: StatusCode = StatusCode.INVALID_ARGUMENT):
@@ -173,6 +183,22 @@ class Running:
         before the wait, because an output nobody reads stalls the flow filling
         it -- the same rule that applies to any action's ports.
         """
+        output_unary = self._output_unary
+        if output_unary is None:
+            declared = self.flow.outputs
+            output_unary = {name: declared[name].unary for name in declared}
+            self._output_unary = output_unary
+        if len(self.outputs) == 1 and self.action.is_done():
+            await self.wait()
+            name, node = next(iter(self.outputs.items()))
+            values = await _collect(node)
+            return {
+                name: (
+                    (values[0] if values else None)
+                    if output_unary[name]
+                    else values
+                )
+            }
         loop = asyncio.get_running_loop()
         collectors = {
             name: loop.create_task(_collect(node))
@@ -184,11 +210,6 @@ class Running:
             for collector in collectors.values():
                 collector.cancel()
             raise
-        output_unary = self._output_unary
-        if output_unary is None:
-            declared = self.flow.outputs
-            output_unary = {name: declared[name].unary for name in declared}
-            self._output_unary = output_unary
         gathered: dict[str, Any] = {}
         for name, collector in collectors.items():
             values = await collector
@@ -310,15 +331,41 @@ async def start(
         ):
             await node.finalize(items[0], wait=True)
             continue
-        # Enqueue every value first, then collect the confirmations.
-        #
-        # `await (await node.put(one))` charged two event-loop turns per value:
-        # one to enqueue and one to hear that the store had it. Enqueueing is
-        # what fixes the order -- the writer's queue is FIFO -- so the
-        # confirmations can be collected afterwards, and by then a store that
-        # answers inline has already answered, which makes the second await
-        # free rather than a turn. Failures are still reported, and still
-        # before the flow is allowed to proceed.
+        if len(items) > 1:
+            registry = node.__dict__.get("_serialization_registry")
+            if registry is None:
+                registry = get_global_serialization_registry()
+            if type(registry) is SerializationRegistry:
+                chunks: list[types.Chunk] = []
+                fast_ok = True
+                for one in items:
+                    otype = type(one)
+                    if otype is types.Chunk:
+                        chunks.append(one)
+                    elif otype is types.NodeFragment or otype is types.NodeRef:
+                        fast_ok = False
+                        break
+                    else:
+                        encoded = registry._to_local_chunk_fast(one, "")
+                        if encoded is _NEEDS_THREAD:
+                            fast_ok = False
+                            break
+                        chunks.append(encoded)
+                if fast_ok:
+                    res = _native_put_chunks_and_finalize(node, chunks)
+                    if type(res) is not tuple:
+                        await res
+                        continue
+                    pending_idx, pending_fut = res
+                    await pending_fut
+                    confirmations = [
+                        await node.put_chunk(c)
+                        for c in chunks[pending_idx + 1 :]
+                    ]
+                    for confirmation in confirmations:
+                        await confirmation
+                    await node.finalize()
+                    continue
         confirmations = [await node.put(one) for one in items]
         for confirmation in confirmations:
             await confirmation
@@ -378,16 +425,56 @@ async def invoke(
 
 
 async def _collect(node: AsyncNode) -> list[Any]:
-    # `iter_values`, not `async for value in node`: the latter reads one
-    # fragment per await and an await is an event-loop turn, so collecting a
-    # 4096-value output cost 4096 turns. Nothing else reads this node -- it is
-    # the flow's own output and this function exists to drain it whole -- so the
-    # batched iterator's one hazard (fragments already taken from the reader if
-    # the iteration is abandoned) cannot arise here.
+    # Drain directly in batches of 64 without an async-generator frame per item.
+    state = node.__dict__
+    registry = state.get("_serialization_registry")
+    if registry is None:
+        registry = get_global_serialization_registry()
+    patterns = state.get("_expected_mimetype_patterns", "")
+    expected_type = state.get("_expected_obj_type")
+    is_std_registry = type(registry) is SerializationRegistry
     gathered: list[Any] = []
-    async for value in node.iter_values():
-        gathered.append(value)
-    return gathered
+    append = gathered.append
+    while True:
+        if expected_type is types.NodeFragment:
+            batch = await node.next_fragments(64)
+        else:
+            batch = _native_next_logical_fragments_fast(
+                node, 64, _INFINITE_DURATION
+            )
+            if type(batch) is _NativeFuture:
+                batch = await batch
+        for fragment in batch:
+            if fragment is None:
+                return gathered
+            if expected_type is types.NodeFragment:
+                append(fragment)
+                continue
+            chunk = fragment.get_chunk()
+            if chunk.is_null():
+                if not fragment.continued:
+                    return gathered
+                continue
+            if expected_type is types.Chunk:
+                append(chunk)
+            elif is_std_registry:
+                fast = registry._from_chunk_fast(
+                    chunk, patterns, expected_type
+                )
+                if fast is _NEEDS_THREAD:
+                    append(
+                        await registry.from_chunk_async(
+                            chunk, patterns, expected_type
+                        )
+                    )
+                else:
+                    append(fast)
+            else:
+                append(
+                    await registry.from_chunk_async(
+                        chunk, patterns, expected_type
+                    )
+                )
 
 
 __all__ = ["Running", "invoke", "make_handler", "start"]

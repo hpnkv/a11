@@ -33,17 +33,6 @@ absl::Status ExternalError(const std::exception& error) {
   return absl::UnknownError(error.what());
 }
 
-// std::byte and char are the same object representation, so both conversions
-// are a range construction over reinterpreted pointers: one memcpy, and no pass
-// to value-initialise a buffer that is about to be overwritten.
-rtc::binary ToRtcBinary(std::string_view bytes) {
-  if (bytes.empty()) {
-    return {};
-  }
-  const auto* first = reinterpret_cast<const std::byte*>(bytes.data());
-  return {first, first + bytes.size()};
-}
-
 std::string FromRtcBinary(const rtc::binary& bytes) {
   if (bytes.empty()) {
     return {};
@@ -104,7 +93,8 @@ class RtcBinaryChannel final : public BinaryChannel {
 
   absl::Status Send(std::string bytes) override {
     try {
-      (void)channel_->send(ToRtcBinary(bytes));
+      (void)channel_->send(reinterpret_cast<const std::byte*>(bytes.data()),
+                           bytes.size());
       return absl::OkStatus();
     } catch (const std::exception& error) {
       return ExternalError(error);

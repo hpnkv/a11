@@ -20,9 +20,11 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <absl/status/status.h>
 #include <absl/strings/str_cat.h>
+#include <absl/time/clock.h>
 #include <absl/time/time.h>
 #include <gtest/gtest.h>
 
@@ -493,6 +495,130 @@ TEST(Http2Test, NegotiatesTlsWithH2AlpnAndVerifiesPeer) {
   EXPECT_EQ(response->body, "secure-h2");
 
   EXPECT_TRUE((*client)->Close().ok());
+  EXPECT_TRUE((*server)->Stop().ok());
+}
+
+TEST(Http2Test, ScalesAcrossEightConcurrentConnectionsAndShutsDownCleanly) {
+  Http2Options server_options;
+  server_options.io_threads = 4;
+  auto server = Http2Server::Create(
+      "127.0.0.1", 0,
+      [](const HttpRequest& request,
+         const std::shared_ptr<Http2ResponseWriter>& response) -> a11::Task {
+        absl::Status status = response->SendResponse(
+            200, {{"content-type", "text/plain"}},
+            absl::StrCat(request.path, ":", request.body));
+        return status.ok() ? a11::ReadyTask() : a11::FailedTask(status);
+      },
+      server_options);
+  ASSERT_TRUE(server.ok()) << server.status();
+  ASSERT_NE((*server)->port(), 0);
+
+  constexpr size_t kConnections = 8;
+  constexpr size_t kRequestsPerConnection = 16;
+  const absl::Time deadline = absl::Now() + absl::Seconds(10);
+
+  Http2Options client_options;
+  client_options.io_threads = 4;
+  std::vector<a11::Future<std::shared_ptr<Http2Client>>> connect_futures;
+  connect_futures.reserve(kConnections);
+  for (size_t index = 0; index < kConnections; ++index) {
+    connect_futures.push_back(
+        Http2Client::Connect("127.0.0.1", (*server)->port(), client_options));
+  }
+  std::vector<std::shared_ptr<Http2Client>> clients;
+  clients.reserve(kConnections);
+  for (auto& future : connect_futures) {
+    auto connected = future.Await(deadline);
+    ASSERT_TRUE(connected.ok()) << connected.status();
+    EXPECT_EQ((*connected)->protocol(), "h2");
+    clients.push_back(std::move(*connected));
+  }
+
+  std::vector<a11::Future<HttpResponse>> responses;
+  std::vector<std::string> expected;
+  responses.reserve(kConnections * kRequestsPerConnection);
+  expected.reserve(kConnections * kRequestsPerConnection);
+  for (size_t conn = 0; conn < kConnections; ++conn) {
+    for (size_t req = 0; req < kRequestsPerConnection; ++req) {
+      std::string path = absl::StrCat("/c", conn, "/r", req);
+      std::string body = absl::StrCat("payload-", conn, "-", req);
+      expected.push_back(absl::StrCat(path, ":", body));
+      responses.push_back(
+          clients[conn]->Request("POST", std::move(path), {}, std::move(body)));
+    }
+  }
+
+  for (size_t index = 0; index < responses.size(); ++index) {
+    auto response = responses[index].Await(deadline);
+    ASSERT_TRUE(response.ok())
+        << "request " << index << ": " << response.status();
+    EXPECT_EQ(response->head.status, 200);
+    EXPECT_EQ(response->body, expected[index]);
+  }
+
+  for (const auto& client : clients) {
+    EXPECT_TRUE(client->Close().ok());
+  }
+  EXPECT_TRUE((*server)->Stop().ok());
+  // Stopping twice must remain idempotent after worker loops have joined.
+  EXPECT_TRUE((*server)->Stop().ok());
+}
+
+TEST(Http2Test, ScalesTlsAcrossMultipleConcurrentConnections) {
+  Http2Options server_options;
+  server_options.io_threads = 4;
+  server_options.tls.enabled = true;
+  server_options.tls.certificate_pem_file = TestDataPath("localhost-cert.pem");
+  server_options.tls.key_pem_file = TestDataPath("localhost-key.pem");
+  auto server = Http2Server::Create(
+      "127.0.0.1", 0,
+      [](const HttpRequest& request,
+         const std::shared_ptr<Http2ResponseWriter>& response) -> a11::Task {
+        absl::Status status =
+            response->SendResponse(200, {{"content-type", "text/plain"}},
+                                   absl::StrCat("tls:", request.body));
+        return status.ok() ? a11::ReadyTask() : a11::FailedTask(status);
+      },
+      server_options);
+  ASSERT_TRUE(server.ok()) << server.status();
+
+  Http2Options client_options;
+  client_options.io_threads = 4;
+  client_options.tls.enabled = true;
+  client_options.tls.ca_certificate_pem_file =
+      TestDataPath("localhost-cert.pem");
+  constexpr size_t kConnections = 4;
+  const absl::Time deadline = absl::Now() + absl::Seconds(10);
+
+  std::vector<std::shared_ptr<Http2Client>> clients;
+  clients.reserve(kConnections);
+  for (size_t index = 0; index < kConnections; ++index) {
+    auto connected =
+        Http2Client::Connect("127.0.0.1", (*server)->port(), client_options)
+            .Await(deadline);
+    ASSERT_TRUE(connected.ok()) << connected.status();
+    EXPECT_TRUE((*connected)->secure());
+    EXPECT_EQ((*connected)->protocol(), "h2");
+    clients.push_back(std::move(*connected));
+  }
+
+  std::vector<a11::Future<HttpResponse>> responses;
+  responses.reserve(kConnections);
+  for (size_t index = 0; index < kConnections; ++index) {
+    responses.push_back(clients[index]->Request("POST", "/tls", {},
+                                                absl::StrCat("msg-", index)));
+  }
+  for (size_t index = 0; index < kConnections; ++index) {
+    auto response = responses[index].Await(deadline);
+    ASSERT_TRUE(response.ok()) << response.status();
+    EXPECT_EQ(response->head.status, 200);
+    EXPECT_EQ(response->body, absl::StrCat("tls:msg-", index));
+  }
+
+  for (const auto& client : clients) {
+    EXPECT_TRUE(client->Close().ok());
+  }
   EXPECT_TRUE((*server)->Stop().ok());
 }
 

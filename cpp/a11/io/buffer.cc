@@ -152,8 +152,9 @@ void XorMask(MutableBytes bytes, const std::array<char, 4>& key, Offset offset,
   for (size_t i = 0; i < rotated.size(); ++i) {
     rotated[i] = key[(i + static_cast<size_t>(offset & 3U)) & 3U];
   }
-#if defined(A11_IO_HIGHWAY) && \
-    (defined(__x86_64__) || defined(_M_X64) || defined(__i386__))
+#if defined(A11_IO_HIGHWAY) &&                                      \
+    (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || \
+     defined(__aarch64__) || defined(_M_ARM64))
   if (backend == ByteBackend::kAuto && bytes.size() >= 128) {
     XorMaskHighway(bytes, rotated);
     return;
@@ -162,9 +163,17 @@ void XorMask(MutableBytes bytes, const std::array<char, 4>& key, Offset offset,
   std::uint32_t word = 0;
   // memcpy preserves unaligned access and key byte order on either endian.
   std::memcpy(&word, rotated.data(), sizeof(word));
+  const std::uint64_t word64 = static_cast<std::uint64_t>(word) |
+                               (static_cast<std::uint64_t>(word) << 32U);
   size_t i = 0;
+  for (; bytes.size() - i >= sizeof(word64); i += sizeof(word64)) {
+    std::uint64_t value = 0;
+    std::memcpy(&value, bytes.data() + i, sizeof(value));
+    value ^= word64;
+    std::memcpy(bytes.data() + i, &value, sizeof(value));
+  }
   for (; bytes.size() - i >= sizeof(word); i += sizeof(word)) {
-    std::uint32_t value;
+    std::uint32_t value = 0;
     std::memcpy(&value, bytes.data() + i, sizeof(value));
     value ^= word;
     std::memcpy(bytes.data() + i, &value, sizeof(value));

@@ -68,6 +68,81 @@ constexpr bool IsNameMiddle(char value) {
   return IsNameBoundary(value) || value == '-' || value == '#';
 }
 
+size_t SaturatingAdd(size_t left, size_t right) {
+  return right > std::numeric_limits<size_t>::max() - left
+             ? std::numeric_limits<size_t>::max()
+             : left + right;
+}
+
+size_t EncodedByteMapSize(const ByteMap& values) {
+  size_t total = MsgpackWriter::MapHeaderSize(values.size());
+  for (const auto& [key, value] : values) {
+    total = SaturatingAdd(total, MsgpackWriter::StringSize(key.size()));
+    total = SaturatingAdd(total, MsgpackWriter::BinarySize(value.size()));
+  }
+  return total;
+}
+
+size_t EncodedStorageCredentialsSize(const StorageCredentials& credentials) {
+  // Matches StorageIdentityToJsonValue(): {"scheme": ..., "fields": {...}}.
+  size_t total = MsgpackWriter::MapHeaderSize(2);
+  total = SaturatingAdd(total, MsgpackWriter::StringSize(6));  // "scheme"
+  total = SaturatingAdd(total,
+                        MsgpackWriter::StringSize(credentials.scheme.size()));
+  total = SaturatingAdd(total, MsgpackWriter::StringSize(6));  // "fields"
+  total = SaturatingAdd(
+      total, MsgpackWriter::MapHeaderSize(credentials.fields.size()));
+  for (const auto& [name, value] : credentials.fields) {
+    total = SaturatingAdd(total, MsgpackWriter::StringSize(name.size()));
+    total = SaturatingAdd(total, MsgpackWriter::StringSize(value.size()));
+  }
+  return total;
+}
+
+size_t EncodedStorageServiceSize(const StorageService& service) {
+  // Matches StorageIdentityToJsonValue(): {"role": ..., "endpoint": ...,
+  // optional "credentials": ...}.
+  const size_t key_count = 2 + (service.credentials.has_value() ? 1 : 0);
+  size_t total = MsgpackWriter::MapHeaderSize(key_count);
+  total = SaturatingAdd(total, MsgpackWriter::StringSize(4));  // "role"
+  total = SaturatingAdd(total, MsgpackWriter::StringSize(service.role.size()));
+  total = SaturatingAdd(total, MsgpackWriter::StringSize(8));  // "endpoint"
+  total =
+      SaturatingAdd(total, MsgpackWriter::StringSize(service.endpoint.size()));
+  if (service.credentials.has_value()) {
+    total =
+        SaturatingAdd(total, MsgpackWriter::StringSize(11));  // "credentials"
+    total = SaturatingAdd(total,
+                          EncodedStorageCredentialsSize(*service.credentials));
+  }
+  return total;
+}
+
+size_t EncodedStorageIdentitySize(const StorageIdentity& identity) {
+  // Matches StorageIdentityToJsonValue(): {"id": ..., optional "credentials":
+  // ..., optional "services": [...]}.
+  const size_t key_count = 1 + (identity.credentials.has_value() ? 1 : 0) +
+                           (identity.services.empty() ? 0 : 1);
+  size_t total = MsgpackWriter::MapHeaderSize(key_count);
+  total = SaturatingAdd(total, MsgpackWriter::StringSize(2));  // "id"
+  total = SaturatingAdd(total, MsgpackWriter::StringSize(identity.id.size()));
+  if (identity.credentials.has_value()) {
+    total =
+        SaturatingAdd(total, MsgpackWriter::StringSize(11));  // "credentials"
+    total = SaturatingAdd(total,
+                          EncodedStorageCredentialsSize(*identity.credentials));
+  }
+  if (!identity.services.empty()) {
+    total = SaturatingAdd(total, MsgpackWriter::StringSize(8));  // "services"
+    total = SaturatingAdd(
+        total, MsgpackWriter::ArrayHeaderSize(identity.services.size()));
+    for (const StorageService& service : identity.services) {
+      total = SaturatingAdd(total, EncodedStorageServiceSize(service));
+    }
+  }
+  return total;
+}
+
 absl::Status PackByteMap(MsgpackWriter* absl_nonnull writer,
                          const ByteMap& values) {
   // Sorted, because nlohmann's object type is ordered and a ByteMap is a hash
@@ -230,6 +305,15 @@ size_t ChunkMetadata::ApproxBytes() const {
   return result;
 }
 
+size_t ChunkMetadata::EncodedMsgpackSize() const {
+  size_t total = MsgpackWriter::StringSize(mimetype.size());
+  total = SaturatingAdd(
+      total, timestamp.has_value()
+                 ? MsgpackWriter::IntSize(absl::ToUnixMicros(*timestamp))
+                 : MsgpackWriter::NilSize());
+  return SaturatingAdd(total, EncodedByteMapSize(attributes));
+}
+
 std::string ChunkMetadata::DebugString() const {
   return absl::StrCat("ChunkMetadata(mimetype='",
                       BoundedText(mimetype, kDebugPreviewMaxNameChars),
@@ -266,6 +350,9 @@ absl::StatusOr<Bytes> ChunkMetadata::ToMsgpack() const {
   // level. ValidateName was 2.19% of profile, most of it that repetition.
   ABSL_RETURN_IF_ERROR(Validate());
   A11_CREATE_OR_RETURN(auto writer, MsgpackWriter::Create());
+  if (!writer->Reserve(EncodedMsgpackSize())) {
+    return absl::OutOfRangeError("MessagePack record is too large");
+  }
   ABSL_RETURN_IF_ERROR(ToMsgpackInto(&*writer));
   return writer->TakeBytes();
 }
@@ -310,6 +397,14 @@ size_t Chunk::ApproxBytes() const {
   return owned > std::numeric_limits<size_t>::max() - base
              ? std::numeric_limits<size_t>::max()
              : base + owned;
+}
+
+size_t Chunk::EncodedMsgpackSize() const {
+  size_t total = metadata.has_value()
+                     ? MsgpackWriter::BinarySize(metadata->EncodedMsgpackSize())
+                     : MsgpackWriter::NilSize();
+  total = SaturatingAdd(total, MsgpackWriter::StringSize(ref.size()));
+  return SaturatingAdd(total, MsgpackWriter::BinarySize(data.size()));
 }
 
 std::string Chunk::DebugString() const {
@@ -368,15 +463,19 @@ absl::StatusOr<Bytes> Chunk::ToMsgpack() const {
   // level. ValidateName was 2.19% of profile, most of it that repetition.
   ABSL_RETURN_IF_ERROR(Validate());
   A11_CREATE_OR_RETURN(auto writer, MsgpackWriter::Create());
+  if (!writer->Reserve(EncodedMsgpackSize())) {
+    return absl::OutOfRangeError("MessagePack record is too large");
+  }
   ABSL_RETURN_IF_ERROR(ToMsgpackInto(&*writer));
   return writer->TakeBytes();
 }
 
 absl::Status Chunk::ToMsgpackInto(MsgpackWriter* absl_nonnull writer) const {
   if (metadata.has_value()) {
-    ABSL_RETURN_IF_ERROR(writer->PackRecord([this](MsgpackWriter* child) {
-      return metadata->ToMsgpackInto(child);
-    }));
+    ABSL_RETURN_IF_ERROR(writer->PackRecordWithSize(
+        metadata->EncodedMsgpackSize(), [this](MsgpackWriter* child) {
+          return metadata->ToMsgpackInto(child);
+        }));
   } else {
     writer->PackNil();
   }
@@ -388,7 +487,7 @@ absl::Status Chunk::ToMsgpackInto(MsgpackWriter* absl_nonnull writer) const {
 
 absl::StatusOr<Chunk> Chunk::FromMsgpack(std::string_view bytes) {
   MsgpackReader reader(bytes);
-  std::optional<ChunkMetadata> metadata;
+  BoxedOptional<ChunkMetadata> metadata;
   if (!reader.TryReadNil()) {
     ABSL_ASSIGN_OR_RETURN(std::string_view encoded, reader.ReadBinaryView());
     ABSL_ASSIGN_OR_RETURN(ChunkMetadata decoded,
@@ -530,6 +629,18 @@ size_t NodeRef::ApproxBytes() const {
          (storage.has_value() ? storage->ApproxBytes() : 0);
 }
 
+size_t NodeRef::EncodedMsgpackSize() const {
+  size_t total = MsgpackWriter::StringSize(id.size());
+  total = SaturatingAdd(total, MsgpackWriter::UintSize(offset));
+  total =
+      SaturatingAdd(total, length.has_value() ? MsgpackWriter::UintSize(*length)
+                                              : MsgpackWriter::NilSize());
+  total = SaturatingAdd(total, storage.has_value()
+                                   ? EncodedStorageIdentitySize(*storage)
+                                   : MsgpackWriter::NilSize());
+  return total;
+}
+
 std::string NodeRef::DebugString() const {
   return absl::StrCat(
       "NodeRef(id='", BoundedText(id, kDebugPreviewMaxNameChars),
@@ -559,6 +670,9 @@ absl::StatusOr<Bytes> NodeRef::ToMsgpack() const {
   // level. ValidateName was 2.19% of profile, most of it that repetition.
   ABSL_RETURN_IF_ERROR(Validate());
   A11_CREATE_OR_RETURN(auto writer, MsgpackWriter::Create());
+  if (!writer->Reserve(EncodedMsgpackSize())) {
+    return absl::OutOfRangeError("MessagePack record is too large");
+  }
   ABSL_RETURN_IF_ERROR(ToMsgpackInto(&*writer));
   return writer->TakeBytes();
 }
@@ -595,11 +709,13 @@ absl::StatusOr<NodeRef> NodeRef::FromMsgpack(std::string_view bytes) {
                           ReadUintField(&reader, "NodeRef.length"));
     length = parsed;
   }
-  std::optional<StorageIdentity> storage;
+  BoxedOptional<StorageIdentity> storage;
   if (!reader.TryReadNil()) {
     ABSL_ASSIGN_OR_RETURN(auto storage_value,
                           ReadField(&reader, "NodeRef.storage"));
-    ABSL_ASSIGN_OR_RETURN(storage, StorageIdentityFromJsonValue(storage_value));
+    ABSL_ASSIGN_OR_RETURN(StorageIdentity decoded_storage,
+                          StorageIdentityFromJsonValue(storage_value));
+    storage = std::move(decoded_storage);
   }
   ABSL_RETURN_IF_ERROR(reader.EnsureFullyConsumed());
   NodeRef result{.id = std::string(id_view),
@@ -617,6 +733,19 @@ size_t NodeFragment::ApproxBytes() const {
   return data_size > std::numeric_limits<size_t>::max() - base
              ? std::numeric_limits<size_t>::max()
              : base + data_size;
+}
+
+size_t NodeFragment::EncodedMsgpackSize() const {
+  const bool is_chunk = std::holds_alternative<Chunk>(data);
+  const size_t payload_size =
+      is_chunk ? std::get<Chunk>(data).EncodedMsgpackSize()
+               : std::get<NodeRef>(data).EncodedMsgpackSize();
+  size_t total = MsgpackWriter::StringSize(id.size());
+  total = SaturatingAdd(total, MsgpackWriter::UintSize(is_chunk ? 0 : 1));
+  total = SaturatingAdd(total, MsgpackWriter::BinarySize(payload_size));
+  total = SaturatingAdd(total, seq.has_value() ? MsgpackWriter::UintSize(*seq)
+                                               : MsgpackWriter::NilSize());
+  return SaturatingAdd(total, MsgpackWriter::BoolSize());
 }
 
 std::string NodeFragment::DebugString() const {
@@ -670,6 +799,9 @@ absl::StatusOr<Bytes> NodeFragment::ToMsgpack() const {
   // level. ValidateName was 2.19% of profile, most of it that repetition.
   ABSL_RETURN_IF_ERROR(Validate());
   A11_CREATE_OR_RETURN(auto writer, MsgpackWriter::Create());
+  if (!writer->Reserve(EncodedMsgpackSize())) {
+    return absl::OutOfRangeError("MessagePack record is too large");
+  }
   ABSL_RETURN_IF_ERROR(ToMsgpackInto(&*writer));
   return writer->TakeBytes();
 }
@@ -679,8 +811,11 @@ absl::Status NodeFragment::ToMsgpackInto(
   ABSL_RETURN_IF_ERROR(writer->PackString(id));
   const bool is_chunk = std::holds_alternative<Chunk>(data);
   writer->PackUint(is_chunk ? 0 : 1);
-  ABSL_RETURN_IF_ERROR(
-      writer->PackRecord([this, is_chunk](MsgpackWriter* child) {
+  const size_t payload_size =
+      is_chunk ? std::get<Chunk>(data).EncodedMsgpackSize()
+               : std::get<NodeRef>(data).EncodedMsgpackSize();
+  ABSL_RETURN_IF_ERROR(writer->PackRecordWithSize(
+      payload_size, [this, is_chunk](MsgpackWriter* child) {
         return is_chunk ? std::get<Chunk>(data).ToMsgpackInto(child)
                         : std::get<NodeRef>(data).ToMsgpackInto(child);
       }));
@@ -742,6 +877,11 @@ size_t Port::ApproxBytes() const {
   return name.size() + id.size() + 1;
 }
 
+size_t Port::EncodedMsgpackSize() const {
+  return SaturatingAdd(MsgpackWriter::StringSize(name.size()),
+                       MsgpackWriter::StringSize(id.size()));
+}
+
 std::string Port::DebugString() const {
   return absl::StrCat("Port(name='",
                       BoundedText(name, kDebugPreviewMaxNameChars), "', id='",
@@ -761,6 +901,9 @@ absl::StatusOr<Bytes> Port::ToMsgpack() const {
   // level. ValidateName was 2.19% of profile, most of it that repetition.
   ABSL_RETURN_IF_ERROR(Validate());
   A11_CREATE_OR_RETURN(auto writer, MsgpackWriter::Create());
+  if (!writer->Reserve(EncodedMsgpackSize())) {
+    return absl::OutOfRangeError("MessagePack record is too large");
+  }
   ABSL_RETURN_IF_ERROR(ToMsgpackInto(&*writer));
   return writer->TakeBytes();
 }
@@ -794,6 +937,19 @@ size_t ActionMessage::ApproxBytes() const {
     result += key.size() + value.size();
   }
   return result;
+}
+
+size_t ActionMessage::EncodedMsgpackSize() const {
+  size_t total = SaturatingAdd(MsgpackWriter::StringSize(id.size()),
+                               MsgpackWriter::StringSize(name.size()));
+  for (const std::vector<Port>* ports : {&inputs, &outputs}) {
+    total = SaturatingAdd(total, MsgpackWriter::ArrayHeaderSize(ports->size()));
+    for (const Port& port : *ports) {
+      total = SaturatingAdd(
+          total, MsgpackWriter::BinarySize(port.EncodedMsgpackSize()));
+    }
+  }
+  return SaturatingAdd(total, EncodedByteMapSize(headers));
 }
 
 std::string ActionMessage::DebugString() const {
@@ -830,6 +986,9 @@ absl::StatusOr<Bytes> ActionMessage::ToMsgpack() const {
   // level. ValidateName was 2.19% of profile, most of it that repetition.
   ABSL_RETURN_IF_ERROR(Validate());
   A11_CREATE_OR_RETURN(auto writer, MsgpackWriter::Create());
+  if (!writer->Reserve(EncodedMsgpackSize())) {
+    return absl::OutOfRangeError("MessagePack record is too large");
+  }
   ABSL_RETURN_IF_ERROR(ToMsgpackInto(&*writer));
   return writer->TakeBytes();
 }
@@ -841,7 +1000,8 @@ absl::Status ActionMessage::ToMsgpackInto(
   for (const std::vector<Port>* ports : {&inputs, &outputs}) {
     ABSL_RETURN_IF_ERROR(writer->PackArrayHeader(ports->size()));
     for (const Port& port : *ports) {
-      ABSL_RETURN_IF_ERROR(writer->PackRecord(
+      ABSL_RETURN_IF_ERROR(writer->PackRecordWithSize(
+          port.EncodedMsgpackSize(),
           [&port](MsgpackWriter* child) { return port.ToMsgpackInto(child); }));
     }
   }
@@ -908,6 +1068,22 @@ size_t WireMessage::ApproxBytes() const {
     add(value.size());
   }
   return result;
+}
+
+size_t WireMessage::EncodedMsgpackSize() const {
+  size_t total = MsgpackWriter::UintSize(kVersion);
+  total = SaturatingAdd(total,
+                        MsgpackWriter::ArrayHeaderSize(node_fragments.size()));
+  for (const NodeFragment& fragment : node_fragments) {
+    total = SaturatingAdd(
+        total, MsgpackWriter::BinarySize(fragment.EncodedMsgpackSize()));
+  }
+  total = SaturatingAdd(total, MsgpackWriter::ArrayHeaderSize(actions.size()));
+  for (const ActionMessage& action : actions) {
+    total = SaturatingAdd(
+        total, MsgpackWriter::BinarySize(action.EncodedMsgpackSize()));
+  }
+  return SaturatingAdd(total, EncodedByteMapSize(headers));
 }
 
 std::string WireMessage::DebugString() const {
@@ -997,6 +1173,9 @@ absl::StatusOr<Bytes> WireMessage::ToMsgpack() const {
   // level. ValidateName was 2.19% of profile, most of it that repetition.
   ABSL_RETURN_IF_ERROR(Validate());
   A11_CREATE_OR_RETURN(auto writer, MsgpackWriter::Create());
+  if (!writer->Reserve(EncodedMsgpackSize())) {
+    return absl::OutOfRangeError("MessagePack record is too large");
+  }
   ABSL_RETURN_IF_ERROR(ToMsgpackInto(&*writer));
   return writer->TakeBytes();
 }
@@ -1006,15 +1185,17 @@ absl::Status WireMessage::ToMsgpackInto(
   writer->PackUint(kVersion);
   ABSL_RETURN_IF_ERROR(writer->PackArrayHeader(node_fragments.size()));
   for (const NodeFragment& fragment : node_fragments) {
-    ABSL_RETURN_IF_ERROR(writer->PackRecord([&fragment](MsgpackWriter* child) {
-      return fragment.ToMsgpackInto(child);
-    }));
+    ABSL_RETURN_IF_ERROR(writer->PackRecordWithSize(
+        fragment.EncodedMsgpackSize(), [&fragment](MsgpackWriter* child) {
+          return fragment.ToMsgpackInto(child);
+        }));
   }
   ABSL_RETURN_IF_ERROR(writer->PackArrayHeader(actions.size()));
   for (const ActionMessage& action : actions) {
-    ABSL_RETURN_IF_ERROR(writer->PackRecord([&action](MsgpackWriter* child) {
-      return action.ToMsgpackInto(child);
-    }));
+    ABSL_RETURN_IF_ERROR(writer->PackRecordWithSize(
+        action.EncodedMsgpackSize(), [&action](MsgpackWriter* child) {
+          return action.ToMsgpackInto(child);
+        }));
   }
   return PackByteMap(writer, headers);
 }

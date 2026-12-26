@@ -33,11 +33,13 @@
 #define A11_ACTIONS_ACTION_H_
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -63,6 +65,7 @@
 #include "a11/factory.h"
 #include "a11/obs/span.h"
 #include "thread/boost_primitives.h"
+#include "thread/internal/spinlock.h"
 
 namespace a11::net {
 class WireStream;
@@ -548,7 +551,12 @@ class Action final : public std::enable_shared_from_this<Action>,
 
  private:
   enum class InitMode { kValidated };
-  enum class Mode { kNone, kRun, kCall, kCancelled };
+  enum class Mode : std::uint8_t {
+    kNone = 0,
+    kRun = 1,
+    kCall = 2,
+    kCancelled = 3
+  };
 
   struct PortOverrides {
     absl::flat_hash_map<std::string, std::string> inputs;
@@ -574,6 +582,142 @@ class Action final : public std::enable_shared_from_this<Action>,
     bool cancellation_pending = false;
     std::optional<a11::Promise<a11::Unit>> cleanup;
   };
+
+  struct CoalesceState {
+    std::thread::id thread_id;
+    const void* absl_nullable fiber = nullptr;
+    std::shared_ptr<net::WireStream> stream;
+    size_t max_message_size = 0;
+    absl::InlinedVector<std::shared_ptr<nodes::AsyncNode>, 2>
+        deferred_output_stream_binds;
+    bool finish_ready = false;
+    data::WireMessage reply;
+    std::optional<absl::Status> deferred_finish_status;
+  };
+
+  struct ColdState {
+    data::ByteMap headers;
+    std::shared_ptr<const VerifiedAuthorization> verified_authorization;
+    std::shared_ptr<ReferenceMirrorRegistry> reference_mirrors;
+    std::vector<OnActionCancelled> cancel_callbacks;
+    std::weak_ptr<Action> parent;
+    absl::flat_hash_set<std::shared_ptr<Action>> children;
+    std::shared_ptr<ActionLimiter> nested_limiter;
+    std::shared_ptr<ActionLimiter> acquired_limiter;
+    a11::Semaphore::Permit acquired_permit;
+    size_t max_concurrent_nested_actions = kDefaultMaxConcurrentNestedActions;
+    absl::flat_hash_set<std::string> supplied_inputs_overflow;
+  };
+
+  struct PortBinding {
+    static constexpr std::uint8_t kInput = 1u << 0;
+    static constexpr std::uint8_t kOutput = 1u << 1;
+    static constexpr std::uint8_t kStreamBound = 1u << 2;
+    static constexpr std::uint8_t kDeferredInputBind = 1u << 3;
+
+    std::shared_ptr<nodes::AsyncNode> node;
+    std::uint8_t flags = 0;
+  };
+
+  static constexpr std::uint32_t kModeMask = 0x3u;
+  static constexpr std::uint32_t kBindInputsShift = 2u;
+  static constexpr std::uint32_t kBindOutputsShift = 4u;
+  static constexpr std::uint32_t kFlagClearInputsAfterRun = 1u << 6;
+  static constexpr std::uint32_t kFlagClearOutputsAfterRun = 1u << 7;
+  static constexpr std::uint32_t kFlagMappedInputs = 1u << 8;
+  static constexpr std::uint32_t kFlagHasInputAutofills = 1u << 9;
+  static constexpr std::uint32_t kFlagInputAutofillsApplied = 1u << 10;
+  static constexpr std::uint32_t kFlagSpanStatusSetByUser = 1u << 11;
+  static constexpr std::uint32_t kFlagCancelRequested = 1u << 12;
+  static constexpr std::uint32_t kFlagFinishing = 1u << 13;
+  static constexpr std::uint32_t kFlagOutputsFinished = 1u << 14;
+  static constexpr std::uint32_t kFlagLogClaimed = 1u << 15;
+  static constexpr std::uint32_t kFlagStreamsEnabled = 1u << 16;
+  static constexpr std::uint32_t kFlagTrackedInSession = 1u << 17;
+  static constexpr std::uint32_t kFlagHasCompletionStatus = 1u << 18;
+  static constexpr std::uint32_t kFlagStatusNodeWritten = 1u << 19;
+  static constexpr std::uint32_t kFlagStatusNodeRequested = 1u << 20;
+
+  [[nodiscard]] Mode mode_locked() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    return static_cast<Mode>(flags_ & kModeMask);
+  }
+
+  void set_mode_locked(Mode mode) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    flags_ = (flags_ & ~kModeMask) | static_cast<std::uint32_t>(mode);
+  }
+
+  [[nodiscard]] bool flag_locked(std::uint32_t bit) const
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    return (flags_ & bit) != 0u;
+  }
+
+  void set_flag_locked(std::uint32_t bit, bool value)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    if (value) {
+      flags_ |= bit;
+    } else {
+      flags_ &= ~bit;
+    }
+  }
+
+  [[nodiscard]] static std::uint32_t EncodeOptionalBool(
+      std::optional<bool> value) {
+    if (!value.has_value()) {
+      return 0u;
+    }
+    return *value ? 2u : 1u;
+  }
+
+  [[nodiscard]] static std::optional<bool> DecodeOptionalBool(
+      std::uint32_t bits) {
+    if (bits == 0u) {
+      return std::nullopt;
+    }
+    return bits == 2u;
+  }
+
+  [[nodiscard]] std::optional<bool> bind_streams_on_inputs_locked() const
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    return DecodeOptionalBool((flags_ >> kBindInputsShift) & 0x3u);
+  }
+
+  void set_bind_streams_on_inputs_locked(std::optional<bool> value)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    flags_ = (flags_ & ~(0x3u << kBindInputsShift)) |
+             (EncodeOptionalBool(value) << kBindInputsShift);
+  }
+
+  [[nodiscard]] std::optional<bool> bind_streams_on_outputs_locked() const
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    return DecodeOptionalBool((flags_ >> kBindOutputsShift) & 0x3u);
+  }
+
+  void set_bind_streams_on_outputs_locked(std::optional<bool> value)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    flags_ = (flags_ & ~(0x3u << kBindOutputsShift)) |
+             (EncodeOptionalBool(value) << kBindOutputsShift);
+  }
+
+  [[nodiscard]] ActionSettings settings_locked() const
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    return ActionSettings{
+        .bind_streams_on_inputs_by_default = bind_streams_on_inputs_locked(),
+        .bind_streams_on_outputs_by_default = bind_streams_on_outputs_locked(),
+        .clear_inputs_after_run = flag_locked(kFlagClearInputsAfterRun),
+        .clear_outputs_after_run = flag_locked(kFlagClearOutputsAfterRun),
+    };
+  }
+
+  void set_settings_locked(ActionSettings settings)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    set_bind_streams_on_inputs_locked(
+        settings.bind_streams_on_inputs_by_default);
+    set_bind_streams_on_outputs_locked(
+        settings.bind_streams_on_outputs_by_default);
+    set_flag_locked(kFlagClearInputsAfterRun, settings.clear_inputs_after_run);
+    set_flag_locked(kFlagClearOutputsAfterRun,
+                    settings.clear_outputs_after_run);
+  }
 
   absl::Status ReceiveStreamReference(const StreamReference& reference);
   absl::Status PublishStreamReference(const StreamReference& reference);
@@ -627,6 +771,18 @@ class Action final : public std::enable_shared_from_this<Action>,
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   PortOverrides& EnsurePortOverridesLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   StreamState& EnsureStreamStateLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  ColdState& EnsureColdStateLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  [[nodiscard]] bool HasHeaderLocked(std::string_view folded_name) const
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  [[nodiscard]] bool HasTraceHeadersLocked() const
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  void MarkInputSuppliedLocked(std::string_view name)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  [[nodiscard]] bool IsInputSuppliedLocked(std::string_view name) const
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  [[nodiscard]] bool IsInputSuppliedAtLocked(size_t ordinal,
+                                             std::string_view name) const
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   absl::Status MapPortsFromValidatedMessage(const data::ActionMessage& message);
   absl::Status AttachStreamIfRequested(
       const std::shared_ptr<nodes::AsyncNode>& node, bool bind);
@@ -642,6 +798,13 @@ class Action final : public std::enable_shared_from_this<Action>,
   void StartFinish(absl::Status status);
   absl::Status FinishRun(absl::Status status);
   void CompleteFinishRun(absl::Status final_status);
+  void BeginCoalescedDispatch(std::shared_ptr<net::WireStream> stream,
+                              size_t max_single_message_size);
+  void AbortCoalescedDispatch();
+  absl::Status FinishCoalescedDispatch(
+      const std::shared_ptr<net::WireStream>& stream);
+  bool TryCoalescedInlineFinish();
+  bool TryCoalescedFinishRun(absl::Status* absl_nonnull final_status);
   // Whether any input port declares autofills, which are written before the
   // handler runs and so must not happen on the caller's thread.
   [[nodiscard]] bool HasInputAutofills() const;
@@ -657,6 +820,11 @@ class Action final : public std::enable_shared_from_this<Action>,
   // is only being materialised now, so a late reader sees the end of the
   // stream.
   static absl::Status CloseUnwrittenOutput(
+      const std::shared_ptr<nodes::AsyncNode>& node,
+      const absl::Status& status);
+  // Materializes a status chunk and closes a lazily-created __status__ or
+  // __dispatch_status__ node if it is still writable.
+  static absl::Status MaterializeStatusNode(
       const std::shared_ptr<nodes::AsyncNode>& node,
       const absl::Status& status);
   // Applies `options` to `chunk`, reports it to the process sink, and writes it
@@ -685,60 +853,30 @@ class Action final : public std::enable_shared_from_this<Action>,
   obs::Span MakeChildSpan(std::string_view name, obs::SpanKind kind);
   void RecordActionCallEvent(std::string_view name, std::string_view id);
 
-  mutable thread::Mutex mu_;
+  mutable thread::internal::SpinLock mu_;
+  std::uint32_t flags_ ABSL_GUARDED_BY(mu_) = 0;
   std::shared_ptr<const ActionSchema> schema_ ABSL_GUARDED_BY(mu_);
   std::shared_ptr<const ActionHandler> handler_ ABSL_GUARDED_BY(mu_);
   std::string id_ ABSL_GUARDED_BY(mu_);
-  data::ByteMap headers_ ABSL_GUARDED_BY(mu_);
-  ActionSettings settings_ ABSL_GUARDED_BY(mu_);
   std::shared_ptr<nodes::NodeMap> node_map_ ABSL_GUARDED_BY(mu_);
   std::shared_ptr<net::WireStream> stream_ ABSL_GUARDED_BY(mu_);
   std::weak_ptr<service::Session> session_ ABSL_GUARDED_BY(mu_);
-  std::weak_ptr<service::Session> tracked_session_ ABSL_GUARDED_BY(mu_);
   std::shared_ptr<ActionRegistry> registry_ ABSL_GUARDED_BY(mu_);
-  std::shared_ptr<const VerifiedAuthorization> verified_authorization_
-      ABSL_GUARDED_BY(mu_);
-  std::optional<PortOverrides> port_overrides_ ABSL_GUARDED_BY(mu_);
-  absl::InlinedVector<std::string, 2> supplied_inputs_ ABSL_GUARDED_BY(mu_);
-  bool mapped_inputs_ ABSL_GUARDED_BY(mu_) = false;
-  bool has_input_autofills_ ABSL_GUARDED_BY(mu_) = false;
-  absl::InlinedVector<std::shared_ptr<nodes::AsyncNode>, 2> input_nodes_
-      ABSL_GUARDED_BY(mu_);
-  absl::InlinedVector<std::shared_ptr<nodes::AsyncNode>, 2> output_nodes_
-      ABSL_GUARDED_BY(mu_);
-  absl::flat_hash_set<std::shared_ptr<nodes::AsyncNode>> stream_bound_nodes_
-      ABSL_GUARDED_BY(mu_);
-  std::shared_ptr<ReferenceMirrorRegistry> reference_mirrors_
-      ABSL_GUARDED_BY(mu_);
-  Mode mode_ ABSL_GUARDED_BY(mu_) = Mode::kNone;
-  bool input_autofills_applied_ ABSL_GUARDED_BY(mu_) = false;
-  a11::Task task_ ABSL_GUARDED_BY(mu_);
-  std::shared_ptr<ActionLimiter> acquired_limiter_ ABSL_GUARDED_BY(mu_);
-  a11::Semaphore::Permit acquired_permit_ ABSL_GUARDED_BY(mu_);
-  obs::Span span_ ABSL_GUARDED_BY(mu_);
-  bool span_status_set_by_user_ ABSL_GUARDED_BY(mu_) = false;
-  bool cancel_requested_ ABSL_GUARDED_BY(mu_) = false;
-  bool finishing_ ABSL_GUARDED_BY(mu_) = false;
-  std::optional<absl::Status> completion_status_ ABSL_GUARDED_BY(mu_);
+  std::uint64_t supplied_inputs_mask_ ABSL_GUARDED_BY(mu_) = 0;
+  absl::Status completion_status_ ABSL_GUARDED_BY(mu_);
   // Set once the Action has closed its output ports, with the status it closed
   // them under. Read by GetOutput() so a port materialised after that point
   // carries the same terminal state as one closed in place.
-  bool outputs_finished_ ABSL_GUARDED_BY(mu_) = false;
   absl::Status outputs_final_status_ ABSL_GUARDED_BY(mu_);
-  // Set once a consumer has taken the log port through GetLogNode(). It then
-  // owns presentation, so WriteLog stops reporting to the process sink.
-  bool log_claimed_ ABSL_GUARDED_BY(mu_) = false;
-  bool streams_enabled_ ABSL_GUARDED_BY(mu_) = false;
-  std::optional<StreamState> stream_state_ ABSL_GUARDED_BY(mu_);
+  std::unique_ptr<PortOverrides> port_overrides_ ABSL_GUARDED_BY(mu_);
+  std::unique_ptr<StreamState> stream_state_ ABSL_GUARDED_BY(mu_);
+  std::unique_ptr<DispatchState> dispatch_ ABSL_GUARDED_BY(mu_);
+  std::unique_ptr<CoalesceState> coalesce_ ABSL_GUARDED_BY(mu_);
+  std::unique_ptr<obs::Span> span_ ABSL_GUARDED_BY(mu_);
+  std::unique_ptr<ColdState> cold_ ABSL_GUARDED_BY(mu_);
+  a11::Task task_ ABSL_GUARDED_BY(mu_);
   std::optional<a11::Promise<a11::Unit>> done_promise_ ABSL_GUARDED_BY(mu_);
-  std::optional<a11::Promise<std::shared_ptr<Action>>> wait_promise_
-      ABSL_GUARDED_BY(mu_);
-  std::optional<DispatchState> dispatch_ ABSL_GUARDED_BY(mu_);
-  std::vector<OnActionCancelled> cancel_callbacks_ ABSL_GUARDED_BY(mu_);
-  std::weak_ptr<Action> parent_ ABSL_GUARDED_BY(mu_);
-  absl::flat_hash_set<std::shared_ptr<Action>> children_ ABSL_GUARDED_BY(mu_);
-  std::shared_ptr<ActionLimiter> nested_limiter_ ABSL_GUARDED_BY(mu_);
-  const size_t max_concurrent_nested_actions_;
+  absl::InlinedVector<PortBinding, 2> port_bindings_ ABSL_GUARDED_BY(mu_);
 
   friend class ActionRegistry;
   friend class service::Session;

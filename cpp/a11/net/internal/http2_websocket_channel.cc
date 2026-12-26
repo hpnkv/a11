@@ -15,12 +15,14 @@
 #include "a11/net/internal/http2_websocket_channel.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -35,6 +37,7 @@
 #include "a11/concurrency/executor.h"
 #include "a11/concurrency/future.h"
 #include "a11/io/buffer.h"
+#include "a11/io/bytes.h"
 #include "a11/net/http2.h"
 #include "a11/net/internal/binary_channel.h"
 #include "a11/status.h"
@@ -50,39 +53,6 @@ constexpr std::uint8_t kBinary = 0x2;
 constexpr std::uint8_t kClose = 0x8;
 constexpr std::uint8_t kPing = 0x9;
 constexpr std::uint8_t kPong = 0xa;
-
-void AppendBigEndian16(std::string* output, std::uint16_t value) {
-  output->push_back(static_cast<char>((value >> 8U) & 0xffU));
-  output->push_back(static_cast<char>(value & 0xffU));
-}
-
-void AppendBigEndian64(std::string* output, std::uint64_t value) {
-  for (int shift = 56; shift >= 0; shift -= 8) {
-    output->push_back(static_cast<char>((value >> shift) & 0xffU));
-  }
-}
-
-// Each WebSocket frame restarts its own four-byte masking key.
-void MaskInPlace(char* data, size_t length, const char (&mask)[4]) {
-  io::XorMask(io::MutableBytes(data, length),
-              {mask[0], mask[1], mask[2], mask[3]});
-}
-
-std::uint16_t ReadBigEndian16(std::string_view input, size_t offset) {
-  return static_cast<std::uint16_t>(
-      (static_cast<std::uint16_t>(static_cast<unsigned char>(input[offset]))
-       << 8U) |
-      static_cast<std::uint16_t>(
-          static_cast<unsigned char>(input[offset + 1])));
-}
-
-std::uint64_t ReadBigEndian64(std::string_view input, size_t offset) {
-  std::uint64_t result = 0;
-  for (size_t index = 0; index < sizeof(result); ++index) {
-    result = (result << 8U) | static_cast<unsigned char>(input[offset + index]);
-  }
-  return result;
-}
 
 class Http2WebSocketChannel final
     : public BinaryChannel,
@@ -178,7 +148,7 @@ class Http2WebSocketChannel final
             "HTTP/2 WebSocket message exceeds its configured limit");
       }
     }
-    return WriteFrame(kBinary, bytes);
+    return WriteFrame(kBinary, std::move(bytes));
   }
 
   absl::StatusOr<size_t> BufferedAmount() const override { return 0; }
@@ -342,25 +312,23 @@ class Http2WebSocketChannel final
       if (closed_) {
         return absl::OkStatus();
       }
-      const size_t frame_limit = max_message_size_ > input_.max_size() - 14
-                                     ? input_.max_size()
+      const size_t max_string_size = std::string{}.max_size();
+      const size_t frame_limit = max_message_size_ > max_string_size - 14
+                                     ? max_string_size
                                      : max_message_size_ + 14;
       if (input_.size() > frame_limit ||
           data.size() > frame_limit - input_.size()) {
         return absl::ResourceExhaustedError(
             "Buffered WebSocket frame exceeds max_message_size");
       }
-      // Adopt the read outright when nothing is part-parsed.
-      if (input_.empty()) {
-        input_ = std::move(data);
-      } else {
-        input_.append(data);
+      if (!data.empty()) {
+        input_.Append(std::move(data));
       }
       ABSL_RETURN_IF_ERROR(ParseFrames(&actions));
     }
 
     for (std::string& pong : actions.pongs) {
-      ABSL_RETURN_IF_ERROR(WriteFrame(kPong, pong));
+      ABSL_RETURN_IF_ERROR(WriteFrame(kPong, std::move(pong)));
     }
     for (std::string& message : actions.messages) {
       std::function<void(std::string)> callback;
@@ -384,7 +352,7 @@ class Http2WebSocketChannel final
         close_sent_ = true;
       }
       if (reply) {
-        ABSL_RETURN_IF_ERROR(WriteFrame(kClose, *actions.close));
+        ABSL_RETURN_IF_ERROR(WriteFrame(kClose, std::move(*actions.close)));
       }
       ABSL_RETURN_IF_ERROR(FinishTransport());
       CompleteClose();
@@ -394,10 +362,14 @@ class Http2WebSocketChannel final
 
   absl::Status ParseFrames(ParsedActions* actions)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
-    size_t consumed = 0;
-    while (input_.size() - consumed >= 2) {
-      const auto first = static_cast<unsigned char>(input_[consumed]);
-      const auto second = static_cast<unsigned char>(input_[consumed + 1]);
+    std::string hdr_scratch;
+    while (input_.size() >= 2) {
+      const size_t prefix_probe = std::min(input_.size(), size_t{14});
+      ABSL_ASSIGN_OR_RETURN(
+          const io::Bytes header,
+          io::BufferSliceOrCopy(input_, 0, prefix_probe, &hdr_scratch));
+      const auto first = static_cast<unsigned char>(header[0]);
+      const auto second = static_cast<unsigned char>(header[1]);
       const bool final = (first & 0x80U) != 0;
       const std::uint8_t opcode = first & 0x0fU;
       if ((first & 0x70U) != 0) {
@@ -414,16 +386,16 @@ class Http2WebSocketChannel final
       std::uint64_t payload_size = second & 0x7fU;
       size_t header_size = 2;
       if (payload_size == 126) {
-        if (input_.size() - consumed < 4) {
+        if (input_.size() < 4) {
           break;
         }
-        payload_size = ReadBigEndian16(input_, consumed + 2);
+        payload_size = io::LoadBigEndian<std::uint16_t>(header.substr(2, 2));
         header_size = 4;
       } else if (payload_size == 127) {
-        if (input_.size() - consumed < 10) {
+        if (input_.size() < 10) {
           break;
         }
-        payload_size = ReadBigEndian64(input_, consumed + 2);
+        payload_size = io::LoadBigEndian<std::uint64_t>(header.substr(2, 8));
         if ((payload_size & (std::uint64_t{1} << 63U)) != 0) {
           return absl::InvalidArgumentError("WebSocket length is invalid");
         }
@@ -440,47 +412,64 @@ class Http2WebSocketChannel final
             "WebSocket control frame must be final and at most 125 bytes");
       }
       const size_t mask_size = masked ? 4 : 0;
-      const size_t available = input_.size() - consumed;
       const size_t prefix_size = header_size + mask_size;
-      if (available < prefix_size ||
-          static_cast<size_t>(payload_size) > available - prefix_size) {
+      if (input_.size() < prefix_size ||
+          static_cast<size_t>(payload_size) > input_.size() - prefix_size) {
         break;
       }
       const size_t full_size = prefix_size + static_cast<size_t>(payload_size);
 
-      const size_t mask_offset = consumed + header_size;
-      const size_t payload_offset = mask_offset + mask_size;
-      // Copied out before the payload is taken, because taking it may move the
-      // buffer the mask lives in.
-      char mask[4] = {0, 0, 0, 0};
+      std::array<char, 4> mask = {0, 0, 0, 0};
       if (masked) {
-        std::memcpy(mask, input_.data() + mask_offset, sizeof(mask));
+        std::memcpy(mask.data(), header.data() + header_size, mask.size());
       }
+      const io::Buffer payload_buf =
+          input_.Subcord(prefix_size, static_cast<size_t>(payload_size));
+      input_.RemovePrefix(full_size);
+
+      if (opcode == kPong) {
+        continue;
+      }
+      if (opcode == kContinuation) {
+        if (!fragment_opcode_.has_value()) {
+          return absl::InvalidArgumentError(
+              "WebSocket continuation has no initial frame");
+        }
+        if (fragmented_.size() > max_message_size_ ||
+            payload_buf.size() > max_message_size_ - fragmented_.size()) {
+          return absl::OutOfRangeError(
+              "Fragmented WebSocket message exceeds max_message_size");
+        }
+        if (!payload_buf.empty()) {
+          const size_t offset = fragmented_.size();
+          fragmented_.reserve(offset + payload_buf.size());
+          for (std::string_view chunk : payload_buf.Chunks()) {
+            fragmented_.append(chunk);
+          }
+          if (masked) {
+            io::XorMask(io::MutableBytes(fragmented_.data() + offset,
+                                         payload_buf.size()),
+                        mask);
+          }
+        }
+        if (final) {
+          actions->messages.push_back(std::move(fragmented_));
+          fragmented_.clear();
+          fragment_opcode_.reset();
+        }
+        continue;
+      }
+
       std::string payload;
-      bool taken = false;
-      if (consumed == 0 && payload_offset + payload_size == input_.size()) {
-        // The buffer holds exactly this one frame and nothing before it, which
-        // is the common case for a message that arrived in its own TCP read.
-        payload = std::move(input_);
-        input_.clear();
-        payload.erase(0, payload_offset);
-        taken = true;
-      } else {
-        payload =
-            input_.substr(payload_offset, static_cast<size_t>(payload_size));
+      if (!payload_buf.empty()) {
+        absl::CopyCordToString(payload_buf, &payload);
+        if (masked) {
+          io::XorMask(io::MutableBytes(payload.data(), payload.size()), mask);
+        }
       }
-      if (masked) {
-        MaskInPlace(payload.data(), payload.size(), mask);
-      }
-      // Taking the buffer already consumed it: there is nothing left to skip
-      // past and nothing left to erase, and leaving `consumed` set would make
-      // the loop's `input_.size() - consumed` underflow on the next pass.
-      consumed = taken ? 0 : consumed + full_size;
 
       if (opcode == kPing) {
         actions->pongs.push_back(std::move(payload));
-      } else if (opcode == kPong) {
-        continue;
       } else if (opcode == kClose) {
         if (payload.size() == 1) {
           return absl::InvalidArgumentError(
@@ -502,70 +491,58 @@ class Http2WebSocketChannel final
           fragment_opcode_ = opcode;
           fragmented_ = std::move(payload);
         }
-      } else if (opcode == kContinuation) {
-        if (!fragment_opcode_.has_value()) {
-          return absl::InvalidArgumentError(
-              "WebSocket continuation has no initial frame");
-        }
-        if (fragmented_.size() > max_message_size_ ||
-            payload.size() > max_message_size_ - fragmented_.size()) {
-          return absl::OutOfRangeError(
-              "Fragmented WebSocket message exceeds max_message_size");
-        }
-        fragmented_.append(payload);
-        if (final) {
-          actions->messages.push_back(std::move(fragmented_));
-          fragmented_.clear();
-          fragment_opcode_.reset();
-        }
       } else {
         return absl::InvalidArgumentError("WebSocket opcode is unsupported");
       }
     }
-    if (consumed != 0) {
-      input_.erase(0, consumed);
-    }
     return absl::OkStatus();
   }
 
-  absl::Status WriteFrame(std::uint8_t opcode, std::string_view payload) {
+  absl::Status WriteFrame(std::uint8_t opcode, std::string payload) {
     thread::MutexLock write_lock(&write_mu_);
     const bool masked = role_ == Role::kClient;
-    std::string frame;
-    if (payload.size() > frame.max_size() - 14) {
+    if (payload.size() > std::string{}.max_size() - 14) {
       return absl::OutOfRangeError("WebSocket frame is too large");
     }
-    frame.reserve(payload.size() + 14);
-    frame.push_back(static_cast<char>(0x80U | opcode));
+    std::array<char, 14> header{};
+    header[0] = static_cast<char>(0x80U | opcode);
     const std::uint8_t mask_flag = masked ? 0x80U : 0;
+    size_t header_size = 2;
     if (payload.size() <= 125) {
-      frame.push_back(static_cast<char>(mask_flag | payload.size()));
+      header[1] = static_cast<char>(mask_flag | payload.size());
     } else if (payload.size() <= std::numeric_limits<std::uint16_t>::max()) {
-      frame.push_back(static_cast<char>(mask_flag | 126U));
-      AppendBigEndian16(&frame, static_cast<std::uint16_t>(payload.size()));
+      header[1] = static_cast<char>(mask_flag | 126U);
+      io::StoreBigEndian<std::uint16_t>(
+          std::span<char>(header.data() + 2, 2),
+          static_cast<std::uint16_t>(payload.size()));
+      header_size = 4;
     } else {
-      frame.push_back(static_cast<char>(mask_flag | 127U));
-      AppendBigEndian64(&frame, payload.size());
+      header[1] = static_cast<char>(mask_flag | 127U);
+      io::StoreBigEndian<std::uint64_t>(
+          std::span<char>(header.data() + 2, 8),
+          static_cast<std::uint64_t>(payload.size()));
+      header_size = 10;
     }
     if (masked) {
       const auto key = static_cast<std::uint32_t>(RandomUint64());
-      const char mask[4] = {
+      const std::array<char, 4> mask = {
           static_cast<char>((key >> 24U) & 0xffU),
           static_cast<char>((key >> 16U) & 0xffU),
           static_cast<char>((key >> 8U) & 0xffU),
           static_cast<char>(key & 0xffU),
       };
-      frame.append(mask, sizeof(mask));
-      const size_t body = frame.size();
-      frame.append(payload);
-      MaskInPlace(frame.data() + body, payload.size(), mask);
-    } else {
-      frame.append(payload);
+      std::memcpy(header.data() + header_size, mask.data(), mask.size());
+      header_size += mask.size();
+      if (!payload.empty()) {
+        io::XorMask(io::MutableBytes(payload.data(), payload.size()), mask);
+      }
     }
+    io::Buffer frame(std::move(payload));
+    frame.Prepend(std::string_view(header.data(), header_size));
     return WriteTransport(std::move(frame));
   }
 
-  absl::Status WriteTransport(std::string data)
+  absl::Status WriteTransport(io::Buffer data)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(write_mu_) {
     std::shared_ptr<Http2DuplexStream> duplex;
     std::shared_ptr<Http2ResponseWriter> response;
@@ -618,7 +595,7 @@ class Http2WebSocketChannel final
       closed_ = true;
       open_ = false;
       status_ = status;
-      std::string().swap(input_);
+      input_.Clear();
       std::string().swap(fragmented_);
       fragment_opcode_.reset();
       callback = callbacks_.on_error;
@@ -650,7 +627,7 @@ class Http2WebSocketChannel final
       opening_ = false;
       closed_ = true;
       open_ = false;
-      std::string().swap(input_);
+      input_.Clear();
       std::string().swap(fragmented_);
       fragment_opcode_.reset();
       callback = callbacks_.on_closed;
@@ -675,7 +652,7 @@ class Http2WebSocketChannel final
   bool closed_ ABSL_GUARDED_BY(mu_) = false;
   bool close_sent_ ABSL_GUARDED_BY(mu_) = false;
   absl::Status status_ ABSL_GUARDED_BY(mu_);
-  std::string input_ ABSL_GUARDED_BY(mu_);
+  io::Buffer input_ ABSL_GUARDED_BY(mu_);
   std::optional<std::uint8_t> fragment_opcode_ ABSL_GUARDED_BY(mu_);
   std::string fragmented_ ABSL_GUARDED_BY(mu_);
 };

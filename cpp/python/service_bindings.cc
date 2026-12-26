@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -24,8 +25,11 @@
 #include <vector>
 
 #include <Python.h>
+#include <absl/base/no_destructor.h>
+#include <absl/container/flat_hash_map.h>
 #include <absl/status/status.h>
 #include <absl/status/statusor.h>
+#include <absl/synchronization/mutex.h>
 #include <absl/time/time.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -228,6 +232,50 @@ void ValidateSessionOptions(const service::SessionOptions& options) {
   }
 }
 
+absl::Mutex& SessionDispatchOverrideMutex() {
+  static absl::NoDestructor<absl::Mutex> mutex;
+  return *mutex;
+}
+
+absl::flat_hash_map<const service::Session*, std::weak_ptr<std::atomic<bool>>>&
+SessionDispatchOverrideFlags() {
+  static absl::NoDestructor<absl::flat_hash_map<
+      const service::Session*, std::weak_ptr<std::atomic<bool>>>>
+      flags;
+  return *flags;
+}
+
+void RegisterSessionDispatchFlag(
+    const service::Session* absl_nonnull session,
+    const std::shared_ptr<std::atomic<bool>>& flag) {
+  absl::MutexLock lock(SessionDispatchOverrideMutex());
+  auto& map = SessionDispatchOverrideFlags();
+  // Prune expired entries occasionally when the table grows.
+  if (map.size() > 256) {
+    for (auto it = map.begin(); it != map.end();) {
+      if (it->second.expired()) {
+        map.erase(it++);
+      } else {
+        ++it;
+      }
+    }
+  }
+  map.insert_or_assign(session, flag);
+}
+
+void MarkSessionDispatchOverride(const service::Session* absl_nonnull session) {
+  absl::MutexLock lock(SessionDispatchOverrideMutex());
+  auto& map = SessionDispatchOverrideFlags();
+  auto it = map.find(session);
+  if (it != map.end()) {
+    if (std::shared_ptr<std::atomic<bool>> flag = it->second.lock()) {
+      flag->store(true, std::memory_order_release);
+    } else {
+      map.erase(it);
+    }
+  }
+}
+
 absl::StatusOr<std::shared_ptr<service::Session>> CreateSession(
     std::string session_id, const py::object& on_message,
     const py::object& on_done,
@@ -235,26 +283,60 @@ absl::StatusOr<std::shared_ptr<service::Session>> CreateSession(
     std::optional<service::SessionOptions> options,
     std::shared_ptr<nodes::NodeMap> node_map,
     std::shared_ptr<actions::ActionRegistry> registry) {
-  py::object resolved_message = on_message;
-  if (resolved_message.is_none()) {
-    static PyObject* dispatch_fn = nullptr;
-    resolved_message = CachedImportAttr(&dispatch_fn, "a11._asyncio",
-                                        "_dispatch_session_message");
-  }
   absl::StatusOr<SessionCallbacks> callbacks =
-      MakeSessionCallbacks(resolved_message, on_done);
+      MakeSessionCallbacks(on_message, on_done);
   if (!callbacks.ok()) {
     return callbacks.status();
+  }
+  std::shared_ptr<std::atomic<bool>> override_flag;
+  if (on_message.is_none()) {
+    override_flag = std::make_shared<std::atomic<bool>>(false);
+    // Capture the running loop now if present, so an override installed later
+    // still marshals onto the right loop; default un-overridden sessions stay
+    // 100% native C++ with zero GIL or asyncio turns per wire message.
+    std::shared_ptr<PythonLoop> captured_loop = PythonLoop::CaptureRunning();
+    callbacks->on_message =
+        [override_flag, captured_loop = std::move(captured_loop)](
+            std::optional<data::WireMessage> message,
+            const std::shared_ptr<net::WireStream>& stream,
+            const std::shared_ptr<service::Session>& session) -> a11::Task {
+      if (!override_flag->load(std::memory_order_acquire)) {
+        if (!message.has_value()) {
+          return a11::ReadyTask();
+        }
+        return session->DispatchWireMessage(std::move(*message), stream);
+      }
+      py::gil_scoped_acquire acquire;
+      std::shared_ptr<PythonLoop> loop = captured_loop;
+      if (loop == nullptr || loop->IsClosed()) {
+        absl::StatusOr<std::shared_ptr<PythonLoop>> resolved =
+            PythonLoop::Resolve();
+        if (!resolved.ok()) {
+          return a11::FailedTask(resolved.status());
+        }
+        loop = *std::move(resolved);
+      }
+      static PyObject* dispatch_fn = nullptr;
+      py::object fn = CachedImportAttr(&dispatch_fn, "a11._asyncio",
+                                       "_dispatch_session_message");
+      return CallPythonAsync<a11::Unit>(loop, fn.cast<py::function>(),
+                                        std::move(message), stream, session);
+    };
   }
   absl::StatusOr<data::ByteMap> converted_headers = ByteMapFromPython(headers);
   if (!converted_headers.ok()) {
     return converted_headers.status();
   }
-  return service::Session::CreateShared(
-      std::move(session_id), std::move(callbacks->on_message),
-      std::move(callbacks->on_done), std::move(*converted_headers),
-      options.value_or(service::SessionOptions{}), std::move(node_map),
-      std::move(registry));
+  absl::StatusOr<std::shared_ptr<service::Session>> created =
+      service::Session::CreateShared(
+          std::move(session_id), std::move(callbacks->on_message),
+          std::move(callbacks->on_done), std::move(*converted_headers),
+          options.value_or(service::SessionOptions{}), std::move(node_map),
+          std::move(registry));
+  if (created.ok() && override_flag != nullptr) {
+    RegisterSessionDispatchFlag(created->get(), override_flag);
+  }
+  return created;
 }
 
 absl::StatusOr<std::shared_ptr<service::SessionWithRecv>> CreateSessionWithRecv(
@@ -977,6 +1059,14 @@ Examples:
           },
           "Await the service being closed and empty.");
 
+  module.def(
+      "_mark_session_dispatch_override",
+      [](const service::Session& session) {
+        MarkSessionDispatchOverride(&session);
+      },
+      "Internal helper: switch a Session from native default dispatch to "
+      "Python dynamic dispatch when dispatch_wire_message is overridden.",
+      py::arg("session"));
   module.def(
       "normalize_session_headers",
       [](const py::typing::Optional<PyMapping<py::str, py::bytes>>& headers) {

@@ -83,7 +83,56 @@ inline void StoreBigEndian(std::span<char> bytes, T value) {
   } else {
     for (size_t i = 0; i < sizeof(T); ++i) {
       bytes[sizeof(T) - i - 1] = static_cast<char>(value & 255U);
-      value >>= 8U;
+      if constexpr (sizeof(T) > 1) {
+        value >>= 8U;
+      }
+    }
+  }
+}
+
+/// Loads one unsigned integer in little-endian byte order from unaligned
+/// storage. The caller supplies at least sizeof(T) accessible bytes. Reads
+/// exactly sizeof(T) bytes, including when the view contains a longer suffix.
+template <class T>
+inline T LoadLittleEndian(std::string_view bytes) {
+  static_assert(std::is_unsigned_v<T> && !std::is_same_v<T, bool>);
+  if constexpr (std::endian::native == std::endian::little ||
+                std::endian::native == std::endian::big) {
+    T value;
+    std::memcpy(&value, bytes.data(), sizeof(T));
+    if constexpr (std::endian::native == std::endian::big) {
+      value = internal::ReverseByteOrder(value);
+    }
+    return value;
+  } else {
+    T value = 0;
+    for (size_t i = 0; i < sizeof(T); ++i) {
+      value = static_cast<T>(
+          value |
+          (static_cast<T>(static_cast<unsigned char>(bytes[i])) << (i * 8U)));
+    }
+    return value;
+  }
+}
+
+/// Stores one unsigned integer in little-endian byte order into unaligned
+/// storage. The caller supplies at least sizeof(T) writable bytes. Writes
+/// exactly sizeof(T) bytes and leaves any remaining bytes unchanged.
+template <class T>
+inline void StoreLittleEndian(std::span<char> bytes, T value) {
+  static_assert(std::is_unsigned_v<T> && !std::is_same_v<T, bool>);
+  if constexpr (std::endian::native == std::endian::little ||
+                std::endian::native == std::endian::big) {
+    if constexpr (std::endian::native == std::endian::big) {
+      value = internal::ReverseByteOrder(value);
+    }
+    std::memcpy(bytes.data(), &value, sizeof(T));
+  } else {
+    for (size_t i = 0; i < sizeof(T); ++i) {
+      bytes[i] = static_cast<char>(value & 255U);
+      if constexpr (sizeof(T) > 1) {
+        value >>= 8U;
+      }
     }
   }
 }
@@ -189,6 +238,17 @@ inline void AppendBigEndian(std::string& output, T value) {
   static_assert(std::is_unsigned_v<T> && !std::is_same_v<T, bool>);
   std::array<char, sizeof(T)> bytes;
   StoreBigEndian(bytes, value);
+  output.append(bytes.data(), bytes.size());
+}
+
+/// Appends one unsigned integer in little-endian byte order. The caller ensures
+/// string capacity limits as for ordinary std::string::append. No input bytes
+/// are aliased; integer bits are copied before the output can reallocate.
+template <class T>
+inline void AppendLittleEndian(std::string& output, T value) {
+  static_assert(std::is_unsigned_v<T> && !std::is_same_v<T, bool>);
+  std::array<char, sizeof(T)> bytes;
+  StoreLittleEndian(bytes, value);
   output.append(bytes.data(), bytes.size());
 }
 }  // namespace a11::io

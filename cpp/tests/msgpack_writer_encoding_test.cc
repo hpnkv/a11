@@ -31,6 +31,7 @@
  * is legal MessagePack, decodes correctly, and is still a wire change.
  */
 
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -43,6 +44,7 @@
 #include <nlohmann/json.hpp>
 
 #include "a11/data/msgpack.h"
+#include "a11/io/bytes.h"
 #include "a11/status.h"
 
 namespace a11::data {
@@ -501,6 +503,176 @@ TEST(MsgpackStatusTest, FastPathMatchesWireFormatAndHandlesNilAndPayloads) {
   bad_detail->PackUint(42);
   EXPECT_TRUE(
       absl::IsInvalidArgument(UnpackStatus(bad_detail->bytes()).status()));
+}
+
+TEST(MsgpackWriterEncodingTest, WireSizeHelpersMatchEncodedSizes) {
+  {
+    auto writer = MsgpackWriter::Create();
+    ASSERT_TRUE(writer.ok());
+    writer->PackNil();
+    EXPECT_EQ(MsgpackWriter::NilSize(), writer->bytes().size());
+  }
+  for (const bool value : {false, true}) {
+    auto writer = MsgpackWriter::Create();
+    ASSERT_TRUE(writer.ok());
+    writer->PackBool(value);
+    EXPECT_EQ(MsgpackWriter::BoolSize(), writer->bytes().size());
+  }
+  for (const std::uint64_t value :
+       {std::uint64_t{0}, std::uint64_t{1}, std::uint64_t{127},
+        std::uint64_t{128}, std::uint64_t{255}, std::uint64_t{256},
+        std::uint64_t{65535}, std::uint64_t{65536}, std::uint64_t{4294967295},
+        std::uint64_t{4294967296}, std::numeric_limits<std::uint64_t>::max()}) {
+    auto writer = MsgpackWriter::Create();
+    ASSERT_TRUE(writer.ok());
+    writer->PackUint(value);
+    EXPECT_EQ(MsgpackWriter::UintSize(value), writer->bytes().size())
+        << "value " << value;
+  }
+  for (const std::int64_t value :
+       {std::int64_t{0}, std::int64_t{1}, std::int64_t{127}, std::int64_t{128},
+        std::int64_t{-1}, std::int64_t{-32}, std::int64_t{-33},
+        std::int64_t{-128}, std::int64_t{-129}, std::int64_t{-32768},
+        std::int64_t{-32769}, std::int64_t{-2147483648LL},
+        std::int64_t{-2147483649LL}, std::numeric_limits<std::int64_t>::min(),
+        std::numeric_limits<std::int64_t>::max()}) {
+    auto writer = MsgpackWriter::Create();
+    ASSERT_TRUE(writer.ok());
+    writer->PackInt(value);
+    EXPECT_EQ(MsgpackWriter::IntSize(value), writer->bytes().size())
+        << "value " << value;
+  }
+  for (const size_t length :
+       {size_t{0}, size_t{1}, size_t{31}, size_t{32}, size_t{255}, size_t{256},
+        size_t{65535}, size_t{65536}}) {
+    auto writer = MsgpackWriter::Create();
+    ASSERT_TRUE(writer.ok());
+    ASSERT_TRUE(writer->PackString(std::string(length, 's')).ok());
+    EXPECT_EQ(MsgpackWriter::StringSize(length), writer->bytes().size())
+        << "length " << length;
+    EXPECT_EQ(MsgpackWriter::StringHeaderSize(length) + length,
+              writer->bytes().size())
+        << "length " << length;
+  }
+  for (const size_t length : {size_t{0}, size_t{1}, size_t{255}, size_t{256},
+                              size_t{65535}, size_t{65536}}) {
+    auto writer = MsgpackWriter::Create();
+    ASSERT_TRUE(writer.ok());
+    ASSERT_TRUE(writer->PackBinary(std::string(length, 'b')).ok());
+    EXPECT_EQ(MsgpackWriter::BinarySize(length), writer->bytes().size())
+        << "length " << length;
+    EXPECT_EQ(MsgpackWriter::BinaryHeaderSize(length) + length,
+              writer->bytes().size())
+        << "length " << length;
+
+    auto header_writer = MsgpackWriter::Create();
+    ASSERT_TRUE(header_writer.ok());
+    ASSERT_TRUE(header_writer->PackBinaryHeader(length).ok());
+    EXPECT_EQ(header_writer->bytes().size(),
+              MsgpackWriter::BinaryHeaderSize(length))
+        << "length " << length;
+    EXPECT_EQ(header_writer->bytes(),
+              writer->bytes().substr(0, header_writer->bytes().size()))
+        << "length " << length;
+  }
+  for (const size_t count : {size_t{0}, size_t{1}, size_t{15}, size_t{16},
+                             size_t{65535}, size_t{65536}}) {
+    auto array_writer = MsgpackWriter::Create();
+    ASSERT_TRUE(array_writer.ok());
+    ASSERT_TRUE(array_writer->PackArrayHeader(count).ok());
+    EXPECT_EQ(MsgpackWriter::ArrayHeaderSize(count),
+              array_writer->bytes().size())
+        << "count " << count;
+
+    auto map_writer = MsgpackWriter::Create();
+    ASSERT_TRUE(map_writer.ok());
+    ASSERT_TRUE(map_writer->PackMapHeader(count).ok());
+    EXPECT_EQ(MsgpackWriter::MapHeaderSize(count), map_writer->bytes().size())
+        << "count " << count;
+  }
+}
+
+TEST(MsgpackWriterEncodingTest,
+     PackRecordWithSizeMatchesPackRecordAndRollsBack) {
+  for (const size_t payload_size :
+       {size_t{0}, size_t{1}, size_t{253}, size_t{254}, size_t{65532},
+        size_t{65533}, size_t{65540}}) {
+    const std::string payload(payload_size, 'p');
+    const size_t record_size = MsgpackWriter::BinarySize(payload.size());
+
+    auto via_record = MsgpackWriter::Create();
+    ASSERT_TRUE(via_record.ok());
+    ASSERT_TRUE(via_record
+                    ->PackRecord([&payload](MsgpackWriter* child) {
+                      return child->PackBinary(payload);
+                    })
+                    .ok());
+
+    auto via_sized = MsgpackWriter::Create();
+    ASSERT_TRUE(via_sized.ok());
+    ASSERT_TRUE(via_sized->Reserve(MsgpackWriter::BinarySize(record_size)));
+    const size_t reserved_capacity = via_sized->bytes().capacity();
+    ASSERT_TRUE(via_sized
+                    ->PackRecordWithSize(record_size,
+                                         [&payload](MsgpackWriter* child) {
+                                           return child->PackBinary(payload);
+                                         })
+                    .ok());
+    EXPECT_EQ(via_sized->bytes(), via_record->bytes())
+        << "payload_size " << payload_size;
+    EXPECT_EQ(via_sized->bytes().capacity(), reserved_capacity)
+        << "payload_size " << payload_size;
+  }
+
+  // Child failure rolls back both the binary header and any partial child bytes.
+  {
+    auto writer = MsgpackWriter::Create();
+    ASSERT_TRUE(writer.ok());
+    writer->PackUint(7);
+    const std::string before = writer->bytes();
+    const absl::Status status =
+        writer->PackRecordWithSize(10, [](MsgpackWriter* child) {
+          child->PackUint(1);
+          return absl::InvalidArgumentError("child failed");
+        });
+    EXPECT_TRUE(absl::IsInvalidArgument(status)) << status;
+    EXPECT_EQ(writer->bytes(), before);
+  }
+
+  // Size mismatch rolls back cleanly and reports InternalError.
+  {
+    auto writer = MsgpackWriter::Create();
+    ASSERT_TRUE(writer.ok());
+    writer->PackUint(7);
+    const std::string before = writer->bytes();
+    const absl::Status status =
+        writer->PackRecordWithSize(10, [](MsgpackWriter* child) {
+          child->PackUint(1);
+          return absl::OkStatus();
+        });
+    EXPECT_TRUE(absl::IsInternal(status)) << status;
+    EXPECT_EQ(writer->bytes(), before);
+  }
+}
+
+TEST(IoBytesLittleEndianTest, RoundTripsAndMatchesExplicitByteOrder) {
+  std::string buffer;
+  buffer.push_back('!');  // Unaligned prefix.
+  io::AppendLittleEndian<std::uint16_t>(buffer, 0x1234U);
+  io::AppendLittleEndian<std::uint32_t>(buffer, 0x12345678U);
+  io::AppendLittleEndian<std::uint64_t>(buffer, 0x0123456789abcdefULL);
+  buffer.push_back('?');  // Extra trailing byte.
+
+  EXPECT_EQ(buffer.substr(1, 2), std::string("\x34\x12", 2));
+  EXPECT_EQ(buffer.substr(3, 4), std::string("\x78\x56\x34\x12", 4));
+  EXPECT_EQ(buffer.substr(7, 8),
+            std::string("\xef\xcd\xab\x89\x67\x45\x23\x01", 8));
+
+  const std::string_view view(buffer);
+  EXPECT_EQ(io::LoadLittleEndian<std::uint16_t>(view.substr(1)), 0x1234U);
+  EXPECT_EQ(io::LoadLittleEndian<std::uint32_t>(view.substr(3)), 0x12345678U);
+  EXPECT_EQ(io::LoadLittleEndian<std::uint64_t>(view.substr(7)),
+            0x0123456789abcdefULL);
 }
 
 }  // namespace

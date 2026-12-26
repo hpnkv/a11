@@ -14,6 +14,8 @@
 
 #include "a11/stores/chunk_store_reader.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -567,6 +569,205 @@ TEST(ChunkStoreReaderTest, BufferedFragmentReachesALaterReader) {
   ASSERT_TRUE(fragment->has_value());
   EXPECT_EQ(std::get<data::Chunk>((*fragment)->data).data, "one");
   reader->Cancel();
+}
+
+TEST(ChunkStoreReaderTest, ConsumeOnceStreams50kChunksWithConstantLiveMemory) {
+  auto store = *LocalChunkStore::CreateShared("reader-consume-once-50k");
+  store->SetRetentionPolicy(RetentionPolicy::kConsumeOnce);
+  auto reader = *ChunkStoreReader::Create(
+      store, ChunkStoreReaderOptions{.num_chunks_to_buffer = 64});
+  const absl::Cleanup cancel = [reader] {
+    reader->Cancel();
+  };
+
+  constexpr std::uint32_t kTotalChunks = 50000;
+  constexpr std::uint32_t kBatchSize = 64;
+  constexpr size_t kChunkBytes = 1024;
+  std::uint32_t next_read = 0;
+  size_t max_live_payloads = 0;
+
+  for (std::uint32_t base = 0; base < kTotalChunks; base += kBatchSize) {
+    const std::uint32_t count = std::min(kBatchSize, kTotalChunks - base);
+    std::vector<data::NodeFragment> batch;
+    batch.reserve(count);
+    for (std::uint32_t offset = 0; offset < count; ++offset) {
+      const std::uint32_t seq = base + offset;
+      std::string payload(kChunkBytes, static_cast<char>('a' + (seq % 26)));
+      batch.push_back(data::NodeFragment{
+          .data = data::Chunk{.data = std::move(payload)},
+          .seq = seq,
+          .continued = (seq + 1) < kTotalChunks,
+      });
+    }
+    ASSERT_TRUE(store->PutMany(std::move(batch)).Await().ok());
+    max_live_payloads = std::max(max_live_payloads, store->LivePayloadCount());
+
+    while (next_read < base + count) {
+      auto read = reader->NextMany(kBatchSize, absl::Seconds(5)).Await();
+      ASSERT_TRUE(read.ok()) << read.status();
+      ASSERT_FALSE(read->empty());
+      for (const std::optional<data::NodeFragment>& item : *read) {
+        if (!item.has_value()) {
+          break;
+        }
+        ASSERT_EQ(item->seq, next_read);
+        const std::string& bytes = std::get<data::Chunk>(item->data).data;
+        ASSERT_EQ(bytes.size(), kChunkBytes);
+        ASSERT_EQ(bytes[0], static_cast<char>('a' + (next_read % 26)));
+        ASSERT_EQ(bytes[kChunkBytes - 1],
+                  static_cast<char>('a' + (next_read % 26)));
+        ++next_read;
+      }
+    }
+    EXPECT_EQ(store->LivePayloadCount(), 0);
+  }
+
+  auto end = reader->Next(absl::Seconds(2)).Await();
+  ASSERT_TRUE(end.ok()) << end.status();
+  EXPECT_FALSE(end->has_value());
+  EXPECT_EQ(next_read, kTotalChunks);
+  EXPECT_LE(max_live_payloads, kBatchSize);
+  EXPECT_EQ(store->LivePayloadCount(), 0);
+  EXPECT_EQ(*store->Size().Await(), kTotalChunks);
+  EXPECT_TRUE(absl::IsFailedPrecondition(store->Get(0).Await().status()));
+  EXPECT_TRUE(absl::IsFailedPrecondition(store->Get(12345).Await().status()));
+  EXPECT_TRUE(absl::IsFailedPrecondition(
+      store->Get(kTotalChunks - 1).Await().status()));
+}
+
+TEST(ChunkStoreReaderTest, ConsumeOnceReleasesPendingAsyncReadPayload) {
+  auto store = *LocalChunkStore::CreateShared("reader-consume-once-async");
+  store->SetRetentionPolicy(RetentionPolicy::kConsumeOnce);
+  auto reader = *ChunkStoreReader::Create(
+      store, ChunkStoreReaderOptions{.num_chunks_to_buffer = 0});
+  const absl::Cleanup cancel = [reader] {
+    reader->Cancel();
+  };
+
+  auto released = std::make_shared<a11::Promise<a11::Unit>>();
+  {
+    auto pending = reader->Next(absl::Seconds(2));
+    ASSERT_FALSE(pending.IsReady());
+    data::Chunk chunk;
+    chunk.object = std::make_shared<const ReleaseObservedPayload>(released);
+    ASSERT_TRUE(store
+                    ->Put(data::NodeFragment{
+                        .data = std::move(chunk), .seq = 0, .continued = true})
+                    .Await()
+                    .ok());
+    auto fragment = pending.Await(absl::Now() + absl::Seconds(2));
+    ASSERT_TRUE(fragment.ok()) << fragment.status();
+    ASSERT_TRUE(fragment->has_value());
+    EXPECT_EQ(store->LivePayloadCount(), 0);
+    EXPECT_TRUE(absl::IsFailedPrecondition(store->Get(0).Await().status()));
+  }
+  EXPECT_TRUE(released->future().Await(absl::Now() + absl::Seconds(1)).ok());
+}
+
+TEST(ChunkStoreReaderTest, ConsumeOnceWorksWithLogicalReaderBatches) {
+  auto store = *LocalChunkStore::CreateShared("reader-consume-once-logical");
+  store->SetRetentionPolicy(RetentionPolicy::kConsumeOnce);
+  auto reader = *LogicalChunkStoreReader::Create(store, {});
+  const absl::Cleanup cancel = [reader] {
+    reader->Cancel();
+  };
+
+  constexpr std::uint32_t kTotalChunks = 2048;
+  constexpr std::uint32_t kBatchSize = 64;
+  std::uint32_t next_read = 0;
+
+  for (std::uint32_t base = 0; base < kTotalChunks; base += kBatchSize) {
+    std::vector<data::NodeFragment> batch;
+    batch.reserve(kBatchSize);
+    for (std::uint32_t offset = 0; offset < kBatchSize; ++offset) {
+      const std::uint32_t seq = base + offset;
+      batch.push_back(data::NodeFragment{
+          .data = data::Chunk{.data = std::string(1024, 'z')},
+          .seq = seq,
+          .continued = (seq + 1) < kTotalChunks,
+      });
+    }
+    ASSERT_TRUE(store->PutMany(std::move(batch)).Await().ok());
+    while (next_read < base + kBatchSize) {
+      auto read = reader->NextMany(kBatchSize, absl::Seconds(5)).Await();
+      ASSERT_TRUE(read.ok()) << read.status();
+      ASSERT_FALSE(read->empty());
+      for (const std::optional<data::NodeFragment>& item : *read) {
+        if (!item.has_value()) {
+          break;
+        }
+        ASSERT_EQ(item->seq, next_read);
+        ASSERT_EQ(std::get<data::Chunk>(item->data).data.size(), 1024);
+        ++next_read;
+      }
+    }
+    EXPECT_EQ(store->LivePayloadCount(), 0);
+  }
+  EXPECT_EQ(next_read, kTotalChunks);
+  EXPECT_FALSE(reader->Next(absl::Seconds(2)).Await()->has_value());
+  EXPECT_TRUE(reader->GetStatus().ok());
+  EXPECT_TRUE(absl::IsFailedPrecondition(store->Get(0).Await().status()));
+}
+
+TEST(ChunkStoreReaderTest,
+     DefaultReplayablePolicyReplaysAllChunksToSecondReader) {
+  auto store = *LocalChunkStore::CreateShared("reader-default-replayable");
+  EXPECT_EQ(store->GetRetentionPolicy(), RetentionPolicy::kReplayable);
+
+  constexpr std::uint32_t kCount = 256;
+  std::vector<data::NodeFragment> batch;
+  batch.reserve(kCount);
+  for (std::uint32_t seq = 0; seq < kCount; ++seq) {
+    batch.push_back(data::NodeFragment{
+        .data = data::Chunk{.data = std::string(
+                                1024, static_cast<char>('0' + (seq % 10)))},
+        .seq = seq,
+        .continued = (seq + 1) < kCount,
+    });
+  }
+  ASSERT_TRUE(store->PutMany(std::move(batch)).Await().ok());
+
+  auto reader1 = *ChunkStoreReader::Create(store);
+  std::uint32_t count1 = 0;
+  while (true) {
+    auto read = reader1->NextMany(64, absl::Seconds(2)).Await();
+    ASSERT_TRUE(read.ok()) << read.status();
+    bool ended = false;
+    for (const std::optional<data::NodeFragment>& item : *read) {
+      if (!item.has_value()) {
+        ended = true;
+        break;
+      }
+      ASSERT_EQ(item->seq, count1++);
+    }
+    if (ended) {
+      break;
+    }
+  }
+  EXPECT_EQ(count1, kCount);
+  EXPECT_EQ(store->LivePayloadCount(), kCount);
+
+  auto reader2 = *ChunkStoreReader::Create(store);
+  std::uint32_t count2 = 0;
+  while (true) {
+    auto read = reader2->NextLogicalMany(64, absl::Seconds(2)).Await();
+    ASSERT_TRUE(read.ok()) << read.status();
+    bool ended = false;
+    for (const std::optional<data::NodeFragment>& item : *read) {
+      if (!item.has_value()) {
+        ended = true;
+        break;
+      }
+      ASSERT_EQ(item->seq, count2);
+      EXPECT_EQ(std::get<data::Chunk>(item->data).data,
+                std::string(1024, static_cast<char>('0' + (count2 % 10))));
+      ++count2;
+    }
+    if (ended) {
+      break;
+    }
+  }
+  EXPECT_EQ(count2, kCount);
 }
 
 }  // namespace

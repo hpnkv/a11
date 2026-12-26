@@ -24,6 +24,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -87,6 +88,120 @@ class MsgpackWriter final : public a11::Factory<MsgpackWriter> {
   absl::Status PackArrayHeader(size_t length);
   /// Append a map header for @p length pairs; reject larger counts.
   absl::Status PackMapHeader(size_t length);
+  /// Append a binary header for @p size bytes without writing payload bytes.
+  absl::Status PackBinaryHeader(size_t size);
+
+  // Exact MessagePack wire-size helpers matching the Pack* encoders above.
+
+  /// Exact encoded byte size of a MessagePack nil.
+  [[nodiscard]] static constexpr size_t NilSize() { return 1; }
+
+  /// Exact encoded byte size of a MessagePack boolean.
+  [[nodiscard]] static constexpr size_t BoolSize() { return 1; }
+
+  /// Exact encoded byte size of @p value as packed by PackUint().
+  [[nodiscard]] static constexpr size_t UintSize(std::uint64_t value) {
+    if (value < 128U) {
+      return 1;
+    }
+    if (value <= std::numeric_limits<std::uint8_t>::max()) {
+      return 2;
+    }
+    if (value <= std::numeric_limits<std::uint16_t>::max()) {
+      return 3;
+    }
+    if (value <= std::numeric_limits<std::uint32_t>::max()) {
+      return 5;
+    }
+    return 9;
+  }
+
+  /// Exact encoded byte size of @p value as packed by PackInt().
+  [[nodiscard]] static constexpr size_t IntSize(std::int64_t value) {
+    if (value >= 0) {
+      return UintSize(static_cast<std::uint64_t>(value));
+    }
+    if (value >= -32) {
+      return 1;
+    }
+    if (value >= std::numeric_limits<std::int8_t>::min()) {
+      return 2;
+    }
+    if (value >= std::numeric_limits<std::int16_t>::min()) {
+      return 3;
+    }
+    if (value >= std::numeric_limits<std::int32_t>::min()) {
+      return 5;
+    }
+    return 9;
+  }
+
+  /// Exact encoded header byte size of a MessagePack string of @p length bytes.
+  [[nodiscard]] static constexpr size_t StringHeaderSize(size_t length) {
+    if (length < 32U) {
+      return 1;
+    }
+    if (length <= std::numeric_limits<std::uint8_t>::max()) {
+      return 2;
+    }
+    if (length <= std::numeric_limits<std::uint16_t>::max()) {
+      return 3;
+    }
+    return 5;
+  }
+
+  /// Exact encoded byte size of a MessagePack string of @p length bytes.
+  [[nodiscard]] static constexpr size_t StringSize(size_t length) {
+    const size_t header = StringHeaderSize(length);
+    return length > std::numeric_limits<size_t>::max() - header
+               ? std::numeric_limits<size_t>::max()
+               : header + length;
+  }
+
+  /// Exact encoded header byte size of a MessagePack binary field of @p length
+  /// bytes.
+  [[nodiscard]] static constexpr size_t BinaryHeaderSize(size_t length) {
+    if (length <= std::numeric_limits<std::uint8_t>::max()) {
+      return 2;
+    }
+    if (length <= std::numeric_limits<std::uint16_t>::max()) {
+      return 3;
+    }
+    return 5;
+  }
+
+  /// Exact encoded byte size of a MessagePack binary field of @p length bytes.
+  [[nodiscard]] static constexpr size_t BinarySize(size_t length) {
+    const size_t header = BinaryHeaderSize(length);
+    return length > std::numeric_limits<size_t>::max() - header
+               ? std::numeric_limits<size_t>::max()
+               : header + length;
+  }
+
+  /// Exact encoded header byte size of a MessagePack array of @p length items.
+  [[nodiscard]] static constexpr size_t ArrayHeaderSize(size_t length) {
+    if (length < 16U) {
+      return 1;
+    }
+    if (length <= std::numeric_limits<std::uint16_t>::max()) {
+      return 3;
+    }
+    return 5;
+  }
+
+  /// Exact encoded header byte size of a MessagePack map of @p length pairs.
+  [[nodiscard]] static constexpr size_t MapHeaderSize(size_t length) {
+    if (length < 16U) {
+      return 1;
+    }
+    if (length <= std::numeric_limits<std::uint16_t>::max()) {
+      return 3;
+    }
+    return 5;
+  }
+
+  /// Reserve @p extra bytes beyond what is already written.
+  bool Reserve(size_t extra);
 
   /**
    * @brief
@@ -96,6 +211,19 @@ class MsgpackWriter final : public a11::Factory<MsgpackWriter> {
    * record is appended as one MessagePack binary field.
    */
   absl::Status PackRecord(
+      absl::FunctionRef<absl::Status(MsgpackWriter* absl_nonnull)> encode);
+
+  /**
+   * @brief
+   *   Append a nested record of precomputed exact byte size @p record_size
+   *   directly into this writer's buffer without an intermediate copy.
+   *
+   * Writes the binary header for @p record_size bytes and invokes @p encode
+   * with this writer. Rolls back all bytes written by this call if @p encode
+   * fails or writes a different number of bytes than @p record_size.
+   */
+  absl::Status PackRecordWithSize(
+      size_t record_size,
       absl::FunctionRef<absl::Status(MsgpackWriter* absl_nonnull)> encode);
 
   /// View the encoded bytes without transferring ownership.
@@ -110,9 +238,6 @@ class MsgpackWriter final : public a11::Factory<MsgpackWriter> {
   [[nodiscard]] std::string TakeBytes() { return std::move(*bytes_); }
 
  private:
-  /// Reserve @p extra bytes beyond what is already written.
-  bool Reserve(size_t extra);
-
   std::string owned_;
   std::string* absl_nonnull bytes_;
 };

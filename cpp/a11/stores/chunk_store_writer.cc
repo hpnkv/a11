@@ -467,6 +467,7 @@ struct ChunkStoreWriter::State final : public ChunkStoreWriter {
     absl::InlinedVector<Element, 1> pending_rejected;
     absl::InlinedVector<a11::Promise<a11::Unit>, 2> admitted;
     absl::InlinedVector<a11::Promise<a11::Unit>, 1> completed_waiters;
+    absl::InlinedVector<a11::Promise<a11::Unit>, 1> completed_idle_waiters;
     std::optional<a11::Promise<a11::Unit>> failed_lifecycle;
     std::optional<absl::Status> stop;
     bool teeing = false;
@@ -487,6 +488,10 @@ struct ChunkStoreWriter::State final : public ChunkStoreWriter {
       in_flight_batch.reset();
       active_write = {};
       operation = Operation::kNone;
+      if (!idle_waiters.empty()) {
+        completed_idle_waiters = std::move(idle_waiters);
+        idle_waiters.clear();
+      }
       outstanding -= completed.size();
 
       if (stop.has_value()) {
@@ -532,6 +537,9 @@ struct ChunkStoreWriter::State final : public ChunkStoreWriter {
     }
     for (a11::Promise<a11::Unit>& waiter : completed_waiters) {
       CompleteTask(&waiter, remaining_status);
+    }
+    for (a11::Promise<a11::Unit>& waiter : completed_idle_waiters) {
+      CompleteTask(&waiter, absl::OkStatus());
     }
     CompleteTask(&failed_lifecycle, remaining_status);
     if (teeing) {
@@ -759,6 +767,7 @@ struct ChunkStoreWriter::State final : public ChunkStoreWriter {
 
     std::optional<a11::Promise<a11::Unit>> promise;
     absl::InlinedVector<a11::Promise<a11::Unit>, 1> completed_waiters;
+    absl::InlinedVector<a11::Promise<a11::Unit>, 1> completed_idle_waiters;
     absl::Status drain_status;
     {
       thread::MutexLock lock(&mu);
@@ -768,6 +777,10 @@ struct ChunkStoreWriter::State final : public ChunkStoreWriter {
       }
       active_close = {};
       operation = Operation::kNone;
+      if (!idle_waiters.empty()) {
+        completed_idle_waiters = std::move(idle_waiters);
+        idle_waiters.clear();
+      }
       if (operation_status.ok()) {
         status = requested_status;
       } else if (lifecycle == Lifecycle::kClose) {
@@ -782,6 +795,9 @@ struct ChunkStoreWriter::State final : public ChunkStoreWriter {
     }
     for (a11::Promise<a11::Unit>& waiter : completed_waiters) {
       CompleteTask(&waiter, drain_status);
+    }
+    for (a11::Promise<a11::Unit>& waiter : completed_idle_waiters) {
+      CompleteTask(&waiter, absl::OkStatus());
     }
     CompleteTask(&promise, operation_status);
   }
@@ -919,12 +935,17 @@ struct ChunkStoreWriter::State final : public ChunkStoreWriter {
     absl::InlinedVector<Element, 1> pending_rejected;
     absl::InlinedVector<a11::Promise<a11::Unit>, 2> admitted;
     absl::InlinedVector<a11::Promise<a11::Unit>, 1> completed_waiters;
+    absl::InlinedVector<a11::Promise<a11::Unit>, 1> completed_idle_waiters;
     std::optional<a11::Promise<a11::Unit>> failed_lifecycle;
     std::optional<absl::Status> stop;
     bool need_drive = false;
     {
       thread::MutexLock lock(&mu);
       operation = Operation::kNone;
+      if (!idle_waiters.empty()) {
+        completed_idle_waiters = std::move(idle_waiters);
+        idle_waiters.clear();
+      }
       --outstanding;
       stop = stop_status;
       if (stop.has_value()) {
@@ -971,6 +992,9 @@ struct ChunkStoreWriter::State final : public ChunkStoreWriter {
     for (a11::Promise<a11::Unit>& waiter : completed_waiters) {
       CompleteTask(&waiter, remaining_status);
     }
+    for (a11::Promise<a11::Unit>& waiter : completed_idle_waiters) {
+      CompleteTask(&waiter, absl::OkStatus());
+    }
     CompleteTask(&failed_lifecycle, remaining_status);
     if (need_drive) {
       Drive();
@@ -998,6 +1022,8 @@ struct ChunkStoreWriter::State final : public ChunkStoreWriter {
   std::optional<a11::Promise<a11::Unit>> lifecycle_promise ABSL_GUARDED_BY(mu);
   a11::Task lifecycle_future ABSL_GUARDED_BY(mu);
   absl::InlinedVector<a11::Promise<a11::Unit>, 1> drain_waiters
+      ABSL_GUARDED_BY(mu);
+  absl::InlinedVector<a11::Promise<a11::Unit>, 1> idle_waiters
       ABSL_GUARDED_BY(mu);
   std::vector<Tee> attached_streams ABSL_GUARDED_BY(mu);
   // Tees handed to a stream and not yet returned. Close waits for zero before
@@ -1335,6 +1361,7 @@ a11::Task ChunkStoreWriter::DrainAndClose() {
 
     std::optional<a11::Promise<a11::Unit>> promise;
     absl::InlinedVector<a11::Promise<a11::Unit>, 1> completed_waiters;
+    absl::InlinedVector<a11::Promise<a11::Unit>, 1> completed_idle_waiters;
     a11::Task outcome;
     absl::Status drain_status;
     {
@@ -1342,6 +1369,10 @@ a11::Task ChunkStoreWriter::DrainAndClose() {
       if (self->operation == State::Operation::kClose &&
           self->operation_generation == generation) {
         self->operation = State::Operation::kNone;
+        if (!self->idle_waiters.empty()) {
+          completed_idle_waiters = std::move(self->idle_waiters);
+          self->idle_waiters.clear();
+        }
         self->status = operation_status;
         self->closing = false;
         self->lifecycle_completed = true;
@@ -1361,6 +1392,9 @@ a11::Task ChunkStoreWriter::DrainAndClose() {
     }
     for (a11::Promise<a11::Unit>& waiter : completed_waiters) {
       CompleteTask(&waiter, drain_status);
+    }
+    for (a11::Promise<a11::Unit>& waiter : completed_idle_waiters) {
+      CompleteTask(&waiter, absl::OkStatus());
     }
     CompleteTask(&promise, operation_status);
     return outcome;
@@ -1451,6 +1485,75 @@ absl::Status ChunkStoreWriter::AttachStream(
   self->attached_streams.push_back(
       State::Tee{std::move(stream), std::move(rewrite)});
   return absl::OkStatus();
+}
+
+absl::StatusOr<ChunkStoreWriter::AttachedSnapshot>
+ChunkStoreWriter::AttachStreamAndSnapshotExisting(
+    std::shared_ptr<net::WireStream> stream, ReferenceRewriter rewrite) {
+  if (stream == nullptr) {
+    return absl::InvalidArgumentError("stream must not be null");
+  }
+  State* self = state();
+  if (!self->store->SupportsSyncFastPath()) {
+    return absl::FailedPreconditionError(
+        "ChunkStore does not support synchronous snapshot attach");
+  }
+  (void)stream->GetId();
+
+  while (true) {
+    a11::Task wait_idle;
+    {
+      thread::MutexLock lock(&self->mu);
+      if (self->operation != State::Operation::kNone) {
+        a11::Promise<a11::Unit> promise;
+        wait_idle = promise.future();
+        self->idle_waiters.push_back(std::move(promise));
+      } else {
+        AttachedSnapshot snapshot;
+        for (const auto& attached : self->attached_streams) {
+          if (attached.stream == stream) {
+            return snapshot;
+          }
+        }
+        const std::optional<std::optional<absl::Status>> write_status =
+            self->store->TryGetWriteStatusSync();
+        if (!write_status.has_value()) {
+          return absl::FailedPreconditionError(
+              "ChunkStore did not answer TryGetWriteStatusSync");
+        }
+        snapshot.closed_status = *write_status;
+        for (std::uint64_t arrival = 0;; ++arrival) {
+          std::optional<absl::StatusOr<data::NodeFragment>> fetched =
+              self->store->TryGetByArrivalOrderSync(arrival);
+          if (!fetched.has_value()) {
+            break;
+          }
+          if (!fetched->ok()) {
+            if (absl::IsNotFound(fetched->status())) {
+              break;
+            }
+            if (snapshot.closed_status.has_value() &&
+                !snapshot.closed_status->ok() &&
+                fetched->status() == *snapshot.closed_status) {
+              break;
+            }
+            return fetched->status();
+          }
+          snapshot.fragments.push_back(*std::move(*fetched));
+        }
+        if (!snapshot.closed_status.has_value()) {
+          self->attached_streams.push_back(
+              State::Tee{std::move(stream), std::move(rewrite)});
+          snapshot.stream_attached = true;
+        }
+        return snapshot;
+      }
+    }
+    const absl::Status waited = wait_idle.Await().status();
+    if (!waited.ok()) {
+      return waited;
+    }
+  }
 }
 
 absl::Status ChunkStoreWriter::DetachStream(

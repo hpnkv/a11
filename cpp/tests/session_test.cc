@@ -14,17 +14,21 @@
 
 #include "a11/service/session.h"
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string_view>
 #include <utility>
 
+#include <absl/base/nullability.h>
 #include <absl/base/thread_annotations.h>
 #include <absl/status/status.h>
+#include <absl/status/status_macros.h>
 #include <absl/time/clock.h>
 #include <absl/time/time.h>
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 #include "a11/actions/action.h"
 #include "a11/actions/registry.h"
@@ -36,6 +40,7 @@
 #include "a11/net/in_process_wire_stream.h"
 #include "a11/nodes/async_node.h"
 #include "a11/nodes/node_map.h"
+#include "a11/status.h"
 #include "a11/stores/local_chunk_store.h"
 #include "thread/boost_primitives.h"
 #include "thread/fiber.h"
@@ -1012,6 +1017,288 @@ TEST(SessionTest, AbortStatusPrecedesDoneCallback) {
   ASSERT_TRUE(receiver->Done().Await(absl::Now() + absl::Seconds(5)).ok());
   EXPECT_EQ(observed.code(), absl::StatusCode::kAborted);
   EXPECT_TRUE(closed);
+}
+
+TEST(SessionTest, MultiFragmentSyncWireMessageDispatchesWithoutNestedFibers) {
+  (void)thread::Fiber::Current();
+  auto session =
+      *Session::CreateShared("multi-sync", {}, {}, {}, TestOptions());
+  const data::Chunk close_chunk =
+      *data::MakeStatusChunk(absl::OkStatus(), /*closing=*/true);
+  data::WireMessage message;
+  for (int i = 0; i < 4; ++i) {
+    const std::string id = absl::StrCat("stream-", i);
+    message.node_fragments.push_back(data::NodeFragment{
+        .id = id,
+        .data = data::Chunk{.data = absl::StrCat("v0-", i)},
+        .seq = 0,
+        .continued = true,
+    });
+    message.node_fragments.push_back(data::NodeFragment{
+        .id = id,
+        .data = data::Chunk{.data = absl::StrCat("v1-", i)},
+        .seq = 1,
+        .continued = false,
+    });
+    message.node_fragments.push_back(data::NodeFragment{
+        .id = id,
+        .data = close_chunk,
+        .seq = 0,
+        .continued = false,
+    });
+  }
+
+  const size_t created = thread::internal::CreatedFiberCountForTesting();
+  a11::Task dispatched = a11::SubmitTask(
+      [session, message = std::move(message)]() mutable -> absl::Status {
+        return session->DispatchWireMessage(std::move(message), nullptr)
+            .Await()
+            .status();
+      });
+  ASSERT_TRUE(dispatched.Await(absl::Now() + absl::Seconds(5)).ok());
+  // Only the single outer SubmitTask fiber should have been created; zero
+  // nested fibers from RunAllToCompletion for sync LocalChunkStore nodes.
+  EXPECT_EQ(thread::internal::CreatedFiberCountForTesting(), created + 1);
+
+  for (int i = 0; i < 4; ++i) {
+    auto node = *session->GetNodeMap()->Get(absl::StrCat("stream-", i));
+    auto first = node->NextChunk().Await(absl::Now() + absl::Seconds(5));
+    ASSERT_TRUE(first.ok() && first->has_value());
+    EXPECT_EQ((**first).data, absl::StrCat("v0-", i));
+    auto second = node->NextChunk().Await(absl::Now() + absl::Seconds(5));
+    ASSERT_TRUE(second.ok() && second->has_value());
+    EXPECT_EQ((**second).data, absl::StrCat("v1-", i));
+    auto eof = node->NextChunk().Await(absl::Now() + absl::Seconds(5));
+    ASSERT_TRUE(eof.ok());
+    EXPECT_FALSE(eof->has_value());
+  }
+}
+
+class DeferredPutChunkStore final : public stores::ChunkStore {
+ public:
+  DeferredPutChunkStore(
+      std::shared_ptr<stores::ChunkStore> backing, a11::Task gate,
+      std::optional<std::uint32_t> fail_seq,
+      std::vector<std::uint32_t>* absl_nullable put_order = nullptr)
+      : backing_(std::move(backing)),
+        gate_(std::move(gate)),
+        fail_seq_(fail_seq),
+        put_order_(put_order) {}
+
+  bool HoldsObjects() const override { return backing_->HoldsObjects(); }
+
+  Future<data::NodeFragment> Get(std::uint32_t seq,
+                                 absl::Time deadline) override {
+    return backing_->Get(seq, deadline);
+  }
+
+  Future<data::NodeFragment> GetByArrivalOrder(std::uint64_t order,
+                                               absl::Time deadline) override {
+    return backing_->GetByArrivalOrder(order, deadline);
+  }
+
+  Future<std::vector<std::optional<data::NodeFragment>>> Next(
+      absl::Time deadline, size_t limit) override {
+    return backing_->Next(deadline, limit);
+  }
+
+  Future<std::uint32_t> Put(data::NodeFragment fragment) override {
+    return a11::ThenAsync(
+        PutMany({std::move(fragment)}),
+        [](const absl::StatusOr<std::vector<std::uint32_t>>& seqs)
+            -> Future<std::uint32_t> {
+          if (!seqs.ok()) {
+            return FailedFuture<std::uint32_t>(seqs.status());
+          }
+          return ReadyFuture<std::uint32_t>(seqs->front());
+        });
+  }
+
+  Future<std::vector<std::uint32_t>> PutMany(
+      std::vector<data::NodeFragment> fragments) override {
+    return a11::ThenAsync(
+        gate_,
+        [backing = backing_, fail_seq = fail_seq_, put_order = put_order_,
+         fragments = std::move(fragments)](const absl::StatusOr<a11::Unit>&)
+            -> Future<std::vector<std::uint32_t>> {
+          for (const data::NodeFragment& frag : fragments) {
+            if (put_order != nullptr && frag.seq.has_value()) {
+              put_order->push_back(*frag.seq);
+            }
+            if (fail_seq.has_value() && frag.seq == fail_seq) {
+              return FailedFuture<std::vector<std::uint32_t>>(
+                  absl::DataLossError("injected async put failure"));
+            }
+          }
+          return backing->PutMany(std::move(fragments));
+        });
+  }
+
+  Future<data::NodeFragment> ClearData(std::uint32_t seq) override {
+    return backing_->ClearData(seq);
+  }
+
+  Future<std::uint32_t> GetSeqForArrivalOrder(std::uint64_t order) override {
+    return backing_->GetSeqForArrivalOrder(order);
+  }
+
+  Future<std::optional<std::uint32_t>> GetFinalSeq() override {
+    return backing_->GetFinalSeq();
+  }
+
+  Future<std::optional<absl::Status>> GetWriteStatus() override {
+    return backing_->GetWriteStatus();
+  }
+
+  Future<absl::Status> CloseWritesWithStatus(
+      absl::Status status, bool return_status_if_already_closed) override {
+    return backing_->CloseWritesWithStatus(std::move(status),
+                                           return_status_if_already_closed);
+  }
+
+  Future<size_t> Size() override { return backing_->Size(); }
+
+  absl::StatusOr<std::string> GetId() const override {
+    return backing_->GetId();
+  }
+
+ private:
+  std::shared_ptr<stores::ChunkStore> backing_;
+  a11::Task gate_;
+  std::optional<std::uint32_t> fail_seq_;
+  std::vector<std::uint32_t>* absl_nullable put_order_;
+};
+
+TEST(SessionTest, MultiFragmentMixedSyncAndAsyncPreservesOrderAndErrors) {
+  auto async_gate = std::make_shared<a11::Promise<a11::Unit>>();
+  a11::Task gate_future = async_gate->future();
+  std::vector<std::uint32_t> async_a_order;
+  auto node_map = *nodes::NodeMap::CreateShared(
+      [gate_future, &async_a_order](std::string id)
+          -> absl::StatusOr<std::shared_ptr<stores::ChunkStore>> {
+        ABSL_ASSIGN_OR_RETURN(std::shared_ptr<stores::LocalChunkStore> backing,
+                              stores::LocalChunkStore::CreateShared(id));
+        if (id == "async-a") {
+          return std::make_shared<DeferredPutChunkStore>(
+              std::move(backing), gate_future, std::nullopt, &async_a_order);
+        }
+        if (id == "async-b") {
+          return std::make_shared<DeferredPutChunkStore>(
+              std::move(backing), gate_future, /*fail_seq=*/0);
+        }
+        return backing;
+      });
+
+  auto session = *Session::CreateShared("mixed", {}, {}, {}, TestOptions(),
+                                        node_map, nullptr);
+
+  // Track an active action whose input node is already closed so a rejected
+  // fragment cancels it.
+  auto cancelled = std::make_shared<a11::Promise<a11::Unit>>();
+  auto hold = std::make_shared<a11::Promise<a11::Unit>>();
+  actions::ActionSchema schema{.name = "hold"};
+  auto act = *actions::Action::Create(
+      schema, "act-fail",
+      [cancelled, hold](std::shared_ptr<actions::Action> action) {
+        (void)action->SetOnCancelled(
+            [cancelled](std::shared_ptr<actions::Action>) {
+              return cancelled->SetValue(a11::Unit{});
+            });
+        return hold->future();
+      },
+      node_map, nullptr, session);
+  ASSERT_TRUE(act->Run().ok());
+  auto closed_input = *node_map->Get("act-fail#input");
+  ASSERT_TRUE(closed_input->Close().Await().ok());
+
+  data::WireMessage message;
+  // Index 0: async-a seq 0 (succeeds asynchronously after gate)
+  message.node_fragments.push_back(data::NodeFragment{
+      .id = "async-a",
+      .data = data::Chunk{.data = "first"},
+      .seq = 0,
+      .continued = true,
+  });
+  // Index 1: async-b seq 0 (fails asynchronously after gate, AFTER index 4)
+  message.node_fragments.push_back(data::NodeFragment{
+      .id = "async-b",
+      .data = data::Chunk{.data = "bad-async"},
+      .seq = 0,
+      .continued = false,
+  });
+  // Index 2: sync-a seq 0 (succeeds synchronously)
+  message.node_fragments.push_back(data::NodeFragment{
+      .id = "sync-a",
+      .data = data::Chunk{.data = "sync-ok-a"},
+      .seq = 0,
+      .continued = false,
+  });
+  // Index 3: async-a seq 1 (must wait for index 0 on same node and succeed)
+  message.node_fragments.push_back(data::NodeFragment{
+      .id = "async-a",
+      .data = data::Chunk{.data = "second"},
+      .seq = 1,
+      .continued = false,
+  });
+  // Index 4: act-fail#input (fails synchronously before gate, cancels act-fail)
+  message.node_fragments.push_back(data::NodeFragment{
+      .id = "act-fail#input",
+      .data = data::Chunk{.data = "rejected"},
+      .seq = 0,
+      .continued = false,
+  });
+  // Index 5: sync-b seq 0 (succeeds synchronously)
+  message.node_fragments.push_back(data::NodeFragment{
+      .id = "sync-b",
+      .data = data::Chunk{.data = "sync-ok-b"},
+      .seq = 0,
+      .continued = false,
+  });
+
+  // Run DispatchWireMessage on its own fiber so the test fiber can release
+  // async_gate while async fragments are pending.
+  a11::Task dispatched = a11::SubmitTask(
+      [session, message = std::move(message)]() mutable -> absl::Status {
+        return session->DispatchWireMessage(std::move(message), nullptr)
+            .Await()
+            .status();
+      });
+  // Sync failure at index 4 cancels act-fail even before async gate releases.
+  EXPECT_TRUE(cancelled->future().Await(absl::Now() + absl::Seconds(5)).ok());
+  ASSERT_TRUE(async_gate->SetValue(a11::Unit{}).ok());
+  const absl::Status result =
+      dispatched.Await(absl::Now() + absl::Seconds(5)).status();
+  ASSERT_FALSE(result.ok());
+
+  // Deterministic element-order failure reporting: index 1 then index 4,
+  // even though sync index 4 failed before async index 1 settled.
+  const nlohmann::json details = StatusDetails(result);
+  ASSERT_TRUE(details.is_array());
+  ASSERT_EQ(details.size(), 2u);
+  EXPECT_EQ(details[0]["element_type"], "node_fragment");
+  EXPECT_EQ(details[0]["element_index"], 1u);
+  EXPECT_EQ(details[1]["element_type"], "node_fragment");
+  EXPECT_EQ(details[1]["element_index"], 4u);
+
+  hold->SetValue(a11::Unit{}).IgnoreError();
+
+  // Per-node ordering preserved for async-a.
+  EXPECT_EQ(async_a_order, (std::vector<std::uint32_t>{0u, 1u}));
+
+  // Sync and async succeeding fragments were all delivered intact.
+  auto sa = (*node_map->Get("sync-a"))->NextChunk().Await();
+  ASSERT_TRUE(sa.ok() && sa->has_value());
+  EXPECT_EQ((**sa).data, "sync-ok-a");
+  auto sb = (*node_map->Get("sync-b"))->NextChunk().Await();
+  ASSERT_TRUE(sb.ok() && sb->has_value());
+  EXPECT_EQ((**sb).data, "sync-ok-b");
+  auto aa0 = (*node_map->Get("async-a"))->NextChunk().Await();
+  ASSERT_TRUE(aa0.ok() && aa0->has_value());
+  EXPECT_EQ((**aa0).data, "first");
+  auto aa1 = (*node_map->Get("async-a"))->NextChunk().Await();
+  ASSERT_TRUE(aa1.ok() && aa1->has_value());
+  EXPECT_EQ((**aa1).data, "second");
+  session->Abort(absl::CancelledError("Test finished")).IgnoreError();
 }
 
 }  // namespace

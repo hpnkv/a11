@@ -227,6 +227,11 @@ struct ChunkStoreReader::State final : public ChunkStoreReader {
     }
   }
 
+  [[nodiscard]] bool ShouldConsumeOnce() const {
+    return options.ordered && options.offset == 0 && !options.pop_chunks &&
+           store->GetRetentionPolicy() == RetentionPolicy::kConsumeOnce;
+  }
+
   /**
    * @brief Pops up to `limit` prefetched fragments without waiting.
    *
@@ -248,6 +253,9 @@ struct ChunkStoreReader::State final : public ChunkStoreReader {
         buffer.pop_front();
       }
     }
+    if (!taken.empty() && ShouldConsumeOnce() && taken.back().seq.has_value()) {
+      store->ConsumeThrough(*taken.back().seq);
+    }
     // The next caller's Drive() refills the buffer.
     return taken;
   }
@@ -255,6 +263,7 @@ struct ChunkStoreReader::State final : public ChunkStoreReader {
   std::optional<data::NodeFragment> TryTakeSimpleBufferedImpl() {
     std::uint64_t pos = 0;
     std::uint64_t gen = 0;
+    std::optional<data::NodeFragment> buffered_fragment;
     {
       thread::MutexLock lock(&mu);
       if (!pending_reads.empty()) {
@@ -267,24 +276,28 @@ struct ChunkStoreReader::State final : public ChunkStoreReader {
         if (chunk == nullptr || chunk->HasObject()) {
           return std::nullopt;
         }
-        data::NodeFragment fragment = std::move(buffer.front());
+        buffered_fragment = std::move(buffer.front());
         buffer.pop_front();
-        return fragment;
-      }
-      if (status.has_value() || !store->SupportsSyncFastPath() ||
-          options.pop_chunks || operation != Operation::kNone ||
-          fetches_in_flight > 0 || !arrived.empty() ||
-          next_fetch_position != position ||
-          position > std::numeric_limits<std::uint32_t>::max()) {
+      } else if (status.has_value() || !store->SupportsSyncFastPath() ||
+                 options.pop_chunks || operation != Operation::kNone ||
+                 fetches_in_flight > 0 || !arrived.empty() ||
+                 next_fetch_position != position ||
+                 position > std::numeric_limits<std::uint32_t>::max()) {
         return std::nullopt;
-      }
-      if (options.max_chunks_to_read.has_value() &&
-          *options.max_chunks_to_read == 0) {
+      } else if (options.max_chunks_to_read.has_value() &&
+                 *options.max_chunks_to_read == 0) {
         return std::nullopt;
+      } else {
+        pos = next_fetch_position++;
+        gen = fetch_generation;
+        ++fetches_in_flight;
       }
-      pos = next_fetch_position++;
-      gen = fetch_generation;
-      ++fetches_in_flight;
+    }
+    if (buffered_fragment.has_value()) {
+      if (buffered_fragment->seq.has_value() && ShouldConsumeOnce()) {
+        store->ConsumeThrough(*buffered_fragment->seq);
+      }
+      return buffered_fragment;
     }
 
     std::optional<absl::StatusOr<data::NodeFragment>> sync =
@@ -316,6 +329,10 @@ struct ChunkStoreReader::State final : public ChunkStoreReader {
         --fetches_in_flight;
         --next_fetch_position;
       }
+    }
+    if (accepted.has_value() && accepted->seq.has_value() &&
+        ShouldConsumeOnce()) {
+      store->ConsumeThrough(*accepted->seq);
     }
     if (terminal) {
       MaybeCompleteDone();
@@ -368,6 +385,12 @@ struct ChunkStoreReader::State final : public ChunkStoreReader {
       }
     }
     if (fast_result.has_value()) {
+      if (fast_result->ok() && ShouldConsumeOnce()) {
+        const NextResult& next_fragment = **fast_result;
+        if (next_fragment.has_value() && next_fragment->seq.has_value()) {
+          store->ConsumeThrough(*next_fragment->seq);
+        }
+      }
       if (complete_done) {
         MaybeCompleteDone();
       } else if (refill_after_pop) {
@@ -431,6 +454,12 @@ struct ChunkStoreReader::State final : public ChunkStoreReader {
         Drive();
       }
       return std::nullopt;
+    }
+    if (immediate.has_value() && immediate->ok() && ShouldConsumeOnce()) {
+      const NextResult& next_fragment = **immediate;
+      if (next_fragment.has_value() && next_fragment->seq.has_value()) {
+        store->ConsumeThrough(*next_fragment->seq);
+      }
     }
     if (terminal) {
       MaybeCompleteDone();
@@ -968,7 +997,23 @@ struct ChunkStoreReader::State final : public ChunkStoreReader {
     }
   }
 
-  static void Complete(absl::InlinedVector<Completion, 2> completions) {
+  void Complete(absl::InlinedVector<Completion, 2> completions) {
+    if (ShouldConsumeOnce()) {
+      std::optional<std::uint32_t> max_consumed_seq;
+      for (const Completion& completion : completions) {
+        if (completion.kind == CompletionKind::kFragment &&
+            completion.fragment.has_value() &&
+            completion.fragment->seq.has_value()) {
+          max_consumed_seq =
+              max_consumed_seq.has_value()
+                  ? std::max(*max_consumed_seq, *completion.fragment->seq)
+                  : *completion.fragment->seq;
+        }
+      }
+      if (max_consumed_seq.has_value()) {
+        store->ConsumeThrough(*max_consumed_seq);
+      }
+    }
     for (Completion& completion : completions) {
       completion.timeout_timer.Cancel();
       switch (completion.kind) {

@@ -40,6 +40,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -66,6 +67,7 @@
 #include "a11/concurrency/future.h"
 #include "a11/factory.h"
 #include "a11/internal/environment.h"
+#include "a11/io/read_buffer.h"
 #include "a11/net/http2.h"
 #include "a11/net/internal/http_session.h"
 #if defined(_WIN32)
@@ -689,7 +691,7 @@ class HttpTransport : public HttpSession,
   std::atomic<std::size_t> queued_write_bytes_ = 0;
   /// Decrypted-plaintext scratch, reused across reads; only the loop thread
   /// touches it.
-  std::vector<char> plaintext_;
+  io::ReadBuffer plaintext_;
   bool closed_ = false;
   bool ready_published_ = false;
   bool tls_handshake_complete_ = false;
@@ -835,7 +837,7 @@ class HttpTransport : public HttpSession,
         const size_t remaining = std::min(
             length - offset,
             static_cast<size_t>(std::numeric_limits<unsigned int>::max()));
-        auto output = std::make_unique<char[]>(remaining);
+        auto output = std::make_unique_for_overwrite<char[]>(remaining);
         std::memcpy(output.get(), data + offset, remaining);
         const int written = tcp_->write(std::move(output),
                                         static_cast<unsigned int>(remaining));
@@ -856,7 +858,7 @@ class HttpTransport : public HttpSession,
     if (output == nullptr) {
       return absl::InternalError("The TLS connection has no output BIO");
     }
-    std::array<char, 16 * 1024> buffer{};
+    std::array<char, 16 * 1024> buffer;
     while (BIO_ctrl_pending(output) > 0) {
       const int length = BIO_read(output, buffer.data(), buffer.size());
       if (length <= 0) {
@@ -932,29 +934,28 @@ class HttpTransport : public HttpSession,
     }
     // A reused member buffer: see kTlsPlaintextBufferSize. Sizing it well past
     // a TLS record's 16 KiB means one SSL_read_ex drains many records per call.
-    if (plaintext_.empty()) {
-      plaintext_.resize(kTlsPlaintextBufferSize);
-    }
+    // Prepare() allocates uninitialized storage on first use and retains it.
+    const std::span<char> scratch = plaintext_.Prepare(kTlsPlaintextBufferSize);
     // SSL_read_ex returns at most one TLS record -- 16 KiB -- per call, however
     // large the buffer.
     size_t filled = 0;
-    const auto dispatch = [this, &filled]() -> absl::Status {
+    const auto dispatch = [this, scratch, &filled]() -> absl::Status {
       if (filled == 0) {
         return absl::OkStatus();
       }
       const size_t ready = filled;
       filled = 0;
-      return OnInboundPlaintext(plaintext_.data(), ready);
+      return OnInboundPlaintext(scratch.data(), ready);
     };
 
     while (true) {
       size_t length = 0;
       ERR_clear_error();
-      const int read = SSL_read_ex(ssl_, plaintext_.data() + filled,
-                                   plaintext_.size() - filled, &length);
+      const int read = SSL_read_ex(ssl_, scratch.data() + filled,
+                                   scratch.size() - filled, &length);
       if (read == 1) {
         filled += length;
-        if (filled == plaintext_.size()) {
+        if (filled == scratch.size()) {
           ABSL_RETURN_IF_ERROR(dispatch());
         }
         continue;

@@ -438,13 +438,37 @@ set_target_properties(a11_io_read PROPERTIES EXPORT_NAME io_read)
 target_link_libraries(a11_io_read INTERFACE a11::io_bytes
     a11::exception_guard absl::statusor absl::status_macros)
 
+set(A11_IO_BUFFER_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/a11/io/buffer.cc)
+if(A11_IO_USE_HIGHWAY)
+    list(APPEND A11_IO_BUFFER_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/a11/io/byte_simd.cc)
+endif()
+list(REMOVE_ITEM A11_IO_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/a11/io/buffer.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/a11/io/byte_simd.cc)
+
+add_library(a11_io_buffer STATIC ${A11_IO_BUFFER_SOURCES})
+add_library(a11::io_buffer ALIAS a11_io_buffer)
+set_target_properties(a11_io_buffer PROPERTIES EXPORT_NAME io_buffer)
+target_include_directories(a11_io_buffer PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_link_libraries(a11_io_buffer PUBLIC a11::io_bytes a11::exception_guard
+    absl::cord absl::statusor absl::span
+    PRIVATE absl::status_macros a11::warnings)
+if(A11_IO_USE_HIGHWAY)
+    target_compile_definitions(a11_io_buffer PRIVATE A11_IO_HIGHWAY=1)
+    target_link_libraries(a11_io_buffer PRIVATE
+        $<BUILD_INTERFACE:hwy::hwy> $<INSTALL_INTERFACE:hwy::hwy>)
+endif()
+a11_disallow_exceptions(a11_io_buffer)
+
 add_library(a11_io STATIC ${A11_IO_SOURCES})
 add_library(a11::io ALIAS a11_io)
 set_target_properties(a11_io PROPERTIES EXPORT_NAME io)
 target_include_directories(a11_io PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
-target_link_libraries(a11_io PUBLIC a11::io_bytes a11::io_read Thread a11::exception_guard absl::cord
+target_link_libraries(a11_io PUBLIC a11::io_buffer a11::io_bytes a11::io_read Thread a11::exception_guard absl::cord
     absl::statusor absl::status_macros absl::span
     PRIVATE a11::blocking absl::strings absl::flat_hash_map a11::warnings)
 if(WIN32)
@@ -452,11 +476,6 @@ if(WIN32)
 endif()
 if(A11_IO_USE_URING)
     target_compile_definitions(a11_io PRIVATE A11_IO_URING=1)
-endif()
-if(A11_IO_USE_HIGHWAY)
-    target_compile_definitions(a11_io PRIVATE A11_IO_HIGHWAY=1)
-    target_link_libraries(a11_io PRIVATE
-        $<BUILD_INTERFACE:hwy::hwy> $<INSTALL_INTERFACE:hwy::hwy>)
 endif()
 if(A11_BUILD_SEARCH)
 add_library(a11_search STATIC ${A11_SEARCH_SOURCES})
@@ -772,9 +791,34 @@ target_include_directories(
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_link_libraries(
-        a11_net PUBLIC a11::concurrency a11::data $<BUILD_INTERFACE:absl::status> $<INSTALL_INTERFACE:absl::status> $<BUILD_INTERFACE:absl::statusor> $<INSTALL_INTERFACE:absl::statusor>
+        a11_net PUBLIC a11::concurrency a11::data a11::io_buffer $<BUILD_INTERFACE:absl::status> $<INSTALL_INTERFACE:absl::status> $<BUILD_INTERFACE:absl::statusor> $<INSTALL_INTERFACE:absl::statusor>
         PRIVATE a11::obs $<BUILD_INTERFACE:absl::random_random> $<INSTALL_INTERFACE:absl::random_random> $<BUILD_INTERFACE:absl::strings> $<INSTALL_INTERFACE:absl::strings> a11::warnings
 )
+find_package(ZLIB REQUIRED)
+target_link_libraries(a11_net PRIVATE ZLIB::ZLIB)
+set(A11_ZSTD_TARGET "")
+find_package(zstd CONFIG QUIET)
+if(TARGET zstd::libzstd_static)
+    set(A11_ZSTD_TARGET zstd::libzstd_static)
+elseif(TARGET zstd::libzstd_shared)
+    set(A11_ZSTD_TARGET zstd::libzstd_shared)
+elseif(TARGET zstd::libzstd)
+    set(A11_ZSTD_TARGET zstd::libzstd)
+else()
+    find_path(A11_ZSTD_INCLUDE_DIR NAMES zstd.h)
+    find_library(A11_ZSTD_LIBRARY NAMES libzstd.a zstd)
+    if(A11_ZSTD_INCLUDE_DIR AND A11_ZSTD_LIBRARY)
+        add_library(a11_zstd UNKNOWN IMPORTED)
+        set_target_properties(a11_zstd PROPERTIES
+            IMPORTED_LOCATION "${A11_ZSTD_LIBRARY}"
+            INTERFACE_INCLUDE_DIRECTORIES "${A11_ZSTD_INCLUDE_DIR}")
+        set(A11_ZSTD_TARGET a11_zstd)
+    endif()
+endif()
+if(A11_ZSTD_TARGET)
+    target_compile_definitions(a11_net PUBLIC A11_HAS_ZSTD=1)
+    target_link_libraries(a11_net PRIVATE ${A11_ZSTD_TARGET})
+endif()
 if (A11_BUILD_WEBRTC)
     target_link_libraries(a11_net PUBLIC LibDataChannel::LibDataChannel)
 endif ()
@@ -1492,7 +1536,7 @@ if (A11_BUILD_FLOW_TOOL)
 endif ()
 
 set(A11_INSTALL_TARGETS
-        a11_warnings a11_regex a11_exception_guard a11_blocking a11_io_bytes a11_io_read a11_search_headers a11_io a11_core a11_data a11_concurrency a11_obs a11_flow_lang a11_flow_module_codec a11_stores
+        a11_warnings a11_regex a11_exception_guard a11_blocking a11_io_bytes a11_io_read a11_io_buffer a11_search_headers a11_io a11_core a11_data a11_concurrency a11_obs a11_flow_lang a11_flow_module_codec a11_stores
         a11_net a11_nodes a11_actions a11_service a11_flow_runtime Thread)
 if (A11_BUILD_REDIS)
     list(APPEND A11_INSTALL_TARGETS a11_redis)

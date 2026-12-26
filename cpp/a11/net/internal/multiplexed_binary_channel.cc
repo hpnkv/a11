@@ -31,6 +31,7 @@
 #include <absl/time/time.h>
 
 #include "a11/concurrency/executor.h"
+#include "a11/io/bytes.h"
 #include "a11/net/internal/binary_channel.h"
 #include "thread/boost_primitives.h"
 
@@ -45,23 +46,14 @@ constexpr size_t kSequenceSuffix = sizeof(std::uint64_t);
 // Takes the packet by value and returns it with the sequence appended, so a
 // caller that owns its bytes -- Send does -- pays no copy at all.
 std::string EncodeSequence(std::uint64_t sequence, std::string packet) {
-  for (size_t index = 0; index < kSequenceSuffix; ++index) {
-    packet.push_back(static_cast<char>(sequence & 0xffU));
-    sequence >>= 8U;
-  }
+  io::AppendLittleEndian(packet, sequence);
   return packet;
 }
 
 // Reads the sequence from the tail. The caller has already checked the size.
 std::uint64_t DecodeSequence(std::string_view framed) {
-  std::uint64_t sequence = 0;
-  const size_t start = framed.size() - kSequenceSuffix;
-  for (size_t index = 0; index < kSequenceSuffix; ++index) {
-    sequence |= static_cast<std::uint64_t>(
-                    static_cast<unsigned char>(framed[start + index]))
-                << (index * 8U);
-  }
-  return sequence;
+  return io::LoadLittleEndian<std::uint64_t>(
+      framed.substr(framed.size() - kSequenceSuffix));
 }
 
 }  // namespace
@@ -275,6 +267,7 @@ void MultiplexedBinaryChannel::OnMemberMessage(std::string framed) {
   // Read before the truncation below, which is what removes those bytes.
   const std::uint64_t sequence = DecodeSequence(framed);
   framed.resize(framed.size() - kSequenceSuffix);
+  io::DetachExcessCapacity(framed);
   std::function<void(std::string)> on_message;
   std::function<void(absl::Status)> on_error;
   std::vector<std::string> ready;

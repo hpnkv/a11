@@ -46,31 +46,12 @@ constexpr size_t kChunkMetadataSize =
 constexpr size_t kFirstChunkMetadataSize =
     sizeof(std::uint32_t) + sizeof(std::uint32_t) + sizeof(std::uint64_t) + 1;
 
-template <typename Integer>
-void AppendLittleEndian(std::string* output, Integer value) {
-  for (size_t index = 0; index < sizeof(Integer); ++index) {
-    output->push_back(static_cast<char>(value & 0xffU));
-    value >>= 8U;
-  }
-}
-
-template <typename Integer>
-Integer ReadLittleEndian(std::string_view input, size_t offset) {
-  Integer result = 0;
-  for (size_t index = 0; index < sizeof(Integer); ++index) {
-    result |=
-        static_cast<Integer>(static_cast<unsigned char>(input[offset + index]))
-        << (index * 8U);
-  }
-  return result;
-}
-
 std::string SerializeComplete(std::string_view payload,
                               std::uint64_t transient_id) {
   std::string packet;
   packet.reserve(payload.size() + kCompleteMetadataSize);
   packet.append(payload);
-  AppendLittleEndian(&packet, transient_id);
+  io::AppendLittleEndian(packet, transient_id);
   packet.push_back(static_cast<char>(BytePacketType::kCompleteBytes));
   return packet;
 }
@@ -84,10 +65,10 @@ std::string SerializeChunk(std::string_view payload, std::uint64_t transient_id,
                                        : kChunkMetadataSize));
   packet.append(payload);
   if (packet_count.has_value()) {
-    AppendLittleEndian(&packet, *packet_count);
+    io::AppendLittleEndian(packet, *packet_count);
   }
-  AppendLittleEndian(&packet, sequence);
-  AppendLittleEndian(&packet, transient_id);
+  io::AppendLittleEndian(packet, sequence);
+  io::AppendLittleEndian(packet, transient_id);
   packet.push_back(static_cast<char>(
       packet_count.has_value() ? BytePacketType::kLengthSuffixedByteChunk
                                : BytePacketType::kByteChunk));
@@ -201,16 +182,17 @@ absl::StatusOr<size_t> ParseBytePacketMetadata(std::string_view packet,
   const size_t transient_offset = packet.size() - kCompleteMetadataSize;
   parsed->type = type;
   parsed->transient_id =
-      ReadLittleEndian<std::uint64_t>(packet, transient_offset);
+      io::LoadLittleEndian<std::uint64_t>(packet.substr(transient_offset));
   parsed->sequence = 0;
   parsed->packet_count = 0;
   if (type != BytePacketType::kCompleteBytes) {
     const size_t sequence_offset = transient_offset - sizeof(std::uint32_t);
-    parsed->sequence = ReadLittleEndian<std::uint32_t>(packet, sequence_offset);
+    parsed->sequence =
+        io::LoadLittleEndian<std::uint32_t>(packet.substr(sequence_offset));
     if (type == BytePacketType::kLengthSuffixedByteChunk) {
       const size_t count_offset = sequence_offset - sizeof(std::uint32_t);
       parsed->packet_count =
-          ReadLittleEndian<std::uint32_t>(packet, count_offset);
+          io::LoadLittleEndian<std::uint32_t>(packet.substr(count_offset));
       if (parsed->sequence != 0 || parsed->packet_count == 0) {
         return absl::InvalidArgumentError(
             "first byte chunk must have sequence zero and a positive count");
@@ -235,7 +217,7 @@ absl::StatusOr<std::vector<std::string>> SplitOwnedBytesIntoPackets(
     return absl::OutOfRangeError("byte packet is too large");
   }
   bytes.reserve(bytes.size() + kCompleteMetadataSize);
-  AppendLittleEndian(&bytes, transient_id);
+  io::AppendLittleEndian(bytes, transient_id);
   bytes.push_back(static_cast<char>(BytePacketType::kCompleteBytes));
   std::vector<std::string> packets;
   packets.reserve(1);
@@ -258,7 +240,7 @@ SplitOwnedBytesIntoPacketsInline(std::string bytes, std::uint64_t transient_id,
     return absl::OutOfRangeError("byte packet is too large");
   }
   bytes.reserve(bytes.size() + kCompleteMetadataSize);
-  AppendLittleEndian(&bytes, transient_id);
+  io::AppendLittleEndian(bytes, transient_id);
   bytes.push_back(static_cast<char>(BytePacketType::kCompleteBytes));
   absl::InlinedVector<std::string, 1> packets;
   packets.push_back(std::move(bytes));

@@ -12,7 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <cstddef>
+#include <cstdint>
+#include <optional>
 #include <string>
+#include <vector>
 
 #include <absl/time/time.h>
 #include <gtest/gtest.h>
@@ -196,6 +200,169 @@ TEST(DataTypesTest, TypedDecodersRejectMalformedAndAdversarialPayloads) {
   const auto meta = ChunkMetadata::FromMsgpack(dup_meta->bytes());
   ASSERT_TRUE(meta.ok()) << meta.status();
   EXPECT_EQ(meta->attributes.at("key"), "second");
+}
+
+TEST(DataTypesTest, EncodedMsgpackSizeMatchesExactWireLengthAcrossBoundaries) {
+  EXPECT_EQ(WireMessage{}.EncodedMsgpackSize(), EmptyWireMessageSize());
+  {
+    const auto empty = WireMessage{}.ToMsgpack();
+    ASSERT_TRUE(empty.ok()) << empty.status();
+    EXPECT_EQ(WireMessage{}.EncodedMsgpackSize(), empty->size());
+  }
+
+  // ChunkMetadata across string, binary, integer, and map boundaries.
+  for (const size_t attr_count : {size_t{0}, size_t{15}, size_t{16}}) {
+    ByteMap attrs;
+    for (size_t index = 0; index < attr_count; ++index) {
+      attrs.emplace("attr_" + std::to_string(index),
+                    std::string(index == 0 ? 256 : 1, 'v'));
+    }
+    const ChunkMetadata metadata{
+        .mimetype = std::string(attr_count == 16 ? 300 : 10, 'm'),
+        .timestamp = attr_count == 0 ? std::nullopt
+                                     : std::optional<absl::Time>(
+                                           absl::FromUnixMicros(-123456789LL)),
+        .attributes = std::move(attrs),
+    };
+    const auto encoded = metadata.ToMsgpack();
+    ASSERT_TRUE(encoded.ok()) << encoded.status();
+    EXPECT_EQ(metadata.EncodedMsgpackSize(), encoded->size())
+        << "attr_count " << attr_count;
+    const auto decoded = ChunkMetadata::FromMsgpack(*encoded);
+    ASSERT_TRUE(decoded.ok()) << decoded.status();
+    EXPECT_EQ(*decoded, metadata);
+  }
+
+  // Chunk and NodeFragment across bin8/bin16/bin32 boundaries.
+  for (const size_t payload_size :
+       {size_t{0}, size_t{1}, size_t{255}, size_t{256}, size_t{65535},
+        size_t{65536}}) {
+    const Chunk chunk{
+        .metadata = ChunkMetadata{.mimetype = "application/octet-stream",
+                                  .attributes = {{"k", "v"}}},
+        .data = std::string(payload_size, 'x'),
+    };
+    const auto chunk_bytes = chunk.ToMsgpack();
+    ASSERT_TRUE(chunk_bytes.ok()) << chunk_bytes.status();
+    EXPECT_EQ(chunk.EncodedMsgpackSize(), chunk_bytes->size())
+        << "payload_size " << payload_size;
+    const auto decoded_chunk = Chunk::FromMsgpack(*chunk_bytes);
+    ASSERT_TRUE(decoded_chunk.ok()) << decoded_chunk.status();
+    EXPECT_EQ(*decoded_chunk, chunk);
+
+    const NodeFragment fragment{
+        .id = "node_boundary",
+        .data = chunk,
+        .seq = static_cast<std::uint32_t>(payload_size),
+        .continued = payload_size > 255,
+    };
+    const auto fragment_bytes = fragment.ToMsgpack();
+    ASSERT_TRUE(fragment_bytes.ok()) << fragment_bytes.status();
+    EXPECT_EQ(fragment.EncodedMsgpackSize(), fragment_bytes->size())
+        << "payload_size " << payload_size;
+    const auto decoded_fragment = NodeFragment::FromMsgpack(*fragment_bytes);
+    ASSERT_TRUE(decoded_fragment.ok()) << decoded_fragment.status();
+    EXPECT_EQ(*decoded_fragment, fragment);
+
+    const WireMessage wire{.node_fragments = {fragment}};
+    const auto wire_bytes = wire.ToMsgpack();
+    ASSERT_TRUE(wire_bytes.ok()) << wire_bytes.status();
+    EXPECT_EQ(wire.EncodedMsgpackSize(), wire_bytes->size())
+        << "payload_size " << payload_size;
+    const auto decoded_wire = WireMessage::FromMsgpack(*wire_bytes);
+    ASSERT_TRUE(decoded_wire.ok()) << decoded_wire.status();
+    EXPECT_EQ(*decoded_wire, wire);
+  }
+
+  // NodeRef with and without StorageIdentity, credentials, and services.
+  const std::vector<NodeRef> refs = {
+      NodeRef{.id = "local_ref"},
+      NodeRef{.id = "sliced_ref", .offset = 70000, .length = 1ULL << 31U},
+      NodeRef{.id = "storage_only", .storage = StorageIdentity{.id = "ns"}},
+      NodeRef{
+          .id = "storage_full",
+          .offset = 17,
+          .length = 3,
+          .storage =
+              StorageIdentity{
+                  .id = "shared",
+                  .credentials =
+                      StorageCredentials{
+                          .scheme = "bearer",
+                          .fields = {{"token", "t1"}, {"region", "us"}}},
+                  .services =
+                      {
+                          StorageService{
+                              .role = "stream",
+                              .endpoint = "https://storage.example/stream",
+                              .credentials =
+                                  StorageCredentials{
+                                      .scheme = "sig",
+                                      .fields = {{"key", "k1"}}}},
+                          StorageService{
+                              .role = "bulk",
+                              .endpoint = "https://storage.example/bulk"},
+                      },
+              },
+      },
+  };
+  for (const NodeRef& ref : refs) {
+    const auto encoded = ref.ToMsgpack();
+    ASSERT_TRUE(encoded.ok()) << encoded.status();
+    EXPECT_EQ(ref.EncodedMsgpackSize(), encoded->size()) << ref.id;
+    const auto decoded = NodeRef::FromMsgpack(*encoded);
+    ASSERT_TRUE(decoded.ok()) << decoded.status();
+    EXPECT_EQ(*decoded, ref);
+
+    const NodeFragment fragment{.id = "ref_node", .data = ref, .seq = 9};
+    const auto fragment_bytes = fragment.ToMsgpack();
+    ASSERT_TRUE(fragment_bytes.ok()) << fragment_bytes.status();
+    EXPECT_EQ(fragment.EncodedMsgpackSize(), fragment_bytes->size()) << ref.id;
+    EXPECT_EQ(*NodeFragment::FromMsgpack(*fragment_bytes), fragment);
+  }
+
+  // Port and ActionMessage across fixarray/array16 and fixmap/map16 boundaries.
+  ActionMessage action{.id = "act_boundary", .name = "compute"};
+  for (size_t index = 0; index < 17; ++index) {
+    const Port port{.name = "in_" + std::to_string(index),
+                    .id = "node_" + std::to_string(index)};
+    const auto port_bytes = port.ToMsgpack();
+    ASSERT_TRUE(port_bytes.ok()) << port_bytes.status();
+    EXPECT_EQ(port.EncodedMsgpackSize(), port_bytes->size());
+    action.inputs.push_back(port);
+    action.outputs.push_back(Port{.name = "out_" + std::to_string(index),
+                                  .id = "out_node_" + std::to_string(index)});
+    action.headers.emplace("h_" + std::to_string(index),
+                           std::string(index * 20, 'h'));
+  }
+  const auto action_bytes = action.ToMsgpack();
+  ASSERT_TRUE(action_bytes.ok()) << action_bytes.status();
+  EXPECT_EQ(action.EncodedMsgpackSize(), action_bytes->size());
+  const auto decoded_action = ActionMessage::FromMsgpack(*action_bytes);
+  ASSERT_TRUE(decoded_action.ok()) << decoded_action.status();
+  EXPECT_EQ(*decoded_action, action);
+
+  // Full WireMessage combining fragments, actions, and headers.
+  const WireMessage full{
+      .node_fragments =
+          {
+              {.id = "f0",
+               .data =
+                   Chunk{.metadata = ChunkMetadata{.mimetype = "text/plain"},
+                         .data = std::string(70000, 'a')},
+               .seq = 0,
+               .continued = true},
+              {.id = "f1", .data = refs.back(), .seq = 1, .continued = false},
+          },
+      .actions = {action},
+      .headers = action.headers,
+  };
+  const auto full_bytes = full.ToMsgpack();
+  ASSERT_TRUE(full_bytes.ok()) << full_bytes.status();
+  EXPECT_EQ(full.EncodedMsgpackSize(), full_bytes->size());
+  const auto decoded_full = WireMessage::FromMsgpack(*full_bytes);
+  ASSERT_TRUE(decoded_full.ok()) << decoded_full.status();
+  EXPECT_EQ(*decoded_full, full);
 }
 
 }  // namespace

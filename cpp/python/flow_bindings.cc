@@ -30,6 +30,7 @@
 #include <absl/strings/str_cat.h>
 #include <absl/strings/str_join.h>
 #include <absl/types/span.h>
+#include <cmath>
 #include <nlohmann/json.hpp>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -58,6 +59,7 @@
 #include "a11/flow/values.h"
 #include "a11/flow/vocabulary.h"
 #include "a11/internal/environment.h"
+#include "a11/json_codec.h"
 #include "a11/net/wire_stream.h"
 #include "a11/service/session.h"
 #include "native_types.h"
@@ -558,6 +560,142 @@ py::object ValueToPython(const flow::Value& value) {
   return py::none();
 }
 
+flow::Value JsonToFlowValue(const nlohmann::json& value) {
+  switch (value.type()) {
+    case nlohmann::json::value_t::null:
+      return flow::Value::Null();
+    case nlohmann::json::value_t::boolean:
+      return flow::Value::Bool(value.get<bool>());
+    case nlohmann::json::value_t::number_integer:
+      return flow::Value::Integer(value.get<std::int64_t>());
+    case nlohmann::json::value_t::number_unsigned: {
+      const auto v = value.get<std::uint64_t>();
+      if (v <= static_cast<std::uint64_t>(
+                   std::numeric_limits<std::int64_t>::max())) {
+        return flow::Value::Integer(static_cast<std::int64_t>(v));
+      }
+      return flow::Value::Double(static_cast<double>(v));
+    }
+    case nlohmann::json::value_t::number_float:
+      return flow::Value::Double(value.get<double>());
+    case nlohmann::json::value_t::string:
+      return flow::Value::String(value.get_ref<const std::string&>());
+    case nlohmann::json::value_t::array: {
+      std::vector<flow::Value> items;
+      items.reserve(value.size());
+      for (const nlohmann::json& item : value) {
+        items.push_back(JsonToFlowValue(item));
+      }
+      return flow::Value::List(std::move(items));
+    }
+    case nlohmann::json::value_t::object: {
+      flow::Value::Pairs pairs;
+      pairs.reserve(value.size());
+      for (const auto& [k, item] : value.items()) {
+        pairs.emplace_back(k, JsonToFlowValue(item));
+      }
+      return flow::Value::Object(std::move(pairs));
+    }
+    default:
+      return flow::Value::Null();
+  }
+}
+
+bool IsPlainJsonFlowValue(const flow::Value& value) {
+  switch (value.kind()) {
+    case flow::Value::Kind::kNull:
+    case flow::Value::Kind::kBool:
+    case flow::Value::Kind::kInteger:
+    case flow::Value::Kind::kString:
+      return true;
+    case flow::Value::Kind::kDouble:
+      return std::isfinite(value.number());
+    case flow::Value::Kind::kList:
+      for (size_t i = 0; i < value.list_size(); ++i) {
+        if (!IsPlainJsonFlowValue(value.list_at(i))) {
+          return false;
+        }
+      }
+      return true;
+    case flow::Value::Kind::kObject:
+      for (const auto& [k, item] : value.pairs()) {
+        if (!IsPlainJsonFlowValue(item)) {
+          return false;
+        }
+      }
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Pure-C++ zero-GIL decode for built-in self-describing / bare JSON chunks
+// when the global Python SerializationRegistry has no user-registered codecs.
+std::optional<flow::Value> TryFastBuiltinFromChunk(const data::Chunk& chunk) {
+  if (!chunk.ref.empty() || chunk.HasObject()) {
+    return std::nullopt;
+  }
+  const std::string mimetype = chunk.GetMimetype();
+  if (mimetype == "text/plain") {
+    if (a11::IsValidUtf8(chunk.data)) {
+      return flow::Value::String(chunk.data);
+    }
+    return std::nullopt;
+  }
+  if (mimetype == "application/octet-stream") {
+    return flow::Value::Bytes(chunk.data);
+  }
+  if (mimetype == "application/json") {
+    absl::StatusOr<nlohmann::json> parsed =
+        a11::ParseJson(chunk.data, "chunk JSON");
+    if (parsed.ok()) {
+      return JsonToFlowValue(*parsed);
+    }
+    return std::nullopt;
+  }
+  return std::nullopt;
+}
+
+// Pure-C++ zero-GIL encode for built-in types when the global Python
+// SerializationRegistry has no user-registered codecs.
+std::optional<data::Chunk> TryFastBuiltinToChunk(const flow::Value& value,
+                                                 std::string_view mimetype) {
+  if (value.kind() == flow::Value::Kind::kString &&
+      (mimetype.empty() || mimetype == "text/plain")) {
+    data::Chunk chunk;
+    chunk.metadata.emplace();
+    chunk.metadata->mimetype = "text/plain";
+    chunk.data = value.text();
+    return chunk;
+  }
+  if (value.kind() == flow::Value::Kind::kBytes &&
+      (mimetype.empty() || mimetype == "application/octet-stream")) {
+    data::Chunk chunk;
+    chunk.metadata.emplace();
+    chunk.metadata->mimetype = "application/octet-stream";
+    chunk.data = value.text();
+    return chunk;
+  }
+  if ((mimetype.empty() || mimetype == "application/json") &&
+      value.kind() != flow::Value::Kind::kString &&
+      IsPlainJsonFlowValue(value)) {
+    data::Chunk chunk;
+    chunk.metadata.emplace();
+    chunk.metadata->mimetype = "application/json";
+    chunk.data = flow::JsonText(value);
+    return chunk;
+  }
+  if (mimetype == "application/json" &&
+      value.kind() == flow::Value::Kind::kString) {
+    data::Chunk chunk;
+    chunk.metadata.emplace();
+    chunk.metadata->mimetype = "application/json";
+    chunk.data = flow::JsonText(value);
+    return chunk;
+  }
+  return std::nullopt;
+}
+
 /// The three questions only the host can answer, answered by the interpreter.
 ///
 /// Calls into CPython from flow fibers with enough stack for interpreter
@@ -623,6 +761,12 @@ class PythonBridge : public flow::HostBridge {
                             data::StatusFromStatusChunk(chunk));
       return flow::StatusRecord(status);
     }
+    if (IsGlobalRegistryBuiltinOnly()) {
+      if (std::optional<flow::Value> fast = TryFastBuiltinFromChunk(chunk);
+          fast.has_value()) {
+        return *std::move(fast);
+      }
+    }
     const py::gil_scoped_acquire acquire;
     absl::Status from_registry;
     try {
@@ -650,6 +794,13 @@ class PythonBridge : public flow::HostBridge {
     if (value.native_status() != nullptr) {
       return data::MakeStatusChunk(*value.native_status());
     }
+    if (IsGlobalRegistryBuiltinOnly()) {
+      if (std::optional<data::Chunk> fast =
+              TryFastBuiltinToChunk(value, mimetype);
+          fast.has_value()) {
+        return *std::move(fast);
+      }
+    }
     const py::gil_scoped_acquire acquire;
     try {
       const py::object chunk = Registry().attr("to_local_chunk")(
@@ -675,6 +826,67 @@ class PythonBridge : public flow::HostBridge {
       absl::Span<const data::Chunk* const> chunks) override {
     std::vector<absl::StatusOr<flow::Value>> values;
     values.reserve(chunks.size());
+    if (IsGlobalRegistryBuiltinOnly()) {
+      std::vector<size_t> slow_indices;
+      for (size_t i = 0; i < chunks.size(); ++i) {
+        const data::Chunk* chunk = chunks[i];
+        if (data::IsStatusChunk(*chunk)) {
+          const auto status = data::StatusFromStatusChunk(*chunk);
+          if (status.ok()) {
+            values.emplace_back(flow::StatusRecord(*status));
+          } else {
+            values.emplace_back(status.status());
+          }
+          continue;
+        }
+        if (std::optional<flow::Value> fast = TryFastBuiltinFromChunk(*chunk);
+            fast.has_value()) {
+          values.emplace_back(*std::move(fast));
+          continue;
+        }
+        values.emplace_back(flow::Value::Null());
+        slow_indices.push_back(i);
+      }
+      if (slow_indices.empty()) {
+        return values;
+      }
+      const py::gil_scoped_acquire acquire;
+      py::object from_chunk;
+      try {
+        from_chunk = Registry().attr("from_chunk");
+      } catch (py::error_already_set& error) {
+        const absl::Status failed = StatusFromPythonException(error);
+        for (size_t idx : slow_indices) {
+          values[idx] = failed;
+        }
+        return values;
+      }
+      for (size_t idx : slow_indices) {
+        const data::Chunk* chunk = chunks[idx];
+        absl::Status from_registry;
+        try {
+          values[idx] = ValueFromPython(from_chunk(py::cast(*chunk)));
+          continue;
+        } catch (py::error_already_set& error) {
+          from_registry = StatusFromPythonException(error);
+        }
+        if (absl::IsNotFound(from_registry)) {
+          data::Chunk readable = *chunk;
+          const absl::Status materialized = readable.Materialize();
+          if (!materialized.ok()) {
+            values[idx] = materialized;
+            continue;
+          }
+          const std::string mimetype = chunk->GetMimetype();
+          values[idx] = absl::StartsWith(mimetype, "text/")
+                            ? flow::Value::String(readable.data)
+                            : flow::Value::Bytes(readable.data);
+        } else {
+          values[idx] = from_registry;
+        }
+      }
+      return values;
+    }
     const py::gil_scoped_acquire acquire;
     py::object from_chunk;
     try {
@@ -727,6 +939,49 @@ class PythonBridge : public flow::HostBridge {
       std::string_view mimetype) override {
     std::vector<absl::StatusOr<data::Chunk>> chunks;
     chunks.reserve(values.size());
+    if (IsGlobalRegistryBuiltinOnly()) {
+      std::vector<size_t> slow_indices;
+      for (size_t i = 0; i < values.size(); ++i) {
+        const flow::Value* value = values[i];
+        if (value->native_status() != nullptr) {
+          chunks.emplace_back(data::MakeStatusChunk(*value->native_status()));
+          continue;
+        }
+        if (std::optional<data::Chunk> fast =
+                TryFastBuiltinToChunk(*value, mimetype);
+            fast.has_value()) {
+          chunks.emplace_back(*std::move(fast));
+          continue;
+        }
+        chunks.emplace_back(data::Chunk{});
+        slow_indices.push_back(i);
+      }
+      if (slow_indices.empty()) {
+        return chunks;
+      }
+      const py::gil_scoped_acquire acquire;
+      py::object to_chunk;
+      try {
+        to_chunk = Registry().attr("to_local_chunk");
+      } catch (py::error_already_set& error) {
+        const absl::Status failed = StatusFromPythonException(error);
+        for (size_t idx : slow_indices) {
+          chunks[idx] = failed;
+        }
+        return chunks;
+      }
+      const std::string requested(mimetype);
+      for (size_t idx : slow_indices) {
+        const flow::Value* value = values[idx];
+        try {
+          chunks[idx] =
+              to_chunk(ValueToPython(*value), requested).cast<data::Chunk>();
+        } catch (py::error_already_set& error) {
+          chunks[idx] = StatusFromPythonException(error);
+        }
+      }
+      return chunks;
+    }
     const py::gil_scoped_acquire acquire;
     py::object to_chunk;
     try {

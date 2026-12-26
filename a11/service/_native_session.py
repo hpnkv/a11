@@ -42,6 +42,7 @@ from a11._native import SessionWithRecv
 
 # Native descriptors captured before ``attach_protocol`` overwrites them.
 _native_wait_done = Session.wait_done
+_native_session_setattr = Session.__setattr__
 _native_receive = SessionWithRecv.receive
 _native_receive_with_stream_id = SessionWithRecv.receive_with_stream_id
 
@@ -82,6 +83,11 @@ def _done(session: Session) -> _SessionDoneEvent:
 
 class _SessionProtocol:
     """Completion protocol shared by every native Session."""
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "dispatch_wire_message":
+            _native._mark_session_dispatch_override(self)
+        _native_session_setattr(self, name, value)
 
     @property
     def done(self) -> _SessionDoneEvent:

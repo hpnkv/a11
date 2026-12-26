@@ -166,15 +166,22 @@ async def test_http2_extended_connect_exposes_duplex_body_streams():
         assert head.status == 200
         assert ("x-transport", "nghttp2") in head.headers
 
+        # Exchange the first write before finishing to exercise true duplex
+        # streaming; then issue a second write and finish. A duplex body is a
+        # byte stream whose HTTP/2 DATA framing is not a message boundary, so
+        # back-to-back writes could otherwise coalesce into a single chunk
+        # before the echo handler sees them.
         stream.write(b"one")
+        first = b""
+        while len(first) < len(b"echo:one"):
+            chunk = await asyncio.wait_for(stream.read(), timeout=5)
+            assert chunk is not None
+            first += chunk
+        assert first == b"echo:one"
+
         stream.write(b"two")
         stream.finish()
-        # Joined, not compared chunk by chunk: a duplex body is a byte stream, and
-        # HTTP/2 DATA framing is not a message boundary. Two writes issued back to
-        # back may reach the peer as one frame -- which is what happens now that a
-        # write is posted to the loop rather than awaited -- and a proxy could
-        # re-frame them anyway. Order and bytes are the contract; chunking is not.
-        assert b"".join([chunk async for chunk in stream]) == b"echo:oneecho:two"
+        assert b"".join([chunk async for chunk in stream]) == b"echo:two"
         await asyncio.wait_for(stream.wait_done(), timeout=5)
     finally:
         if client is not None:

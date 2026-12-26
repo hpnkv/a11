@@ -99,6 +99,14 @@ _MIME_PART_RE = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z?*\[\]-]+$")
 _F = TypeVar("_F", bound=Callable[..., Any])
 _T = TypeVar("_T")
 _NEEDS_THREAD = object()
+_FAST_JSON_ENCODE = json.JSONEncoder(
+    ensure_ascii=False, allow_nan=False, separators=(",", ":")
+).encode
+_FAST_JSON_DECODE = json.loads
+_fast_make_chunk = _native._fast_make_chunk
+_fast_make_text_chunk = _native._fast_make_text_chunk
+_fast_chunk_decode_info = _native._fast_chunk_decode_info
+_PLAIN_JSON_TYPES = (dict, list, int, float, bool)
 
 
 def _status_boundary(fn: _F) -> _F:
@@ -552,8 +560,23 @@ class SerializationRegistry:
         #: Set only while register_defaults() runs, so the registrations it
         #: makes can be told apart from a caller's.
         self._registering_defaults = False
+        self._has_defaults = False
+        self._has_custom_codecs = False
         if register_defaults:
             self.register_defaults()
+
+    def _sync_global_builtin_flag(self) -> None:
+        if _global_serialization_registry is self:
+            _native._set_global_registry_builtin_only(
+                type(self) is SerializationRegistry
+                and self._has_defaults
+                and not self._has_custom_codecs
+            )
+
+    def _mark_custom_codec(self) -> None:
+        if not self._registering_defaults:
+            self._has_custom_codecs = True
+            self._sync_global_builtin_flag()
 
     def _invalidate_resolution_cache(self) -> None:
         """Forget memoized lookups.
@@ -583,6 +606,7 @@ class SerializationRegistry:
                 message="tag must be a non-empty string.",
             ).to_exception()
         self._set_type_tag(obj_type, tag, allow_shared=False)
+        self._mark_custom_codec()
         self._invalidate_resolution_cache()
 
     @_status_boundary
@@ -664,6 +688,7 @@ class SerializationRegistry:
             )
         )
         self._remember_type(obj_type)
+        self._mark_custom_codec()
         self._invalidate_resolution_cache()
 
     @_status_boundary
@@ -699,6 +724,7 @@ class SerializationRegistry:
             )
         )
         self._remember_type(obj_type)
+        self._mark_custom_codec()
         self._invalidate_resolution_cache()
 
     @_status_boundary
@@ -751,6 +777,7 @@ class SerializationRegistry:
             )
         )
         self._remember_type(obj_type)
+        self._mark_custom_codec()
         self._invalidate_resolution_cache()
 
     @_status_boundary
@@ -760,8 +787,10 @@ class SerializationRegistry:
         self._registering_defaults = True
         try:
             _register_default_serializers(self)
+            self._has_defaults = True
         finally:
             self._registering_defaults = False
+        self._sync_global_builtin_flag()
         self._invalidate_resolution_cache()
 
     def _register_builtin_pattern(
@@ -935,6 +964,21 @@ class SerializationRegistry:
         """Encode inline when a built-in serializer matches; else `_NEEDS_THREAD`."""
         if not isinstance(mimetype, str):
             return _NEEDS_THREAD
+        if not mimetype and self._has_defaults and not self._has_custom_codecs:
+            obj_type = type(obj)
+            if obj_type is str:
+                return _fast_make_text_chunk(obj)
+            if obj_type is bytes:
+                return _fast_make_chunk(BYTES_MIMETYPE, obj)
+            if obj is None:
+                return _fast_make_chunk(JSON_MIMETYPE, b"null")
+            if obj_type in _PLAIN_JSON_TYPES:
+                try:
+                    return _fast_make_chunk(
+                        JSON_MIMETYPE, _FAST_JSON_ENCODE(obj).encode("utf-8")
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    pass
         if isinstance(obj, Status) and (
             not mimetype or mimetype == _native.ACTION_STATUS_MIMETYPE
         ):
@@ -995,6 +1039,38 @@ class SerializationRegistry:
         obj_type: type | None = None,
     ) -> Any:
         """Decode inline when built-in deserializers cover `chunk`; else `_NEEDS_THREAD`."""
+        if (
+            not mimetype_patterns
+            and self._has_defaults
+            and not self._has_custom_codecs
+            and type(chunk) is types.Chunk
+        ):
+            info = _fast_chunk_decode_info(chunk)
+            if info is not None:
+                mime, raw = info
+                if mime == TEXT_MIMETYPE:
+                    if obj_type is None or obj_type is str:
+                        try:
+                            return raw.decode("utf-8")
+                        except UnicodeDecodeError:
+                            pass
+                elif mime == JSON_MIMETYPE:
+                    if obj_type is None:
+                        try:
+                            return _FAST_JSON_DECODE(raw)
+                        except (UnicodeDecodeError, json.JSONDecodeError, TypeError):
+                            pass
+                    elif obj_type in _PLAIN_JSON_TYPES or obj_type is str:
+                        try:
+                            decoded = _FAST_JSON_DECODE(raw)
+                        except (UnicodeDecodeError, json.JSONDecodeError, TypeError):
+                            pass
+                        else:
+                            if type(decoded) is obj_type:
+                                return decoded
+                elif mime == BYTES_MIMETYPE:
+                    if obj_type is None or obj_type is bytes:
+                        return raw
         if not self._resolves_to_builtin_deserializer(chunk, mimetype_patterns):
             return _NEEDS_THREAD
         return self.from_chunk(chunk, mimetype_patterns, obj_type)
@@ -1982,12 +2058,12 @@ def _coerce_target(
 
 def _serialize_json(obj: Any) -> bytes:
     try:
-        return json.dumps(
-            _to_wire(obj, binary=False),
-            ensure_ascii=False,
-            allow_nan=False,
-            separators=(",", ":"),
-        ).encode("utf-8")
+        try:
+            return _FAST_JSON_ENCODE(obj).encode("utf-8")
+        except TypeError:
+            return _FAST_JSON_ENCODE(_to_wire(obj, binary=False)).encode(
+                "utf-8"
+            )
     except StatusException:
         raise
     except (TypeError, ValueError, OverflowError) as exc:
@@ -2243,7 +2319,9 @@ def register_default_serializers(registry: SerializationRegistry) -> None:
     registry.register_defaults()
 
 
+_global_serialization_registry: SerializationRegistry | None = None
 _global_serialization_registry = SerializationRegistry(register_defaults=True)
+_global_serialization_registry._sync_global_builtin_flag()
 
 
 def get_global_serialization_registry() -> SerializationRegistry:
@@ -2263,3 +2341,8 @@ def set_global_serialization_registry(registry: SerializationRegistry) -> None:
         ).to_exception()
     global _global_serialization_registry
     _global_serialization_registry = registry
+    _native._set_global_registry_builtin_only(
+        type(registry) is SerializationRegistry
+        and registry._has_defaults
+        and not registry._has_custom_codecs
+    )

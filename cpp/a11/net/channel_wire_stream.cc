@@ -38,6 +38,7 @@
 #include "a11/net/byte_chunking.h"
 #include "a11/net/internal/binary_channel.h"
 #include "a11/net/internal/exception_guarded_callbacks.h"
+#include "a11/net/wire_compact.h"
 #include "a11/net/wire_stream.h"
 #include "a11/obs/span.h"
 #include "a11/obs/tracer.h"
@@ -102,6 +103,10 @@ struct ChannelWireStream::State {
   const WireStreamOptions options;
   const ChannelFramingOptions framing;
   ByteReassembler reassembler;
+  // Serialized by `sending == true` across DeliverClaimed and Sender.
+  CompactWireEncoder compact_encoder;
+  // Owned exclusively by the single Receiver fiber.
+  CompactWireDecoder compact_decoder;
   absl::Time deadline ABSL_GUARDED_BY(mu);
   absl::Time last_activity ABSL_GUARDED_BY(mu) = absl::Now();
   OnMessage on_message ABSL_GUARDED_BY(mu);
@@ -676,7 +681,10 @@ void ChannelWireStream::Sender(const std::shared_ptr<State>& state) {
       // An encode failure here aborts the stream, the same way a framing
       // failure below does. Structural problems were already rejected
       // synchronously by Validate() in Send(); anything left is internal.
-      absl::StatusOr<std::string> encoded = outbound.message.ToMsgpack();
+      absl::StatusOr<std::string> encoded =
+          state->framing.compact_envelopes
+              ? state->compact_encoder.Encode(outbound.message)
+              : outbound.message.ToMsgpack();
       if (!encoded.ok()) {
         Finish(state, encoded.status());
         return;
@@ -820,7 +828,9 @@ void ChannelWireStream::Receiver(const std::shared_ptr<State>& state) {
     // Capacity changes must also wake a transport waiting to admit a packet.
     state->room_cv.SignalAll();
     absl::StatusOr<data::WireMessage> message =
-        data::WireMessage::FromMsgpack(bytes);
+        state->framing.compact_envelopes
+            ? state->compact_decoder.Decode(bytes)
+            : data::WireMessage::FromMsgpack(bytes);
     if (!message.ok()) {
       ForceAbort(state, message.status());
       continue;
@@ -926,7 +936,10 @@ void ChannelWireStream::DeliverClaimed(const std::shared_ptr<State>& state,
   // the same treatment of a failure: abort the stream.
   absl::Status failure;
   {
-    absl::StatusOr<std::string> encoded = message.ToMsgpack();
+    absl::StatusOr<std::string> encoded =
+        state->framing.compact_envelopes
+            ? state->compact_encoder.Encode(message)
+            : message.ToMsgpack();
     if (!encoded.ok()) {
       failure = encoded.status();
     } else {
@@ -1007,7 +1020,10 @@ void ChannelWireStream::ForceAbort(const std::shared_ptr<State>& state,
       // Encoded here only to find out whether it can be, since failing to
       // build the abort frame means there is nothing to send and the stream
       // should just finish. The sender encodes it again for real.
-      if (message.ToMsgpack().ok()) {
+      const bool encodable = state->framing.compact_envelopes
+                                 ? message.Validate().ok()
+                                 : message.ToMsgpack().ok();
+      if (encodable) {
         state->outgoing.push_back(
             State::Outbound{.message = std::move(message),
                             .end = End::kAbort,

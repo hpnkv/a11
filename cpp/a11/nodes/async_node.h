@@ -44,6 +44,7 @@
 #include <utility>
 #include <vector>
 
+#include <absl/base/nullability.h>
 #include <absl/base/thread_annotations.h>
 #include <absl/status/status.h>
 #include <absl/status/status_macros.h>
@@ -59,7 +60,11 @@
 #include "a11/stores/chunk_store.h"
 #include "a11/stores/chunk_store_reader.h"
 #include "a11/stores/chunk_store_writer.h"
-#include "thread/boost_primitives.h"
+#include "thread/internal/spinlock.h"
+
+namespace a11::stores {
+class LocalChunkStore;
+}  // namespace a11::stores
 
 namespace a11::net {
 class WireStream;
@@ -115,6 +120,7 @@ struct FinalizeOptions {
 class AsyncNode : public std::enable_shared_from_this<AsyncNode>,
                   public a11::Factory<AsyncNode> {
   friend class a11::Factory<AsyncNode>;
+  friend class NodeMap;
 
  public:
   using a11::Factory<AsyncNode>::Create;
@@ -141,7 +147,7 @@ class AsyncNode : public std::enable_shared_from_this<AsyncNode>,
       stores::ChunkStoreReaderOptions reader_options = {},
       stores::ChunkStoreWriterOptions writer_options = {});
 
-  ~AsyncNode() = default;
+  ~AsyncNode();
 
   AsyncNode(const AsyncNode&) = delete;
   AsyncNode& operator=(const AsyncNode&) = delete;
@@ -161,6 +167,19 @@ class AsyncNode : public std::enable_shared_from_this<AsyncNode>,
    *   provides.
    */
   [[nodiscard]] std::shared_ptr<stores::ChunkStore> GetChunkStore() const;
+
+  /**
+   * @brief Configure how long the backing chunk store retains delivered
+   *   fragments.
+   * @param policy The retention policy to apply to the underlying store.
+   */
+  void SetRetentionPolicy(stores::RetentionPolicy policy);
+
+  /**
+   * @brief Return the active retention policy of the backing chunk store.
+   * @return The retention policy currently configured on the store.
+   */
+  [[nodiscard]] stores::RetentionPolicy GetRetentionPolicy() const;
 
   /**
    * @brief Return the registry used to (de)serialize typed values.
@@ -316,26 +335,18 @@ class AsyncNode : public std::enable_shared_from_this<AsyncNode>,
   requires data::HasSerialTypeTag<T> a11::Future<std::uint32_t> PutObject(
       T value, std::string_view mimetype,
       std::optional<std::uint32_t> seq = std::nullopt, bool final = false) {
-    std::shared_ptr<data::SerializationRegistry> registry;
-    {
-      thread::MutexLock lock(&mu_);
-      registry = serialization_registry_;
-    }
-    return PutChunk(
-        data::MakeChunkObject<T>(std::move(value), data::SerialTypeTag<T>(),
-                                 std::string(mimetype), registry),
-        seq, final);
+    return PutChunk(data::MakeChunkObject<T>(
+                        std::move(value), data::SerialTypeTag<T>(),
+                        std::string(mimetype), serialization_registry()),
+                    seq, final);
   }
 
   template <typename T>
   a11::Future<std::uint32_t> Put(
       const T& value, std::optional<std::uint32_t> seq = std::nullopt,
       bool final = false, std::string_view mimetype = {}) {
-    std::shared_ptr<data::SerializationRegistry> registry;
-    {
-      thread::MutexLock lock(&mu_);
-      registry = serialization_registry_;
-    }
+    std::shared_ptr<data::SerializationRegistry> registry =
+        serialization_registry();
     absl::StatusOr<data::Chunk> chunk = registry->ToChunk<T>(value, mimetype);
     if (!chunk.ok()) {
       return a11::FailedFuture<std::uint32_t>(chunk.status());
@@ -389,11 +400,8 @@ class AsyncNode : public std::enable_shared_from_this<AsyncNode>,
    */
   template <typename T>
   a11::Task Finalize(const T& value, FinalizeOptions options = {}) {
-    std::shared_ptr<data::SerializationRegistry> registry;
-    {
-      thread::MutexLock lock(&mu_);
-      registry = serialization_registry_;
-    }
+    std::shared_ptr<data::SerializationRegistry> registry =
+        serialization_registry();
     absl::StatusOr<data::Chunk> chunk =
         registry->ToChunk<T>(value, options.mimetype);
     if (!chunk.ok()) {
@@ -462,115 +470,94 @@ class AsyncNode : public std::enable_shared_from_this<AsyncNode>,
   a11::Future<std::optional<T>> NextObject(
       absl::Duration timeout = absl::InfiniteDuration(),
       std::vector<std::string> mimetype_patterns = {}) {
-    std::optional<data::NodeFragment> ready_fragment;
-    if (timeout >= absl::ZeroDuration() ||
-        timeout == absl::InfiniteDuration()) {
-      if (std::optional<absl::StatusOr<std::optional<data::NodeFragment>>>
-              ready = TryNextLogicalFragmentSync();
-          ready.has_value()) {
-        if (!ready->ok()) {
-          return a11::FailedFuture<std::optional<T>>(ready->status());
-        }
-        if (!(*ready)->has_value()) {
-          return a11::CompletedFuture<std::optional<T>>(std::nullopt);
-        }
-        absl::StatusOr<const data::Chunk*> chunk = (**ready)->GetChunk();
-        if (!chunk.ok()) {
-          return a11::FailedFuture<std::optional<T>>(chunk.status());
-        }
-        if ((*chunk)->HasObject()) {
-          if constexpr (data::HasSerialTypeTag<T>) {
-            if (std::optional<T> taken =
-                    data::TryTakeObject<T>(**chunk, data::SerialTypeTag<T>());
-                taken.has_value()) {
-              return a11::CompletedFuture<std::optional<T>>(std::move(taken));
-            }
-          }
-        } else if ((*chunk)->IsNull()) {
-          if ((**ready)->continued) {
-            return a11::FailedFuture<std::optional<T>>(
-                absl::FailedPreconditionError(
-                    "A null stream marker must be final"));
-          }
-          return a11::CompletedFuture<std::optional<T>>(std::nullopt);
-        }
-        ready_fragment = std::move(**ready);
+    if (timeout < absl::ZeroDuration() && timeout != absl::InfiniteDuration()) {
+      return a11::FailedFuture<std::optional<T>>(absl::InvalidArgumentError(
+          "timeout must be non-negative or infinite"));
+    }
+    if (std::optional<absl::StatusOr<std::optional<data::NodeFragment>>> ready =
+            TryNextLogicalFragmentSync();
+        ready.has_value()) {
+      if (!ready->ok()) {
+        return a11::FailedFuture<std::optional<T>>(ready->status());
       }
+      if (!(*ready)->has_value()) {
+        return a11::CompletedFuture<std::optional<T>>(std::nullopt);
+      }
+      std::shared_ptr<data::SerializationRegistry> registry;
+      return a11::CompletedFuture<std::optional<T>>(
+          DecodeLogicalFragment<T>(***ready, &registry, mimetype_patterns));
     }
 
     std::shared_ptr<AsyncNode> self = shared_from_this();
-    return a11::Submit<std::optional<T>>(
-        [self = std::move(self), timeout,
-         mimetype_patterns = std::move(mimetype_patterns),
-         ready_fragment = std::move(
-             ready_fragment)]() mutable -> absl::StatusOr<std::optional<T>> {
-          // Raw, so a chunk carrying a value still is one when it gets here.
-          // NextFragment() would have materialised it, which is right for every
-          // caller that wants bytes and is exactly what this one does not.
-          absl::StatusOr<std::optional<data::NodeFragment>> fragment =
-              ready_fragment.has_value()
-                  ? absl::StatusOr<std::optional<data::NodeFragment>>(
-                        std::move(ready_fragment))
-                  : self->NextLogicalFragment(timeout).Await();
+    return a11::Then(
+        NextLogicalFragmentSlow(timeout),
+        [self = std::move(self),
+         mimetype_patterns = std::move(mimetype_patterns)](
+            const absl::StatusOr<std::optional<data::NodeFragment>>& fragment)
+            -> absl::StatusOr<std::optional<T>> {
           if (!fragment.ok()) {
             return fragment.status();
           }
           if (!fragment->has_value()) {
             return std::nullopt;
           }
-          absl::StatusOr<const data::Chunk*> chunk = (*fragment)->GetChunk();
-          if (!chunk.ok()) {
-            return chunk.status();
-          }
-          // The fast path: the producer put a T and this reader wants a T, so
-          // nothing was encoded and nothing is decoded. Guarded by the tag, not
-          // by type identity -- see a11::data::ChunkObject.
-          if ((*chunk)->HasObject()) {
-            // `if constexpr`, because NextObject is instantiated for types with
-            // no tag at all -- a JSON-native value, a bare string -- and those
-            // simply have no fast path to take.
-            if constexpr (data::HasSerialTypeTag<T>) {
-              if (std::optional<T> taken =
-                      data::TryTakeObject<T>(**chunk, data::SerialTypeTag<T>());
-                  taken.has_value()) {
-                return taken;
-              }
-            }
-            // Carrying something else. Fall through to the bytes, which means
-            // producing them now: a reader asking for a different type than the
-            // producer wrote is exactly when the wire format earns its keep.
-            data::Chunk materialised = **chunk;
-            ABSL_RETURN_IF_ERROR(materialised.Materialize());
-            std::shared_ptr<data::SerializationRegistry> registry;
-            {
-              thread::MutexLock lock(&self->mu_);
-              registry = self->serialization_registry_;
-            }
-            absl::StatusOr<T> value =
-                registry->FromChunk<T>(materialised, mimetype_patterns);
-            if (!value.ok()) {
-              return value.status();
-            }
-            return std::optional<T>(std::move(*value));
-          }
-          if ((*chunk)->IsNull()) {
-            if ((*fragment)->continued) {
-              return absl::FailedPreconditionError(
-                  "A null stream marker must be final");
-            }
-            return std::nullopt;
-          }
           std::shared_ptr<data::SerializationRegistry> registry;
-          {
-            thread::MutexLock lock(&self->mu_);
-            registry = self->serialization_registry_;
+          return self->DecodeLogicalFragment<T>(**fragment, &registry,
+                                                mimetype_patterns);
+        });
+  }
+
+  /**
+   * @brief Read and deserialize up to `limit` values in a single await.
+   *
+   * Returns all currently available values (up to `limit`) synchronously when
+   * buffered, waiting only when nothing is available. Stops cleanly at end of
+   * stream or a final null marker, returning an empty vector once EOF is
+   * reached.
+   *
+   * @tparam T The type to deserialize into.
+   * @param limit Maximum number of values to return. Must be positive.
+   * @param timeout How long to wait when no values are buffered.
+   * @param mimetype_patterns Optional MIME patterns constraining which
+   *   encodings are accepted.
+   * @return An awaitable resolving to the decoded values, or an empty vector
+   *   at end of stream.
+   */
+  template <typename T>
+  a11::Future<std::vector<T>> NextObjects(
+      size_t limit, absl::Duration timeout = absl::InfiniteDuration(),
+      std::vector<std::string> mimetype_patterns = {}) {
+    if (limit == 0) {
+      return a11::FailedFuture<std::vector<T>>(
+          absl::InvalidArgumentError("Logical read limit must be positive"));
+    }
+    if (timeout < absl::ZeroDuration() && timeout != absl::InfiniteDuration()) {
+      return a11::FailedFuture<std::vector<T>>(absl::InvalidArgumentError(
+          "timeout must be non-negative or infinite"));
+    }
+    if (std::optional<
+            absl::StatusOr<std::vector<std::optional<data::NodeFragment>>>>
+            ready = TryNextLogicalFragmentsSync(limit);
+        ready.has_value()) {
+      if (!ready->ok()) {
+        return a11::FailedFuture<std::vector<T>>(ready->status());
+      }
+      return a11::CompletedFuture<std::vector<T>>(
+          DecodeLogicalFragments<T>(**ready, mimetype_patterns));
+    }
+
+    std::shared_ptr<AsyncNode> self = shared_from_this();
+    return a11::Then(
+        NextLogicalFragmentsSlow(limit, timeout),
+        [self = std::move(self),
+         mimetype_patterns = std::move(mimetype_patterns)](
+            const absl::StatusOr<
+                std::vector<std::optional<data::NodeFragment>>>& batch)
+            -> absl::StatusOr<std::vector<T>> {
+          if (!batch.ok()) {
+            return batch.status();
           }
-          absl::StatusOr<T> value =
-              registry->FromChunk<T>(**chunk, mimetype_patterns);
-          if (!value.ok()) {
-            return value.status();
-          }
-          return std::optional<T>(std::move(*value));
+          return self->DecodeLogicalFragments<T>(*batch, mimetype_patterns);
         });
   }
 
@@ -662,10 +649,153 @@ class AsyncNode : public std::enable_shared_from_this<AsyncNode>,
       stores::ChunkStoreReaderOptions options) const;
 
  private:
+  template <typename T>
+  absl::StatusOr<std::optional<T>> DecodeLogicalFragment(
+      const data::NodeFragment& fragment,
+      std::shared_ptr<data::SerializationRegistry>* absl_nonnull
+          cached_registry,
+      const std::vector<std::string>& mimetype_patterns) const {
+    absl::StatusOr<const data::Chunk*> chunk = fragment.GetChunk();
+    if (!chunk.ok()) {
+      return chunk.status();
+    }
+    // The fast path: the producer put a T and this reader wants a T, so
+    // nothing was encoded and nothing is decoded. Guarded by the tag, not
+    // by type identity -- see a11::data::ChunkObject.
+    if ((*chunk)->HasObject()) {
+      // `if constexpr`, because NextObject is instantiated for types with
+      // no tag at all -- a JSON-native value, a bare string -- and those
+      // simply have no fast path to take.
+      if constexpr (data::HasSerialTypeTag<T>) {
+        if (std::optional<T> taken =
+                data::TryTakeObject<T>(**chunk, data::SerialTypeTag<T>());
+            taken.has_value()) {
+          return taken;
+        }
+      }
+      // Carrying something else. Fall through to the bytes, which means
+      // producing them now: a reader asking for a different type than the
+      // producer wrote is exactly when the wire format earns its keep.
+      data::Chunk materialised = **chunk;
+      ABSL_RETURN_IF_ERROR(materialised.Materialize());
+      if (*cached_registry == nullptr) {
+        *cached_registry = serialization_registry();
+      }
+      if (*cached_registry == nullptr) {
+        return absl::FailedPreconditionError(
+            "SerializationRegistry must not be null");
+      }
+      absl::StatusOr<T> value =
+          (*cached_registry)->FromChunk<T>(materialised, mimetype_patterns);
+      if (!value.ok()) {
+        return value.status();
+      }
+      return std::optional<T>(std::move(*value));
+    }
+    if ((*chunk)->IsNull()) {
+      if (fragment.continued) {
+        return absl::FailedPreconditionError(
+            "A null stream marker must be final");
+      }
+      return std::nullopt;
+    }
+    if (*cached_registry == nullptr) {
+      *cached_registry = serialization_registry();
+    }
+    if (*cached_registry == nullptr) {
+      return absl::FailedPreconditionError(
+          "SerializationRegistry must not be null");
+    }
+    absl::StatusOr<T> value =
+        (*cached_registry)->FromChunk<T>(**chunk, mimetype_patterns);
+    if (!value.ok()) {
+      return value.status();
+    }
+    return std::optional<T>(std::move(*value));
+  }
+
+  template <typename T>
+  absl::StatusOr<std::vector<T>> DecodeLogicalFragments(
+      const std::vector<std::optional<data::NodeFragment>>& batch,
+      const std::vector<std::string>& mimetype_patterns) const {
+    std::vector<T> values;
+    if (!batch.empty()) {
+      const size_t expected =
+          batch.back().has_value() ? batch.size() : batch.size() - 1;
+      values.reserve(expected);
+    }
+    std::shared_ptr<data::SerializationRegistry> registry;
+    for (const std::optional<data::NodeFragment>& item : batch) {
+      if (!item.has_value()) {
+        break;
+      }
+      absl::StatusOr<std::optional<T>> decoded =
+          DecodeLogicalFragment<T>(*item, &registry, mimetype_patterns);
+      if (!decoded.ok()) {
+        return decoded.status();
+      }
+      if (!decoded->has_value()) {
+        break;
+      }
+      values.push_back(std::move(**decoded));
+    }
+    return values;
+  }
+
+  struct SlowState;
+
+  static constexpr std::uint32_t kLogicalStarted = 1U << 0;
+  static constexpr std::uint32_t kLogicalEnded = 1U << 1;
+  static constexpr std::uint32_t kLogicalSawFinal = 1U << 2;
+  static constexpr std::uint32_t kLogicalEscalatedFromZero = 1U << 3;
+  static constexpr std::uint32_t kDirectWriterStarted = 1U << 4;
+  static constexpr std::uint32_t kDirectWriterClosed = 1U << 5;
+  static constexpr std::uint32_t kDirectWriterCancelled = 1U << 6;
+  static constexpr std::uint32_t kHasDirectWriterStatus = 1U << 7;
+  static constexpr std::uint32_t kHasDirectWriterAbortStatus = 1U << 8;
+
+  static absl::StatusOr<std::shared_ptr<AsyncNode>> CreateSharedLocal(
+      std::shared_ptr<stores::LocalChunkStore> store);
+  static absl::StatusOr<std::shared_ptr<AsyncNode>> CreateSharedWithMapKey(
+      std::shared_ptr<stores::ChunkStore> store, std::string map_key);
+  [[nodiscard]] std::string_view NodeMapKey() const;
+
+  SlowState* absl_nonnull EnsureSlowLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  [[nodiscard]] const stores::ChunkStoreReaderOptions& ReaderOptionsLocked()
+      const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  [[nodiscard]] const stores::ChunkStoreWriterOptions& WriterOptionsLocked()
+      const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+
+  [[nodiscard]] bool HasFlagLocked(std::uint32_t flag) const
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    return (flags_ & flag) != 0;
+  }
+
+  void SetDirectWriterStatusLocked(absl::Status status)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    direct_writer_status_ = std::move(status);
+    flags_ |= kHasDirectWriterStatus;
+  }
+
+  void SetDirectWriterAbortStatusLocked(absl::Status status)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
+    direct_writer_abort_status_ = std::move(status);
+    flags_ |= kHasDirectWriterAbortStatus;
+  }
+
   absl::StatusOr<std::shared_ptr<stores::LogicalChunkStoreReader>>
   logical_reader();
+  bool FlushPendingWriterForSyncRead();
+  [[nodiscard]] bool ShouldConsumeEscalatedLogical() const;
   std::optional<absl::StatusOr<std::optional<data::NodeFragment>>>
-  TryNextLogicalFragmentSync();
+  TryNextLogicalFragmentSync(std::optional<std::uint32_t>* absl_nullable
+                                 deferred_consume_seq = nullptr);
+  std::optional<absl::StatusOr<std::vector<std::optional<data::NodeFragment>>>>
+  TryNextLogicalFragmentsSync(size_t limit);
+  a11::Future<std::optional<data::NodeFragment>> NextLogicalFragmentSlow(
+      absl::Duration timeout);
+  a11::Future<std::vector<std::optional<data::NodeFragment>>>
+  NextLogicalFragmentsSlow(size_t limit, absl::Duration timeout);
   [[nodiscard]] bool CanUseDirectWriteLocked() const
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   absl::StatusOr<std::uint32_t> RunDirectPutSync(
@@ -676,38 +806,24 @@ class AsyncNode : public std::enable_shared_from_this<AsyncNode>,
   AsyncNode(std::shared_ptr<stores::ChunkStore> store,
             std::shared_ptr<data::SerializationRegistry> registry,
             stores::ChunkStoreReaderOptions reader_options,
-            stores::ChunkStoreWriterOptions writer_options)
-      : store_(std::move(store)),
-        serialization_registry_(std::move(registry)),
-        reader_options_(reader_options),
-        writer_options_(writer_options) {}
+            stores::ChunkStoreWriterOptions writer_options,
+            bool store_is_local = false, std::string map_key = {});
 
   absl::Status Initialize();
 
   const std::shared_ptr<stores::ChunkStore> store_;
-  mutable thread::Mutex mu_;
-  std::shared_ptr<data::SerializationRegistry> serialization_registry_
-      ABSL_GUARDED_BY(mu_);
-  stores::ChunkStoreReaderOptions reader_options_ ABSL_GUARDED_BY(mu_);
-  stores::ChunkStoreWriterOptions writer_options_ ABSL_GUARDED_BY(mu_);
-  std::shared_ptr<stores::ChunkStoreReader> reader_ ABSL_GUARDED_BY(mu_);
-  std::shared_ptr<stores::LogicalChunkStoreReader> logical_reader_
-      ABSL_GUARDED_BY(mu_);
-  std::shared_ptr<stores::ChunkStoreWriter> writer_ ABSL_GUARDED_BY(mu_);
   std::weak_ptr<NodeMap> owner_ ABSL_GUARDED_BY(mu_);
-  bool logical_started_ ABSL_GUARDED_BY(mu_) = false;
-  bool logical_ended_ ABSL_GUARDED_BY(mu_) = false;
-  bool logical_saw_final_ ABSL_GUARDED_BY(mu_) = false;
+  std::unique_ptr<SlowState> slow_ ABSL_GUARDED_BY(mu_);
   std::uint64_t logical_position_ ABSL_GUARDED_BY(mu_) = 0;
   std::uint64_t logical_emitted_ ABSL_GUARDED_BY(mu_) = 0;
-  std::string logical_mimetype_ ABSL_GUARDED_BY(mu_);
   absl::Status logical_status_ ABSL_GUARDED_BY(mu_) = absl::OkStatus();
-  bool direct_writer_started_ ABSL_GUARDED_BY(mu_) = false;
-  bool direct_writer_closed_ ABSL_GUARDED_BY(mu_) = false;
-  bool direct_writer_cancelled_ ABSL_GUARDED_BY(mu_) = false;
-  size_t direct_writes_in_flight_ ABSL_GUARDED_BY(mu_) = 0;
-  std::optional<absl::Status> direct_writer_status_ ABSL_GUARDED_BY(mu_);
-  std::optional<absl::Status> direct_writer_abort_status_ ABSL_GUARDED_BY(mu_);
+  absl::Status direct_writer_status_ ABSL_GUARDED_BY(mu_) = absl::OkStatus();
+  absl::Status direct_writer_abort_status_ ABSL_GUARDED_BY(mu_) =
+      absl::OkStatus();
+  mutable thread::internal::SpinLock mu_;
+  std::uint32_t flags_ ABSL_GUARDED_BY(mu_) = 0;
+  std::uint32_t direct_writes_in_flight_ ABSL_GUARDED_BY(mu_) = 0;
+  const bool store_is_local_ = false;
 };
 
 }  // namespace a11::nodes

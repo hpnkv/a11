@@ -50,6 +50,9 @@ struct ChannelFramingOptions {
   size_t split_size = 64 * 1024;     ///< Maximum encoded channel packet size.
   size_t max_pending_messages = 64;  ///< Incomplete inbound message limit.
   size_t max_pending_bytes = 64 * 1024 * 1024;  ///< Pending inbound byte limit.
+  /// Opt-in compact session-scoped wire envelopes (requires both peers to opt
+  /// in over an ordered transport). Defaults to false for wire compatibility.
+  bool compact_envelopes = false;
 
   /// Validate the framing limits before a transport starts.
   absl::Status Validate() const;

@@ -43,36 +43,36 @@ class LocalChunkStore(_native.ChunkStore):
         if type(self) is LocalChunkStore:
             setattr(self, NATIVE_STORE_ATTRIBUTE, self._impl)
 
-    async def get(
+    def get(
         self,
         seq: int,
         deadline: timing.Time | None = timing.infinite_future(),
-    ) -> types.NodeFragment:
+    ):
         """Wait for and return the fragment at sequence number ``seq``.
 
         Use a [ChunkStoreReader][a11.stores.chunk_store_reader.ChunkStoreReader]
         for ordinary sequential reads; direct lookup is useful for
         replay, inspection, and custom retention logic.
         """
-        return await self._impl.get(seq, deadline)
+        return self._impl._fast_get(seq, deadline)
 
-    async def get_by_arrival_order(
+    def get_by_arrival_order(
         self,
         arrival_order: int,
         deadline: timing.Time | None = timing.infinite_future(),
-    ) -> types.NodeFragment:
+    ):
         """Wait for a fragment by its zero-based ingestion order.
 
         Arrival order can differ from sequence order when fragments reach a
         store out of order.
         """
-        return await self._impl.get_by_arrival_order(arrival_order, deadline)
+        return self._impl._fast_get_by_arrival_order(arrival_order, deadline)
 
-    async def next(
+    def next(
         self,
         deadline: timing.Time | None = timing.infinite_future(),
         limit: int = 1,
-    ) -> list[types.NodeFragment | None]:
+    ):
         """Read from the store's shared logical-sequence cursor.
 
         The cursor advances through sequence numbers 0, 1, 2, and so on,
@@ -81,41 +81,43 @@ class LocalChunkStore(_native.ChunkStore):
         most agent code should let ``ChunkStoreReader`` manage this cursor,
         buffering, ordering, and end-of-stream handling.
         """
-        return await self._impl.next(deadline, limit)
+        return self._impl._fast_next(deadline, limit)
 
-    async def put(self, fragment: types.NodeFragment) -> int:
+    def put(self, fragment: types.NodeFragment):
         """Append one fragment and return its accepted sequence number."""
-        return await self._impl.put(fragment)
+        return self._impl._fast_put(fragment)
 
-    async def put_many(
+    def put_many(
         self, fragments: Sequence[types.NodeFragment]
-    ) -> list[int]:
+    ):
         """Append a batch and return sequence numbers in matching order."""
-        return await self._impl.put_many(list(fragments))
+        return self._impl._fast_put_many(
+            fragments if type(fragments) is list else list(fragments)
+        )
 
-    async def clear_data(self, seq: int) -> types.NodeFragment:
+    def clear_data(self, seq: int):
         """Discard one stored payload while retaining its sequence slot.
 
         This supports ``pop_chunks`` readers and retention policies without
         changing the ordering metadata seen by other readers.
         """
-        return await self._impl.clear_data(seq)
+        return self._impl._fast_clear_data(seq)
 
-    async def get_seq_for_arrival_order(self, arrival_order: int) -> int:
+    def get_seq_for_arrival_order(self, arrival_order: int):
         """Translate a zero-based ingestion position to its sequence number."""
-        return await self._impl.get_seq_for_arrival_order(arrival_order)
+        return self._impl._fast_get_seq_for_arrival_order(arrival_order)
 
-    async def get_final_seq(self) -> int | None:
+    def get_final_seq(self):
         """Return the logical final sequence, if a final fragment was written.
 
         Finality and closure are independent: closing writes does not create a
         final sequence, and writing a final fragment does not close the store.
         """
-        return await self._impl.get_final_seq()
+        return self._impl._fast_get_final_seq()
 
-    async def get_write_status(self) -> Status | None:
+    def get_write_status(self):
         """Observe write closure without consuming fragments."""
-        return await self._impl.get_write_status()
+        return self._impl._fast_get_write_status()
 
     async def close_writes_with_status(
         self,
@@ -135,9 +137,9 @@ class LocalChunkStore(_native.ChunkStore):
         self._status = returned
         return returned
 
-    async def size(self) -> int:
+    def size(self):
         """Return the number of fragment slots currently held in memory."""
-        return await self._impl.size()
+        return self._impl._fast_size()
 
     def get_id(self) -> types.NameString:
         """Return the node id whose fragment log this store backs."""

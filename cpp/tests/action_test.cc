@@ -15,15 +15,18 @@
 #include "a11/actions/action.h"
 
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
 #include <variant>
 
+#include <absl/base/nullability.h>
 #include <absl/cleanup/cleanup.h>
 #include <absl/status/status.h>
 #include <absl/status/status_macros.h>
 #include <absl/status/statusor.h>
+#include <absl/strings/str_cat.h>
 #include <absl/time/clock.h>
 #include <absl/time/time.h>
 #include <gtest/gtest.h>
@@ -38,6 +41,7 @@
 #include "a11/concurrency/semaphore.h"
 #include "a11/data/types.h"
 #include "a11/net/in_process_wire_stream.h"
+#include "a11/net/wire_stream.h"
 #include "a11/nodes/async_node.h"
 #include "a11/nodes/node_map.h"
 #include "a11/service/session.h"
@@ -1152,6 +1156,540 @@ TEST(ActionTest, GetHandlerPreservesCallableTargetType) {
   const auto* target = handler->target<TaggedHandler>();
   ASSERT_NE(target, nullptr);
   EXPECT_EQ(target->tag, 99);
+}
+
+class CountingWireStream final : public net::WireStream {
+ public:
+  explicit CountingWireStream(std::shared_ptr<net::WireStream> inner)
+      : inner_(std::move(inner)) {}
+
+  bool PreservesObjects() const override { return inner_->PreservesObjects(); }
+
+  absl::Status Send(data::WireMessage message) override {
+    send_count_.fetch_add(1, std::memory_order_relaxed);
+    return inner_->Send(std::move(message));
+  }
+
+  a11::Task Start(net::OnMessage on_message, net::OnDone on_done) override {
+    return inner_->Start(std::move(on_message), std::move(on_done));
+  }
+
+  a11::Task Accept(net::OnMessage on_message, net::OnDone on_done) override {
+    return inner_->Accept(std::move(on_message), std::move(on_done));
+  }
+
+  absl::Status HalfClose(data::ByteMap trailers) override {
+    return inner_->HalfClose(std::move(trailers));
+  }
+
+  a11::Task DrainOutgoingMessages() override {
+    return inner_->DrainOutgoingMessages();
+  }
+
+  absl::Status Abort(absl::Status status) override {
+    return inner_->Abort(std::move(status));
+  }
+
+  absl::Status SetDeadline(absl::Time deadline) override {
+    return inner_->SetDeadline(deadline);
+  }
+
+  absl::Time deadline() const override { return inner_->deadline(); }
+
+  absl::Status GetStatus() const override { return inner_->GetStatus(); }
+
+  std::optional<data::ByteMap> GetTrailers() const override {
+    return inner_->GetTrailers();
+  }
+
+  std::string GetId() const override { return inner_->GetId(); }
+
+  void* absl_nullable GetImpl() const override { return inner_->GetImpl(); }
+
+  [[nodiscard]] size_t send_count() const {
+    return send_count_.load(std::memory_order_relaxed);
+  }
+
+ private:
+  std::shared_ptr<net::WireStream> inner_;
+  std::atomic<size_t> send_count_{0};
+};
+
+ActionHandler SyncEchoHandler() {
+  return [](std::shared_ptr<Action> action) -> a11::Task {
+    absl::StatusOr<std::shared_ptr<nodes::AsyncNode>> input =
+        action->GetInput("input");
+    if (!input.ok()) {
+      return a11::FailedTask(input.status());
+    }
+    a11::Future<std::optional<data::Chunk>> chunk_future =
+        (*input)->NextChunk();
+    if (!chunk_future.IsReady()) {
+      return a11::SubmitTask(
+          [action = std::move(action),
+           chunk_future = std::move(chunk_future)]() mutable -> absl::Status {
+            ABSL_ASSIGN_OR_RETURN(std::optional<data::Chunk> chunk,
+                                  chunk_future.Await());
+            if (!chunk.has_value()) {
+              return absl::FailedPreconditionError("echo input ended early");
+            }
+            ABSL_ASSIGN_OR_RETURN(std::shared_ptr<nodes::AsyncNode> output,
+                                  action->GetOutput("output"));
+            return output->Finalize(std::move(*chunk), {.wait = true})
+                .Await()
+                .status();
+          });
+    }
+    absl::StatusOr<std::optional<data::Chunk>> chunk = chunk_future.Await();
+    if (!chunk.ok()) {
+      return a11::FailedTask(chunk.status());
+    }
+    if (!chunk->has_value()) {
+      return a11::FailedTask(
+          absl::FailedPreconditionError("echo input ended early"));
+    }
+    absl::StatusOr<std::shared_ptr<nodes::AsyncNode>> output =
+        action->GetOutput("output");
+    if (!output.ok()) {
+      return a11::FailedTask(output.status());
+    }
+    return (*output)->Finalize(std::move(**chunk), {.wait = true});
+  };
+}
+
+TEST(ActionTest, CoalescedUnaryCallExchangesTwoWireMessages) {
+  for (const bool clear_client_nodes : {false, true}) {
+    SCOPED_TRACE(clear_client_nodes);
+    auto registry = std::make_shared<ActionRegistry>();
+    ASSERT_TRUE(
+        registry->Register("echo", EchoSchema(), SyncEchoHandler()).ok());
+
+    service::SessionOptions options;
+    options.no_stream_timeout = absl::InfiniteDuration();
+    auto client =
+        *service::Session::CreateShared("client", {}, {}, {}, options);
+    auto server = *service::Session::CreateShared("server", {}, {}, {}, options,
+                                                  nullptr, registry);
+    auto pair = *net::InProcessWireStream::CreatePair();
+    auto client_stream = std::make_shared<CountingWireStream>(pair.first);
+    auto server_stream = std::make_shared<CountingWireStream>(pair.second);
+    const absl::Cleanup cleanup = [&] {
+      client->Abort(absl::CancelledError("Test finished")).IgnoreError();
+      server->Abort(absl::CancelledError("Test finished")).IgnoreError();
+    };
+    ASSERT_TRUE(client->AddStream(client_stream, service::StreamMode::kStart)
+                    ->Await()
+                    .ok());
+    ASSERT_TRUE(server->AddStream(server_stream, service::StreamMode::kAccept)
+                    ->Await()
+                    .ok());
+
+    auto call = *Action::Create(EchoSchema(), "coalesced-unary", {},
+                                client->GetNodeMap(), client_stream, client);
+    if (clear_client_nodes) {
+      ASSERT_TRUE(call->ClearInputsAfterRun(true).ok());
+      ASSERT_TRUE(call->ClearOutputsAfterRun(true).ok());
+    }
+    auto output = *call->GetOutput("output", false);
+    auto input = *call->GetInput("input");
+    ASSERT_TRUE(
+        input->Finalize(data::Chunk{.data = "hello-coalesced"}, {.wait = true})
+            .Await()
+            .ok());
+    // Pre-finalized input must not have sent any message before Call().
+    EXPECT_EQ(client_stream->send_count(), 0u);
+
+    ASSERT_TRUE(call->Call().Await().ok());
+    const auto dispatch = call->WaitForDispatch(absl::Seconds(5)).Await();
+    ASSERT_TRUE(dispatch.ok()) << dispatch.status();
+    EXPECT_TRUE(dispatch->ok());
+    ASSERT_TRUE(call->GetDispatchStatus().has_value());
+    EXPECT_TRUE(call->GetDispatchStatus()->ok());
+
+    const auto completed = call->Wait(absl::Seconds(5)).Await();
+    ASSERT_TRUE(completed.ok()) << completed.status();
+
+    const auto received =
+        output->NextChunk().Await(absl::Now() + absl::Seconds(5));
+    ASSERT_TRUE(received.ok()) << received.status();
+    ASSERT_TRUE(received->has_value());
+    EXPECT_EQ((**received).data, "hello-coalesced");
+    const auto eof = output->NextChunk().Await(absl::Now() + absl::Seconds(5));
+    ASSERT_TRUE(eof.ok()) << eof.status();
+    EXPECT_FALSE(eof->has_value());
+
+    // 1 client->server WireMessage + 1 server->client WireMessage = 2 total.
+    EXPECT_EQ(client_stream->send_count(), 1u);
+    EXPECT_EQ(server_stream->send_count(), 1u);
+
+    // Gracefully drain both sessions so server CompleteFinishRun and client
+    // terminal close-marker retirement settle deterministically.
+    ASSERT_TRUE(client->HalfClose().ok());
+    ASSERT_TRUE(server->HalfClose().ok());
+    ASSERT_TRUE(client->Done().Await(absl::Now() + absl::Seconds(5)).ok());
+    ASSERT_TRUE(server->Done().Await(absl::Now() + absl::Seconds(5)).ok());
+
+    EXPECT_TRUE(server->Actions().empty());
+    EXPECT_EQ(server->GetNodeMap()->Size(), 0u);
+    if (clear_client_nodes) {
+      EXPECT_EQ(client->GetNodeMap()->Size(), 0u);
+    }
+  }
+}
+
+TEST(ActionTest, CoalescedUnaryRespectsMaxSingleMessageSize) {
+  auto registry = std::make_shared<ActionRegistry>();
+  ASSERT_TRUE(registry->Register("echo", EchoSchema(), SyncEchoHandler()).ok());
+
+  service::SessionOptions options;
+  options.no_stream_timeout = absl::InfiniteDuration();
+  options.max_single_message_size = 512;
+  auto client = *service::Session::CreateShared("client", {}, {}, {}, options);
+  auto server = *service::Session::CreateShared("server", {}, {}, {}, options,
+                                                nullptr, registry);
+  auto pair = *net::InProcessWireStream::CreatePair();
+  auto client_stream = std::make_shared<CountingWireStream>(pair.first);
+  auto server_stream = std::make_shared<CountingWireStream>(pair.second);
+  const absl::Cleanup cleanup = [&] {
+    client->Abort(absl::CancelledError("Test finished")).IgnoreError();
+    server->Abort(absl::CancelledError("Test finished")).IgnoreError();
+  };
+  ASSERT_TRUE(client->AddStream(client_stream, service::StreamMode::kStart)
+                  ->Await()
+                  .ok());
+  ASSERT_TRUE(server->AddStream(server_stream, service::StreamMode::kAccept)
+                  ->Await()
+                  .ok());
+
+  auto call = *Action::Create(EchoSchema(), "bounded-unary", {},
+                              client->GetNodeMap(), client_stream, client);
+  auto output = *call->GetOutput("output", false);
+  auto input = *call->GetInput("input");
+  const std::string payload(420, 'p');
+  ASSERT_TRUE(input->Finalize(data::Chunk{.data = payload}, {.wait = true})
+                  .Await()
+                  .ok());
+
+  ASSERT_TRUE(call->Call().Await().ok());
+  const auto completed = call->Wait(absl::Seconds(5)).Await();
+  ASSERT_TRUE(completed.ok()) << completed.status();
+
+  const auto received =
+      output->NextChunk().Await(absl::Now() + absl::Seconds(5));
+  ASSERT_TRUE(received.ok()) << received.status();
+  ASSERT_TRUE(received->has_value());
+  EXPECT_EQ((**received).data, payload);
+  // ActionMessage + 420-byte chunk + close marker exceeds 512 bytes, so
+  // client must spill without exceeding max_single_message_size.
+  EXPECT_GE(client_stream->send_count(), 2u);
+}
+
+TEST(ActionTest, AsyncStreamingHandlerEmitsDispatchStatusPromptly) {
+  auto gate = std::make_shared<a11::Promise<a11::Unit>>();
+  auto registry = std::make_shared<ActionRegistry>();
+  ActionSchema schema = EchoSchema();
+  schema.name = "stream-out";
+  ASSERT_TRUE(
+      registry
+          ->Register("stream-out", schema,
+                     [gate](std::shared_ptr<Action> action) {
+                       return a11::SubmitTask([action = std::move(action),
+                                               gate]() -> absl::Status {
+                         ABSL_RETURN_IF_ERROR(gate->future().Await().status());
+                         ABSL_ASSIGN_OR_RETURN(auto output,
+                                               action->GetOutput("output"));
+                         ABSL_RETURN_IF_ERROR(
+                             output->PutChunk(data::Chunk{.data = "part-1"})
+                                 .Await()
+                                 .status());
+                         return output
+                             ->Finalize(data::Chunk{.data = "part-2"},
+                                        {.wait = true})
+                             .Await()
+                             .status();
+                       });
+                     })
+          .ok());
+
+  service::SessionOptions options;
+  options.no_stream_timeout = absl::InfiniteDuration();
+  auto client = *service::Session::CreateShared("client", {}, {}, {}, options);
+  auto server = *service::Session::CreateShared("server", {}, {}, {}, options,
+                                                nullptr, registry);
+  auto pair = *net::InProcessWireStream::CreatePair();
+  const absl::Cleanup cleanup = [&] {
+    gate->SetValue(a11::Unit{}).IgnoreError();
+    client->Abort(absl::CancelledError("Test finished")).IgnoreError();
+    server->Abort(absl::CancelledError("Test finished")).IgnoreError();
+  };
+  ASSERT_TRUE(
+      client->AddStream(pair.first, service::StreamMode::kStart)->Await().ok());
+  ASSERT_TRUE(server->AddStream(pair.second, service::StreamMode::kAccept)
+                  ->Await()
+                  .ok());
+
+  auto call = *Action::Create(schema, "streaming", {}, client->GetNodeMap(),
+                              pair.first, client);
+  auto output = *call->GetOutput("output", false);
+  ASSERT_TRUE(call->Call().Await().ok());
+
+  // __dispatch_status__ must arrive promptly while the handler is still gated.
+  const auto dispatched = call->WaitForDispatch(absl::Seconds(5)).Await();
+  ASSERT_TRUE(dispatched.ok()) << dispatched.status();
+  EXPECT_TRUE(dispatched->ok());
+  EXPECT_FALSE(call->IsDone());
+
+  ASSERT_TRUE(gate->SetValue(a11::Unit{}).ok());
+  ASSERT_TRUE(call->Wait(absl::Seconds(5)).Await().ok());
+
+  const auto first = output->NextChunk().Await(absl::Now() + absl::Seconds(5));
+  ASSERT_TRUE(first.ok() && first->has_value());
+  EXPECT_EQ((**first).data, "part-1");
+  const auto second = output->NextChunk().Await(absl::Now() + absl::Seconds(5));
+  ASSERT_TRUE(second.ok() && second->has_value());
+  EXPECT_EQ((**second).data, "part-2");
+  const auto eof = output->NextChunk().Await(absl::Now() + absl::Seconds(5));
+  ASSERT_TRUE(eof.ok());
+  EXPECT_FALSE(eof->has_value());
+}
+
+TEST(ActionTest, ActionFootprintStaysCompact) {
+  EXPECT_LE(sizeof(Action), 360u) << "sizeof(Action) = " << sizeof(Action);
+}
+
+TEST(ActionTest, LazyStatusNodeAvoidsEagerAllocationAndMaterializesOnDemand) {
+  // 1. Local OK run skips creating __status__ until requested.
+  {
+    auto nodes = *nodes::NodeMap::CreateShared();
+    auto action = *Action::Create(
+        EmptySchema("lazy-ok"), "lazy-ok",
+        [](std::shared_ptr<Action>) { return a11::ReadyTask(); }, nodes);
+    ASSERT_TRUE(action->Run().ok());
+    ASSERT_TRUE(action->Wait(absl::Seconds(5)).Await().ok());
+    EXPECT_EQ(nodes->Size(), 0u);
+    EXPECT_FALSE(nodes->Contains("lazy-ok#__status__"));
+
+    auto status_node =
+        *action->GetOutput(std::string(kActionStatusOutput), false);
+    auto chunk = status_node->NextChunk().Await(absl::Now() + absl::Seconds(5));
+    ASSERT_TRUE(chunk.ok()) << chunk.status();
+    ASSERT_TRUE(chunk->has_value());
+    auto decoded = StatusFromChunk(**chunk);
+    ASSERT_TRUE(decoded.ok()) << decoded.status();
+    EXPECT_TRUE(decoded->ok());
+    auto eof = status_node->NextChunk().Await(absl::Now() + absl::Seconds(5));
+    ASSERT_TRUE(eof.ok());
+    EXPECT_FALSE(eof->has_value());
+  }
+
+  // 2. Local failed run also skips creating __status__ until requested, then
+  //    materializes the error status chunk on demand.
+  {
+    auto nodes = *nodes::NodeMap::CreateShared();
+    auto action = *Action::Create(
+        EmptySchema("lazy-fail"), "lazy-fail",
+        [](std::shared_ptr<Action>) {
+          return a11::FailedTask(absl::DataLossError("lazy failure"));
+        },
+        nodes);
+    ASSERT_TRUE(action->Run().ok());
+    EXPECT_EQ(action->Wait(absl::Seconds(5)).Await().status().code(),
+              absl::StatusCode::kDataLoss);
+    EXPECT_EQ(nodes->Size(), 0u);
+
+    auto status_node =
+        *action->GetOutput(std::string(kActionStatusOutput), false);
+    auto chunk = status_node->NextChunk().Await(absl::Now() + absl::Seconds(5));
+    ASSERT_TRUE(chunk.ok()) << chunk.status();
+    ASSERT_TRUE(chunk->has_value());
+    auto decoded = StatusFromChunk(**chunk);
+    ASSERT_TRUE(decoded.ok()) << decoded.status();
+    EXPECT_EQ(decoded->code(), absl::StatusCode::kDataLoss);
+    EXPECT_EQ(decoded->message(), "lazy failure");
+    auto eof = status_node->NextChunk().Await(absl::Now() + absl::Seconds(5));
+    ASSERT_TRUE(eof.ok());
+    EXPECT_FALSE(eof->has_value());
+  }
+
+  // 3. Eagerly requested __status__ before Run() still receives the status.
+  {
+    auto nodes = *nodes::NodeMap::CreateShared();
+    auto action = *Action::Create(
+        EmptySchema("eager-fail"), "eager-fail",
+        [](std::shared_ptr<Action>) {
+          return a11::FailedTask(absl::PermissionDeniedError("denied"));
+        },
+        nodes);
+    auto status_node =
+        *action->GetOutput(std::string(kActionStatusOutput), false);
+    ASSERT_TRUE(action->Run().ok());
+    EXPECT_EQ(action->Wait(absl::Seconds(5)).Await().status().code(),
+              absl::StatusCode::kPermissionDenied);
+
+    auto chunk = status_node->NextChunk().Await(absl::Now() + absl::Seconds(5));
+    ASSERT_TRUE(chunk.ok()) << chunk.status();
+    ASSERT_TRUE(chunk->has_value());
+    auto decoded = StatusFromChunk(**chunk);
+    ASSERT_TRUE(decoded.ok()) << decoded.status();
+    EXPECT_EQ(decoded->code(), absl::StatusCode::kPermissionDenied);
+  }
+
+  // 4. Cancelled unacknowledged Call materializes __dispatch_status__ on
+  //    demand.
+  {
+    auto pair = *net::InProcessWireStream::CreatePair();
+    auto nodes = *nodes::NodeMap::CreateShared();
+    auto call = *Action::Create(EmptySchema("lazy-dispatch"), "lazy-dispatch",
+                                {}, nodes, pair.first);
+    ASSERT_TRUE(call->Call().Await().ok());
+    ASSERT_TRUE(call->Cancel().ok());
+    auto dispatch_node =
+        *call->GetOutput(std::string(kActionDispatchStatusOutput), false);
+    auto chunk =
+        dispatch_node->NextChunk().Await(absl::Now() + absl::Seconds(5));
+    ASSERT_TRUE(chunk.ok()) << chunk.status();
+    ASSERT_TRUE(chunk->has_value());
+    auto decoded = StatusFromChunk(**chunk);
+    ASSERT_TRUE(decoded.ok()) << decoded.status();
+    EXPECT_EQ(decoded->code(), absl::StatusCode::kCancelled);
+    pair.first->Abort(absl::CancelledError("Test finished")).IgnoreError();
+    pair.second->Abort(absl::CancelledError("Test finished")).IgnoreError();
+  }
+}
+
+TEST(ActionTest, UnifiedDonePromiseSupportsTimeoutAndPerWaiterCancellation) {
+  auto gate = std::make_shared<a11::Promise<a11::Unit>>();
+  auto action = *Action::Create(
+      EmptySchema("wait-test"), "wait-test",
+      [gate](std::shared_ptr<Action>) { return gate->future(); });
+  ASSERT_TRUE(action->Run().ok());
+
+  // Short timeout expires without affecting the running action.
+  const auto timed_out = action->Wait(absl::Milliseconds(10)).Await();
+  EXPECT_EQ(timed_out.status().code(), absl::StatusCode::kDeadlineExceeded);
+  EXPECT_FALSE(action->IsDone());
+
+  // Cancelling one waiter does not cancel the action or other waiters.
+  auto waiter_one = action->Wait();
+  auto waiter_two = action->Wait();
+  auto cleanup_waiter = action->WaitForCleanup();
+  ASSERT_TRUE(waiter_one.Cancel().ok());
+  EXPECT_EQ(waiter_one.Await().status().code(), absl::StatusCode::kCancelled);
+  EXPECT_FALSE(action->IsDone());
+  EXPECT_FALSE(waiter_two.IsReady());
+
+  ASSERT_TRUE(gate->SetStatus(absl::InvalidArgumentError("bad input")).ok());
+  const auto waited = waiter_two.Await(absl::Now() + absl::Seconds(5));
+  EXPECT_EQ(waited.status().code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_TRUE(cleanup_waiter.Await(absl::Now() + absl::Seconds(5)).ok());
+  // Fast path after completion returns the same error status.
+  EXPECT_EQ(action->Wait(absl::ZeroDuration()).Await().status().code(),
+            absl::StatusCode::kInvalidArgument);
+  EXPECT_TRUE(action->WaitForCleanup(absl::ZeroDuration()).Await().ok());
+}
+
+TEST(ActionTest, ColdStateAccessorsWorkWhenUnallocatedAndAfterPopulation) {
+  auto action = *Action::Create(EmptySchema("cold-state"), "cold-state");
+  // Accessors must be safe before any ColdState allocation.
+  EXPECT_TRUE(action->Headers().empty());
+  EXPECT_FALSE(action->HasHeader("x-a11-custom"));
+  EXPECT_EQ(*action->GetHeader("x-a11-custom"), std::nullopt);
+  EXPECT_TRUE(action->RemoveHeader("x-a11-custom").ok());
+  EXPECT_EQ(action->GetParent(), nullptr);
+  EXPECT_EQ(action->GetVerifiedAuthorization(), nullptr);
+  EXPECT_TRUE(action->TraceId().empty());
+  EXPECT_TRUE(action->SpanId().empty());
+  action->SetSpanAttribute("k", "v");
+  action->SetSpanAttribute("i", std::int64_t{1});
+  action->SetSpanAttribute("b", true);
+  action->SetSpanAttribute("d", 1.5);
+  action->SetSpanName("renamed");
+
+  // Populate headers, cancel callbacks, and parent-child linkage.
+  ASSERT_TRUE(action->SetHeader("X-A11-Test", "val").ok());
+  EXPECT_TRUE(action->HasHeader("x-a11-test"));
+  EXPECT_EQ(*action->GetHeader("x-a11-test"),
+            std::optional<data::Bytes>("val"));
+
+  std::atomic<int> parent_cancelled{0};
+  std::atomic<int> child_cancelled{0};
+  ASSERT_TRUE(
+      action
+          ->SetOnCancelled([&parent_cancelled](std::shared_ptr<Action>) {
+            ++parent_cancelled;
+            return absl::OkStatus();
+          })
+          .ok());
+  auto child = *action->MakeNested(EmptySchema("cold-child"));
+  EXPECT_EQ(child->GetParent().get(), action.get());
+  EXPECT_EQ(*child->GetHeader("x-a11-test"), std::optional<data::Bytes>("val"));
+  ASSERT_TRUE(child
+                  ->SetOnCancelled([&child_cancelled](std::shared_ptr<Action>) {
+                    ++child_cancelled;
+                    return absl::OkStatus();
+                  })
+                  .ok());
+
+  ASSERT_TRUE(action->Cancel().ok());
+  EXPECT_EQ(parent_cancelled.load(), 1);
+  EXPECT_EQ(child_cancelled.load(), 1);
+  EXPECT_TRUE(action->Cancelled());
+  EXPECT_TRUE(child->Cancelled());
+}
+
+TEST(ActionTest, SuppliedInputsBitmaskAndOverflowPreserveExactSemantics) {
+  // 1. <= 64 inputs use the compact bitmask.
+  ActionSchema small{.name = "small-inputs"};
+  small.inputs.emplace(
+      "req",
+      ActionPortSchema{.name = "req", .type = "text/plain", .required = true});
+  small.inputs.emplace(
+      "opt1", ActionPortSchema{
+                  .name = "opt1", .type = "text/plain", .required = false});
+  small.inputs.emplace(
+      "opt2", ActionPortSchema{
+                  .name = "opt2", .type = "text/plain", .required = false});
+  auto action = *Action::Create(small, "bitmask");
+  EXPECT_TRUE(*action->InputWasSupplied("req"));
+  EXPECT_FALSE(*action->InputWasSupplied("opt1"));
+  EXPECT_FALSE(*action->InputWasSupplied("opt2"));
+
+  ASSERT_TRUE(action->GetInput("opt2", false).ok());
+  EXPECT_TRUE(*action->InputWasSupplied("opt2"));
+  EXPECT_FALSE(*action->InputWasSupplied("opt1"));
+  const data::ActionMessage msg = action->GetActionMessage();
+  ASSERT_EQ(msg.inputs.size(), 2u);
+
+  // Remapping via MapPortsFromMessage replaces the supplied set.
+  data::ActionMessage incoming{
+      .id = "bitmask",
+      .name = "small-inputs",
+      .inputs = {data::Port{.name = "opt1", .id = "bitmask#opt1"}},
+  };
+  ASSERT_TRUE(action->MapPortsFromMessage(incoming).ok());
+  EXPECT_FALSE(*action->InputWasSupplied("req"));
+  EXPECT_TRUE(*action->InputWasSupplied("opt1"));
+  EXPECT_FALSE(*action->InputWasSupplied("opt2"));
+
+  // 2. > 64 inputs spill cleanly to ColdState overflow.
+  ActionSchema large{.name = "many-inputs"};
+  for (int index = 0; index < 70; ++index) {
+    const std::string port_name = absl::StrCat("in_", index);
+    large.inputs.emplace(port_name, ActionPortSchema{.name = port_name,
+                                                     .type = "text/plain",
+                                                     .required = false});
+  }
+  auto large_action = *Action::Create(large, "overflow");
+  ASSERT_TRUE(large_action->GetInput("in_0", false).ok());
+  ASSERT_TRUE(large_action->GetInput("in_63", false).ok());
+  ASSERT_TRUE(large_action->GetInput("in_64", false).ok());
+  ASSERT_TRUE(large_action->GetInput("in_69", false).ok());
+  EXPECT_TRUE(*large_action->InputWasSupplied("in_0"));
+  EXPECT_FALSE(*large_action->InputWasSupplied("in_1"));
+  EXPECT_TRUE(*large_action->InputWasSupplied("in_63"));
+  EXPECT_TRUE(*large_action->InputWasSupplied("in_64"));
+  EXPECT_TRUE(*large_action->InputWasSupplied("in_69"));
+  EXPECT_EQ(large_action->GetActionMessage().inputs.size(), 4u);
 }
 
 }  // namespace

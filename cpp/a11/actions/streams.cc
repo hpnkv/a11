@@ -37,14 +37,15 @@ absl::StatusOr<std::shared_ptr<nodes::AsyncNode>> Action::GetStreamSourcesNode(
     bool request_payload) {
   const auto accessible = GetNodeMap()->StorageIds();
   {
-    thread::MutexLock lock(&mu_);
-    streams_enabled_ = true;
+    thread::internal::SpinLockGuard lock(&mu_);
+    set_flag_locked(kFlagStreamsEnabled, true);
+    data::ByteMap& headers = EnsureColdStateLocked().headers;
     if (request_payload) {
       EnsureStreamStateLocked().reader_requested = true;
       std::vector<std::string> supported;
-      const auto inherited = headers_.find(kStreamStorageHeader);
+      const auto inherited = headers.find(kStreamStorageHeader);
       for (const auto& identity : accessible) {
-        if (inherited == headers_.end()) {
+        if (inherited == headers.end()) {
           supported.push_back(identity);
         } else {
           for (const auto candidate : absl::StrSplit(inherited->second, ',')) {
@@ -55,11 +56,11 @@ absl::StatusOr<std::shared_ptr<nodes::AsyncNode>> Action::GetStreamSourcesNode(
           }
         }
       }
-      headers_.insert_or_assign(std::string(kStreamStorageHeader),
-                                absl::StrJoin(supported, ","));
+      headers.insert_or_assign(std::string(kStreamStorageHeader),
+                               absl::StrJoin(supported, ","));
     }
-    headers_.insert_or_assign(std::string(kStreamScopeHeader),
-                              OutputIdLocked(kActionStreamsOutput));
+    headers.insert_or_assign(std::string(kStreamScopeHeader),
+                             OutputIdLocked(kActionStreamsOutput));
   }
   return GetOutput(std::string(kActionStreamsOutput), false);
 }
@@ -67,9 +68,9 @@ absl::StatusOr<std::shared_ptr<nodes::AsyncNode>> Action::GetStreamSourcesNode(
 absl::Status Action::ExposeStreamSources(std::string port,
                                          std::string purpose) {
   {
-    thread::MutexLock lock(&mu_);
-    if (outputs_finished_ ||
-        (stream_state_.has_value() && !stream_state_->references.empty())) {
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (flag_locked(kFlagOutputsFinished) ||
+        (stream_state_ != nullptr && !stream_state_->references.empty())) {
       return absl::FailedPreconditionError(
           "Expose stream sources before registering producers");
     }
@@ -103,8 +104,8 @@ absl::StatusOr<StreamReference> Action::RegisterStream(
       .source = std::move(source)};
   ABSL_RETURN_IF_ERROR(reference.Validate());
   {
-    thread::MutexLock lock(&mu_);
-    if (mode_ != Mode::kRun || outputs_finished_) {
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (mode_locked() != Mode::kRun || flag_locked(kFlagOutputsFinished)) {
       return absl::FailedPreconditionError(
           "Only a running action may register streams");
     }
@@ -117,21 +118,23 @@ absl::StatusOr<StreamReference> Action::RegisterStream(
 absl::Status Action::ReceiveStreamReference(const StreamReference& reference) {
   ABSL_RETURN_IF_ERROR(reference.Validate());
   {
-    thread::MutexLock lock(&mu_);
-    if (mode_ != Mode::kCall || completion_status_.has_value()) {
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (mode_locked() != Mode::kCall || flag_locked(kFlagHasCompletionStatus)) {
       return absl::FailedPreconditionError(
           "Stream reference requires an active call");
     }
   }
   bool require_direct = false;
   {
-    thread::MutexLock lock(&mu_);
-    const auto capabilities = headers_.find(kStreamStorageHeader);
-    if (stream_state_.has_value() && stream_state_->reader_requested &&
-        reference.node.storage.has_value() && capabilities != headers_.end()) {
-      for (const auto identity : absl::StrSplit(capabilities->second, ',')) {
-        if (identity == reference.node.storage->id) {
-          require_direct = true;
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (stream_state_ != nullptr && stream_state_->reader_requested &&
+        reference.node.storage.has_value() && cold_ != nullptr) {
+      const auto capabilities = cold_->headers.find(kStreamStorageHeader);
+      if (capabilities != cold_->headers.end()) {
+        for (const auto identity : absl::StrSplit(capabilities->second, ',')) {
+          if (identity == reference.node.storage->id) {
+            require_direct = true;
+          }
         }
       }
     }
@@ -157,14 +160,17 @@ absl::Status Action::PublishStreamReference(const StreamReference& reference) {
     bool direct_storage = false;
     bool duplicate = false;
     {
-      thread::MutexLock lock(&current->mu_);
-      parent = current->parent_.lock();
+      thread::internal::SpinLockGuard lock(&current->mu_);
+      parent =
+          current->cold_ != nullptr ? current->cold_->parent.lock() : nullptr;
       node_map = current->node_map_;
-      remote_run = current->mode_ == Mode::kRun &&
+      remote_run = current->mode_locked() == Mode::kRun &&
                    current->stream_ != nullptr && parent == nullptr;
-      if (remote_run && reference.node.storage.has_value()) {
-        const auto capabilities = current->headers_.find(kStreamStorageHeader);
-        if (capabilities != current->headers_.end()) {
+      if (remote_run && reference.node.storage.has_value() &&
+          current->cold_ != nullptr) {
+        const auto capabilities =
+            current->cold_->headers.find(kStreamStorageHeader);
+        if (capabilities != current->cold_->headers.end()) {
           for (const auto identity :
                absl::StrSplit(capabilities->second, ',')) {
             if (identity == reference.node.storage->id) {
@@ -186,14 +192,14 @@ absl::Status Action::PublishStreamReference(const StreamReference& reference) {
         }
         duplicate = true;
       } else {
-        if (current->outputs_finished_) {
+        if (current->flag_locked(kFlagOutputsFinished)) {
           return absl::FailedPreconditionError("The stream scope has finished");
         }
         if (state.references.size() >= kMaxStreamReferences) {
           return absl::ResourceExhaustedError(
               "Stream scope exceeds 4096 producers");
         }
-        current->streams_enabled_ = true;
+        current->set_flag_locked(kFlagStreamsEnabled, true);
         state.references.emplace(producer, stored_reference);
         ports.emplace_back(kActionStreamsOutput);
         for (const auto& [port, wanted] : state.source_ports) {
@@ -236,12 +242,14 @@ absl::Status Action::PublishStreamReference(const StreamReference& reference) {
 absl::Status Action::WaitForStreamChildren() {
   std::vector<std::shared_ptr<Action>> children;
   {
-    thread::MutexLock lock(&mu_);
-    if (!streams_enabled_ &&
-        headers_.find(kStreamScopeHeader) == headers_.end()) {
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (!flag_locked(kFlagStreamsEnabled) &&
+        !HasHeaderLocked(kStreamScopeHeader)) {
       return absl::OkStatus();
     }
-    children.assign(children_.begin(), children_.end());
+    if (cold_ != nullptr) {
+      children.assign(cold_->children.begin(), cold_->children.end());
+    }
   }
   for (const auto& child : children) {
     if (child->HasBeenRun() || child->HasBeenCalled()) {

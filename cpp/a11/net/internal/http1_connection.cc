@@ -15,15 +15,22 @@
 #include "a11/net/internal/http1_connection.h"
 
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
+#include <absl/base/nullability.h>
+#include <absl/cleanup/cleanup.h>
+#include <absl/functional/function_ref.h>
 #include <absl/status/status.h>
 #include <absl/status/status_macros.h>
 #include <absl/strings/ascii.h>
@@ -31,12 +38,12 @@
 #include <absl/strings/str_cat.h>
 
 #include "a11/concurrency/executor.h"
+#include "a11/io/bytes.h"
 #include "a11/net/internal/exception_guarded_callbacks.h"
 #include "a11/net/internal/http1_codec.h"
 #include "a11/net/internal/http_alternatives.h"
 #include "a11/net/internal/http_streams.h"
 #include "a11/status.h"
-#include "absl/strings/match.h"
 
 namespace a11::net {
 namespace {
@@ -65,6 +72,60 @@ bool WantsClose(std::string_view version, const HttpHeaders& headers) {
     }
   }
   return version == "HTTP/1.0";
+}
+
+// Small payloads coalesce with their HTTP/1.1 framing into one write call so
+// TCP_NODELAY does not split them across segments; larger ones write directly
+// to avoid allocating and copying the entire body.
+constexpr size_t kInlineCoalesceThreshold = 4096;
+
+using WriteDataFn =
+    absl::FunctionRef<absl::Status(const std::uint8_t* absl_nonnull, size_t)>;
+
+absl::Status WriteHeadAndBody(std::string head, std::string_view body,
+                              WriteDataFn write) {
+  if (body.empty()) {
+    return write(reinterpret_cast<const std::uint8_t*>(head.data()),
+                 head.size());
+  }
+  if (body.size() <= kInlineCoalesceThreshold) {
+    head.append(body);
+    return write(reinterpret_cast<const std::uint8_t*>(head.data()),
+                 head.size());
+  }
+  ABSL_RETURN_IF_ERROR(
+      write(reinterpret_cast<const std::uint8_t*>(head.data()), head.size()));
+  return write(reinterpret_cast<const std::uint8_t*>(body.data()), body.size());
+}
+
+absl::Status WriteChunkedData(std::string_view data, WriteDataFn write) {
+  if (data.empty()) {
+    return absl::OkStatus();
+  }
+  char prefix[24];
+  const auto [end, ec] =
+      std::to_chars(prefix, prefix + sizeof(prefix) - 2, data.size(), 16);
+  if (ec != std::errc{}) {
+    return absl::InternalError("Formatting HTTP/1.1 chunk size failed");
+  }
+  end[0] = '\r';
+  end[1] = '\n';
+  const size_t prefix_size = static_cast<size_t>((end + 2) - prefix);
+  if (data.size() <= kInlineCoalesceThreshold) {
+    std::array<char, 24 + kInlineCoalesceThreshold + 2> combined;
+    std::memcpy(combined.data(), prefix, prefix_size);
+    std::memcpy(combined.data() + prefix_size, data.data(), data.size());
+    combined[prefix_size + data.size()] = '\r';
+    combined[prefix_size + data.size() + 1] = '\n';
+    return write(reinterpret_cast<const std::uint8_t*>(combined.data()),
+                 prefix_size + data.size() + 2);
+  }
+  ABSL_RETURN_IF_ERROR(
+      write(reinterpret_cast<const std::uint8_t*>(prefix), prefix_size));
+  ABSL_RETURN_IF_ERROR(
+      write(reinterpret_cast<const std::uint8_t*>(data.data()), data.size()));
+  static constexpr std::uint8_t kCrlfBytes[2] = {'\r', '\n'};
+  return write(kCrlfBytes, sizeof(kCrlfBytes));
 }
 
 }  // namespace
@@ -130,24 +191,37 @@ absl::Status Http1Connection::OnInboundPlaintext(const char* absl_nonnull data,
 // --- Server request parsing and dispatch. ---
 
 absl::Status Http1Connection::ServerParse() {
+  size_t offset = 0;
+  const auto compact = absl::MakeCleanup([this, &offset] {
+    if (offset >= inbuf_.size()) {
+      inbuf_.clear();
+    } else if (offset > 0) {
+      inbuf_.erase(0, offset);
+    }
+    io::DetachExcessCapacity(inbuf_);
+  });
+  const auto remaining = [&]() -> std::string_view {
+    return std::string_view(inbuf_).substr(offset);
+  };
+
   while (true) {
     if (state_ == ParseState::kHead) {
-      const std::optional<size_t> head_end =
-          internal::FindHeaderBlockEnd(inbuf_);
+      const std::string_view view = remaining();
+      const std::optional<size_t> head_end = internal::FindHeaderBlockEnd(view);
       if (head_end.has_value() &&
           *head_end > options().max_buffered_request_bytes) {
         return absl::ResourceExhaustedError("HTTP/1.1 request head too large");
       }
       if (!head_end.has_value()) {
-        if (inbuf_.size() > options().max_buffered_request_bytes) {
+        if (view.size() > options().max_buffered_request_bytes) {
           return absl::ResourceExhaustedError(
               "HTTP/1.1 request head too large");
         }
         return absl::OkStatus();  // Await the rest of the head.
       }
-      absl::StatusOr<Http1RequestHead> head = internal::ParseRequestHead(
-          std::string_view(inbuf_).substr(0, *head_end));
-      inbuf_.erase(0, *head_end);
+      absl::StatusOr<Http1RequestHead> head =
+          internal::ParseRequestHead(view.substr(0, *head_end));
+      offset += *head_end;
       if (!head.ok()) {
         return head.status();  // Malformed request: fail the connection.
       }
@@ -205,21 +279,28 @@ absl::Status Http1Connection::ServerParse() {
     }
 
     if (state_ == ParseState::kStreamingBody) {
-      if (inbuf_.empty()) {
+      const std::string_view view = remaining();
+      if (view.empty()) {
         return absl::OkStatus();  // Await more body bytes.
       }
       std::string decoded;
       bool complete = false;
       if (request_body_plan_.framing == BodyFraming::kContentLength) {
-        const size_t take = std::min(request_body_remaining_, inbuf_.size());
-        decoded.assign(inbuf_, 0, take);
-        inbuf_.erase(0, take);
+        const size_t take = std::min(request_body_remaining_, view.size());
+        if (offset == 0 && take == inbuf_.size()) {
+          decoded = std::move(inbuf_);
+          inbuf_.clear();
+          io::DetachExcessCapacity(decoded);
+        } else {
+          decoded.assign(view.data(), take);
+          offset += take;
+        }
         request_body_remaining_ -= take;
         complete = request_body_remaining_ == 0;
       } else {  // Chunked.
         ABSL_RETURN_IF_ERROR(
-            request_chunk_decoder_.Feed(inbuf_, &decoded, &complete));
-        inbuf_.clear();
+            request_chunk_decoder_.Feed(view, &decoded, &complete));
+        offset = inbuf_.size();
       }
       if (!decoded.empty() && request_body_state_ != nullptr) {
         // Push bounds itself by max_buffered_request_bytes, so a handler that
@@ -237,34 +318,43 @@ absl::Status Http1Connection::ServerParse() {
 
     if (state_ == ParseState::kRaw) {
       // WebSocket frame bytes flow straight to the duplex body stream.
-      if (request_body_state_ != nullptr && !inbuf_.empty()) {
-        ABSL_RETURN_IF_ERROR(request_body_state_->Push(std::move(inbuf_)));
-        inbuf_.clear();
+      const std::string_view view = remaining();
+      if (request_body_state_ != nullptr && !view.empty()) {
+        if (offset == 0) {
+          std::string frame = std::move(inbuf_);
+          inbuf_.clear();
+          io::DetachExcessCapacity(frame);
+          ABSL_RETURN_IF_ERROR(request_body_state_->Push(std::move(frame)));
+        } else {
+          std::string frame(view);
+          offset = inbuf_.size();
+          ABSL_RETURN_IF_ERROR(request_body_state_->Push(std::move(frame)));
+        }
       } else {
-        inbuf_.clear();
+        offset = inbuf_.size();
       }
       return absl::OkStatus();
     }
 
     if (state_ == ParseState::kBody) {
+      const std::string_view view = remaining();
       if (request_body_plan_.framing == BodyFraming::kContentLength) {
-        const size_t take = std::min(request_body_remaining_, inbuf_.size());
+        const size_t take = std::min(request_body_remaining_, view.size());
         if (request_body_.size() > options().max_request_body_size ||
             take > options().max_request_body_size - request_body_.size()) {
           return absl::OutOfRangeError("HTTP/1.1 request body too large");
         }
-        request_body_.append(inbuf_, 0, take);
-        inbuf_.erase(0, take);
+        request_body_.append(view.data(), take);
+        offset += take;
         request_body_remaining_ -= take;
         if (request_body_remaining_ > 0) {
           return absl::OkStatus();  // Await more body bytes.
         }
       } else {  // Chunked.
         bool complete = false;
-        ABSL_RETURN_IF_ERROR(
-            request_chunk_decoder_.Feed(inbuf_, &request_body_, &complete,
-                                        options().max_request_body_size));
-        inbuf_.clear();
+        ABSL_RETURN_IF_ERROR(request_chunk_decoder_.Feed(
+            view, &request_body_, &complete, options().max_request_body_size));
+        offset = inbuf_.size();
         if (!complete) {
           return absl::OkStatus();  // Await more chunks.
         }
@@ -350,11 +440,12 @@ Http1Connection::SubmitRequest(std::string method, std::string /*scheme*/,
         if (!body.empty()) {
           SetHttpHeader(&wire, "content-length", std::to_string(body.size()));
         }
-        std::string request = internal::SerializeRequest(method, path, wire);
-        request.append(body);
-        ABSL_RETURN_IF_ERROR(self->WriteApplicationData(
-            reinterpret_cast<const std::uint8_t*>(request.data()),
-            request.size()));
+        std::string head = internal::SerializeRequest(method, path, wire);
+        ABSL_RETURN_IF_ERROR(WriteHeadAndBody(
+            std::move(head), body,
+            [&self](const std::uint8_t* absl_nonnull bytes, size_t size) {
+              return self->WriteApplicationData(bytes, size);
+            }));
 
         self->client_request_sent_ = true;
         self->client_request_finished_ = true;
@@ -519,17 +610,30 @@ absl::Status Http1Connection::ClientParse() {
     return absl::OkStatus();  // No request in flight yet.
   }
 
+  size_t offset = 0;
+  const auto compact = absl::MakeCleanup([this, &offset] {
+    if (offset >= inbuf_.size()) {
+      inbuf_.clear();
+    } else if (offset > 0) {
+      inbuf_.erase(0, offset);
+    }
+    io::DetachExcessCapacity(inbuf_);
+  });
+  const auto remaining = [&]() -> std::string_view {
+    return std::string_view(inbuf_).substr(offset);
+  };
+
   // Client WebSocket: parse the 101 handshake, then flow raw frames through.
   if (client_ws_) {
     if (!client_head_parsed_) {
-      const std::optional<size_t> head_end =
-          internal::FindHeaderBlockEnd(inbuf_);
+      const std::string_view view = remaining();
+      const std::optional<size_t> head_end = internal::FindHeaderBlockEnd(view);
       if (!head_end.has_value()) {
         return absl::OkStatus();
       }
-      absl::StatusOr<Http1ResponseHead> head = internal::ParseResponseHead(
-          std::string_view(inbuf_).substr(0, *head_end));
-      inbuf_.erase(0, *head_end);
+      absl::StatusOr<Http1ResponseHead> head =
+          internal::ParseResponseHead(view.substr(0, *head_end));
+      offset += *head_end;
       if (!head.ok()) {
         response_state_->Finish(head.status());
         return head.status();
@@ -555,35 +659,45 @@ absl::Status Http1Connection::ClientParse() {
       // 200 so the shared WebSocket channel proceeds unchanged.
       response_state_->SetHeaders(HttpResponseHead{.status = 200});
     }
-    if (!inbuf_.empty()) {
-      ABSL_RETURN_IF_ERROR(response_state_->Push(std::move(inbuf_)));
-      inbuf_.clear();
+    const std::string_view tail = remaining();
+    if (!tail.empty()) {
+      if (offset == 0) {
+        std::string frame = std::move(inbuf_);
+        inbuf_.clear();
+        io::DetachExcessCapacity(frame);
+        ABSL_RETURN_IF_ERROR(response_state_->Push(std::move(frame)));
+      } else {
+        std::string frame(tail);
+        offset = inbuf_.size();
+        ABSL_RETURN_IF_ERROR(response_state_->Push(std::move(frame)));
+      }
     }
     return absl::OkStatus();
   }
 
-  if (!client_head_parsed_) {
-    const std::optional<size_t> head_end = internal::FindHeaderBlockEnd(inbuf_);
+  while (!client_head_parsed_) {
+    const std::string_view view = remaining();
+    const std::optional<size_t> head_end = internal::FindHeaderBlockEnd(view);
     if (head_end.has_value() &&
         *head_end > options().max_buffered_response_bytes) {
       return absl::ResourceExhaustedError("HTTP/1.1 response head too large");
     }
     if (!head_end.has_value()) {
-      if (inbuf_.size() > options().max_buffered_response_bytes) {
+      if (view.size() > options().max_buffered_response_bytes) {
         return absl::ResourceExhaustedError("HTTP/1.1 response head too large");
       }
       return absl::OkStatus();
     }
-    absl::StatusOr<Http1ResponseHead> head = internal::ParseResponseHead(
-        std::string_view(inbuf_).substr(0, *head_end));
-    inbuf_.erase(0, *head_end);
+    absl::StatusOr<Http1ResponseHead> head =
+        internal::ParseResponseHead(view.substr(0, *head_end));
+    offset += *head_end;
     if (!head.ok()) {
       response_state_->Finish(head.status());
       return head.status();
     }
     // Informational 1xx responses precede the real response; skip them.
     if (head->status >= 100 && head->status < 200) {
-      return ClientParse();
+      continue;
     }
     client_head_parsed_ = true;
     HttpResponseHead response_head;
@@ -602,14 +716,23 @@ absl::Status Http1Connection::ClientParse() {
     }
   }
 
-  if (inbuf_.empty()) {
+  const std::string_view view = remaining();
+  if (view.empty()) {
     return absl::OkStatus();
   }
   switch (response_body_plan_.framing) {
     case BodyFraming::kContentLength: {
-      const size_t take = std::min(response_body_remaining_, inbuf_.size());
-      ABSL_RETURN_IF_ERROR(response_state_->Push(inbuf_.substr(0, take)));
-      inbuf_.erase(0, take);
+      const size_t take = std::min(response_body_remaining_, view.size());
+      if (offset == 0 && take == inbuf_.size()) {
+        std::string chunk = std::move(inbuf_);
+        inbuf_.clear();
+        io::DetachExcessCapacity(chunk);
+        ABSL_RETURN_IF_ERROR(response_state_->Push(std::move(chunk)));
+      } else {
+        ABSL_RETURN_IF_ERROR(
+            response_state_->Push(std::string(view.substr(0, take))));
+        offset += take;
+      }
       response_body_remaining_ -= take;
       if (response_body_remaining_ == 0) {
         response_state_->Finish(absl::OkStatus());
@@ -621,8 +744,8 @@ absl::Status Http1Connection::ClientParse() {
       std::string decoded;
       bool complete = false;
       ABSL_RETURN_IF_ERROR(
-          response_chunk_decoder_.Feed(inbuf_, &decoded, &complete));
-      inbuf_.clear();
+          response_chunk_decoder_.Feed(view, &decoded, &complete));
+      offset = inbuf_.size();
       if (!decoded.empty()) {
         ABSL_RETURN_IF_ERROR(response_state_->Push(std::move(decoded)));
       }
@@ -636,8 +759,16 @@ absl::Status Http1Connection::ClientParse() {
       break;
     }
     case BodyFraming::kUntilClose: {
-      ABSL_RETURN_IF_ERROR(response_state_->Push(std::move(inbuf_)));
-      inbuf_.clear();
+      if (offset == 0) {
+        std::string chunk = std::move(inbuf_);
+        inbuf_.clear();
+        io::DetachExcessCapacity(chunk);
+        ABSL_RETURN_IF_ERROR(response_state_->Push(std::move(chunk)));
+      } else {
+        std::string chunk(view);
+        offset = inbuf_.size();
+        ABSL_RETURN_IF_ERROR(response_state_->Push(std::move(chunk)));
+      }
       break;  // Completes when the connection closes (see OnClose).
     }
     case BodyFraming::kNone:
@@ -688,8 +819,10 @@ absl::Status Http1Connection::SendHeadersOnLoop(HttpStreamId stream_id,
     state_ = ParseState::kRaw;
     // Drain any frame bytes already buffered past the request head.
     if (request_body_state_ != nullptr && !inbuf_.empty()) {
-      ABSL_RETURN_IF_ERROR(request_body_state_->Push(std::move(inbuf_)));
+      std::string frame = std::move(inbuf_);
       inbuf_.clear();
+      io::DetachExcessCapacity(frame);
+      ABSL_RETURN_IF_ERROR(request_body_state_->Push(std::move(frame)));
     }
     return absl::OkStatus();
   }
@@ -736,15 +869,15 @@ absl::Status Http1Connection::WriteOnLoop(HttpStreamId stream_id,
   if (response_finished_) {
     return absl::FailedPreconditionError("HTTP/1.1 response has finished");
   }
-  // In raw (WebSocket) mode the caller has already framed the bytes.
-  if (state_ == ParseState::kRaw) {
+  // In raw (WebSocket) mode or Content-Length responses, bytes go straight out.
+  if (state_ == ParseState::kRaw || !response_chunked_) {
     return WriteApplicationData(
         reinterpret_cast<const std::uint8_t*>(data.data()), data.size());
   }
-  const std::string wire =
-      response_chunked_ ? internal::EncodeChunk(data) : data;
-  return WriteApplicationData(
-      reinterpret_cast<const std::uint8_t*>(wire.data()), wire.size());
+  return WriteChunkedData(
+      data, [this](const std::uint8_t* absl_nonnull bytes, size_t size) {
+        return WriteApplicationData(bytes, size);
+      });
 }
 
 absl::Status Http1Connection::Finish(HttpStreamId stream_id) {
@@ -816,10 +949,12 @@ absl::Status Http1Connection::SendResponse(HttpStreamId stream_id, int status,
           SetHttpHeader(&headers, "connection",
                         self->keep_alive_ ? "keep-alive" : "close");
         }
-        std::string wire = internal::SerializeResponse(status, headers);
-        wire.append(body);
-        ABSL_RETURN_IF_ERROR(self->WriteApplicationData(
-            reinterpret_cast<const std::uint8_t*>(wire.data()), wire.size()));
+        std::string head = internal::SerializeResponse(status, headers);
+        ABSL_RETURN_IF_ERROR(WriteHeadAndBody(
+            std::move(head), body,
+            [&self](const std::uint8_t* absl_nonnull bytes, size_t size) {
+              return self->WriteApplicationData(bytes, size);
+            }));
         self->response_headers_sent_ = true;
         self->response_finished_ = true;
         self->FinishResponseAndAdvance();
@@ -923,9 +1058,11 @@ absl::Status Http1Connection::WriteRequest(HttpStreamId /*stream_id*/,
             return absl::FailedPreconditionError(
                 "HTTP/1.1 request body has already finished");
           }
-          const std::string wire = internal::EncodeChunk(data);
-          return self->WriteApplicationData(
-              reinterpret_cast<const std::uint8_t*>(wire.data()), wire.size());
+          return WriteChunkedData(
+              data,
+              [&self](const std::uint8_t* absl_nonnull bytes, size_t size) {
+                return self->WriteApplicationData(bytes, size);
+              });
         }
         if (!self->client_ws_) {
           return absl::UnavailableError("HTTP/1.1 request is not writable");

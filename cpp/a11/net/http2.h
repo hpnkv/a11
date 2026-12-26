@@ -45,6 +45,7 @@
 #include <absl/time/time.h>
 
 #include "a11/concurrency/future.h"
+#include "a11/io/buffer.h"
 // For sizeof(thread::Mutex) in Http2Client's inline-storage budget below.
 #include "thread/boost_primitives.h"
 
@@ -197,6 +198,15 @@ struct Http2Options {
   /// Whether a cleartext client may reconnect with the other protocol when its
   /// first attempt fails (ALPN makes TLS negotiation unambiguous already).
   bool client_allow_downgrade = true;
+  /**
+   * Maximum number of libuv I/O loops to spread HTTP/2 connections across.
+   *
+   * 0 (default) selects automatically from available hardware concurrency
+   * (clamped to [1, 8]). Additional worker loops are started lazily as
+   * concurrent connections arrive, so single-connection uses spawn no extra
+   * I/O threads. Setting 1 keeps every connection on the default libuv loop.
+   */
+  size_t io_threads = 0;
 
   /**
    * Server: decides from a request's head whether its body arrives
@@ -336,6 +346,8 @@ class Http2DuplexStream
   a11::Future<std::optional<std::string>> Read();
   /** Writes a chunk of request DATA. */
   absl::Status Write(std::string data);
+  /** Writes a chunk of request DATA without flattening an io::Buffer. */
+  absl::Status Write(io::Buffer data);
   /** Closes the request side, signalling END_STREAM to the peer. */
   absl::Status Finish();
   /** Aborts the whole duplex stream with the given status. */
@@ -389,6 +401,8 @@ class Http2ResponseWriter
   absl::Status SendHeaders(int status, HttpHeaders headers = {});
   /** Writes a chunk of response body data. */
   absl::Status Write(std::string data);
+  /** Writes a chunk of response body data without flattening an io::Buffer. */
+  absl::Status Write(io::Buffer data);
   /** Signals the end of the response body. */
   absl::Status Finish();
   /**

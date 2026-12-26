@@ -1354,7 +1354,7 @@ void BindActions(py::module_& module) {
           py::arg("parent_producer_id") = "")
       .def(
           "__getitem__",
-          [](actions::Action& self, std::string name) {
+          [](actions::Action& self, std::string_view name) {
             return ValueOrThrow(WithoutGil([&] { return self.GetPort(name); }));
           },
           "Return the port node with the given name.", py::arg("name"))

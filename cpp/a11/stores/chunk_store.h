@@ -43,6 +43,20 @@ namespace a11::stores {
 
 /**
  * @brief
+ *   Controls how long a ChunkStore retains fragment payloads after delivery.
+ */
+enum class RetentionPolicy {
+  /// Default: retain all fragments for replay, multi-reader access, and
+  /// inspection.
+  kReplayable,
+  /// Single-consumer streaming: payloads and metadata for sequences at or
+  /// below a ConsumeThrough() watermark may be released immediately in O(1)
+  /// space.
+  kConsumeOnce,
+};
+
+/**
+ * @brief
  *   Abstract, pluggable backing store for the data of a node: an ordered,
  *   appendable log of fragments.
  *
@@ -202,6 +216,28 @@ class ChunkStore {
    * and closures synchronously without allocating intermediate Future states.
    */
   [[nodiscard]] virtual bool SupportsSyncFastPath() const { return false; }
+
+  /**
+   * @brief Configure how long delivered fragments are retained.
+   *
+   * Defaults to a no-op for backends that only implement replayable storage.
+   */
+  virtual void SetRetentionPolicy(RetentionPolicy policy) { (void)policy; }
+
+  /// @return The active retention policy (defaults to kReplayable).
+  [[nodiscard]] virtual RetentionPolicy GetRetentionPolicy() const {
+    return RetentionPolicy::kReplayable;
+  }
+
+  /**
+   * @brief Advisory notification that the caller has consumed all fragments
+   *        with sequence numbers <= @p seq.
+   *
+   * Under RetentionPolicy::kReplayable this is a no-op. Under
+   * RetentionPolicy::kConsumeOnce the store may immediately free live payloads
+   * and compact metadata for sequences <= @p seq.
+   */
+  virtual void ConsumeThrough(std::uint32_t seq) { (void)seq; }
 
   /// Non-blocking synchronous Get; returns nullopt if unsupported or waiting.
   virtual std::optional<absl::StatusOr<data::NodeFragment>> TryGetSync(

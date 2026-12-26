@@ -63,8 +63,6 @@
 #include "a11/uuid.h"
 #include "thread/boost_primitives.h"
 #include "thread/fiber.h"
-#include "thread/select.h"
-#include "thread/selectables.h"
 
 namespace a11::actions {
 namespace {
@@ -264,10 +262,10 @@ void InsertUniqueNode(
 }
 }  // namespace
 
-ActionLimiter::ActionLimiter(size_t maximum) : maximum_(maximum) {}
+ActionLimiter::ActionLimiter(size_t maximum) : semaphore_(maximum) {}
 
 absl::Status ActionLimiter::Initialize() {
-  if (maximum_ == 0) {
+  if (semaphore_.Capacity() == 0) {
     return absl::InvalidArgumentError(
         "Action concurrency limit must be positive");
   }
@@ -291,50 +289,52 @@ absl::StatusOr<std::shared_ptr<ActionLimiter>> ActionLimiter::Create(
 }
 
 bool ActionLimiter::TryAcquire() {
-  thread::MutexLock lock(&mu_);
-  if (active_ >= maximum_) {
+  std::optional<a11::Semaphore::Permit> permit = semaphore_.TryAcquire();
+  if (!permit.has_value()) {
     return false;
   }
-  ++active_;
+  thread::MutexLock lock(&legacy_permits_mu_);
+  legacy_permits_.push_back(std::move(*permit));
   return true;
 }
 
 absl::Status ActionLimiter::Acquire() {
-  while (true) {
-    std::shared_ptr<thread::PermanentEvent> changed;
-    {
-      thread::MutexLock lock(&mu_);
-      if (active_ < maximum_) {
-        ++active_;
-        return absl::OkStatus();
-      }
-      if (changed_ == nullptr) {
-        changed_ = std::make_shared<thread::PermanentEvent>();
-      }
-      changed = changed_;
-    }
-    const int selected =
-        thread::Select({thread::OnCancel(), changed->OnEvent()});
-    if (selected == 0) {
-      return absl::CancelledError(
-          "Action was cancelled while waiting for concurrency capacity");
-    }
+  absl::StatusOr<a11::Semaphore::Permit> permit = AcquirePermit();
+  if (!permit.ok()) {
+    return permit.status();
   }
+  thread::MutexLock lock(&legacy_permits_mu_);
+  legacy_permits_.push_back(*std::move(permit));
+  return absl::OkStatus();
 }
 
 void ActionLimiter::Release() {
-  std::shared_ptr<thread::PermanentEvent> notify;
+  a11::Semaphore::Permit permit;
   {
-    thread::MutexLock lock(&mu_);
-    if (active_ == 0) {
+    thread::MutexLock lock(&legacy_permits_mu_);
+    if (legacy_permits_.empty()) {
       return;
     }
-    --active_;
-    notify = std::exchange(changed_, nullptr);
+    permit = std::move(legacy_permits_.back());
+    legacy_permits_.pop_back();
   }
-  if (notify != nullptr) {
-    notify->Notify();
+  permit.Release();
+}
+
+std::optional<a11::Semaphore::Permit> ActionLimiter::TryAcquirePermit() {
+  return semaphore_.TryAcquire();
+}
+
+absl::StatusOr<a11::Semaphore::Permit> ActionLimiter::AcquirePermit(
+    absl::Time deadline, a11::CancellationToken cancel) {
+  absl::StatusOr<a11::Semaphore::Permit> permit =
+      semaphore_.Acquire(deadline, std::move(cancel));
+  if (!permit.ok() && absl::IsCancelled(permit.status()) &&
+      permit.status().message() == "Semaphore acquire cancelled") {
+    return absl::CancelledError(
+        "Action was cancelled while waiting for concurrency capacity");
   }
+  return permit;
 }
 
 absl::StatusOr<std::shared_ptr<Action>> Action::Create(
@@ -1293,8 +1293,16 @@ absl::StatusOr<std::shared_ptr<Action>> Action::Run() {
   }
   std::shared_ptr<Action> self = shared_from_this();
 
-  if (!has_autofills && (limiter == nullptr || limiter->TryAcquire())) {
-    return RunHandlerWithoutFiber(self, std::move(limiter));
+  if (!has_autofills) {
+    if (limiter == nullptr) {
+      return RunHandlerWithoutFiber(self);
+    }
+    if (std::optional<a11::Semaphore::Permit> permit =
+            limiter->TryAcquirePermit();
+        permit.has_value()) {
+      return RunHandlerWithoutFiber(self, std::move(limiter),
+                                    std::move(*permit));
+    }
   }
 
   {
@@ -1320,7 +1328,8 @@ bool Action::HasInputAutofills() const {
 
 absl::StatusOr<std::shared_ptr<Action>> Action::RunHandlerWithoutFiber(
     const std::shared_ptr<Action>& self,
-    std::shared_ptr<ActionLimiter> acquired_limiter) {
+    std::shared_ptr<ActionLimiter> acquired_limiter,
+    a11::Semaphore::Permit acquired_permit) {
   std::shared_ptr<const ActionHandler> handler;
   bool cancelled = false;
   {
@@ -1328,6 +1337,7 @@ absl::StatusOr<std::shared_ptr<Action>> Action::RunHandlerWithoutFiber(
     handler = handler_;
     cancelled = cancel_requested_;
     acquired_limiter_ = std::move(acquired_limiter);
+    acquired_permit_ = std::move(acquired_permit);
   }
   if (cancelled) {
     ReleaseAcquiredLimiter();
@@ -1374,13 +1384,13 @@ absl::StatusOr<std::shared_ptr<Action>> Action::RunHandlerWithoutFiber(
 
 void Action::ReleaseAcquiredLimiter() {
   std::shared_ptr<ActionLimiter> limiter;
+  a11::Semaphore::Permit permit;
   {
     thread::MutexLock lock(&mu_);
+    permit = std::move(acquired_permit_);
     limiter = std::exchange(acquired_limiter_, nullptr);
   }
-  if (limiter != nullptr) {
-    limiter->Release();
-  }
+  permit.Release();
 }
 
 a11::Future<std::shared_ptr<Action>> Action::Call(data::ByteMap wire_headers) {
@@ -1535,6 +1545,24 @@ a11::Future<absl::Status> Action::WaitForDispatch(absl::Duration timeout) {
                                std::move(extract));
 }
 
+template <typename T>
+a11::Future<T> MakeCancellableWaitFuture(a11::Future<T> source) {
+  if (source.IsReady()) {
+    return source;
+  }
+  a11::SharedPromise<T> waiter;
+  waiter
+      .SetCancellationCallback([waiter]() {
+        waiter.SetStatus(absl::CancelledError("Action wait cancelled"))
+            .IgnoreError();
+      })
+      .IgnoreError();
+  source.OnReady([waiter](const absl::StatusOr<T>& result) {
+    waiter.SetResult(result).IgnoreError();
+  });
+  return waiter.future();
+}
+
 a11::Future<std::shared_ptr<Action>> Action::Wait(absl::Duration timeout) {
   if (timeout < absl::ZeroDuration()) {
     return a11::FailedFuture<std::shared_ptr<Action>>(
@@ -1559,7 +1587,7 @@ a11::Future<std::shared_ptr<Action>> Action::Wait(absl::Duration timeout) {
     waited = wait_promise_->future();
   }
   if (timeout == absl::InfiniteDuration()) {
-    return waited;
+    return MakeCancellableWaitFuture(std::move(waited));
   }
   return a11::ThenAfterWaiting(
       std::move(waited), TimeoutDeadline(timeout),
@@ -1599,7 +1627,7 @@ a11::Task Action::WaitForCleanup(absl::Duration timeout) {
     }
   }
   if (timeout == absl::InfiniteDuration()) {
-    return cleanup;
+    return MakeCancellableWaitFuture(std::move(cleanup));
   }
   return a11::ThenAfterWaiting(
       std::move(cleanup), TimeoutDeadline(timeout),
@@ -1633,6 +1661,7 @@ absl::Status Action::Cancel() {
   Mode mode;
   a11::Task task;
   std::shared_ptr<ActionLimiter> acquired_limiter;
+  a11::Semaphore::Permit acquired_permit;
   {
     thread::MutexLock lock(&mu_);
     if (completion_status_.has_value() || finishing_ || cancel_requested_) {
@@ -1646,11 +1675,10 @@ absl::Status Action::Cancel() {
       dispatch_->cancellation_pending = true;
     }
     task = task_;
+    acquired_permit = std::move(acquired_permit_);
     acquired_limiter = std::exchange(acquired_limiter_, nullptr);
   }
-  if (acquired_limiter != nullptr) {
-    acquired_limiter->Release();
-  }
+  acquired_permit.Release();
   absl::Status first;
   for (auto& callback : callbacks) {
     KeepFirstError(callback(shared_from_this()), &first);
@@ -2024,10 +2052,14 @@ absl::Status Action::ValidateMessagePorts(
 
 void Action::RunHandler(const std::shared_ptr<ActionLimiter>& limiter) {
   absl::Status status;
-  bool acquired = false;
+  a11::Semaphore::Permit permit;
   if (limiter != nullptr) {
-    status = limiter->Acquire();
-    acquired = status.ok();
+    absl::StatusOr<a11::Semaphore::Permit> acquired = limiter->AcquirePermit();
+    if (acquired.ok()) {
+      permit = *std::move(acquired);
+    } else {
+      status = acquired.status();
+    }
   }
   if (status.ok()) {
     std::shared_ptr<const ActionHandler> handler;
@@ -2055,9 +2087,7 @@ void Action::RunHandler(const std::shared_ptr<ActionLimiter>& limiter) {
       }
     }
   }
-  if (acquired) {
-    limiter->Release();
-  }
+  permit.Release();
   if (status.code() == absl::StatusCode::kCancelled) {
     status = CancelledStatus();
   }

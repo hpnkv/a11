@@ -1116,21 +1116,27 @@ Examples:
                           static_cast<std::uint32_t>(*converted))
                     : std::nullopt;
             // Enqueue only.
-            stores::ChunkStoreWrite write = WithoutGil([&] {
-              return self->EnqueueChunk(std::move(chunk), seq_number, final,
-                                        false);
-            });
-            py::object confirmation = StoreFuture(write.confirmation);
-            py::object admission = py::none();
-            if (write.admitted.IsReady()) {
-              absl::StatusOr<a11::Unit> result = write.admitted.Await();
-              if (!result.ok()) {
-                confirmation.attr("cancel")();
-                ThrowStatus(result.status());
+            stores::ChunkStoreWrite write;
+            std::optional<absl::StatusOr<a11::Unit>> admitted_result;
+            WithoutGil([&] {
+              write = self->EnqueueChunk(std::move(chunk), seq_number, final,
+                                         false);
+              if (write.admitted.IsReady()) {
+                admitted_result.emplace(write.admitted.Await());
+                if (!admitted_result->ok()) {
+                  write.confirmation.Cancel().IgnoreError();
+                }
               }
-              py::module_::import("asyncio").attr("get_running_loop")().attr(
-                  "call_soon")(
-                  py::cpp_function([self] { self->EnsureStarted(); }));
+            });
+            if (admitted_result.has_value() && !admitted_result->ok()) {
+              ThrowStatus(admitted_result->status());
+            }
+            py::object confirmation =
+                StoreFuture(std::move(write.confirmation));
+            py::object admission = py::none();
+            if (admitted_result.has_value()) {
+              GetRunningLoop().attr("call_soon")(py::cpp_function(
+                  [self] { WithoutGil([&] { self->EnsureStarted(); }); }));
             } else {
               admission = StoreFuture(std::move(write.admitted));
             }

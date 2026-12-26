@@ -16,15 +16,20 @@
 
 #include "a11/io/batch.h"
 
-#include <algorithm>
 #include <limits>
+#include <memory>
+#include <utility>
 
 #include <absl/base/thread_annotations.h>
 
+#include "a11/concurrency/cancellation.h"
+#include "a11/concurrency/notification.h"
+#include "a11/concurrency/parallel.h"
 #include "a11/exception_guard.h"
 #include "a11/io/internal/batch.h"
+#include "thread/boost_primitives.h"
 #include "thread/fiber.h"
-#include "thread/select.h"
+#include "thread/selectables.h"
 
 namespace a11::io {
 #if !defined(A11_IO_URING) && !defined(_WIN32)
@@ -55,7 +60,7 @@ BatchResult ExecuteFileBatch(std::span<const FileRequest> requests,
   if (options.pool != nullptr && !options.pool->IsWorker() &&
       thread::GetPerThreadFiberPtr() != nullptr) {
     struct Pump {
-      thread::PermanentEvent done;
+      a11::Notification done;
       thread::PermanentEvent cancel;
       BatchResult result;
     };
@@ -73,12 +78,10 @@ BatchResult ExecuteFileBatch(std::span<const FileRequest> requests,
       result.status = std::move(status);
       return result;
     }
-    const int selected =
-        thread::Select({pump->done.OnEvent(), thread::OnCancel()});
-    if (selected == 1) {
+    if (!pump->done.Wait().ok()) {
       pump->cancel.Notify();
       // Cancellation drains native I/O before borrowed files or spans expire.
-      thread::Select({pump->done.OnEvent()});
+      pump->done.Join();
     }
     return pump->result;
   }
@@ -112,84 +115,57 @@ BatchResult ExecuteFileBatch(std::span<const FileRequest> requests,
     }
   }
 
-  struct Shared {
+  struct Accumulator {
     thread::Mutex mu;
-    thread::CondVar cv;
-    size_t next ABSL_GUARDED_BY(mu) = 0;
-    size_t running ABSL_GUARDED_BY(mu) = 0;
-    bool stopped ABSL_GUARDED_BY(mu) = false;
     BatchResult result ABSL_GUARDED_BY(mu);
-  } shared;
+  } accumulator;
 
-  auto work = [&] {
-    while (true) {
-      size_t id = 0;
-      {
-        thread::MutexLock lock(&shared.mu);
-        auto status = options.control.Check();
-        if (!status.ok() && shared.result.status.ok()) {
-          shared.result.status = std::move(status);
+  const absl::Status parallel_status = a11::ParallelFor(
+      options.pool, requests.size(), options.max_inflight,
+      a11::CancellationToken::None(), [&](size_t id) -> absl::Status {
+        {
+          thread::MutexLock lock(&accumulator.mu);
+          if (!accumulator.result.status.ok()) {
+            return accumulator.result.status;
+          }
+          absl::Status control_status = options.control.Check();
+          if (!control_status.ok()) {
+            accumulator.result.status = std::move(control_status);
+            return accumulator.result.status;
+          }
+          ++accumulator.result.submitted;
         }
-        if (!shared.result.status.ok() || shared.stopped ||
-            shared.next == requests.size()) {
-          break;
-        }
-        id = shared.next++;
-        ++shared.result.submitted;
-      }
-      auto event = internal::RunRequest(requests[id], id);
-      {
-        thread::MutexLock lock(&shared.mu);
-        ++shared.result.completed;
-        shared.result.bytes += event.bytes;
-        if (!event.status.ok()) {
-          ++shared.result.failed;
-        }
-        if (guarded) {
-          auto status = guarded(event);
-          if (!status.ok()) {
-            shared.stopped = true;
-            if (shared.result.status.ok()) {
-              shared.result.status = std::move(status);
+        const FileCompletion event = internal::RunRequest(requests[id], id);
+        {
+          thread::MutexLock lock(&accumulator.mu);
+          ++accumulator.result.completed;
+          accumulator.result.bytes += event.bytes;
+          if (!event.status.ok()) {
+            ++accumulator.result.failed;
+          }
+          if (guarded) {
+            absl::Status cb_status = guarded(event);
+            if (!cb_status.ok()) {
+              if (accumulator.result.status.ok()) {
+                accumulator.result.status = std::move(cb_status);
+              }
+              return accumulator.result.status;
             }
           }
+          absl::Status control_status = options.control.Check();
+          if (!control_status.ok()) {
+            if (accumulator.result.status.ok()) {
+              accumulator.result.status = std::move(control_status);
+            }
+            return accumulator.result.status;
+          }
         }
-      }
-    }
-  };
-  if (options.pool == nullptr || options.pool->IsWorker() ||
-      options.max_inflight == 1) {
-    work();
-  } else {
-    const auto workers = std::min(
-        {options.max_inflight, options.pool->concurrency(), requests.size()});
-    for (size_t i = 1; i < workers; ++i) {
-      {
-        thread::MutexLock lock(&shared.mu);
-        ++shared.running;
-      }
-      auto status = options.pool->TryPost([&] {
-        work();
-        thread::MutexLock lock(&shared.mu);
-        --shared.running;
-        shared.cv.SignalAll();
+        return absl::OkStatus();
       });
-      if (!status.ok()) {
-        thread::MutexLock lock(&shared.mu);
-        --shared.running;
-      }
-    }
-    work();
-    thread::MutexLock lock(&shared.mu);
-    while (shared.running) {
-      auto status = options.control.Check();
-      if (!status.ok() && shared.result.status.ok()) {
-        shared.result.status = std::move(status);
-      }
-      shared.cv.WaitWithTimeout(&shared.mu, absl::Milliseconds(10));
-    }
+  thread::MutexLock lock(&accumulator.mu);
+  if (!parallel_status.ok() && accumulator.result.status.ok()) {
+    accumulator.result.status = parallel_status;
   }
-  thread::MutexLock lock(&shared.mu);
-  return shared.result;
+  return accumulator.result;
 }
 }  // namespace a11::io

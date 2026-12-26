@@ -15,6 +15,7 @@
 #ifndef A11_FLOW_INTERNAL_RUNTIME_MONITOR_H_
 #define A11_FLOW_INTERNAL_RUNTIME_MONITOR_H_
 
+#include "a11/concurrency/task_group.h"
 #include "a11/flow/internal/runtime_common.h"
 
 namespace a11::flow::internal {
@@ -33,18 +34,10 @@ class Monitor {
 
   uint64_t CompletionOrder() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
-  // Wake every parked waiter after shared state changes. Waiters increment the
-  // count under the monitor lock before testing their predicate.
   /// Wake every parked waiter after shared state changes.
   ///
-  /// Waiters increment the count under the monitor lock before testing their
-  /// predicate. The mutex provides ordering; the count only avoids empty
-  /// broadcasts and therefore uses relaxed atomic access.
-  void Wake() {
-    if (waiters_.load(std::memory_order_relaxed) > 0) {
-      cv_.SignalAll();
-    }
-  }
+  /// `thread::CondVar::SignalAll()` already has an atomic empty fast path.
+  void Wake() { cv_.SignalAll(); }
 
   /// A per-object condition registered for cancellation by the monitor.
   ///
@@ -66,22 +59,15 @@ class Monitor {
     Condition& operator=(const Condition&) = delete;
 
     /// Wake the fibers parked on this, and nothing else.
-    void Wake() {
-      if (waiters_.load(std::memory_order_relaxed) > 0) {
-        cv_.SignalAll();
-      }
-    }
+    void Wake() { cv_.SignalAll(); }
 
    private:
     friend class Monitor;
 
     Monitor* absl_nonnull monitor_;
     thread::CondVar cv_;
-    std::atomic<int> waiters_ = 0;
   };
 
-  // Wait on one object's condition until `ready` holds, or the run is given up.
-  // REQUIRES: the lock is held.
   /// Wait on one object's condition until `ready` holds, or the run is given
   /// up.
   ///
@@ -116,43 +102,10 @@ class Monitor {
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
  private:
-  /// Decrements a waiter count on the way out, however the wait ends.
-  class Counted {
-   public:
-    explicit Counted(std::atomic<int>* absl_nonnull waiters)
-        : waiters_(waiters) {}
-
-    ~Counted() { waiters_->fetch_sub(1, std::memory_order_relaxed); }
-
-    Counted(const Counted&) = delete;
-    Counted& operator=(const Counted&) = delete;
-
-   private:
-    std::atomic<int>* absl_nonnull waiters_;
-  };
-
-  /// Counts one fiber in [Wait] for as long as it might park.
-  class Parked {
-   public:
-    explicit Parked(Monitor* absl_nonnull monitor) : monitor_(monitor) {
-      monitor_->waiters_.fetch_add(1, std::memory_order_relaxed);
-    }
-
-    ~Parked() { monitor_->waiters_.fetch_sub(1, std::memory_order_relaxed); }
-
-    Parked(const Parked&) = delete;
-    Parked& operator=(const Parked&) = delete;
-
-   private:
-    Monitor* absl_nonnull monitor_;
-  };
-
   thread::Mutex mu_;
   uint64_t completion_order_ ABSL_GUARDED_BY(mu_) = 0;
   thread::CondVar cv_;
   absl::Status stop_ ABSL_GUARDED_BY(mu_);
-  /// Read without the lock by [Wake]; see the note there.
-  std::atomic<int> waiters_ = 0;
   /// Every per-object condition, so that [Stop] wakes them too.
   std::vector<Condition*> conditions_ ABSL_GUARDED_BY(mu_);
 };
@@ -201,15 +154,14 @@ class Group {
   /// monitor wakes conditions while the cause remains local to this subtree.
   void Give();
 
-  void Finish(size_t id, const absl::Status& status);
+  void Finish(const absl::Status& status);
 
   Monitor* absl_nonnull monitor_;
   Monitor::Condition cv_;
   Group* absl_nullable parent_;
-  absl::flat_hash_map<size_t, a11::Task> tasks_ ABSL_GUARDED_BY(monitor_->mu());
-  size_t spawned_ = 0;
-  size_t done_ = 0;
-  absl::Status first_;
+  a11::TaskGroup tasks_{a11::TaskGroupPolicy::kRunToCompletion, StackOptions()};
+  size_t pending_ ABSL_GUARDED_BY(monitor_->mu()) = 0;
+  absl::Status first_ ABSL_GUARDED_BY(monitor_->mu());
   bool joined_ = false;
   bool stopping_ ABSL_GUARDED_BY(monitor_->mu()) = false;
   absl::flat_hash_map<actions::Action*, std::weak_ptr<actions::Action>> actions_

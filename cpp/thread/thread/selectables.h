@@ -16,12 +16,14 @@
 #define THREAD_FIBER_SELECTABLES_H_
 
 #include <atomic>
+#include <cstdint>
 
 #include <absl/base/thread_annotations.h>
 #include <absl/log/check.h>
 
 #include "thread/boost_primitives.h"
 #include "thread/cases.h"
+#include "thread/internal/spinlock.h"
 
 namespace thread {
 // PermanentEvent --------------- Provides a level-triggered event which may be
@@ -30,13 +32,7 @@ class PermanentEvent final : public internal::Selectable {
  public:
   PermanentEvent() = default;
 
-  ~PermanentEvent() override {
-    if (retired_unobserved_) {
-      return;
-    }
-    thread::MutexLock lock(&mu_);
-    DCHECK(cases_to_be_selected_ == nullptr);
-  }
+  ~PermanentEvent() override;
 
   PermanentEvent(const PermanentEvent&) = delete;
   PermanentEvent& operator=(const PermanentEvent&) = delete;
@@ -66,6 +62,10 @@ class PermanentEvent final : public internal::Selectable {
  private:
   friend class Fiber;
 
+  static constexpr uint8_t kUnnotified = 0;
+  static constexpr uint8_t kNotifying = 1;
+  static constexpr uint8_t kNotified = 2;
+
   // The containing never-started placeholder is retiring during TLS teardown.
   // It has no users, and Boost's per-thread scheduler may already be gone.
   void RetireUnobserved() ABSL_NO_THREAD_SAFETY_ANALYSIS {
@@ -73,8 +73,8 @@ class PermanentEvent final : public internal::Selectable {
     retired_unobserved_ = true;
   }
 
-  mutable thread::Mutex mu_;
-  std::atomic<bool> notified_{false};
+  mutable internal::SpinLock mu_;
+  std::atomic<uint8_t> state_{kUnnotified};
   bool retired_unobserved_ = false;
 
   internal::CaseInSelectClause* cases_to_be_selected_ ABSL_GUARDED_BY(mu_) =

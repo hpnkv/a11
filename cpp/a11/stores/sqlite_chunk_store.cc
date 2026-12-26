@@ -44,7 +44,6 @@
 #include "a11/stores/internal/chunk_store_common.h"
 #include "a11/stores/internal/sqlite_database.h"
 #include "a11/utf8.h"
-#include "thread/selectables.h"
 
 namespace a11::stores {
 namespace {
@@ -732,11 +731,10 @@ a11::Future<data::NodeFragment> SQLiteChunkStore::Read(ReadKind kind,
       [node_id, database, kind, value,
        deadline]() -> absl::StatusOr<data::NodeFragment> {
         while (true) {
-          // Snapshot the generation event *before* the read, and retake it on
-          // every pass. A handle taken after the read could already be latched,
-          // and a hoisted one would be stale.
-          const std::shared_ptr<thread::PermanentEvent> changed =
-              database->WatchNode(node_id);
+          // Snapshot the generation *before* the read, and retake it on every
+          // pass. A generation read after the query could miss an intervening
+          // commit.
+          const std::uint64_t generation = database->WatchNode(node_id);
 
           std::optional<absl::StatusOr<data::NodeFragment>> outcome;
           ABSL_RETURN_IF_ERROR(database->RunRead(
@@ -796,8 +794,8 @@ a11::Future<data::NodeFragment> SQLiteChunkStore::Read(ReadKind kind,
           if (outcome.has_value()) {
             return *std::move(outcome);
           }
-          ABSL_RETURN_IF_ERROR(internal::WaitForChange(
-              changed, deadline,
+          ABSL_RETURN_IF_ERROR(database->WaitForNodeChange(
+              node_id, generation, deadline,
               "Chunk store fragment was not available before the deadline"));
         }
       });
@@ -819,8 +817,7 @@ SQLiteChunkStore::Next(absl::Time deadline, size_t limit) {
         fragments.reserve(limit + 1);
 
         while (true) {
-          const std::shared_ptr<thread::PermanentEvent> changed =
-              database->WatchNode(node_id);
+          const std::uint64_t generation = database->WatchNode(node_id);
 
           bool done = false;
           std::optional<absl::Status> terminal;
@@ -923,8 +920,8 @@ SQLiteChunkStore::Next(absl::Time deadline, size_t limit) {
             return fragments;
           }
 
-          absl::Status wait = internal::WaitForChange(
-              changed, deadline,
+          absl::Status wait = database->WaitForNodeChange(
+              node_id, generation, deadline,
               "Expected seq was not available before the deadline");
           if (!wait.ok()) {
             // Data already collected outranks a deadline: returning a short

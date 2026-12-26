@@ -16,6 +16,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -110,7 +111,7 @@ void HttpConnectionPool::Forget(std::string_view key) {
   // Only drop an entry whose connection really has gone: a later dial for the
   // same origin may already have replaced it.
   if (found != entries_.end() && found->second.client.expired() &&
-      found->second.dialling == nullptr) {
+      (!found->second.dial.valid() || found->second.dial.IsReady())) {
     entries_.erase(found);
   }
 }
@@ -169,7 +170,7 @@ a11::Future<HttpConnectionLease> HttpConnectionPool::Acquire(
   }
 
   const std::string key = KeyFor(origin, options);
-  std::shared_ptr<a11::Promise<std::shared_ptr<Http2Client>>> mine;
+  std::optional<a11::Promise<std::shared_ptr<Http2Client>>> mine;
   a11::Future<std::shared_ptr<Http2Client>> joined;
   {
     thread::MutexLock lock(&mu_);
@@ -181,16 +182,15 @@ a11::Future<HttpConnectionLease> HttpConnectionPool::Acquire(
       return a11::ReadyFuture(
           HttpConnectionLease(std::move(live), /*reused=*/true));
     }
-    if (entry.dialling != nullptr) {
+    if (entry.dial.valid() && !entry.dial.IsReady()) {
       joined = entry.dial;
     } else {
-      mine = std::make_shared<a11::Promise<std::shared_ptr<Http2Client>>>();
-      entry.dialling = mine;
+      mine.emplace();
       entry.dial = mine->future();
     }
   }
 
-  if (mine == nullptr) {
+  if (!mine.has_value()) {
     // Someone else is already dialling this origin; wait for their socket.
     return a11::Submit<HttpConnectionLease>(
         [self = shared_from_this(), origin, options = std::move(options),
@@ -212,7 +212,7 @@ a11::Future<HttpConnectionLease> HttpConnectionPool::Acquire(
   return a11::Submit<HttpConnectionLease>(
       [self = shared_from_this(), key, origin, options = std::move(options),
        mine =
-           std::move(mine)]() mutable -> absl::StatusOr<HttpConnectionLease> {
+           std::move(*mine)]() mutable -> absl::StatusOr<HttpConnectionLease> {
         absl::StatusOr<std::shared_ptr<Http2Client>> dialled =
             Dial(origin, options).Await();
         if (!dialled.ok()) {
@@ -220,7 +220,7 @@ a11::Future<HttpConnectionLease> HttpConnectionPool::Acquire(
             thread::MutexLock lock(&self->mu_);
             self->entries_.erase(key);
           }
-          (void)mine->SetStatus(dialled.status());
+          (void)mine.SetStatus(dialled.status());
           return dialled.status();
         }
         // Only a multiplexing connection is worth indexing; an HTTP/1.1 one is
@@ -235,13 +235,12 @@ a11::Future<HttpConnectionLease> HttpConnectionPool::Acquire(
           if (shareable) {
             Entry& entry = self->entries_[key];
             entry.client = client;
-            entry.dialling = nullptr;
             entry.dial = {};
           } else {
             self->entries_.erase(key);
           }
         }
-        (void)mine->SetValue(client);
+        (void)mine.SetValue(client);
         return HttpConnectionLease(std::move(client), /*reused=*/false);
       });
 }

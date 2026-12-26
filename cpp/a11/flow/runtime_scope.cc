@@ -19,10 +19,10 @@
 
 namespace a11::flow::internal {
 
-std::shared_ptr<a11::Promise<a11::Unit>> Scope::ExpressionCleanup(ExprId expr) {
+a11::Task Scope::ExpressionCleanup(ExprId expr) {
   thread::MutexLock lock(&monitor().mu());
   const auto found = expression_cleanups_.find(expr);
-  return found == expression_cleanups_.end() ? nullptr : found->second;
+  return found == expression_cleanups_.end() ? a11::Task{} : found->second;
 }
 
 Scope::~Scope() {
@@ -40,24 +40,7 @@ Scope::~Scope() {
       continue;
     }
     action->Cancel().IgnoreError();
-
-    struct Completion {
-      explicit Completion(std::shared_ptr<Monitor> shared)
-          : monitor(std::move(shared)), changed(*monitor) {}
-
-      std::shared_ptr<Monitor> monitor;
-      Monitor::Condition changed;
-      bool ready = false;
-    };
-
-    const auto state = std::make_shared<Completion>(runner_->shared_monitor());
-    action->Wait().OnReady([state](const auto&) {
-      thread::MutexLock lock(&state->monitor->mu());
-      state->ready = true;
-      state->changed.Wake();
-    });
-    thread::MutexLock lock(&state->monitor->mu());
-    state->monitor->WaitComplete(state->changed, [&] { return state->ready; });
+    (void)action->Wait().Join();
   }
   for (const auto& owned : owned_nodes_) {
     owned.map->Discard(owned.id, owned.node).status().IgnoreError();
@@ -107,6 +90,9 @@ Scope::~Scope() {
   calls_.clear();
   destinations_.clear();
   writer_groups_.clear();
+  for (auto& [ref, promise] : exports_) {
+    promise.Abandon();
+  }
   exports_.clear();
   buffers_.clear();
   lazies_.clear();

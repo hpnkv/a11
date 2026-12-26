@@ -14,10 +14,12 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <ctime>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -921,6 +923,791 @@ TEST(ThreadChannelTest, LosingWriteCaseDoesNotMovePayload) {
   ASSERT_NE(value, nullptr);
   EXPECT_EQ(*value, 2);
   channel.writer()->Close();
+}
+
+// Minimal test cancellation state exercising ExternalCancelHook.
+struct TestCancelToken {
+  std::mutex mu;
+  bool cancelled = false;
+  ExternalCancelHook::WakeFn absl_nullable wake = nullptr;
+  void* absl_nullable wake_ctx = nullptr;
+  int arm_calls = 0;
+  int disarm_calls = 0;
+
+  void Cancel() {
+    std::lock_guard<std::mutex> lock(mu);
+    cancelled = true;
+    if (wake != nullptr && wake_ctx != nullptr) {
+      wake(wake_ctx);
+    }
+  }
+
+  ExternalCancelHook Hook() {
+    return ExternalCancelHook{
+        .state = this,
+        .arm = &Arm,
+        .disarm = &Disarm,
+        .is_cancelled = &IsCancelled,
+    };
+  }
+
+  static bool Arm(void* absl_nonnull raw, ExternalCancelHook::WakeFn wake_fn,
+                  void* absl_nonnull ctx) noexcept {
+    auto* self = static_cast<TestCancelToken*>(raw);
+    std::lock_guard<std::mutex> lock(self->mu);
+    ++self->arm_calls;
+    if (self->cancelled) {
+      return false;
+    }
+    self->wake = wake_fn;
+    self->wake_ctx = ctx;
+    return true;
+  }
+
+  static void Disarm(void* absl_nonnull raw) noexcept {
+    auto* self = static_cast<TestCancelToken*>(raw);
+    std::lock_guard<std::mutex> lock(self->mu);
+    ++self->disarm_calls;
+    self->wake = nullptr;
+    self->wake_ctx = nullptr;
+  }
+
+  static bool IsCancelled(void* absl_nonnull raw) noexcept {
+    auto* self = static_cast<TestCancelToken*>(raw);
+    std::lock_guard<std::mutex> lock(self->mu);
+    return self->cancelled;
+  }
+};
+
+TEST(ThreadCondVarCancelTest, MutexAssertHeldWorksOnFiberAndOsThread) {
+  struct GuardedState {
+    thread::Mutex mu;
+    bool ready ABSL_GUARDED_BY(mu) = false;
+  } state;
+
+  {
+    thread::MutexLock lock(&state.mu);
+    state.mu.AssertHeld();
+    state.ready = false;
+  }
+
+  thread::CondVar cv;
+  WaitResult result = WaitResult::kTimedOut;
+  auto waiter = NewTree({}, [&] {
+    thread::MutexLock lock(&state.mu);
+    state.mu.AssertHeld();
+    result = cv.WaitUntil(&state.mu, [&] {
+      state.mu.AssertHeld();
+      return state.ready;
+    });
+  });
+
+  std::thread notifier([&] {
+    thread::MutexLock lock(&state.mu);
+    state.mu.AssertHeld();
+    state.ready = true;
+    cv.Signal();
+  });
+  notifier.join();
+  waiter->Join();
+  EXPECT_EQ(result, WaitResult::kSignaled);
+}
+
+TEST(ThreadCondVarCancelTest, AlreadyCancelledReturnsImmediatelyWithLockHeld) {
+  thread::Mutex mu;
+  thread::CondVar cv;
+  PermanentEvent ready_to_cancel;
+  PermanentEvent cancelled_by_caller;
+  WaitResult wait_result = WaitResult::kSignaled;
+  WaitResult wait_until_false = WaitResult::kSignaled;
+  WaitResult wait_until_true = WaitResult::kCancelled;
+
+  auto fiber = NewTree({}, [&] {
+    ready_to_cancel.Notify();
+    ASSERT_EQ(Select({cancelled_by_caller.OnEvent()}), 0);
+    thread::MutexLock lock(&mu);
+    wait_result = cv.WaitCancelable(&mu);
+    mu.AssertHeld();
+    wait_until_false = cv.WaitUntil(&mu, [] { return false; });
+    mu.AssertHeld();
+    wait_until_true = cv.WaitUntil(&mu, [] { return true; });
+    mu.AssertHeld();
+  });
+
+  ASSERT_EQ(Select({ready_to_cancel.OnEvent()}), 0);
+  fiber->Cancel();
+  cancelled_by_caller.Notify();
+  fiber->Join();
+
+  EXPECT_EQ(wait_result, WaitResult::kCancelled);
+  EXPECT_EQ(wait_until_false, WaitResult::kCancelled);
+  EXPECT_EQ(wait_until_true, WaitResult::kSignaled);
+}
+
+TEST(ThreadCondVarCancelTest, CancelWakesParkedWaiterEvenWhileCallerHoldsMu) {
+  for (int iteration = 0; iteration < 100; ++iteration) {
+    thread::Mutex mu;
+    thread::CondVar cv;
+    bool parked_entered = false;
+    WaitResult result = WaitResult::kSignaled;
+
+    auto waiter = NewTree({}, [&] {
+      thread::MutexLock lock(&mu);
+      parked_entered = true;
+      cv.SignalAll();
+      result = cv.WaitUntil(&mu, [] { return false; });
+      mu.AssertHeld();
+    });
+
+    {
+      thread::MutexLock lock(&mu);
+      while (!parked_entered) {
+        cv.Wait(&mu);
+      }
+      // Canceling while holding `mu` must NEVER deadlock: Fiber::Cancel() only
+      // touches fiber->cancel_splk_ and the waiter leaf spinlock, never `mu`.
+      waiter->Cancel();
+    }
+    waiter->Join();
+    EXPECT_EQ(result, WaitResult::kCancelled) << "iteration " << iteration;
+  }
+}
+
+TEST(ThreadCondVarCancelTest, SignalVsCancelRaceNeverLosesSignalToOtherWaiter) {
+  for (int iteration = 0; iteration < 100; ++iteration) {
+    thread::Mutex mu;
+    thread::CondVar cv;
+    int entered = 0;
+    bool ready = false;
+    WaitResult first_result = WaitResult::kTimedOut;
+    WaitResult second_result = WaitResult::kTimedOut;
+
+    auto first = NewTree({}, [&] {
+      thread::MutexLock lock(&mu);
+      ++entered;
+      cv.SignalAll();
+      // Wait for both waiters to be ready to enter the real condvar wait.
+      while (entered < 2) {
+        cv.Wait(&mu);
+      }
+      first_result = cv.WaitUntil(&mu, [&] { return ready; });
+    });
+
+    auto second = NewTree({}, [&] {
+      thread::MutexLock lock(&mu);
+      ++entered;
+      cv.SignalAll();
+      while (entered < 2) {
+        cv.Wait(&mu);
+      }
+      second_result = cv.WaitUntil(&mu, [&] { return ready; });
+    });
+
+    // Wait until both fibers have entered the wait phase.
+    {
+      thread::MutexLock lock(&mu);
+      while (entered < 2) {
+        cv.Wait(&mu);
+      }
+    }
+    // Give both fibers a moment to park in `cv`.
+    thread::SleepFor(absl::Microseconds(50));
+
+    // Race canceling `first` against a single `Signal()` meant for a live
+    // waiter. `second` MUST receive the signal and never hang.
+    {
+      thread::MutexLock lock(&mu);
+      ready = true;
+      first->Cancel();
+      cv.Signal();
+    }
+
+    first->Join();
+    second->Join();
+    EXPECT_EQ(second_result, WaitResult::kSignaled)
+        << "iteration " << iteration;
+    EXPECT_TRUE(first_result == WaitResult::kCancelled ||
+                first_result == WaitResult::kSignaled)
+        << "iteration " << iteration;
+  }
+}
+
+TEST(ThreadCondVarCancelTest, DeadlineExpiryReturnsTimedOutAndRetainsLock) {
+  thread::Mutex mu;
+  thread::CondVar cv;
+  WaitResult past_result = WaitResult::kSignaled;
+  WaitResult short_result = WaitResult::kSignaled;
+  absl::Duration elapsed;
+
+  auto waiter = NewTree({}, [&] {
+    thread::MutexLock lock(&mu);
+    past_result = cv.WaitCancelable(&mu, absl::InfinitePast());
+    mu.AssertHeld();
+
+    const absl::Time start = absl::Now();
+    short_result =
+        cv.WaitUntil(&mu, [] { return false; }, start + absl::Milliseconds(3));
+    elapsed = absl::Now() - start;
+    mu.AssertHeld();
+  });
+
+  waiter->Join();
+  EXPECT_EQ(past_result, WaitResult::kTimedOut);
+  EXPECT_EQ(short_result, WaitResult::kTimedOut);
+  EXPECT_GE(elapsed, absl::Milliseconds(2));
+}
+
+TEST(ThreadCondVarCancelTest, ParentCancelWakesChildParkedInWaitCancelable) {
+  thread::Mutex mu;
+  thread::CondVar cv;
+  bool child_entered = false;
+  WaitResult child_result = WaitResult::kSignaled;
+
+  auto root = NewTree({}, [&] {
+    Fiber child([&] {
+      thread::MutexLock lock(&mu);
+      child_entered = true;
+      cv.SignalAll();
+      child_result = cv.WaitUntil(&mu, [] { return false; });
+      mu.AssertHeld();
+    });
+    child.Join();
+  });
+
+  {
+    thread::MutexLock lock(&mu);
+    while (!child_entered) {
+      cv.Wait(&mu);
+    }
+    root->Cancel();
+  }
+  root->Join();
+  EXPECT_EQ(child_result, WaitResult::kCancelled);
+}
+
+TEST(ThreadCondVarCancelTest,
+     SignalVsTimeoutRaceNeverLosesSignalToOtherWaiter) {
+  for (int iteration = 0; iteration < 50; ++iteration) {
+    thread::Mutex mu;
+    thread::CondVar cv;
+    int entered = 0;
+    int tokens = 0;
+    bool expiring_consumed = false;
+    WaitResult expiring_result = WaitResult::kCancelled;
+    WaitResult waiting_result = WaitResult::kTimedOut;
+
+    auto expiring = NewTree({}, [&] {
+      thread::MutexLock lock(&mu);
+      ++entered;
+      cv.SignalAll();
+      while (entered < 2) {
+        cv.Wait(&mu);
+      }
+      expiring_result = cv.WaitUntil(
+          &mu, [&] { return tokens > 0; },
+          absl::Now() + absl::Microseconds(50));
+      if (expiring_result == WaitResult::kSignaled) {
+        --tokens;
+        expiring_consumed = true;
+        // `expiring` legitimately received the single Signal() before its
+        // deadline; release `waiting` so this iteration can verify the next.
+        cv.SignalAll();
+      }
+    });
+
+    auto waiting = NewTree({}, [&] {
+      thread::MutexLock lock(&mu);
+      ++entered;
+      cv.SignalAll();
+      while (entered < 2) {
+        cv.Wait(&mu);
+      }
+      waiting_result =
+          cv.WaitUntil(&mu, [&] { return tokens > 0 || expiring_consumed; });
+      if (tokens > 0) {
+        --tokens;
+      }
+    });
+
+    {
+      thread::MutexLock lock(&mu);
+      while (entered < 2) {
+        cv.Wait(&mu);
+      }
+    }
+    thread::SleepFor(absl::Microseconds(50));
+    {
+      thread::MutexLock lock(&mu);
+      tokens = 1;
+      cv.Signal();
+    }
+
+    expiring->Join();
+    waiting->Join();
+    EXPECT_EQ(tokens, 0) << "iteration " << iteration;
+    EXPECT_EQ(waiting_result, WaitResult::kSignaled)
+        << "iteration " << iteration;
+    EXPECT_TRUE(expiring_result == WaitResult::kTimedOut ||
+                expiring_result == WaitResult::kSignaled)
+        << "iteration " << iteration;
+  }
+}
+
+TEST(ThreadCondVarCancelTest, ExternalCancelHookArmsCancelsAndDisarms) {
+  // Already cancelled via is_cancelled before arming.
+  {
+    thread::Mutex mu;
+    thread::CondVar cv;
+    TestCancelToken token;
+    token.Cancel();
+    thread::MutexLock lock(&mu);
+    EXPECT_EQ(cv.WaitCancelable(&mu, absl::InfiniteFuture(), token.Hook()),
+              WaitResult::kCancelled);
+    EXPECT_EQ(token.arm_calls, 0);
+    EXPECT_EQ(token.disarm_calls, 0);
+  }
+
+  // Already cancelled observed inside arm() when is_cancelled is null.
+  {
+    thread::Mutex mu;
+    thread::CondVar cv;
+    TestCancelToken token;
+    token.Cancel();
+    ExternalCancelHook hook = token.Hook();
+    hook.is_cancelled = nullptr;
+    thread::MutexLock lock(&mu);
+    EXPECT_EQ(cv.WaitCancelable(&mu, absl::InfiniteFuture(), hook),
+              WaitResult::kCancelled);
+    EXPECT_EQ(token.arm_calls, 1);
+    EXPECT_EQ(token.disarm_calls, 0);
+  }
+
+  // Cancelled mid-wait wakes waiter and disarms cleanly.
+  {
+    thread::Mutex mu;
+    thread::CondVar cv;
+    TestCancelToken token;
+    PermanentEvent entered;
+    WaitResult result = WaitResult::kSignaled;
+
+    auto waiter = NewTree({}, [&] {
+      thread::MutexLock lock(&mu);
+      entered.Notify();
+      result = cv.WaitUntil(
+          &mu, [] { return false; }, absl::InfiniteFuture(), token.Hook());
+      mu.AssertHeld();
+    });
+
+    ASSERT_EQ(Select({entered.OnEvent()}), 0);
+    thread::SleepFor(absl::Microseconds(50));
+    token.Cancel();
+    waiter->Join();
+
+    EXPECT_EQ(result, WaitResult::kCancelled);
+    EXPECT_EQ(token.arm_calls, 1);
+    EXPECT_EQ(token.disarm_calls, 1);
+  }
+
+  // Signaled before cancel disarms cleanly; subsequent Cancel() is safe.
+  {
+    thread::Mutex mu;
+    thread::CondVar cv;
+    TestCancelToken token;
+    bool ready = false;
+    WaitResult result = WaitResult::kCancelled;
+
+    auto waiter = NewTree({}, [&] {
+      thread::MutexLock lock(&mu);
+      result = cv.WaitUntil(
+          &mu, [&] { return ready; }, absl::InfiniteFuture(), token.Hook());
+    });
+
+    thread::SleepFor(absl::Microseconds(50));
+    {
+      thread::MutexLock lock(&mu);
+      ready = true;
+      cv.Signal();
+    }
+    waiter->Join();
+    token.Cancel();
+
+    EXPECT_EQ(result, WaitResult::kSignaled);
+    EXPECT_EQ(token.disarm_calls, 1);
+  }
+}
+
+TEST(ThreadCondVarCancelTest, PlainOsThreadSupportsExternalCancelAndTimeout) {
+  for (const bool adopt_placeholder : {false, true}) {
+    thread::Mutex mu;
+    thread::CondVar cv;
+    TestCancelToken token;
+    std::atomic<bool> waiting{false};
+    WaitResult cancel_result = WaitResult::kSignaled;
+    WaitResult timeout_result = WaitResult::kSignaled;
+
+    std::thread plain_thread([&] {
+      if (adopt_placeholder) {
+        (void)Fiber::Current();
+      }
+      thread::MutexLock lock(&mu);
+      mu.AssertHeld();
+      timeout_result =
+          cv.WaitCancelable(&mu, absl::Now() + absl::Milliseconds(2));
+      mu.AssertHeld();
+      waiting.store(true, std::memory_order_release);
+      cancel_result = cv.WaitUntil(
+          &mu, [] { return false; }, absl::InfiniteFuture(), token.Hook());
+      mu.AssertHeld();
+    });
+
+    while (!waiting.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    token.Cancel();
+    plain_thread.join();
+
+    EXPECT_EQ(timeout_result, WaitResult::kTimedOut);
+    EXPECT_EQ(cancel_result, WaitResult::kCancelled);
+    EXPECT_EQ(token.disarm_calls, 1);
+  }
+}
+
+TEST(ThreadTimerTest, ScheduleAfterFiresWithoutAllocatingFibers) {
+  (void)Fiber::Current();
+  const size_t baseline = internal::LiveFiberCountForTesting();
+  thread::Mutex mu;
+  thread::CondVar cv;
+  bool fired = false;
+  const absl::Time start = absl::Now();
+
+  Timer timer = ScheduleAfter(absl::Milliseconds(5), [&] {
+    thread::MutexLock lock(&mu);
+    fired = true;
+    cv.SignalAll();
+  });
+  EXPECT_TRUE(timer.Active());
+
+  {
+    thread::MutexLock lock(&mu);
+    const WaitResult result = cv.WaitUntil(
+        &mu, [&] { return fired; }, absl::Now() + absl::Seconds(5));
+    ASSERT_EQ(result, WaitResult::kSignaled);
+  }
+  EXPECT_GE(absl::Now() - start, absl::Milliseconds(4));
+  EXPECT_FALSE(timer.Active());
+  EXPECT_EQ(internal::LiveFiberCountForTesting(), baseline);
+}
+
+TEST(ThreadTimerTest, CancelDestroysCapturedStateImmediatelyBeforeDeadline) {
+  std::atomic<bool> fired{false};
+  std::weak_ptr<int> weak_capture;
+
+  Timer timer;
+  EXPECT_FALSE(timer.Active());
+  {
+    auto capture = std::make_shared<int>(42);
+    weak_capture = capture;
+    timer = ScheduleAfter(absl::Seconds(60), [capture, &fired] {
+      (void)capture;
+      fired.store(true, std::memory_order_release);
+    });
+    capture.reset();
+  }
+
+  ASSERT_TRUE(timer.Active());
+  ASSERT_FALSE(weak_capture.expired());
+
+  timer.Cancel();
+  // Captured shared_ptr must drop immediately on Cancel(), long before the
+  // 60-second deadline expires.
+  EXPECT_FALSE(timer.Active());
+  EXPECT_TRUE(weak_capture.expired());
+  EXPECT_FALSE(fired.load(std::memory_order_acquire));
+
+  // Repeated Cancel() is an idempotent no-op.
+  timer.Cancel();
+  EXPECT_FALSE(timer.Active());
+}
+
+TEST(ThreadTimerTest, DestructorAndMoveAssignmentCancelPreviousTimer) {
+  std::atomic<int> fired{0};
+  std::weak_ptr<int> first_capture;
+  std::weak_ptr<int> second_capture;
+
+  {
+    auto cap1 = std::make_shared<int>(1);
+    first_capture = cap1;
+    Timer first = ScheduleAfter(absl::Seconds(60), [cap1, &fired] {
+      (void)cap1;
+      fired.fetch_add(1, std::memory_order_relaxed);
+    });
+    cap1.reset();
+    EXPECT_FALSE(first_capture.expired());
+
+    auto cap2 = std::make_shared<int>(2);
+    second_capture = cap2;
+    Timer second = ScheduleAfter(absl::Seconds(60), [cap2, &fired] {
+      (void)cap2;
+      fired.fetch_add(1, std::memory_order_relaxed);
+    });
+    cap2.reset();
+
+    Timer moved(std::move(first));
+    EXPECT_FALSE(first.Active());
+    EXPECT_TRUE(moved.Active());
+
+    // Move-assigning `second` into `moved` must cancel `first`'s timer now.
+    moved = std::move(second);
+    EXPECT_TRUE(first_capture.expired());
+    EXPECT_FALSE(second_capture.expired());
+    EXPECT_TRUE(moved.Active());
+  }
+
+  // Exiting scope destroys `moved`, immediately cancelling `second`.
+  EXPECT_TRUE(second_capture.expired());
+  EXPECT_EQ(fired.load(std::memory_order_relaxed), 0);
+
+  // Scoped RAII guard usage without referencing the variable must compile
+  // cleanly with zero warnings and cancel on scope exit.
+  std::weak_ptr<int> scoped_capture;
+  {
+    auto cap3 = std::make_shared<int>(3);
+    scoped_capture = cap3;
+    Timer guard = ScheduleAfter(absl::Seconds(60), [cap3, &fired] {
+      (void)cap3;
+      fired.fetch_add(1, std::memory_order_relaxed);
+    });
+    cap3.reset();
+    EXPECT_FALSE(scoped_capture.expired());
+  }
+  EXPECT_TRUE(scoped_capture.expired());
+  EXPECT_EQ(fired.load(std::memory_order_relaxed), 0);
+}
+
+TEST(ThreadTimerTest, DetachLetsTimerFireAfterHandleDestruction) {
+  thread::Mutex mu;
+  thread::CondVar cv;
+  bool fired = false;
+
+  {
+    Timer timer = ScheduleAfter(absl::Milliseconds(5), [&] {
+      thread::MutexLock lock(&mu);
+      fired = true;
+      cv.SignalAll();
+    });
+    ASSERT_TRUE(timer.Active());
+    timer.Detach();
+    EXPECT_FALSE(timer.Active());
+  }
+
+  thread::MutexLock lock(&mu);
+  const WaitResult result =
+      cv.WaitUntil(&mu, [&] { return fired; }, absl::Now() + absl::Seconds(5));
+  EXPECT_EQ(result, WaitResult::kSignaled);
+  EXPECT_TRUE(fired);
+}
+
+TEST(ThreadTimerTest, NullCallbackProducesInactiveTimer) {
+  Timer timer = ScheduleAt(absl::Now() + absl::Seconds(1), nullptr);
+  EXPECT_FALSE(timer.Active());
+  timer.Cancel();
+  timer.Detach();
+}
+
+TEST(ThreadTimerTest, CancelledNearDeadlineNeverDoubleRunsOrLeaks) {
+  for (int iteration = 0; iteration < 100; ++iteration) {
+    auto runs = std::make_shared<std::atomic<int>>(0);
+    Timer timer = ScheduleAfter(absl::Microseconds(50), [runs] {
+      runs->fetch_add(1, std::memory_order_relaxed);
+    });
+    if (iteration % 2 == 0) {
+      thread::SleepFor(absl::Microseconds(50));
+    }
+    timer.Cancel();
+    EXPECT_LE(runs->load(std::memory_order_relaxed), 1);
+  }
+}
+
+TEST(ThreadMutexTest, HighContentionMixedFibersAndOsThreads) {
+  constexpr int kFibers = 8;
+  constexpr int kOsThreads = 4;
+  constexpr int kIters = 2000;
+
+  thread::Mutex mu;
+  int counter = 0;
+  std::atomic<int> in_critical_section{0};
+
+  std::vector<std::unique_ptr<Fiber>> fibers;
+  fibers.reserve(kFibers);
+  for (int i = 0; i < kFibers; ++i) {
+    fibers.push_back(NewTree({}, [&] {
+      for (int iter = 0; iter < kIters; ++iter) {
+        thread::MutexLock lock(&mu);
+        mu.AssertHeld();
+        EXPECT_EQ(in_critical_section.fetch_add(1, std::memory_order_acq_rel),
+                  0);
+        ++counter;
+        if ((iter & 63) == 0) {
+          thread::SleepFor(absl::ZeroDuration());
+        }
+        EXPECT_EQ(in_critical_section.fetch_sub(1, std::memory_order_acq_rel),
+                  1);
+      }
+    }));
+  }
+
+  std::vector<std::thread> threads;
+  threads.reserve(kOsThreads);
+  for (int i = 0; i < kOsThreads; ++i) {
+    threads.emplace_back([&] {
+      for (int iter = 0; iter < kIters; ++iter) {
+        thread::MutexLock lock(&mu);
+        mu.AssertHeld();
+        EXPECT_EQ(in_critical_section.fetch_add(1, std::memory_order_acq_rel),
+                  0);
+        ++counter;
+        EXPECT_EQ(in_critical_section.fetch_sub(1, std::memory_order_acq_rel),
+                  1);
+      }
+    });
+  }
+
+  for (auto& f : fibers) {
+    f->Join();
+  }
+  for (auto& t : threads) {
+    t.join();
+  }
+  EXPECT_EQ(counter, (kFibers + kOsThreads) * kIters);
+}
+
+TEST(ThreadSelectTest, PermanentEventNotifyThenImmediateDestroyByWaiter) {
+  for (int iter = 0; iter < 500; ++iter) {
+    auto event = std::make_unique<PermanentEvent>();
+    PermanentEvent* raw = event.get();
+    PermanentEvent armed;
+
+    auto waiter = NewTree({}, [ev = std::move(event), &armed]() mutable {
+      armed.Notify();
+      EXPECT_EQ(Select({ev->OnEvent()}), 0);
+      EXPECT_TRUE(ev->HasBeenNotified());
+      // Destroy immediately upon Select() returning, racing the end of
+      // Notify().
+      ev.reset();
+    });
+
+    EXPECT_EQ(Select({armed.OnEvent()}), 0);
+    if ((iter & 1) == 0) {
+      thread::SleepFor(absl::Microseconds(5));
+    }
+    raw->Notify();
+    waiter->Join();
+  }
+}
+
+TEST(ThreadChannelTest, BufferedFastPathDrainsOnCloseAndPreservesFifo) {
+  Channel<std::unique_ptr<int>> ch(2);
+  ch.writer()->Write(std::make_unique<int>(10));
+  ch.writer()->Write(std::make_unique<int>(20));
+
+  // Third write blocks because buffer is full; fourth write also blocks.
+  std::atomic<bool> w3_done{false};
+  auto writer3 = NewTree({}, [&] {
+    ch.writer()->Write(std::make_unique<int>(30));
+    w3_done.store(true, std::memory_order_release);
+  });
+  thread::SleepFor(absl::Milliseconds(2));
+  EXPECT_FALSE(w3_done.load(std::memory_order_acquire));
+
+  // Reading admits the waiting writer in strict FIFO order.
+  std::unique_ptr<int> out;
+  ASSERT_TRUE(ch.reader()->Read(&out));
+  EXPECT_EQ(*out, 10);
+  writer3->Join();
+  EXPECT_TRUE(w3_done.load(std::memory_order_acquire));
+
+  // Close with buffered items still present: reads must drain 20, 30, then
+  // return false.
+  ch.writer()->Close();
+  ASSERT_TRUE(ch.reader()->Read(&out));
+  EXPECT_EQ(*out, 20);
+  ASSERT_TRUE(ch.reader()->Read(&out));
+  EXPECT_EQ(*out, 30);
+  EXPECT_FALSE(ch.reader()->Read(&out));
+}
+
+TEST(ThreadReapTest, PushOnFinishHandlesChildrenAlreadyFinishedAndIdleFibers) {
+  // 1) Idle fiber must not inflate PendingReapCount() while still running.
+  PermanentEvent stop_idle;
+  PermanentEvent idle_started;
+  std::atomic<bool> idle_callback_ran{false};
+  auto idle = NewTree({}, [&] {
+    idle_started.Notify();
+    Select({stop_idle.OnEvent()});
+  });
+  Select({idle_started.OnEvent()});
+  ReapWhenFinished(std::move(idle), [&] {
+    idle_callback_ran.store(true, std::memory_order_release);
+  });
+  EXPECT_FALSE(idle_callback_ran.load(std::memory_order_acquire));
+
+  // 2) Fiber that finishes while its detached child is still running: must
+  // become reap-ready via the last child's MarkJoined() transition!
+  PermanentEvent release_child;
+  PermanentEvent child_started;
+  std::atomic<bool> parent_reaped{false};
+  auto parent = NewTree({}, [&] {
+    auto child = std::make_unique<Fiber>([&] {
+      child_started.Notify();
+      Select({release_child.OnEvent()});
+    });
+    Detach(std::move(child));
+  });
+  Select({child_started.OnEvent()});
+  ReapWhenFinished(std::move(parent), [&] {
+    parent_reaped.store(true, std::memory_order_release);
+  });
+  thread::SleepFor(absl::Milliseconds(2));
+  ReapFinishedFibers();
+  EXPECT_FALSE(parent_reaped.load(std::memory_order_acquire));
+
+  release_child.Notify();
+  const absl::Time deadline = absl::Now() + absl::Seconds(5);
+  while (!parent_reaped.load(std::memory_order_acquire) &&
+         absl::Now() < deadline) {
+    ReapFinishedFibers();
+    thread::SleepFor(absl::Microseconds(100));
+  }
+  EXPECT_TRUE(parent_reaped.load(std::memory_order_acquire));
+
+  // 3) Already-finished fiber handed to ReapWhenFinished() must be enqueued
+  // immediately.
+  PermanentEvent done;
+  auto finished = NewTree({}, [&] { done.Notify(); });
+  Select({done.OnEvent()});
+  while (!finished->Joinable()) {
+    thread::SleepFor(absl::Microseconds(50));
+  }
+  std::atomic<bool> already_finished_reaped{false};
+  ReapWhenFinished(std::move(finished), [&] {
+    already_finished_reaped.store(true, std::memory_order_release);
+  });
+  while (!already_finished_reaped.load(std::memory_order_acquire) &&
+         absl::Now() < deadline) {
+    ReapFinishedFibers();
+    thread::SleepFor(absl::Microseconds(100));
+  }
+  EXPECT_TRUE(already_finished_reaped.load(std::memory_order_acquire));
+
+  // Clean up idle fiber.
+  stop_idle.Notify();
+  while (!idle_callback_ran.load(std::memory_order_acquire) &&
+         absl::Now() < deadline) {
+    ReapFinishedFibers();
+    thread::SleepFor(absl::Microseconds(100));
+  }
+  EXPECT_TRUE(idle_callback_ran.load(std::memory_order_acquire));
 }
 
 }  // namespace

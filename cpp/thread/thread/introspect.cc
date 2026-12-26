@@ -268,8 +268,10 @@ WaitScope::WaitScope(WaitKind kind, const void* absl_nullable object,
   record_->selectable_count.store(0, std::memory_order_relaxed);
   record_->wait_kind.store(kind, std::memory_order_relaxed);
   // The epoch turns odd last, so an odd epoch implies the fields above are
-  // visible.
-  record_->epoch.fetch_add(1, std::memory_order_release);
+  // visible. Only the owning fiber writes `epoch`, so a relaxed load + release
+  // store preserves the exact same ordering without an atomic RMW.
+  record_->epoch.store(record_->epoch.load(std::memory_order_relaxed) + 1,
+                       std::memory_order_release);
 }
 
 WaitScope::~WaitScope() {
@@ -279,8 +281,11 @@ WaitScope::~WaitScope() {
   record_->wait_kind.store(
       placeholder_ ? WaitKind::kThreadPlaceholder : WaitKind::kRunning,
       std::memory_order_relaxed);
-  record_->waits_completed.fetch_add(1, std::memory_order_relaxed);
-  record_->epoch.fetch_add(1, std::memory_order_release);
+  record_->waits_completed.store(
+      record_->waits_completed.load(std::memory_order_relaxed) + 1,
+      std::memory_order_relaxed);
+  record_->epoch.store(record_->epoch.load(std::memory_order_relaxed) + 1,
+                       std::memory_order_release);
 }
 
 void WaitScope::RecordSelectables(

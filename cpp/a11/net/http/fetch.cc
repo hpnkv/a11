@@ -60,9 +60,9 @@ absl::StatusOr<T> AwaitControlled(const Future<T>& future,
                                   absl::Time deadline) {
   ABSL_RETURN_IF_ERROR(control.Check());
   if (future.IsReady()) {
-    return future.Await(deadline);
+    return future.Await();
   }
-  thread::CaseArray cases{future.OnReadyCase()};
+  thread::CaseArray cases;
   for (const auto* current = &control; current != nullptr;
        current = current->parent) {
     deadline = std::min(deadline, current->deadline);
@@ -70,15 +70,17 @@ absl::StatusOr<T> AwaitControlled(const Future<T>& future,
       cases.push_back(current->cancel->OnEvent());
     }
   }
-  if (cases.size() == 1) {
-    return future.Await(deadline);
+  if (cases.empty()) {
+    return a11::Await(future, CancellationToken::None(), deadline);
   }
+  const int ready_index = static_cast<int>(cases.size());
+  cases.push_back(future.OnReadyCase());
   if (thread::GetPerThreadFiberPtr() != nullptr) {
     cases.push_back(thread::OnCancel());
   }
   const int selected = thread::SelectUntil(deadline, cases);
-  if (selected == 0) {
-    return future.Await(deadline);
+  if (selected == ready_index) {
+    return future.Await();
   }
   future.Cancel().IgnoreError();
   auto status = control.Check();

@@ -18,7 +18,10 @@ namespace a11::flow::internal {
 
 absl::Status Group::WaitForFailure() {
   thread::MutexLock lock(&monitor_->mu());
-  ABSL_RETURN_IF_ERROR(monitor_->Wait(cv_, [this] { return !first_.ok(); }));
+  ABSL_RETURN_IF_ERROR(monitor_->Wait(cv_, [this] {
+    monitor_->mu().AssertHeld();
+    return !first_.ok();
+  }));
   return Cause();
 }
 
@@ -32,39 +35,28 @@ uint64_t Monitor::CompletionOrder() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
 absl::Status Monitor::Wait(Condition& condition,
                            absl::FunctionRef<bool()> ready)
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
-  if (ready()) {
-    return absl::OkStatus();
-  }
-  condition.waiters_.fetch_add(1, std::memory_order_relaxed);
-  const Counted counted(&condition.waiters_);
-  while (!ready()) {
-    if (!stop_.ok()) {
-      return stop_;
-    }
-    if (thread::Cancelled()) {
-      return absl::CancelledError("Flow task cancelled");
-    }
-    condition.cv_.Wait(&mu_);
-  }
-  return absl::OkStatus();
+  return WaitUntil(condition, absl::InfiniteFuture(), ready);
 }
 
 absl::Status Monitor::WaitUntil(Condition& condition, absl::Time deadline,
                                 absl::FunctionRef<bool()> ready)
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
-  if (ready()) {
-    return absl::OkStatus();
-  }
-  condition.waiters_.fetch_add(1, std::memory_order_relaxed);
-  const Counted counted(&condition.waiters_);
   while (!ready()) {
     if (!stop_.ok()) {
       return stop_;
     }
-    if (thread::Cancelled()) {
+    const thread::WaitResult waited =
+        condition.cv_.WaitCancelable(&mu_, deadline);
+    if (ready()) {
+      return absl::OkStatus();
+    }
+    if (!stop_.ok()) {
+      return stop_;
+    }
+    if (waited == thread::WaitResult::kCancelled) {
       return absl::CancelledError("Flow task cancelled");
     }
-    if (condition.cv_.WaitWithDeadline(&mu_, deadline) && !ready()) {
+    if (waited == thread::WaitResult::kTimedOut) {
       return absl::DeadlineExceededError("The wait timed out");
     }
   }
@@ -73,37 +65,27 @@ absl::Status Monitor::WaitUntil(Condition& condition, absl::Time deadline,
 
 absl::Status Monitor::Wait(absl::FunctionRef<bool()> ready)
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
-  if (ready()) {
-    return absl::OkStatus();
-  }
-  const Parked parked(this);
-  while (!ready()) {
-    if (!stop_.ok()) {
-      return stop_;
-    }
-    if (thread::Cancelled()) {
-      return absl::CancelledError("Flow task cancelled");
-    }
-    cv_.Wait(&mu_);
-  }
-  return absl::OkStatus();
+  return WaitUntil(absl::InfiniteFuture(), ready);
 }
 
 absl::Status Monitor::WaitUntil(absl::Time deadline,
                                 absl::FunctionRef<bool()> ready)
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
-  if (ready()) {
-    return absl::OkStatus();
-  }
-  const Parked parked(this);
   while (!ready()) {
     if (!stop_.ok()) {
       return stop_;
     }
-    if (thread::Cancelled()) {
+    const thread::WaitResult waited = cv_.WaitCancelable(&mu_, deadline);
+    if (ready()) {
+      return absl::OkStatus();
+    }
+    if (!stop_.ok()) {
+      return stop_;
+    }
+    if (waited == thread::WaitResult::kCancelled) {
       return absl::CancelledError("Flow task cancelled");
     }
-    if (cv_.WaitWithDeadline(&mu_, deadline) && !ready()) {
+    if (waited == thread::WaitResult::kTimedOut) {
       return absl::DeadlineExceededError("The wait timed out");
     }
   }
@@ -136,11 +118,6 @@ void Monitor::WakeAll() {
 void Monitor::WaitComplete(Condition& condition,
                            absl::FunctionRef<bool()> ready)
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
-  if (ready()) {
-    return;
-  }
-  condition.waiters_.fetch_add(1, std::memory_order_relaxed);
-  const Counted counted(&condition.waiters_);
   while (!ready()) {
     condition.cv_.Wait(&mu_);
   }
@@ -149,37 +126,30 @@ void Monitor::WaitComplete(Condition& condition,
 std::optional<a11::Task> Group::Spawn(
     absl::AnyInvocable<absl::Status() &&> work,
     std::function<absl::Status(absl::Status)> complete) {
-  size_t id;
   {
     thread::MutexLock lock(&monitor_->mu());
     if (stopping_) {
       return std::nullopt;
     }
-    id = spawned_++;
+    ++pending_;
   }
-  a11::Task task = a11::SubmitTask(std::move(work), StackOptions());
+  absl::StatusOr<a11::Task> spawned = tasks_.Spawn(std::move(work));
+  if (!spawned.ok()) {
+    thread::MutexLock lock(&monitor_->mu());
+    --pending_;
+    cv_.Wake();
+    return std::nullopt;
+  }
+  a11::Task task = *std::move(spawned);
   // Counted through the future rather than inside the work: a fiber cancelled
   // before it started never runs its body, and a group that counted there
   // would wait for a fiber that had already finished.
-  {
-    thread::MutexLock lock(&monitor_->mu());
-    tasks_.emplace(id, task);
-  }
-  task.OnReady([this, id, complete = std::move(complete)](
+  task.OnReady([this, complete = std::move(complete)](
                    const absl::StatusOr<a11::Unit>& result) mutable {
     const auto status = complete ? complete(result.status()) : result.status();
     complete = nullptr;
-    Finish(id, status);
+    Finish(status);
   });
-  bool stopping;
-  {
-    thread::MutexLock lock(&monitor_->mu());
-    stopping = stopping_;
-  }
-  if (stopping) {
-    task.Cancel().IgnoreError();
-    monitor_->WakeAll();
-  }
   return task;
 }
 
@@ -211,25 +181,33 @@ void Group::OwnAction(const std::shared_ptr<actions::Action>& action) {
 
 absl::Status Group::Join() {
   if (joined_) {
+    thread::MutexLock lock(&monitor_->mu());
     return first_;
   }
   joined_ = true;
-  bool failed;
+  bool failed = false;
   {
     thread::MutexLock lock(&monitor_->mu());
-    const auto waiting = monitor_->Wait(
-        cv_, [this] { return done_ == spawned_ || !first_.ok(); });
+    const auto waiting = monitor_->Wait(cv_, [this] {
+      monitor_->mu().AssertHeld();
+      return pending_ == 0 || !first_.ok();
+    });
     if (!waiting.ok() && first_.ok()) {
       const auto cause = Cause();
       first_ = cause.ok() ? waiting : cause;
     }
-    failed = done_ < spawned_;
+    failed = pending_ > 0;
   }
   if (failed) {
     Give();
     thread::MutexLock lock(&monitor_->mu());
-    monitor_->WaitComplete(cv_, [this] { return done_ == spawned_; });
+    monitor_->WaitComplete(cv_, [this] {
+      monitor_->mu().AssertHeld();
+      return pending_ == 0;
+    });
   }
+  tasks_.Join().IgnoreError();
+  thread::MutexLock lock(&monitor_->mu());
   return first_;
 }
 
@@ -237,6 +215,7 @@ absl::Status Group::Cause() const
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(monitor_->mu()) {
   absl::Status cancellation;
   for (const Group* group = this; group != nullptr; group = group->parent_) {
+    group->monitor_->mu().AssertHeld();
     if (!group->first_.ok() && !absl::IsCancelled(group->first_)) {
       return group->first_;
     }
@@ -248,7 +227,6 @@ absl::Status Group::Cause() const
 }
 
 void Group::Give() {
-  std::vector<a11::Task> tasks;
   std::vector<std::shared_ptr<actions::Action>> actions;
   {
     thread::MutexLock lock(&monitor_->mu());
@@ -258,24 +236,18 @@ void Group::Give() {
         actions.push_back(std::move(action));
       }
     }
-    for (const auto& [id, task] : tasks_) {
-      tasks.push_back(task);
-    }
   }
   for (const auto& action : actions) {
     action->Cancel().IgnoreError();
   }
-  for (const a11::Task& task : tasks) {
-    task.Cancel().IgnoreError();
-  }
+  tasks_.CancelAll();
   monitor_->WakeAll();
 }
 
-void Group::Finish(size_t id, const absl::Status& status) {
+void Group::Finish(const absl::Status& status) {
   // Signal under the lock so Join cannot destroy the condition first.
   thread::MutexLock lock(&monitor_->mu());
-  ++done_;
-  tasks_.erase(id);
+  --pending_;
   // A cancellation is not a reason. Everything else in the group is cancelled
   // when one fiber fails, so the real failure has to win however the two race
   // -- otherwise a flow that timed out reports that it was cancelled.

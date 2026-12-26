@@ -125,6 +125,11 @@ Fiber::~Fiber() {
                            << "unjoined Fiber.  (Did you forget to Join() "
                            << "on a child?)";
   DCHECK(first_child_ == nullptr);
+  DCHECK(!reap_registered_);
+  {
+    internal::SpinLockGuard cancel_lock(&cancel_splk_);
+    DCHECK(active_waiter_ == nullptr);
+  }
 
   DVLOG(2) << "F " << this << " destroyed";
   // Before DestroyBoostState, which releases the stack: a reader holding the
@@ -186,21 +191,75 @@ void Fiber::Join() {
   InternalJoin();
 }
 
+namespace {
+
+// Finished, guaranteed-joinable fibers waiting for a worker to join and
+// destroy them.
+struct ReapEntry {
+  std::unique_ptr<Fiber> fiber;
+  absl::AnyInvocable<void() &&> on_finished;
+};
+
+std::mutex& ReapMutex() {
+  static absl::NoDestructor<std::mutex> mu;
+  return *mu;
+}
+
+std::vector<ReapEntry>& ReadyReapQueue() {
+  static absl::NoDestructor<std::vector<ReapEntry>> queue;
+  return *queue;
+}
+
+// ReadyReapQueue().size(), readable without the lock.
+std::atomic<size_t>& ReapPending() {
+  static absl::NoDestructor<std::atomic<size_t>> pending{0};
+  return *pending;
+}
+
+void EnqueueReadyReap(std::unique_ptr<Fiber> fiber,
+                      absl::AnyInvocable<void() &&> on_finished) {
+  const std::lock_guard<std::mutex> lock(ReapMutex());
+  std::vector<ReapEntry>& queue = ReadyReapQueue();
+  queue.push_back(ReapEntry{.fiber = std::move(fiber),
+                            .on_finished = std::move(on_finished)});
+  // Written under the lock, so it always agrees with the queue as of the last
+  // release. Readers are relaxed and so may lag by nanoseconds, which costs at
+  // worst a drain deferred to the next pass round a worker's loop.
+  ReapPending().store(queue.size(), std::memory_order_release);
+}
+
+}  // namespace
+
 // Update *this to a FINISHED state. Returns whether the fiber was detached when
 // marked finished.
 bool Fiber::MarkFinished() {
-  thread::MutexLock lock(&mu_);
-  DCHECK_EQ(state_, RUNNING);
+  std::unique_ptr<Fiber> reap_fiber;
+  absl::AnyInvocable<void() &&> reap_on_finished;
+  bool detached = false;
+  {
+    thread::MutexLock lock(&mu_);
+    DCHECK_EQ(state_, RUNNING);
 
-  state_ = FINISHED;
+    state_ = FINISHED;
+    detached = detached_.load(std::memory_order_relaxed);
 
-  // Any fiber can have detached children.
-  if (first_child_ == nullptr) {
-    joinable_.Notify();
-    // Although joinable_ is true, any foreign call to Join() also needs to
-    // acquire mu_, thus we can't be deleted yet.
+    // Any fiber can have detached children.
+    if (first_child_ == nullptr) {
+      joinable_.Notify();
+      // Although joinable_ is true, any foreign call to Join() also needs to
+      // acquire mu_, thus we can't be deleted yet.
+      if (reap_registered_) {
+        DCHECK(!detached);
+        reap_registered_ = false;
+        reap_fiber.reset(this);
+        reap_on_finished = std::move(reap_on_finished_);
+      }
+    }
   }
-  return detached_.load(std::memory_order_relaxed);
+  if (reap_fiber != nullptr) {
+    EnqueueReadyReap(std::move(reap_fiber), std::move(reap_on_finished));
+  }
+  return detached;
 }
 
 // Record that the Join() requirement has been satisfied. In the case of a
@@ -221,10 +280,23 @@ void Fiber::MarkJoined() {
     has_parent = parent_ != nullptr;
   }
   if (has_parent) {
-    thread::MutexLock lock(&parent_->mu_);
-    parent_->UnlinkChild(this);
-    if (parent_->first_child_ == nullptr && parent_->state_ == FINISHED) {
-      parent_->joinable_.Notify();
+    std::unique_ptr<Fiber> parent_reap_fiber;
+    absl::AnyInvocable<void() &&> parent_reap_on_finished;
+    {
+      thread::MutexLock lock(&parent_->mu_);
+      parent_->UnlinkChild(this);
+      if (parent_->first_child_ == nullptr && parent_->state_ == FINISHED) {
+        parent_->joinable_.Notify();
+        if (parent_->reap_registered_) {
+          parent_->reap_registered_ = false;
+          parent_reap_fiber.reset(parent_);
+          parent_reap_on_finished = std::move(parent_->reap_on_finished_);
+        }
+      }
+    }
+    if (parent_reap_fiber != nullptr) {
+      EnqueueReadyReap(std::move(parent_reap_fiber),
+                       std::move(parent_reap_on_finished));
     }
   } else {
     // // We were joined and have no parent. All of our children must already be
@@ -241,32 +313,6 @@ void Fiber::InternalJoin() {
   MarkJoined();
 }
 
-namespace {
-
-// Fibers handed over by ReapWhenFinished(), waiting to finish.
-struct ReapEntry {
-  std::unique_ptr<Fiber> fiber;
-  absl::AnyInvocable<void() &&> on_finished;
-};
-
-std::mutex& ReapMutex() {
-  static absl::NoDestructor<std::mutex> mu;
-  return *mu;
-}
-
-std::vector<ReapEntry>& ReapQueue() {
-  static absl::NoDestructor<std::vector<ReapEntry>> queue;
-  return *queue;
-}
-
-// ReapQueue().size(), readable without the lock.
-std::atomic<size_t>& ReapPending() {
-  static absl::NoDestructor<std::atomic<size_t>> pending{0};
-  return *pending;
-}
-
-}  // namespace
-
 size_t PendingReapCount() {
   return ReapPending().load(std::memory_order_relaxed);
 }
@@ -276,53 +322,52 @@ void ReapWhenFinished(std::unique_ptr<Fiber> fiber,
   if (fiber == nullptr) {
     return;
   }
-  const std::lock_guard<std::mutex> lock(ReapMutex());
-  ReapQueue().push_back(ReapEntry{.fiber = std::move(fiber),
-                                  .on_finished = std::move(on_finished)});
-  // Written under the lock, so it always agrees with the queue as of the last
-  // release. Readers are relaxed and so may lag by nanoseconds, which costs at
-  // worst a drain deferred to the next pass round a worker's loop.
-  ReapPending().store(ReapQueue().size(), std::memory_order_relaxed);
+  bool already_joinable = false;
+  {
+    thread::MutexLock lock(&fiber->mu_);
+    DCHECK(!fiber->detached_.load(std::memory_order_relaxed));
+    DCHECK_NE(fiber->state_, Fiber::JOINED);
+    DCHECK(!fiber->reap_registered_);
+    if (fiber->state_ == Fiber::FINISHED && fiber->first_child_ == nullptr) {
+      already_joinable = true;
+    } else {
+      fiber->reap_registered_ = true;
+      fiber->reap_on_finished_ = std::move(on_finished);
+      // Ownership transfers to `fiber` until MarkFinished() or the last
+      // child's MarkJoined() moves it onto ReadyReapQueue().
+      (void)fiber.release();
+    }
+  }
+  if (already_joinable) {
+    EnqueueReadyReap(std::move(fiber), std::move(on_finished));
+  }
 }
 
 void ReapFinishedFibers() {
-  // Bounded work per call, and never blocking. The first version scanned the
-  // whole queue under the lock on every worker round.
-  constexpr size_t kMaxScanPerPass = 32;
-  static std::atomic<size_t> cursor{0};
+  // Bounded work per call, and never blocking. ReadyReapQueue() holds only
+  // fibers whose joinable_ event has already been notified, so no scanning of
+  // still-running fibers is needed.
+  constexpr size_t kMaxReapPerPass = 32;
 
   // The no-work gate.
   if (PendingReapCount() == 0) {
     return;
   }
 
-  absl::InlinedVector<ReapEntry, kMaxScanPerPass> ready;
+  absl::InlinedVector<ReapEntry, kMaxReapPerPass> ready;
   {
     std::unique_lock<std::mutex> lock(ReapMutex(), std::try_to_lock);
     if (!lock.owns_lock()) {
       return;
     }
-    std::vector<ReapEntry>& queue = ReapQueue();
+    std::vector<ReapEntry>& queue = ReadyReapQueue();
     if (queue.empty()) {
       return;
     }
-    const size_t scan = std::min(kMaxScanPerPass, queue.size());
-    size_t at =
-        cursor.fetch_add(scan, std::memory_order_relaxed) % queue.size();
-    for (size_t seen = 0; seen < scan; ++seen) {
-      if (at >= queue.size()) {
-        at = 0;
-      }
-      // `Joinable()` is a notified-event read: asks "has it finished" without
-      // ever
-      // suspending on one that has not.
-      if (queue[at].fiber->Joinable()) {
-        ready.push_back(std::move(queue[at]));
-        queue[at] = std::move(queue.back());
-        queue.pop_back();
-        continue;  // The swapped-in entry now sits at `at`, so look at it too.
-      }
-      ++at;
+    const size_t take = std::min(kMaxReapPerPass, queue.size());
+    for (size_t i = 0; i < take; ++i) {
+      ready.push_back(std::move(queue.back()));
+      queue.pop_back();
     }
     ReapPending().store(queue.size(), std::memory_order_relaxed);
   }
@@ -379,6 +424,11 @@ void Fiber::Cancel() ABSL_NO_THREAD_SAFETY_ANALYSIS {
     while (true) {
       if (!cancelled) {
         current->cancellation_.Notify();
+        internal::SpinLockGuard cancel_lock(&current->cancel_splk_);
+        current->cancel_flag_ = true;
+        if (current->active_waiter_ != nullptr) {
+          internal::WakeCondVarWaiter(current->active_waiter_);
+        }
       }
 
       class ScopedMutexUnlocker {

@@ -60,8 +60,6 @@
 #include "a11/uuid.h"
 #include "thread/boost_primitives.h"
 #include "thread/fiber.h"
-#include "thread/select.h"
-#include "thread/selectables.h"
 
 namespace a11::service {
 namespace {
@@ -120,18 +118,14 @@ a11::Task RunOnCurrentFiberOrSubmit(
 }  // namespace
 
 struct Session::StreamState {
-  StreamState(std::shared_ptr<net::WireStream> value, std::string value_id,
-              std::shared_ptr<actions::ActionLimiter> gate)
-      : stream(std::move(value)),
-        id(std::move(value_id)),
-        action_gate(std::move(gate)) {}
+  StreamState(std::shared_ptr<net::WireStream> value, std::string value_id)
+      : stream(std::move(value)), id(std::move(value_id)) {}
 
   // StreamState instances are owned by State and accessed only while the
   // owning State::mutex is held. The external guard cannot be expressed as a
   // member thread annotation without adding a second lock per stream.
   std::shared_ptr<net::WireStream> stream;
   std::string id;
-  std::shared_ptr<actions::ActionLimiter> action_gate;
   size_t outstanding_messages = 0;
   size_t outstanding_bytes = 0;
   std::deque<std::pair<data::WireMessage, size_t>> pending_messages;
@@ -167,12 +161,10 @@ struct Session::State {
         deadline(value_options.deadline),
         no_stream_since(absl::Now()),
         done_promise(),
-        done_future(done_promise.future()),
-        changed(std::make_shared<thread::PermanentEvent>()) {}
-
-  ~State() { changed->Notify(); }
+        done_future(done_promise.future()) {}
 
   mutable thread::Mutex mu;
+  thread::CondVar changed;
   const std::string id;
   const data::ByteMap headers;
   const SessionOptions options;
@@ -204,7 +196,6 @@ struct Session::State {
 
   a11::Promise<a11::Unit> done_promise ABSL_GUARDED_BY(mu);
   const a11::Task done_future;
-  std::shared_ptr<thread::PermanentEvent> changed ABSL_GUARDED_BY(mu);
 
   // Span covering the session lifetime. Each session is its own trace, pinned
   // (when possible) to the session id so external systems can correlate.
@@ -358,29 +349,35 @@ absl::Status Session::InitializeSession(
       if (state == nullptr || session == nullptr) {
         return;
       }
-      absl::Time wake = absl::InfiniteFuture();
       bool deadline_due = false;
       bool no_stream_due = false;
-      std::shared_ptr<thread::PermanentEvent> changed;
       {
         thread::MutexLock lock(&state->mu);
-        if (state->phase != Phase::kOpen) {
-          return;
+        while (true) {
+          if (state->phase != Phase::kOpen || state->destroyed) {
+            return;
+          }
+          const absl::Time now = absl::Now();
+          deadline_due = state->deadline <= now;
+          no_stream_due =
+              state->stream_states.empty() &&
+              state->no_stream_since.has_value() &&
+              state->options.no_stream_timeout != absl::InfiniteDuration() &&
+              *state->no_stream_since + state->options.no_stream_timeout <= now;
+          if (deadline_due || no_stream_due) {
+            break;
+          }
+          absl::Time wake = state->deadline;
+          if (state->no_stream_since.has_value() &&
+              state->options.no_stream_timeout != absl::InfiniteDuration()) {
+            wake = std::min(wake, *state->no_stream_since +
+                                      state->options.no_stream_timeout);
+          }
+          if (state->changed.WaitCancelable(&state->mu, wake) ==
+              thread::WaitResult::kCancelled) {
+            return;
+          }
         }
-        wake = state->deadline;
-        if (state->no_stream_since.has_value() &&
-            state->options.no_stream_timeout != absl::InfiniteDuration()) {
-          wake = std::min(
-              wake, *state->no_stream_since + state->options.no_stream_timeout);
-        }
-        deadline_due = state->deadline <= absl::Now();
-        no_stream_due =
-            state->stream_states.empty() &&
-            state->no_stream_since.has_value() &&
-            state->options.no_stream_timeout != absl::InfiniteDuration() &&
-            *state->no_stream_since + state->options.no_stream_timeout <=
-                absl::Now();
-        changed = state->changed;
       }
       if (deadline_due) {
         session
@@ -396,24 +393,13 @@ absl::Status Session::InitializeSession(
             .IgnoreError();
         return;
       }
-      const int selected =
-          thread::SelectUntil(wake, {thread::OnCancel(), changed->OnEvent()});
-      if (selected == 0) {
-        return;
-      }
     }
   });
   return absl::OkStatus();
 }
 
 void Session::NotifyStateChanged() {
-  std::shared_ptr<thread::PermanentEvent> notify;
-  {
-    thread::MutexLock lock(&state_->mu);
-    notify = std::exchange(state_->changed,
-                           std::make_shared<thread::PermanentEvent>());
-  }
-  notify->Notify();
+  state_->changed.SignalAll();
 }
 
 absl::StatusOr<
@@ -647,6 +633,12 @@ a11::Task Session::AwaitAllActions(absl::Duration timeout) {
     return a11::FailedTask(
         absl::InvalidArgumentError("timeout must not be negative"));
   }
+  {
+    thread::MutexLock lock(&state_->mu);
+    if (state_->actions.empty()) {
+      return a11::ReadyTask();
+    }
+  }
   std::shared_ptr<Session> self = shared_from_this();
   return a11::SubmitTask([self = std::move(self), timeout]() -> absl::Status {
     const absl::Time deadline = timeout == absl::InfiniteDuration()
@@ -670,11 +662,7 @@ a11::Task Session::AwaitAllActions(absl::Duration timeout) {
       }
       for (const auto& action : pending) {
         observed.insert(action.get());
-        const absl::Duration remaining =
-            deadline == absl::InfiniteFuture()
-                ? absl::InfiniteDuration()
-                : std::max(absl::ZeroDuration(), deadline - absl::Now());
-        if (absl::Status result = action->Wait(remaining).Await().status();
+        if (absl::Status result = action->Wait().Await(deadline).status();
             !result.ok()) {
           if (result.code() == absl::StatusCode::kDeadlineExceeded &&
               !action->IsDone()) {
@@ -1441,12 +1429,8 @@ absl::StatusOr<a11::Task> Session::AddStream(
     (void)Abort(
         absl::DeadlineExceededError("The Session deadline has been exceeded"));
   }
-  std::string stream_id;
-  stream_id = stream->GetId();
-  ABSL_ASSIGN_OR_RETURN(std::shared_ptr<actions::ActionLimiter> gate,
-                        actions::ActionLimiter::Create(1));
-  auto stream_state =
-      std::make_shared<StreamState>(stream, stream_id, std::move(gate));
+  std::string stream_id = stream->GetId();
+  auto stream_state = std::make_shared<StreamState>(stream, stream_id);
   {
     thread::MutexLock lock(&state_->mu);
     if (state_->phase != Phase::kOpen || state_->remote_closed) {
@@ -1496,8 +1480,8 @@ absl::StatusOr<a11::Task> Session::AddStream(
                 : stream->Accept(std::move(on_message), std::move(on_done));
         return started.Await().status();
       });
-  auto promise = std::make_shared<a11::Promise<a11::Unit>>();
-  a11::Task attached = promise->future();
+  a11::SharedPromise<a11::Unit> promise;
+  a11::Task attached = promise.future();
   std::weak_ptr<Session> cleanup = shared_from_this();
   startup.OnReady([cleanup, stream_state,
                    promise](const absl::StatusOr<a11::Unit>& result) {
@@ -1507,19 +1491,22 @@ absl::StatusOr<a11::Task> Session::AddStream(
         session->RemoveStream(stream_state);
       }
     }
-    (void)promise->SetResult(result);
+    promise.SetResult(result).IgnoreError();
   });
-  const absl::Status cancellation = promise->SetCancellationCallback(
-      [cleanup, stream_state, startup, promise]() mutable {
-        (void)startup.Cancel();
+  promise
+      .SetCancellationCallback([cleanup, stream_state, startup,
+                                promise]() mutable {
+        startup.Cancel().IgnoreError();
         std::shared_ptr<Session> session = cleanup.lock();
         if (session != nullptr) {
           session->RemoveStream(stream_state);
         }
-        (void)promise->SetStatus(
-            absl::CancelledError("Session stream startup was cancelled"));
-      });
-  (void)cancellation;
+        promise
+            .SetStatus(
+                absl::CancelledError("Session stream startup was cancelled"))
+            .IgnoreError();
+      })
+      .IgnoreError();
   return attached;
 }
 
@@ -1531,22 +1518,23 @@ a11::Task Session::HandleStreamMessage(
                           message =
                               std::move(message)]() mutable -> absl::Status {
     if (!message.has_value()) {
-      while (true) {
-        std::shared_ptr<thread::PermanentEvent> changed;
-        {
-          thread::MutexLock lock(&self->state_->mu);
-          stream_state->remote_half_closed = true;
-          if (!stream_state->accepting_messages ||
-              self->state_->phase == Phase::kAborted ||
-              stream_state->half_close_delivered) {
-            return absl::OkStatus();
-          }
-          if (stream_state->outstanding_messages == 0) {
-            break;
-          }
-          changed = self->state_->changed;
+      {
+        thread::MutexLock lock(&self->state_->mu);
+        stream_state->remote_half_closed = true;
+        const thread::WaitResult waited =
+            self->state_->changed.WaitUntil(&self->state_->mu, [&]() {
+              self->state_->mu.AssertHeld();
+              return !stream_state->accepting_messages ||
+                     self->state_->phase == Phase::kAborted ||
+                     stream_state->half_close_delivered ||
+                     stream_state->outstanding_messages == 0;
+            });
+        if (!stream_state->accepting_messages ||
+            self->state_->phase == Phase::kAborted ||
+            stream_state->half_close_delivered) {
+          return absl::OkStatus();
         }
-        if (thread::Select({thread::OnCancel(), changed->OnEvent()}) == 0) {
+        if (waited == thread::WaitResult::kCancelled) {
           return absl::CancelledError("Session stream callback was cancelled");
         }
       }
@@ -1595,44 +1583,42 @@ a11::Task Session::HandleStreamMessage(
       return absl::OutOfRangeError(
           "Incoming WireMessage exceeds max_single_message_size");
     }
-    while (true) {
-      std::shared_ptr<thread::PermanentEvent> changed;
-      {
-        thread::MutexLock lock(&self->state_->mu);
-        if (!stream_state->accepting_messages ||
-            self->state_->phase == Phase::kAborted) {
-          return absl::OkStatus();
-        }
-        const bool counts_fit =
-            self->state_->buffered_messages <
-                self->state_->options.max_buffered_messages_total &&
-            stream_state->outstanding_messages <
-                self->state_->options.max_buffered_messages_per_stream;
-        const bool total_bytes_fit =
-            self->state_->buffered_bytes == 0 ||
-            self->state_->buffered_bytes + size <=
-                self->state_->options.max_buffered_bytes_total;
-        const bool stream_bytes_fit =
-            stream_state->outstanding_bytes == 0 ||
-            stream_state->outstanding_bytes + size <=
-                self->state_->options.max_buffered_bytes_per_stream;
-        if (counts_fit && total_bytes_fit && stream_bytes_fit) {
-          ++self->state_->buffered_messages;
-          self->state_->buffered_bytes += size;
-          ++stream_state->outstanding_messages;
-          stream_state->outstanding_bytes += size;
-          break;
-        }
-        changed = self->state_->changed;
-      }
-      if (thread::Select({thread::OnCancel(), changed->OnEvent()}) == 0) {
-        return absl::CancelledError("Session message buffering was cancelled");
-      }
-    }
-
     bool start_pump = false;
     {
       thread::MutexLock lock(&self->state_->mu);
+      const thread::WaitResult waited =
+          self->state_->changed.WaitUntil(&self->state_->mu, [&]() {
+            self->state_->mu.AssertHeld();
+            if (!stream_state->accepting_messages ||
+                self->state_->phase == Phase::kAborted) {
+              return true;
+            }
+            const bool counts_fit =
+                self->state_->buffered_messages <
+                    self->state_->options.max_buffered_messages_total &&
+                stream_state->outstanding_messages <
+                    self->state_->options.max_buffered_messages_per_stream;
+            const bool total_bytes_fit =
+                self->state_->buffered_bytes == 0 ||
+                self->state_->buffered_bytes + size <=
+                    self->state_->options.max_buffered_bytes_total;
+            const bool stream_bytes_fit =
+                stream_state->outstanding_bytes == 0 ||
+                stream_state->outstanding_bytes + size <=
+                    self->state_->options.max_buffered_bytes_per_stream;
+            return counts_fit && total_bytes_fit && stream_bytes_fit;
+          });
+      if (!stream_state->accepting_messages ||
+          self->state_->phase == Phase::kAborted) {
+        return absl::OkStatus();
+      }
+      if (waited == thread::WaitResult::kCancelled) {
+        return absl::CancelledError("Session message buffering was cancelled");
+      }
+      ++self->state_->buffered_messages;
+      self->state_->buffered_bytes += size;
+      ++stream_state->outstanding_messages;
+      stream_state->outstanding_bytes += size;
       stream_state->pending_messages.emplace_back(std::move(*message), size);
       if (!stream_state->message_pump_running) {
         stream_state->message_pump_running = true;
@@ -1762,18 +1748,12 @@ a11::Task Session::HandleStreamDone(
         }
         self->NotifyStateChanged();
 
-        while (true) {
-          std::shared_ptr<thread::PermanentEvent> changed;
-          {
-            thread::MutexLock lock(&self->state_->mu);
-            if (stream_state->outstanding_messages == 0) {
-              break;
-            }
-            changed = self->state_->changed;
-          }
-          if (thread::Select({thread::OnCancel(), changed->OnEvent()}) == 0) {
-            break;
-          }
+        {
+          thread::MutexLock lock(&self->state_->mu);
+          (void)self->state_->changed.WaitUntil(&self->state_->mu, [&]() {
+            self->state_->mu.AssertHeld();
+            return stream_state->outstanding_messages == 0;
+          });
         }
         OnSessionStreamDone callback;
         {
@@ -2005,14 +1985,13 @@ absl::Status Session::SetDeadline(absl::Time deadline) {
 
 struct SessionWithRecv::ReceiveState {
   thread::Mutex mu;
+  thread::CondVar changed;
   std::deque<std::optional<ReceivedSessionMessage>> queue ABSL_GUARDED_BY(mu);
   std::optional<absl::Status> error ABSL_GUARDED_BY(mu);
   absl::flat_hash_set<net::WireStream*> ended_streams ABSL_GUARDED_BY(mu);
   bool session_half_closed ABSL_GUARDED_BY(mu) = false;
   bool eof_started ABSL_GUARDED_BY(mu) = false;
   bool eof_delivered ABSL_GUARDED_BY(mu) = false;
-  std::shared_ptr<thread::PermanentEvent> changed ABSL_GUARDED_BY(mu) =
-      std::make_shared<thread::PermanentEvent>();
 };
 
 SessionWithRecv::SessionWithRecv(
@@ -2086,12 +2065,10 @@ a11::Task SessionWithRecv::OnMessage(std::optional<data::WireMessage> message,
           trailers->find(kSessionStatusHeader) != trailers->end();
       ABSL_ASSIGN_OR_RETURN(attached, self->Streams());
     }
-    while (true) {
-      std::shared_ptr<thread::PermanentEvent> changed;
-      std::shared_ptr<thread::PermanentEvent> notify;
-      bool queued = false;
-      {
-        thread::MutexLock lock(&self->receive_state_->mu);
+    bool notify = false;
+    {
+      thread::MutexLock lock(&self->receive_state_->mu);
+      while (true) {
         if (self->receive_state_->error.has_value()) {
           return absl::OkStatus();
         }
@@ -2126,23 +2103,19 @@ a11::Task SessionWithRecv::OnMessage(std::optional<data::WireMessage> message,
             self->receive_state_->queue.emplace_back(std::nullopt);
             self->receive_state_->eof_started = true;
           }
-          notify = std::exchange(self->receive_state_->changed,
-                                 std::make_shared<thread::PermanentEvent>());
-          queued = true;
-        } else {
-          changed = self->receive_state_->changed;
+          notify = true;
+          break;
+        }
+        if (self->receive_state_->changed.WaitCancelable(
+                &self->receive_state_->mu) == thread::WaitResult::kCancelled) {
+          return absl::CancelledError("Session receive callback cancelled");
         }
       }
-      if (notify != nullptr) {
-        notify->Notify();
-      }
-      if (queued) {
-        return absl::OkStatus();
-      }
-      if (thread::Select({thread::OnCancel(), changed->OnEvent()}) == 0) {
-        return absl::CancelledError("Session receive callback cancelled");
-      }
     }
+    if (notify) {
+      self->receive_state_->changed.SignalAll();
+    }
+    return absl::OkStatus();
   });
 }
 
@@ -2166,13 +2139,10 @@ SessionWithRecv::ReceiveWithStreamId(absl::Time deadline) {
   return a11::Submit<std::optional<ReceivedSessionMessage>>(
       [self = std::move(self),
        deadline]() -> absl::StatusOr<std::optional<ReceivedSessionMessage>> {
-        while (true) {
-          std::shared_ptr<thread::PermanentEvent> changed;
-          std::shared_ptr<thread::PermanentEvent> notify;
-          std::optional<ReceivedSessionMessage> result;
-          bool has_result = false;
-          {
-            thread::MutexLock lock(&self->receive_state_->mu);
+        std::optional<ReceivedSessionMessage> result;
+        {
+          thread::MutexLock lock(&self->receive_state_->mu);
+          while (true) {
             if (thread::Cancelled()) {
               return absl::CancelledError("Session receive was cancelled");
             }
@@ -2189,30 +2159,22 @@ SessionWithRecv::ReceiveWithStreamId(absl::Time deadline) {
               if (!result.has_value()) {
                 self->receive_state_->eof_delivered = true;
               }
-              has_result = true;
-              notify =
-                  std::exchange(self->receive_state_->changed,
-                                std::make_shared<thread::PermanentEvent>());
-            } else {
-              changed = self->receive_state_->changed;
+              break;
+            }
+            const thread::WaitResult waited =
+                self->receive_state_->changed.WaitCancelable(
+                    &self->receive_state_->mu, deadline);
+            if (waited == thread::WaitResult::kCancelled) {
+              return absl::CancelledError("Session receive was cancelled");
+            }
+            if (waited == thread::WaitResult::kTimedOut) {
+              return absl::DeadlineExceededError(
+                  "The Session receive deadline has been exceeded");
             }
           }
-          if (notify != nullptr) {
-            notify->Notify();
-          }
-          if (has_result) {
-            return result;
-          }
-          const int selected = thread::SelectUntil(
-              deadline, {thread::OnCancel(), changed->OnEvent()});
-          if (selected == 0) {
-            return absl::CancelledError("Session receive was cancelled");
-          }
-          if (selected < 0) {
-            return absl::DeadlineExceededError(
-                "The Session receive deadline has been exceeded");
-          }
         }
+        self->receive_state_->changed.SignalAll();
+        return result;
       });
 }
 
@@ -2236,7 +2198,6 @@ void SessionWithRecv::SignalReceiveError(absl::Status status) {
   if (status.ok()) {
     return;
   }
-  std::shared_ptr<thread::PermanentEvent> notify;
   {
     thread::MutexLock lock(&receive_state_->mu);
     if (receive_state_->error.has_value()) {
@@ -2244,10 +2205,8 @@ void SessionWithRecv::SignalReceiveError(absl::Status status) {
     }
     receive_state_->error = std::move(status);
     receive_state_->queue.clear();
-    notify = std::exchange(receive_state_->changed,
-                           std::make_shared<thread::PermanentEvent>());
   }
-  notify->Notify();
+  receive_state_->changed.SignalAll();
 }
 
 absl::Status SessionWithRecv::Abort(absl::Status status) {

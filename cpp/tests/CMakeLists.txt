@@ -37,6 +37,21 @@ target_link_libraries(a11_future_teardown_test PRIVATE a11::concurrency a11::war
 add_test(NAME a11_future_teardown_test COMMAND a11_future_teardown_test)
 set_tests_properties(a11_future_teardown_test PROPERTIES TIMEOUT 15)
 
+add_executable(a11_concurrency_test
+  cancellation_test.cc
+  future_combinators_test.cc
+  future_wait_test.cc
+  notification_wait_group_test.cc
+  queue_parallel_test.cc
+  semaphore_test.cc
+  strand_test.cc
+  task_group_test.cc)
+target_link_libraries(a11_concurrency_test PRIVATE a11::concurrency
+  GTest::gtest_main a11::warnings a11::allocator)
+add_test(NAME a11_concurrency_test COMMAND a11_concurrency_test)
+set_tests_properties(a11_concurrency_test PROPERTIES TIMEOUT 60
+  ENVIRONMENT "A11_FIBER_WATCHDOG=15")
+
 add_executable(a11_core_test
   activity_contract_test.cc
   byte_chunking_test.cc

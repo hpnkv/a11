@@ -20,10 +20,9 @@
  *   Helpers shared by the ChunkStore backends.
  *
  * These are implementation details of `a11::stores`, not public API. They exist
- * because every backend needs the same four things -- an inline completion
- * wrapper, a deadline-honoring wait, the Put()-in-terms-of-PutMany() adapter,
- * and environment parsing for its options struct -- and three near-identical
- * copies is two too many.
+ * because every backend needs the same three things -- an inline completion
+ * wrapper, the Put()-in-terms-of-PutMany() adapter, and environment parsing for
+ * its options struct -- and three near-identical copies is two too many.
  */
 
 #ifndef A11_STORES_INTERNAL_CHUNK_STORE_COMMON_H_
@@ -54,8 +53,6 @@
 #include "a11/data/types.h"
 #include "a11/exception_guard.h"
 #include "a11/internal/environment.h"
-#include "thread/select.h"
-#include "thread/selectables.h"
 
 namespace a11::stores::internal {
 
@@ -511,39 +508,6 @@ a11::Future<T> CompleteInline(F&& operation) {
     return a11::FailedFuture<T>(raised);
   }
   return a11::CompletedFuture<T>(std::move(result));
-}
-
-/**
- * @brief
- *   Block the calling fiber until @p changed fires, the fiber is cancelled, or
- *   @p deadline elapses.
- *
- * The event must be snapshotted *before* the state check that decided a wait
- * was necessary; because PermanentEvent latches and is replaced per generation,
- * that ordering is what closes the lost-wakeup window.
- *
- * @param changed
- *   The generation event snapshotted before the state check.
- * @param deadline
- *   The absolute time after which the wait gives up.
- * @param message
- *   The message for the DeadlineExceededError, describing what was awaited.
- * @return
- *   OK when the event fired, `CancelledError` when the fiber was cancelled, or
- *   `DeadlineExceededError` carrying @p message.
- */
-inline absl::Status WaitForChange(
-    const std::shared_ptr<thread::PermanentEvent>& changed, absl::Time deadline,
-    std::string_view message) {
-  const int selected =
-      thread::SelectUntil(deadline, {thread::OnCancel(), changed->OnEvent()});
-  if (selected == 0) {
-    return absl::CancelledError("Chunk store operation was cancelled");
-  }
-  if (selected < 0) {
-    return absl::DeadlineExceededError(message);
-  }
-  return absl::OkStatus();
 }
 
 /**

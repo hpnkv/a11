@@ -32,8 +32,10 @@
 #include "a11/actions/reference_mirror.h"
 #include "a11/actions/registry.h"
 #include "a11/actions/schema.h"
+#include "a11/concurrency/cancellation.h"
 #include "a11/concurrency/executor.h"
 #include "a11/concurrency/future.h"
+#include "a11/concurrency/semaphore.h"
 #include "a11/data/types.h"
 #include "a11/net/in_process_wire_stream.h"
 #include "a11/nodes/async_node.h"
@@ -104,6 +106,56 @@ TEST(ActionLimiterTest, TryAcquireReportsImmediateCapacity) {
   limiter->Release();
   EXPECT_TRUE(limiter->TryAcquire());
   limiter->Release();
+  // Releasing when no legacy slot is held remains a safe no-op.
+  limiter->Release();
+}
+
+TEST(ActionLimiterTest, RejectsZeroCapacityAndSupportsPermitsAndCancellation) {
+  EXPECT_TRUE(absl::IsInvalidArgument(ActionLimiter::Create(0).status()));
+
+  auto limiter = *ActionLimiter::Create(1);
+  ASSERT_NE(limiter->semaphore(), nullptr);
+  EXPECT_EQ(limiter->semaphore()->Capacity(), 1u);
+
+  std::optional<a11::Semaphore::Permit> held = limiter->TryAcquirePermit();
+  ASSERT_TRUE(held.has_value());
+  EXPECT_FALSE(limiter->TryAcquire());
+  EXPECT_FALSE(limiter->TryAcquirePermit().has_value());
+
+  // AcquirePermit honors CancellationToken with its exact status reason.
+  a11::CancellationSource cancel_source;
+  a11::Task token_wait =
+      a11::SubmitTask([limiter, token = cancel_source.Token()] {
+        return limiter->AcquirePermit(absl::InfiniteFuture(), token).status();
+      });
+  thread::SleepFor(absl::Milliseconds(10));
+  ASSERT_FALSE(token_wait.IsReady());
+  cancel_source.RequestCancel(absl::AbortedError("caller cancelled"));
+  const absl::Status token_status =
+      token_wait.Await(absl::Now() + absl::Seconds(2)).status();
+  EXPECT_EQ(token_status.code(), absl::StatusCode::kAborted);
+  EXPECT_EQ(token_status.message(), "caller cancelled");
+
+  // Legacy Acquire honors fiber cancellation.
+  a11::Task fiber_wait =
+      a11::SubmitTask([limiter] { return limiter->Acquire(); });
+  thread::SleepFor(absl::Milliseconds(10));
+  ASSERT_FALSE(fiber_wait.IsReady());
+  ASSERT_TRUE(fiber_wait.Cancel().ok());
+  EXPECT_TRUE(absl::IsCancelled(
+      fiber_wait.Await(absl::Now() + absl::Seconds(2)).status()));
+
+  // Releasing the RAII permit unblocks a parked legacy Acquire().
+  a11::Task acquired = a11::SubmitTask([limiter]() -> absl::Status {
+    ABSL_RETURN_IF_ERROR(limiter->Acquire());
+    limiter->Release();
+    return absl::OkStatus();
+  });
+  thread::SleepFor(absl::Milliseconds(10));
+  ASSERT_FALSE(acquired.IsReady());
+  held->Release();
+  EXPECT_TRUE(acquired.Await(absl::Now() + absl::Seconds(2)).ok());
+  EXPECT_EQ(limiter->semaphore()->Available(), 1u);
 }
 
 TEST(ActionTest, NestedActionsDoNotForwardAuthorizationReferences) {

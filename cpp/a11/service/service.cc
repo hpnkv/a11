@@ -33,36 +33,60 @@
 #include "a11/actions/registry.h"
 #include "a11/concurrency/executor.h"
 #include "a11/concurrency/future.h"
+#include "a11/concurrency/wait_group.h"
 #include "a11/service/session.h"
 #include "thread/boost_primitives.h"
 
 namespace a11::service {
 
 struct Service::State {
+  struct ActiveSession {
+    std::shared_ptr<Session> session;
+    a11::WaitGroup::Guard sessions_guard;
+    a11::WaitGroup::Guard done_guard;
+  };
+
+  State() : accepting_guard(done_wg.Enter()) {}
+
   mutable thread::Mutex mu;
-  mutable thread::CondVar idle;  // signalled whenever sessions_ shrinks
+  // Declared before the guards and session map so any remaining guards release
+  // before the WaitGroups are destroyed.
+  a11::WaitGroup sessions_wg;
+  a11::WaitGroup done_wg;
 
   bool accepting ABSL_GUARDED_BY(mu) = true;
+  a11::WaitGroup::Guard accepting_guard ABSL_GUARDED_BY(mu);
   std::shared_ptr<actions::ActionRegistry> registry ABSL_GUARDED_BY(mu);
   OnServiceConnection on_connection ABSL_GUARDED_BY(mu);
   ServiceOptions options;  // immutable after Create
 
-  absl::flat_hash_map<std::string, std::shared_ptr<Session>> sessions
-      ABSL_GUARDED_BY(mu);
+  absl::flat_hash_map<std::string, ActiveSession> sessions ABSL_GUARDED_BY(mu);
   absl::flat_hash_map<std::string, std::string> stream_to_session
       ABSL_GUARDED_BY(mu);
 
   void Unregister(std::string_view session_id) {
-    thread::MutexLock lock(&mu);
-    sessions.erase(session_id);
-    for (auto it = stream_to_session.begin(); it != stream_to_session.end();) {
-      if (it->second == session_id) {
-        stream_to_session.erase(it++);
-      } else {
-        ++it;
+    std::shared_ptr<Session> removed;
+    a11::WaitGroup::Guard sessions_guard;
+    a11::WaitGroup::Guard done_guard;
+    {
+      thread::MutexLock lock(&mu);
+      if (const auto it = sessions.find(session_id); it != sessions.end()) {
+        removed = std::move(it->second.session);
+        sessions_guard = std::move(it->second.sessions_guard);
+        done_guard = std::move(it->second.done_guard);
+        sessions.erase(it);
+      }
+      for (auto it = stream_to_session.begin();
+           it != stream_to_session.end();) {
+        if (it->second == session_id) {
+          stream_to_session.erase(it++);
+        } else {
+          ++it;
+        }
       }
     }
-    idle.SignalAll();
+    sessions_guard.Release();
+    done_guard.Release();
   }
 };
 
@@ -111,7 +135,12 @@ absl::StatusOr<std::shared_ptr<Session>> Admit(
       return absl::FailedPreconditionError(
           "The service is no longer accepting connections");
     }
-    state->sessions.emplace(session_id, session);
+    state->sessions.emplace(session_id,
+                            Service::State::ActiveSession{
+                                .session = session,
+                                .sessions_guard = state->sessions_wg.Enter(),
+                                .done_guard = state->done_wg.Enter(),
+                            });
     state->stream_to_session.emplace(stream->GetId(), session_id);
   }
 
@@ -215,8 +244,8 @@ absl::Status Service::SetActionRegistry(
     state_->registry = action_registry;
     if (!state_->options.copy_registry_per_connection) {
       live.reserve(state_->sessions.size());
-      for (const auto& [id, session] : state_->sessions) {
-        live.push_back(session);
+      for (const auto& [id, entry] : state_->sessions) {
+        live.push_back(entry.session);
       }
     }
   }
@@ -292,13 +321,10 @@ absl::StatusOr<std::shared_ptr<Session>> Service::StartStreamHandler(
   // The service owns completion from here; the caller just wanted the handle.
   std::shared_ptr<State> state = state_;
   const std::string session_id = session->GetId();
-  a11::Task watcher =
-      a11::SubmitTask([state, session, session_id]() -> absl::Status {
-        const absl::Status status = session->Done().Await().status();
-        state->Unregister(session_id);
-        return status;
-      });
-  (void)watcher;
+  session->Done().OnReady([state = std::move(state), session,
+                           session_id](const absl::StatusOr<a11::Unit>&) {
+    state->Unregister(session_id);
+  });
   return session;
 }
 
@@ -319,7 +345,8 @@ std::vector<std::string> Service::SessionIds() const {
   thread::MutexLock lock(&state_->mu);
   std::vector<std::string> ids;
   ids.reserve(state_->sessions.size());
-  for (const auto& [id, session] : state_->sessions) {
+  for (const auto& [id, entry] : state_->sessions) {
+    (void)entry;
     ids.push_back(id);
   }
   return ids;
@@ -333,7 +360,7 @@ absl::StatusOr<std::shared_ptr<Session>> Service::GetSession(
     return absl::NotFoundError(
         absl::StrCat("No session ", session_id, " on this service"));
   }
-  return it->second;
+  return it->second.session;
 }
 
 absl::StatusOr<std::shared_ptr<Session>> Service::GetSessionForStream(
@@ -349,7 +376,7 @@ absl::StatusOr<std::shared_ptr<Session>> Service::GetSessionForStream(
     return absl::NotFoundError(
         absl::StrCat("No session for stream ", stream_id));
   }
-  return it->second;
+  return it->second.session;
 }
 
 size_t Service::SessionCount() const {
@@ -363,41 +390,53 @@ bool Service::accepting() const {
 }
 
 absl::Status Service::StopAccepting() {
-  thread::MutexLock lock(&state_->mu);
-  state_->accepting = false;
-  state_->idle.SignalAll();
+  a11::WaitGroup::Guard accepting_guard;
+  {
+    thread::MutexLock lock(&state_->mu);
+    state_->accepting = false;
+    accepting_guard = std::move(state_->accepting_guard);
+  }
+  accepting_guard.Release();
   return absl::OkStatus();
 }
 
 a11::Task Service::Drain(absl::Duration timeout) {
   std::shared_ptr<State> state = state_;
-  return a11::SubmitTask([state = std::move(state), timeout]() -> absl::Status {
-    const absl::Time deadline = timeout == absl::InfiniteDuration()
-                                    ? absl::InfiniteFuture()
-                                    : absl::Now() + timeout;
-    thread::MutexLock lock(&state->mu);
-    while (!state->sessions.empty()) {
-      if (absl::Now() >= deadline) {
-        return absl::DeadlineExceededError(
-            absl::StrCat("The service still has ", state->sessions.size(),
-                         " session(s) after draining"));
-      }
-      state->idle.WaitWithDeadline(&state->mu, deadline);
-    }
-    return absl::OkStatus();
-  });
+  a11::Task drained = state->sessions_wg.WaitAsync();
+  if (drained.IsReady() || timeout == absl::InfiniteDuration()) {
+    return drained;
+  }
+  return a11::Then(
+      a11::WithTimeout(std::move(drained), timeout,
+                       /*cancel_on_timeout=*/false),
+      [state = std::move(state)](const absl::StatusOr<a11::Unit>& result)
+          -> absl::StatusOr<a11::Unit> {
+        if (!result.ok() && absl::IsDeadlineExceeded(result.status())) {
+          const size_t remaining = state->sessions_wg.Count();
+          if (remaining == 0) {
+            return a11::Unit{};
+          }
+          return absl::DeadlineExceededError(
+              absl::StrCat("The service still has ", remaining,
+                           " session(s) after draining"));
+        }
+        return result;
+      });
 }
 
 absl::Status Service::Abort(const absl::Status& status) {
   std::vector<std::shared_ptr<Session>> live;
+  a11::WaitGroup::Guard accepting_guard;
   {
     thread::MutexLock lock(&state_->mu);
     state_->accepting = false;
+    accepting_guard = std::move(state_->accepting_guard);
     live.reserve(state_->sessions.size());
-    for (const auto& [id, session] : state_->sessions) {
-      live.push_back(session);
+    for (const auto& [id, entry] : state_->sessions) {
+      live.push_back(entry.session);
     }
   }
+  accepting_guard.Release();
   for (const std::shared_ptr<Session>& session : live) {
     (void)session->Abort(status);
   }
@@ -405,14 +444,7 @@ absl::Status Service::Abort(const absl::Status& status) {
 }
 
 a11::Task Service::Done() const {
-  std::shared_ptr<State> state = state_;
-  return a11::SubmitTask([state = std::move(state)]() -> absl::Status {
-    thread::MutexLock lock(&state->mu);
-    while (state->accepting || !state->sessions.empty()) {
-      state->idle.Wait(&state->mu);
-    }
-    return absl::OkStatus();
-  });
+  return state_->done_wg.WaitAsync();
 }
 
 }  // namespace a11::service

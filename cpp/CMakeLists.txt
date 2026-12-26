@@ -409,7 +409,8 @@ add_library(a11_blocking STATIC ${A11_BLOCKING_SOURCES})
 add_library(a11::blocking ALIAS a11_blocking)
 set_target_properties(a11_blocking PROPERTIES EXPORT_NAME blocking)
 target_link_libraries(a11_blocking PUBLIC a11::exception_guard Thread absl::statusor
-    PRIVATE a11::warnings)
+    absl::any_invocable
+    PRIVATE absl::log a11::warnings)
 a11_disallow_exceptions(a11_blocking)
 # std::thread construction throws system_error; callback adoption uses Wrap.
 a11_allow_exceptions(a11/concurrency/blocking_pool.cc

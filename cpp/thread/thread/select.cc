@@ -51,11 +51,52 @@ internal::CaseStateArray MakeShuffledCaseStateArray(size_t num_cases) {
 int SelectUntil(absl::Time deadline, const CaseArray& cases) {
   CHECK(!cases.empty()) << "No cases provided";
   internal::Selector selector;
+  const bool need_to_block = deadline != absl::InfinitePast();
+
+  // Fast path for 1-case Select: skip CaseStateArray allocation and
+  // Fisher-Yates shuffle / Rand32().
+  if (cases.size() == 1) {
+    internal::CaseInSelectClause case_state;
+    case_state.case_ptr = &cases[0];
+    case_state.index = 0;
+    case_state.selector = &selector;
+    case_state.prev = nullptr;
+    case_state.next = &case_state;
+
+    if (case_state.Handle(/*enqueue=*/need_to_block)) {
+      // The sole case succeeded synchronously and was never enqueued, so no
+      // other thread can reference `selector` and no Unregister() is needed.
+      return 0;
+    }
+    if (!need_to_block) {
+      return -1;
+    }
+
+    bool expired = false;
+    int selected_case = internal::Selector::kNonePicked;
+    {
+      thread::MutexLock lock(&selector.mu);
+      THREAD_WAIT_SCOPE(wait, WaitKind::kSelect, &selector,
+                        DeadlineNanos(deadline));
+      const void* selectable = cases[0].selectable;
+      wait.RecordSelectables(&selectable, 1);
+
+      const bool expirable = deadline != absl::InfiniteFuture();
+      expired = !selector.WaitForPickUntil(deadline);
+      DCHECK(expirable || !expired);
+      if (expired) {
+        selector.picked_case_index = 1;
+      }
+      selected_case = selector.picked_case_index;
+    }
+
+    case_state.Unregister();
+    return expired ? -1 : selected_case;
+  }
 
   internal::CaseStateArray case_states =
       MakeShuffledCaseStateArray(cases.size());
 
-  const bool need_to_block = deadline != absl::InfinitePast();
   bool ready = false;
   int registered_case_states = 0;
   for (size_t case_state_idx = 0; case_state_idx < cases.size();
@@ -75,12 +116,21 @@ int SelectUntil(absl::Time deadline, const CaseArray& cases) {
   }
 
   // Either the deadline is in the past, or at least one case was ready
-  // (therefore there is one picked)
+  // (therefore there is one picked).
   if (!need_to_block) {
     // No need to Unregister() any cases since we passed enqueue=false
     // to each Handle() above.
+    if (!ready) {
+      return -1;
+    }
     thread::MutexLock lock(&selector.mu);
-    return ready ? selector.picked_case_index : -1;
+    return selector.picked_case_index;
+  }
+
+  // If the first tried case succeeded synchronously, nothing was enqueued and
+  // no other thread can hold a pointer to `selector`.
+  if (ready && registered_case_states == 1) {
+    return case_states[0].index;
   }
 
   bool expired = false;
@@ -110,9 +160,14 @@ int SelectUntil(absl::Time deadline, const CaseArray& cases) {
     selected_case = selector.picked_case_index;
   }
 
-  // Unregister every handled case, including the selected one. A notifier may
-  // pick a case before it finishes unlinking it from its wait list.
-  for (int i = 0; i < registered_case_states; ++i) {
+  // Unregister every enqueued case. When `ready` is true, index
+  // `registered_case_states - 1` succeeded synchronously and was never
+  // enqueued. When `ready` is false, all registered cases were enqueued and
+  // must be unregistered (including the selected one, which a notifier may
+  // pick before unlinking).
+  const int unregister_count =
+      ready ? (registered_case_states - 1) : registered_case_states;
+  for (int i = 0; i < unregister_count; ++i) {
     case_states[i].Unregister();
   }
 

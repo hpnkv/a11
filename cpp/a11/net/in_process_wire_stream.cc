@@ -79,10 +79,13 @@ struct InProcessWireStream::State {
       : options(stream_options),
         id(std::move(stream_id)),
         deadline(options.deadline),
-        terminal_promise(std::make_shared<a11::Promise<a11::Unit>>()),
-        terminal_future(terminal_promise->future()),
-        done_promise(std::make_shared<a11::Promise<a11::Unit>>()),
-        done_future(done_promise->future()) {}
+        terminal_future(terminal_promise.future()),
+        done_future(done_promise.future()) {}
+
+  ~State() {
+    terminal_promise.Abandon();
+    done_promise.Abandon();
+  }
 
   const WireStreamOptions options;
   const std::string id;
@@ -129,9 +132,9 @@ struct InProcessWireStream::State {
 
   absl::Time deadline ABSL_GUARDED_BY(mu);
   absl::Time last_activity ABSL_GUARDED_BY(mu) = absl::InfinitePast();
-  const std::shared_ptr<a11::Promise<a11::Unit>> terminal_promise;
+  const a11::SharedPromise<a11::Unit> terminal_promise;
   const a11::Task terminal_future;
-  const std::shared_ptr<a11::Promise<a11::Unit>> done_promise;
+  const a11::SharedPromise<a11::Unit> done_promise;
   const a11::Task done_future;
   // Span covering this endpoint. Both endpoints share the stream id, so its
   // trace groups the two sides of the stream.
@@ -185,6 +188,7 @@ absl::Status InProcessWireStream::Send(data::WireMessage message) {
         "Outgoing local WireMessage exceeds the size limit");
   }
   bool claimed = false;
+  bool queued = false;
   if (const std::shared_ptr<State> peer = state_->peer.lock()) {
     thread::MutexLock peer_lock(&peer->mu);
     if (peer->local_end == End::kAbort) {
@@ -255,12 +259,17 @@ absl::Status InProcessWireStream::Send(data::WireMessage message) {
         state_->outbound.push_back(State::Outbound{
             .message = std::move(message), .bytes = message_bytes, .end = end});
         state_->outbound_bytes += message_bytes;
-        state_->outbound_cv.SignalAll();
-        return absl::OkStatus();
+        queued = true;
       }
     }
   }
+  if (queued) {
+    state_->outbound_cv.SignalAll();
+    return absl::OkStatus();
+  }
   if (claimed) {
+    // `claimed` and `queued` are mutually exclusive; only the queueing arm
+    // moves `message`. NOLINTNEXTLINE(bugprone-use-after-move)
     DeliverClaimed(state_, std::move(message));
     return absl::OkStatus();
   }
@@ -289,10 +298,13 @@ void InProcessWireStream::DeliverClaimed(const std::shared_ptr<State>& state,
       peer->incoming_bytes += bytes;
       peer->incoming.push_back(State::Incoming{std::move(message), bytes});
       message = {};
-      peer->incoming_cv.SignalAll();
       delivered = true;
     }
   }
+  if (delivered) {
+    peer->incoming_cv.SignalAll();
+  }
+  bool wake_outbound = false;
   {
     thread::MutexLock lock(&state->mu);
     state->sending = false;
@@ -303,9 +315,10 @@ void InProcessWireStream::DeliverClaimed(const std::shared_ptr<State>& state,
           .message = std::move(message), .bytes = bytes, .end = End::kNone});
       state->outbound_bytes += bytes;
     }
-    if (!state->outbound.empty()) {
-      state->outbound_cv.SignalAll();
-    }
+    wake_outbound = !state->outbound.empty();
+  }
+  if (wake_outbound) {
+    state->outbound_cv.SignalAll();
   }
   if (delivered) {
     MarkActivity(state, peer);
@@ -359,6 +372,7 @@ a11::Task InProcessWireStream::StartEndpoint(OnMessage on_message,
 absl::Status InProcessWireStream::HalfClose(data::ByteMap trailers) {
   ABSL_ASSIGN_OR_RETURN(data::ByteMap normalized,
                         NormalizeWireHeaders(std::move(trailers)));
+  bool queued = false;
   {
     thread::MutexLock lock(&state_->mu);
     if (state_->deadline <= absl::Now()) {
@@ -375,9 +389,12 @@ absl::Status InProcessWireStream::HalfClose(data::ByteMap trailers) {
                                                  .bytes = bytes,
                                                  .end = End::kHalfClose});
       state_->outbound_bytes += bytes;
-      state_->outbound_cv.SignalAll();
-      return absl::OkStatus();
+      queued = true;
     }
+  }
+  if (queued) {
+    state_->outbound_cv.SignalAll();
+    return absl::OkStatus();
   }
   ForceAbort(state_,
              absl::DeadlineExceededError("WireStream deadline exceeded"));
@@ -405,6 +422,7 @@ absl::Status InProcessWireStream::Abort(absl::Status status) {
     return absl::InvalidArgumentError("Abort status must be non-OK");
   }
   ABSL_ASSIGN_OR_RETURN(std::string encoded, data::PackStatus(status));
+  bool queued = false;
   {
     thread::MutexLock lock(&state_->mu);
     if (state_->deadline <= absl::Now()) {
@@ -422,9 +440,12 @@ absl::Status InProcessWireStream::Abort(absl::Status status) {
       state_->outbound.push_back(State::Outbound{
           .message = std::move(message), .bytes = bytes, .end = End::kAbort});
       state_->outbound_bytes += bytes;
-      state_->outbound_cv.SignalAll();
-      return absl::OkStatus();
+      queued = true;
     }
+  }
+  if (queued) {
+    state_->outbound_cv.SignalAll();
+    return absl::OkStatus();
   }
   ForceAbort(state_,
              absl::DeadlineExceededError("WireStream deadline exceeded"));
@@ -437,8 +458,8 @@ absl::Status InProcessWireStream::SetDeadline(absl::Time deadline) {
     thread::MutexLock lock(&state_->mu);
     state_->deadline = deadline;
     expired = deadline <= absl::Now();
-    state_->timing_cv.SignalAll();
   }
+  state_->timing_cv.SignalAll();
   if (expired) {
     ForceAbort(state_,
                absl::DeadlineExceededError("WireStream deadline exceeded"));
@@ -498,9 +519,13 @@ void InProcessWireStream::Sender(const std::shared_ptr<State>& state) {
     Claim& operator=(const Claim&) = delete;
 
     ~Claim() {
-      thread::MutexLock lock(&state_->mu);
-      state_->sending = false;
-      if (!state_->outbound.empty()) {
+      bool wake = false;
+      {
+        thread::MutexLock lock(&state_->mu);
+        state_->sending = false;
+        wake = !state_->outbound.empty();
+      }
+      if (wake) {
         state_->outbound_cv.SignalAll();
       }
     }
@@ -593,23 +618,22 @@ void InProcessWireStream::Sender(const std::shared_ptr<State>& state) {
       } else {
         peer->incoming_bytes += payload.size();
         peer->incoming.push_back(std::move(payload));
-        peer->incoming_cv.SignalAll();
       }
     }
     if (!send_status.ok()) {
       ForceAbort(state, send_status);
       return;
     }
+    peer->incoming_cv.SignalAll();
     MarkActivity(state, peer);
 
     if (outbound.end != End::kNone) {
-      std::shared_ptr<a11::Promise<a11::Unit>> terminal;
       {
         thread::MutexLock lock(&state->mu);
         state->local_end_sent = outbound.end;
-        terminal = state->terminal_promise;
       }
-      terminal->SetValue(a11::Unit{}).IgnoreError();
+      a11::ResolveTask(&state->terminal_promise, absl::OkStatus())
+          .IgnoreError();
       MaybeFinish(state);
       return;
     }
@@ -630,8 +654,8 @@ void InProcessWireStream::Receiver(const std::shared_ptr<State>& state) {
       payload = std::move(state->incoming.front());
       state->incoming.pop_front();
       state->incoming_bytes -= payload.size();
-      state->room_cv.SignalAll();
     }
+    state->room_cv.SignalAll();
     if (payload.size() > state->options.max_single_message_size) {
       ForceAbort(state, absl::OutOfRangeError(
                             "Incoming WireMessage exceeds the size limit"));
@@ -798,8 +822,8 @@ bool InProcessWireStream::ForceAbort(const std::shared_ptr<State>& state,
           .message = std::move(message), .bytes = bytes, .end = End::kAbort});
       state->outbound_bytes = bytes;
     }
-    state->outbound_cv.SignalAll();
   }
+  state->outbound_cv.SignalAll();
   return true;
 }
 
@@ -830,10 +854,6 @@ void InProcessWireStream::Finish(const std::shared_ptr<State>& state) {
     state->outbound_bytes = 0;
     state->incoming.clear();
     state->incoming_bytes = 0;
-    state->outbound_cv.SignalAll();
-    state->incoming_cv.SignalAll();
-    state->room_cv.SignalAll();
-    state->timing_cv.SignalAll();
     if (!state->done_called && state->on_done) {
       state->done_called = true;
       callback = state->on_done;
@@ -841,6 +861,10 @@ void InProcessWireStream::Finish(const std::shared_ptr<State>& state) {
     span = std::move(state->span);
     span_status = state->status;
   }
+  state->outbound_cv.SignalAll();
+  state->incoming_cv.SignalAll();
+  state->room_cv.SignalAll();
+  state->timing_cv.SignalAll();
   if (span.IsRecording()) {
     span.SetStatus(span_status);
     span.End();
@@ -853,10 +877,7 @@ void InProcessWireStream::Finish(const std::shared_ptr<State>& state) {
       state->status = callback_status;
     }
   }
-  const absl::Status completed =
-      callback_status.ok() ? state->done_promise->SetValue(a11::Unit{})
-                           : state->done_promise->SetStatus(callback_status);
-  (void)completed;
+  a11::ResolveTask(&state->done_promise, callback_status).IgnoreError();
 }
 
 }  // namespace a11::net

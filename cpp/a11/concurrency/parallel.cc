@@ -23,7 +23,7 @@
 
 #include "a11/concurrency/executor.h"
 #include "a11/concurrency/future.h"
-#include "thread/concurrency.h"
+#include "thread/fiber.h"
 
 namespace a11 {
 
@@ -51,19 +51,19 @@ absl::Status RunAllToCompletion(
   absl::Status first;
   bool cancellation_requested = false;
   for (const Task& task : tasks) {
+    if (cancellation_requested) {
+      task.Join();
+      continue;
+    }
     absl::Status status = task.Await().status();
     if (absl::IsCancelled(status) && !task.IsReady()) {
-      if (!cancellation_requested) {
-        cancellation_requested = true;
-        for (const Task& pending : tasks) {
-          pending.Cancel().IgnoreError();
-        }
+      cancellation_requested = true;
+      for (const Task& pending : tasks) {
+        pending.Cancel().IgnoreError();
       }
       // Cancellation interrupts Await, not the callable holding our captures.
       // Join its actual completion before releasing the caller's stack.
-      thread::PermanentEvent completed;
-      task.OnReady([&completed](const auto&) { completed.Notify(); });
-      thread::Select({completed.OnEvent()});
+      task.Join();
     }
     if (!status.ok() && first.ok()) {
       first = std::move(status);

@@ -399,8 +399,7 @@ class HttpTransport : public HttpSession,
         ssl_context_(std::move(tls_context)),
         tls_server_name_(std::move(tls_server_name)),
         on_closed_(std::move(on_closed)),
-        ready_promise_(std::make_shared<a11::Promise<a11::Unit>>()),
-        ready_future_(ready_promise_->future()) {}
+        ready_future_(ready_promise_.future()) {}
 
   HttpTransport(InitTag<Role::kServer>, std::shared_ptr<uvw::tcp_handle> tcp,
                 Http2Options options, SslContext tls_context,
@@ -410,8 +409,7 @@ class HttpTransport : public HttpSession,
         options_(std::move(options)),
         ssl_context_(std::move(tls_context)),
         on_closed_(std::move(on_closed)),
-        ready_promise_(std::make_shared<a11::Promise<a11::Unit>>()),
-        ready_future_(ready_promise_->future()) {}
+        ready_future_(ready_promise_.future()) {}
 
   // --- Seams implemented by the protocol connection. ---
 
@@ -662,11 +660,7 @@ class HttpTransport : public HttpSession,
       return;
     }
     ready_published_ = true;
-    if (status.ok()) {
-      (void)ready_promise_->SetValue(a11::Unit{});
-    } else {
-      (void)ready_promise_->SetStatus(status);
-    }
+    (void)a11::ResolveTask(&ready_promise_, status);
   }
 
   // Accessors for derived protocol connections.
@@ -685,7 +679,7 @@ class HttpTransport : public HttpSession,
   const std::string tls_server_name_;
   std::function<void(HttpTransport* absl_nonnull)> on_closed_;
   SSL* absl_nullable ssl_ = nullptr;
-  const std::shared_ptr<a11::Promise<a11::Unit>> ready_promise_;
+  a11::Promise<a11::Unit> ready_promise_;
   const a11::Task ready_future_;
   std::atomic<bool> connected_ = false;
   /// Whether SetReadPaused has stopped the socket read; atomic because a reader

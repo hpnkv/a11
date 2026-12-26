@@ -42,6 +42,7 @@
 #include <utility>
 #include <vector>
 
+#include <absl/base/nullability.h>
 #include <absl/base/thread_annotations.h>
 #include <absl/container/flat_hash_map.h>
 #include <absl/container/flat_hash_set.h>
@@ -54,16 +55,14 @@
 #include "a11/actions/log.h"
 #include "a11/actions/schema.h"
 #include "a11/actions/stream_reference.h"
+#include "a11/concurrency/cancellation.h"
 #include "a11/concurrency/future.h"
+#include "a11/concurrency/semaphore.h"
 #include "a11/data/serialization.h"
 #include "a11/data/types.h"
 #include "a11/factory.h"
 #include "a11/obs/span.h"
 #include "thread/boost_primitives.h"
-
-namespace thread {
-class PermanentEvent;
-}  // namespace thread
 
 namespace a11::net {
 class WireStream;
@@ -123,14 +122,31 @@ class ActionLimiter final : public a11::Factory<ActionLimiter> {
   /** @brief Releases a previously acquired slot. */
   void Release();
 
+  /** @brief Acquires an RAII permit if one is immediately available. */
+  [[nodiscard]] std::optional<a11::Semaphore::Permit> TryAcquirePermit();
+  /** @brief Acquires an RAII permit, blocking until free, cancelled, or
+   *   @p deadline expires. */
+  absl::StatusOr<a11::Semaphore::Permit> AcquirePermit(
+      absl::Time deadline = absl::InfiniteFuture(),
+      a11::CancellationToken cancel = {});
+
+  /** @brief Accesses the underlying fair counting semaphore. */
+  [[nodiscard]] a11::Semaphore* absl_nonnull semaphore() noexcept {
+    return &semaphore_;
+  }
+
+  [[nodiscard]] const a11::Semaphore* absl_nonnull semaphore() const noexcept {
+    return &semaphore_;
+  }
+
  private:
   explicit ActionLimiter(size_t maximum);
   absl::Status Initialize();
 
-  thread::Mutex mu_;
-  const size_t maximum_;
-  size_t active_ ABSL_GUARDED_BY(mu_) = 0;
-  std::shared_ptr<thread::PermanentEvent> changed_ ABSL_GUARDED_BY(mu_);
+  a11::Semaphore semaphore_;
+  thread::Mutex legacy_permits_mu_;
+  absl::InlinedVector<a11::Semaphore::Permit, 4> legacy_permits_
+      ABSL_GUARDED_BY(legacy_permits_mu_);
 };
 
 /**
@@ -633,7 +649,8 @@ class Action final : public std::enable_shared_from_this<Action>,
   // without a fiber. Only valid when nothing before the handler can block.
   absl::StatusOr<std::shared_ptr<Action>> RunHandlerWithoutFiber(
       const std::shared_ptr<Action>& self,
-      std::shared_ptr<ActionLimiter> acquired_limiter = nullptr);
+      std::shared_ptr<ActionLimiter> acquired_limiter = nullptr,
+      a11::Semaphore::Permit acquired_permit = {});
   void ReleaseAcquiredLimiter();
   absl::Status FinishOutputNodes(const absl::Status& status);
   // Applies an already-finished Action's terminal state to an output node that
@@ -697,6 +714,7 @@ class Action final : public std::enable_shared_from_this<Action>,
   bool input_autofills_applied_ ABSL_GUARDED_BY(mu_) = false;
   a11::Task task_ ABSL_GUARDED_BY(mu_);
   std::shared_ptr<ActionLimiter> acquired_limiter_ ABSL_GUARDED_BY(mu_);
+  a11::Semaphore::Permit acquired_permit_ ABSL_GUARDED_BY(mu_);
   obs::Span span_ ABSL_GUARDED_BY(mu_);
   bool span_status_set_by_user_ ABSL_GUARDED_BY(mu_) = false;
   bool cancel_requested_ ABSL_GUARDED_BY(mu_) = false;

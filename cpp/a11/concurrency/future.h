@@ -27,6 +27,8 @@
 #ifndef A11_CONCURRENCY_FUTURE_H_
 #define A11_CONCURRENCY_FUTURE_H_
 
+#include <atomic>
+#include <concepts>
 #include <cstddef>
 #include <exception>
 #include <functional>
@@ -46,8 +48,10 @@
 #include <absl/time/clock.h>
 #include <absl/time/time.h>
 
+#include "a11/concurrency/cancellation.h"
 #include "a11/exception_guard.h"
 #include "thread/boost_primitives.h"
+#include "thread/executor.h"
 #include "thread/fiber.h"
 #include "thread/select.h"
 #include "thread/selectables.h"
@@ -65,17 +69,17 @@ class Future;
 template <typename T>
 class Promise;
 
+template <typename T>
+class SharedPromise;
+
 namespace internal {
 
 template <typename T>
-struct FutureState {
-  mutable thread::Mutex mu;
-  std::optional<thread::CondVar> cv ABSL_GUARDED_BY(mu);
-  std::optional<absl::StatusOr<T>> result ABSL_GUARDED_BY(mu);
-  std::function<void()> cancel ABSL_GUARDED_BY(mu);
-  std::optional<thread::PermanentEvent> event ABSL_GUARDED_BY(mu);
-  std::vector<absl::AnyInvocable<void(const absl::StatusOr<T>&)>> callbacks
-      ABSL_GUARDED_BY(mu);
+struct FutureValueType;
+
+template <typename T>
+struct FutureValueType<Future<T>> {
+  using type = T;
 };
 
 template <typename T>
@@ -91,6 +95,70 @@ void InvokeFutureCallback(
     LOG(ERROR) << raised.message();
   }
 }
+
+template <typename T>
+struct FutureState {
+  mutable thread::Mutex mu;
+  std::optional<thread::CondVar> cv ABSL_GUARDED_BY(mu);
+  std::optional<absl::StatusOr<T>> result ABSL_GUARDED_BY(mu);
+  std::function<void()> cancel ABSL_GUARDED_BY(mu);
+  std::optional<thread::PermanentEvent> event ABSL_GUARDED_BY(mu);
+  std::vector<absl::AnyInvocable<void(const absl::StatusOr<T>&)>> callbacks
+      ABSL_GUARDED_BY(mu);
+
+  absl::Status SetCancellationCallback(std::function<void()> on_cancel) {
+    thread::MutexLock lock(&mu);
+    if (result.has_value()) {
+      return absl::FailedPreconditionError("Promise is already complete");
+    }
+    cancel = std::move(on_cancel);
+    return absl::OkStatus();
+  }
+
+  absl::Status SetValue(T value) {
+    return SetResult(absl::StatusOr<T>(std::move(value)));
+  }
+
+  absl::Status SetStatus(absl::Status status) {
+    if (status.ok()) {
+      return absl::InvalidArgumentError(
+          "SetStatus requires a non-OK status; use SetValue for success");
+    }
+    absl::StatusOr<T> failed;
+    failed.AssignStatus(std::move(status));
+    return SetResult(std::move(failed));
+  }
+
+  absl::Status SetResult(absl::StatusOr<T> value) {
+    std::vector<absl::AnyInvocable<void(const absl::StatusOr<T>&)>>
+        pending_callbacks;
+    const absl::StatusOr<T>* absl_nullable published = nullptr;
+    thread::PermanentEvent* absl_nullable wake_event = nullptr;
+    thread::CondVar* absl_nullable wake_cv = nullptr;
+    {
+      thread::MutexLock lock(&mu);
+      if (result.has_value()) {
+        return absl::AlreadyExistsError("Promise has already been completed");
+      }
+      result.emplace(std::move(value));
+      cancel = {};
+      published = &*result;
+      wake_event = event.has_value() ? &*event : nullptr;
+      wake_cv = cv.has_value() ? &*cv : nullptr;
+      pending_callbacks.swap(callbacks);
+    }
+    if (wake_event != nullptr) {
+      wake_event->Notify();
+    }
+    if (wake_cv != nullptr) {
+      wake_cv->SignalAll();
+    }
+    for (auto& callback : pending_callbacks) {
+      InvokeFutureCallback<T>(std::move(callback), *published);
+    }
+    return absl::OkStatus();
+  }
+};
 
 }  // namespace internal
 
@@ -119,6 +187,11 @@ Future<Unit> SubmitTask(absl::AnyInvocable<absl::Status() &&> work,
 template <typename T>
 Future<T> CompletedFuture(absl::StatusOr<T> result);
 
+template <typename T>
+absl::StatusOr<T> Await(const Future<T>& future, CancellationToken cancel = {},
+                        absl::Time deadline = absl::InfiniteFuture(),
+                        bool cancel_future_on_abort = true);
+
 /**
  * @brief Shared handle to one asynchronous result.
  *
@@ -133,6 +206,8 @@ Future<T> CompletedFuture(absl::StatusOr<T> result);
 template <typename T>
 class Future {
  public:
+  using value_type = T;
+
   Future() = default;
   Future(const Future&) = default;
   Future& operator=(const Future&) = default;
@@ -305,6 +380,54 @@ class Future {
   }
 
   /**
+   * @brief Wait until this Future reaches a terminal state, ignoring
+   *   `thread::OnCancel()` of the calling fiber.
+   *
+   * Safe for destructors and cleanups that must wait for a producer to finish
+   * touching stack captures even when the calling fiber has been cancelled.
+   *
+   * @return true if the future reached a terminal state (value or error), or
+   *   false if the future is invalid or @p deadline expired first.
+   */
+  bool Join(absl::Time deadline = absl::InfiniteFuture()) const {
+    if (state_.index() == kReady) {
+      return true;
+    }
+    const auto* state = std::get_if<kPending>(&state_);
+    if (state == nullptr || *state == nullptr) {
+      return false;
+    }
+    internal::FutureState<T>& shared = **state;
+    {
+      thread::MutexLock lock(&shared.mu);
+      if (shared.result.has_value()) {
+        return true;
+      }
+    }
+
+    if (thread::GetPerThreadFiberPtr() != nullptr) {
+      const int selected = thread::SelectUntil(deadline, {OnReadyCase()});
+      if (selected == 0) {
+        return true;
+      }
+      thread::MutexLock lock(&shared.mu);
+      return shared.result.has_value();
+    }
+
+    thread::MutexLock lock(&shared.mu);
+    while (!shared.result.has_value()) {
+      if (!shared.cv.has_value()) {
+        shared.cv.emplace();
+      }
+      if (shared.cv->WaitWithDeadline(&shared.mu, deadline) &&
+          !shared.result.has_value()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
    * @brief Run @p callback once when the result becomes available.
    *
    * The callback runs immediately when the future is already ready. It must
@@ -371,8 +494,13 @@ class Future {
       state_;
 
   friend class Promise<T>;
+  friend class SharedPromise<T>;
   template <typename U>
   friend Future<U> CompletedFuture(absl::StatusOr<U> result);
+  template <typename U>
+  friend absl::StatusOr<U> Await(const Future<U>& future,
+                                 CancellationToken cancel, absl::Time deadline,
+                                 bool cancel_future_on_abort);
   template <typename U>
   friend Future<U> Submit(absl::AnyInvocable<absl::StatusOr<U>() &&> work,
                           thread::TreeOptions tree_options);
@@ -418,89 +546,181 @@ class Promise {
   /// Return a consumer handle sharing this promise's completion state.
   [[nodiscard]] Future<T> future() const { return Future<T>(state_); }
 
+  /// Transfer ownership of this promise's completion state into a copyable
+  /// SharedPromise without adding another heap allocation. After Share(),
+  /// destroying this Promise will not abandon the state.
+  [[nodiscard]] SharedPromise<T> Share() noexcept;
+
   /// Install the operation invoked when a consumer calls Future::Cancel().
   absl::Status SetCancellationCallback(std::function<void()> cancel) {
-    if (state_ == nullptr) {
+    const std::shared_ptr<internal::FutureState<T>> state = state_;
+    if (state == nullptr) {
       return absl::FailedPreconditionError("Promise is not valid");
     }
-    thread::MutexLock lock(&state_->mu);
-    if (state_->result.has_value()) {
-      return absl::FailedPreconditionError("Promise is already complete");
-    }
-    state_->cancel = std::move(cancel);
-    return absl::OkStatus();
+    return state->SetCancellationCallback(std::move(cancel));
   }
 
   /// Complete successfully with @p value.
   absl::Status SetValue(T value) {
-    return SetResult(absl::StatusOr<T>(std::move(value)));
+    const std::shared_ptr<internal::FutureState<T>> state = state_;
+    if (state == nullptr) {
+      return absl::FailedPreconditionError("Promise is not valid");
+    }
+    return state->SetValue(std::move(value));
   }
 
   /// Complete with a non-OK status.
   absl::Status SetStatus(absl::Status status) {
-    if (status.ok()) {
-      return absl::InvalidArgumentError(
-          "SetStatus requires a non-OK status; use SetValue for success");
+    const std::shared_ptr<internal::FutureState<T>> state = state_;
+    if (state == nullptr) {
+      return absl::FailedPreconditionError("Promise is not valid");
     }
-    absl::StatusOr<T> result;
-    result.AssignStatus(std::move(status));
-    return SetResult(std::move(result));
+    return state->SetStatus(std::move(status));
   }
 
   /// Complete with either a value or an error, waking every observer.
   absl::Status SetResult(absl::StatusOr<T> result) {
-    if (state_ == nullptr) {
+    const std::shared_ptr<internal::FutureState<T>> state = state_;
+    if (state == nullptr) {
       return absl::FailedPreconditionError("Promise is not valid");
     }
-    std::vector<absl::AnyInvocable<void(const absl::StatusOr<T>&)>> callbacks;
-    const absl::StatusOr<T>* absl_nullable published = nullptr;
-    thread::PermanentEvent* event = nullptr;
-    thread::CondVar* cv = nullptr;
-    {
-      thread::MutexLock lock(&state_->mu);
-      if (state_->result.has_value()) {
-        return absl::AlreadyExistsError("Promise has already been completed");
-      }
-      state_->result.emplace(std::move(result));
-      state_->cancel = {};
-      published = &*state_->result;
-      event = state_->event.has_value() ? &*state_->event : nullptr;
-      cv = state_->cv.has_value() ? &*state_->cv : nullptr;
-      callbacks.swap(state_->callbacks);
-    }
-    if (event != nullptr) {
-      event->Notify();
-    }
-    if (cv != nullptr) {
-      cv->SignalAll();
-    }
-    for (auto& callback : callbacks) {
-      internal::InvokeFutureCallback<T>(std::move(callback), *published);
-    }
-    return absl::OkStatus();
+    return state->SetResult(std::move(result));
   }
 
  private:
   void Abandon() {
-    if (state_ == nullptr) {
+    const std::shared_ptr<internal::FutureState<T>> state = std::move(state_);
+    if (state == nullptr) {
       return;
     }
     bool complete = false;
     {
-      thread::MutexLock lock(&state_->mu);
-      complete = state_->result.has_value();
+      thread::MutexLock lock(&state->mu);
+      complete = state->result.has_value();
     }
     // Never release the last state owner while its embedded mutex is locked.
     if (complete) {
-      state_.reset();
       return;
     }
-    SetStatus(absl::CancelledError("Promise was abandoned")).IgnoreError();
-    state_.reset();
+    state->SetStatus(absl::CancelledError("Promise was abandoned"))
+        .IgnoreError();
   }
 
   std::shared_ptr<internal::FutureState<T>> state_;
 };
+
+/**
+ * @brief Copyable single-allocation producer handle for a Future result.
+ *
+ * Wraps the shared `FutureState<T>` directly without a second heap allocation
+ * around `Promise<T>`. Destroying a copy does not auto-abandon; call Abandon()
+ * explicitly when tearing down an incomplete shared producer.
+ */
+template <typename T>
+class SharedPromise {
+ public:
+  SharedPromise() : state_(std::make_shared<internal::FutureState<T>>()) {}
+
+  SharedPromise(const SharedPromise&) = default;
+  SharedPromise& operator=(const SharedPromise&) = default;
+  SharedPromise(SharedPromise&&) noexcept = default;
+  SharedPromise& operator=(SharedPromise&&) noexcept = default;
+  ~SharedPromise() = default;
+
+  /// Whether this handle owns a shared completion state.
+  [[nodiscard]] bool valid() const noexcept { return state_ != nullptr; }
+
+  /// Return a consumer handle sharing this promise's completion state.
+  [[nodiscard]] Future<T> future() const { return Future<T>(state_); }
+
+  /// Install the operation invoked when a consumer calls Future::Cancel().
+  absl::Status SetCancellationCallback(std::function<void()> cancel) const {
+    const std::shared_ptr<internal::FutureState<T>> state = state_;
+    if (state == nullptr) {
+      return absl::FailedPreconditionError("Promise is not valid");
+    }
+    return state->SetCancellationCallback(std::move(cancel));
+  }
+
+  /// Complete successfully with @p value.
+  absl::Status SetValue(T value) const {
+    const std::shared_ptr<internal::FutureState<T>> state = state_;
+    if (state == nullptr) {
+      return absl::FailedPreconditionError("Promise is not valid");
+    }
+    return state->SetValue(std::move(value));
+  }
+
+  /// Complete with a non-OK status.
+  absl::Status SetStatus(absl::Status status) const {
+    const std::shared_ptr<internal::FutureState<T>> state = state_;
+    if (state == nullptr) {
+      return absl::FailedPreconditionError("Promise is not valid");
+    }
+    return state->SetStatus(std::move(status));
+  }
+
+  /// Complete with either a value or an error, waking every observer.
+  absl::Status SetResult(absl::StatusOr<T> result) const {
+    const std::shared_ptr<internal::FutureState<T>> state = state_;
+    if (state == nullptr) {
+      return absl::FailedPreconditionError("Promise is not valid");
+    }
+    return state->SetResult(std::move(result));
+  }
+
+  /// Complete a Unit promise from @p status: OK publishes Unit{}, non-OK fails.
+  absl::Status SetUnitStatus(
+      absl::Status status) const requires std::same_as<T, Unit> {
+    if (status.ok()) {
+      return SetValue(Unit{});
+    }
+    return SetStatus(std::move(status));
+  }
+
+  /// Explicitly abandon an incomplete shared promise with a failure status.
+  void Abandon(absl::Status status =
+                   absl::CancelledError("Promise was abandoned")) const {
+    const std::shared_ptr<internal::FutureState<T>> state = state_;
+    if (state == nullptr) {
+      return;
+    }
+    if (status.ok()) {
+      status = absl::CancelledError("Promise was abandoned");
+    }
+    state->SetStatus(std::move(status)).IgnoreError();
+  }
+
+ private:
+  explicit SharedPromise(
+      std::shared_ptr<internal::FutureState<T>> state) noexcept
+      : state_(std::move(state)) {}
+
+  std::shared_ptr<internal::FutureState<T>> state_;
+
+  friend class Promise<T>;
+};
+
+template <typename T>
+SharedPromise<T> Promise<T>::Share() noexcept {
+  return SharedPromise<T>(std::move(state_));
+}
+
+/// Complete a Promise<Unit> from @p status: OK publishes Unit{}, non-OK fails.
+inline absl::Status ResolveTask(Promise<Unit>* absl_nonnull promise,
+                                absl::Status status) {
+  if (status.ok()) {
+    return promise->SetValue(Unit{});
+  }
+  return promise->SetStatus(std::move(status));
+}
+
+/// Complete a SharedPromise<Unit> from @p status: OK publishes Unit{}, non-OK
+/// fails.
+inline absl::Status ResolveTask(const SharedPromise<Unit>* absl_nonnull promise,
+                                absl::Status status) {
+  return promise->SetUnitStatus(std::move(status));
+}
 
 /// Return an already-completed future containing @p result.
 template <typename T>
@@ -580,6 +800,668 @@ auto Then(const Future<T>& future, Fn transform) -> Future<
         promise.SetResult(transform(result)).IgnoreError();
       });
   return continued;
+}
+
+/**
+ * @brief Continue asynchronously with a Future-returning @p next without
+ *   allocating a fiber.
+ *
+ * Runs @p next inline when @p future settles and adopts the returned Future<U>
+ * into the outer returned Future<U>. Cancellation forwards to whichever stage
+ * (outer @p future or inner returned Future<U>) is currently live, including
+ * when Cancel() races with the transition between stages.
+ */
+template <typename T, typename Fn>
+auto ThenAsync(const Future<T>& future, Fn next)
+    -> std::invoke_result_t<Fn, const absl::StatusOr<T>&> {
+  using InnerFuture = std::invoke_result_t<Fn, const absl::StatusOr<T>&>;
+  using U = typename internal::FutureValueType<InnerFuture>::type;
+
+  if (future.IsReady()) {
+    InnerFuture inner;
+    const absl::Status raised = exception_guard::Attempt(
+        [&] { inner = std::move(next)(future.Await()); },
+        "ThenAsync continuation");
+    if (!raised.ok()) {
+      return FailedFuture<U>(raised);
+    }
+    return inner;
+  }
+
+  struct CancelState {
+    explicit CancelState(Future<T> first_future)
+        : first(std::move(first_future)) {}
+
+    thread::Mutex mu;
+    bool cancelled ABSL_GUARDED_BY(mu) = false;
+    Future<T> first ABSL_GUARDED_BY(mu);
+    Future<U> second ABSL_GUARDED_BY(mu);
+  };
+
+  SharedPromise<U> promise;
+  Future<U> continued = promise.future();
+  auto cancel_state = std::make_shared<CancelState>(future);
+  promise
+      .SetCancellationCallback([cancel_state]() {
+        Future<T> first_to_cancel;
+        Future<U> second_to_cancel;
+        {
+          thread::MutexLock lock(&cancel_state->mu);
+          cancel_state->cancelled = true;
+          first_to_cancel = cancel_state->first;
+          second_to_cancel = cancel_state->second;
+        }
+        if (first_to_cancel.valid()) {
+          first_to_cancel.Cancel().IgnoreError();
+        }
+        if (second_to_cancel.valid()) {
+          second_to_cancel.Cancel().IgnoreError();
+        }
+      })
+      .IgnoreError();
+
+  future.OnReady([promise, cancel_state, next = std::move(next)](
+                     const absl::StatusOr<T>& result) mutable {
+    {
+      thread::MutexLock lock(&cancel_state->mu);
+      cancel_state->first = Future<T>{};
+    }
+
+    InnerFuture inner;
+    const absl::Status raised = exception_guard::Attempt(
+        [&] {
+          Fn continuation = std::move(next);
+          inner = std::move(continuation)(result);
+        },
+        "ThenAsync continuation");
+    if (!raised.ok()) {
+      promise.SetStatus(raised).IgnoreError();
+      return;
+    }
+    if (!inner.valid()) {
+      promise
+          .SetStatus(absl::FailedPreconditionError(
+              "ThenAsync continuation returned an invalid Future"))
+          .IgnoreError();
+      return;
+    }
+    if (inner.IsReady()) {
+      promise.SetResult(inner.Await()).IgnoreError();
+      return;
+    }
+
+    bool already_cancelled = false;
+    {
+      thread::MutexLock lock(&cancel_state->mu);
+      already_cancelled = cancel_state->cancelled;
+      if (!already_cancelled) {
+        cancel_state->second = inner;
+      }
+    }
+    if (already_cancelled) {
+      inner.Cancel().IgnoreError();
+    }
+
+    inner.OnReady(
+        [promise, cancel_state](const absl::StatusOr<U>& inner_result) {
+          {
+            thread::MutexLock lock(&cancel_state->mu);
+            cancel_state->second = Future<U>{};
+          }
+          promise.SetResult(inner_result).IgnoreError();
+        });
+  });
+
+  return continued;
+}
+
+/**
+ * @brief Stackless join over @p tasks (zero fibers allocated).
+ *
+ * Waits until every task in @p tasks settles and resolves with the first
+ * observed error status (or Unit{} if all succeed). Cancel() forwards to all
+ * tasks.
+ */
+inline Task WhenAll(std::vector<Task> tasks) {
+  if (tasks.empty()) {
+    return ReadyTask();
+  }
+  if (tasks.size() == 1) {
+    return std::move(tasks.front());
+  }
+
+  struct WhenAllState {
+    explicit WhenAllState(size_t count) : remaining(count) {}
+
+    std::atomic<size_t> remaining;
+    thread::Mutex mu;
+    absl::Status first_error ABSL_GUARDED_BY(mu);
+    SharedPromise<Unit> promise;
+  };
+
+  auto state = std::make_shared<WhenAllState>(tasks.size());
+  Task all = state->promise.future();
+  for (const Task& task : tasks) {
+    task.OnReady([state](const absl::StatusOr<Unit>& result) {
+      if (!result.ok()) {
+        thread::MutexLock lock(&state->mu);
+        if (state->first_error.ok()) {
+          state->first_error = result.status();
+        }
+      }
+      if (state->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        absl::Status final_status;
+        {
+          thread::MutexLock lock(&state->mu);
+          final_status = std::move(state->first_error);
+        }
+        ResolveTask(&state->promise, std::move(final_status)).IgnoreError();
+      }
+    });
+  }
+  state->promise
+      .SetCancellationCallback([tasks = std::move(tasks)]() {
+        for (const Task& task : tasks) {
+          task.Cancel().IgnoreError();
+        }
+      })
+      .IgnoreError();
+  return all;
+}
+
+/**
+ * @brief Stackless join collecting every settled result in exact input order.
+ *
+ * Waits until all futures in @p futures settle (whether value or error) and
+ * resolves with a vector of their results at the corresponding indices.
+ * Cancel() forwards to all futures. Zero fibers allocated.
+ */
+template <typename T>
+Future<std::vector<absl::StatusOr<T>>> WhenAllSettled(
+    std::vector<Future<T>> futures) {
+  if (futures.empty()) {
+    return ReadyFuture(std::vector<absl::StatusOr<T>>{});
+  }
+
+  struct WhenAllSettledState {
+    explicit WhenAllSettledState(size_t count)
+        : remaining(count), results(count) {}
+
+    std::atomic<size_t> remaining;
+    std::vector<absl::StatusOr<T>> results;
+    SharedPromise<std::vector<absl::StatusOr<T>>> promise;
+  };
+
+  auto state = std::make_shared<WhenAllSettledState>(futures.size());
+  Future<std::vector<absl::StatusOr<T>>> all = state->promise.future();
+  for (size_t index = 0; index < futures.size(); ++index) {
+    futures[index].OnReady([state, index](const absl::StatusOr<T>& result) {
+      state->results[index] = result;
+      if (state->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        state->promise.SetValue(std::move(state->results)).IgnoreError();
+      }
+    });
+  }
+  state->promise
+      .SetCancellationCallback([futures = std::move(futures)]() {
+        for (const Future<T>& future : futures) {
+          future.Cancel().IgnoreError();
+        }
+      })
+      .IgnoreError();
+  return all;
+}
+
+/**
+ * @brief Stackless race resolving with the first future in @p futures to
+ *   settle.
+ *
+ * Returns FailedFuture(InvalidArgumentError) if @p futures is empty. Otherwise
+ * resolves with `{winning_index, winning_result}`. If @p cancel_others is true,
+ * cancels every other future outside any lock before settling the returned
+ * future. Outer Cancel() cancels all futures. Zero fibers allocated.
+ */
+template <typename T>
+Future<std::pair<size_t, absl::StatusOr<T>>> WhenAny(
+    std::vector<Future<T>> futures, bool cancel_others = false) {
+  using Winner = std::pair<size_t, absl::StatusOr<T>>;
+
+  if (futures.empty()) {
+    return FailedFuture<Winner>(
+        absl::InvalidArgumentError("WhenAny requires at least one Future"));
+  }
+
+  for (size_t index = 0; index < futures.size(); ++index) {
+    if (futures[index].IsReady()) {
+      absl::StatusOr<T> winner = futures[index].Await();
+      if (cancel_others) {
+        for (size_t other = 0; other < futures.size(); ++other) {
+          if (other != index) {
+            futures[other].Cancel().IgnoreError();
+          }
+        }
+      }
+      return ReadyFuture(Winner(index, std::move(winner)));
+    }
+  }
+
+  struct WhenAnyState {
+    WhenAnyState(std::vector<Future<T>> input, bool cancel_others_on_win,
+                 SharedPromise<Winner> out)
+        : cancel_others(cancel_others_on_win),
+          futures(std::move(input)),
+          promise(std::move(out)) {}
+
+    const bool cancel_others;
+    std::atomic<bool> settled{false};
+    thread::Mutex mu;
+    std::vector<Future<T>> futures ABSL_GUARDED_BY(mu);
+    SharedPromise<Winner> promise ABSL_GUARDED_BY(mu);
+  };
+
+  SharedPromise<Winner> promise;
+  Future<Winner> any = promise.future();
+  auto state = std::make_shared<WhenAnyState>(futures, cancel_others, promise);
+  std::weak_ptr<WhenAnyState> weak_state = state;
+  promise
+      .SetCancellationCallback([weak_state = std::move(weak_state)]() {
+        const std::shared_ptr<WhenAnyState> locked = weak_state.lock();
+        if (locked == nullptr) {
+          return;
+        }
+        std::vector<Future<T>> to_cancel;
+        {
+          thread::MutexLock lock(&locked->mu);
+          to_cancel = locked->futures;
+        }
+        for (const Future<T>& future : to_cancel) {
+          future.Cancel().IgnoreError();
+        }
+      })
+      .IgnoreError();
+
+  for (size_t index = 0; index < futures.size(); ++index) {
+    if (state->settled.load(std::memory_order_acquire)) {
+      break;
+    }
+    futures[index].OnReady([state, index](const absl::StatusOr<T>& result) {
+      if (state->settled.exchange(true, std::memory_order_acq_rel)) {
+        return;
+      }
+      std::vector<Future<T>> to_cancel;
+      SharedPromise<Winner> out;
+      {
+        thread::MutexLock lock(&state->mu);
+        out = std::move(state->promise);
+        if (state->cancel_others) {
+          to_cancel.swap(state->futures);
+        } else {
+          state->futures.clear();
+        }
+      }
+      for (size_t other = 0; other < to_cancel.size(); ++other) {
+        if (other != index) {
+          to_cancel[other].Cancel().IgnoreError();
+        }
+      }
+      to_cancel.clear();
+      out.SetValue(Winner(index, result)).IgnoreError();
+    });
+  }
+  return any;
+}
+
+/**
+ * @brief Wait for @p future with cooperative `CancellationToken` and deadline
+ *   support on both fibers and plain OS threads (zero fibers, zero polling).
+ *
+ * When the wait aborts due to @p cancel, calling-fiber cancellation, or
+ * @p deadline expiry, optionally forwards `future.Cancel()` if
+ * @p cancel_future_on_abort is true and returns the abort reason as the outer
+ * `StatusOr` error (even when `T` is `absl::Status`).
+ */
+template <typename T>
+absl::StatusOr<T> Await(const Future<T>& future, CancellationToken cancel,
+                        absl::Time deadline, bool cancel_future_on_abort) {
+  if (const auto* ready = std::get_if<Future<T>::kReady>(&future.state_);
+      ready != nullptr) {
+    return *ready;
+  }
+  const auto failed = [](absl::Status status) {
+    // The StatusOr<Status> value constructor would turn this into data.
+    absl::StatusOr<T> result;
+    result.AssignStatus(std::move(status));
+    return result;
+  };
+  const auto* state = std::get_if<Future<T>::kPending>(&future.state_);
+  if (state == nullptr || *state == nullptr) {
+    return failed(absl::FailedPreconditionError("Future is not valid"));
+  }
+  const std::shared_ptr<internal::FutureState<T>> state_ref = *state;
+  internal::FutureState<T>& shared = *state_ref;
+  {
+    thread::MutexLock lock(&shared.mu);
+    if (shared.result.has_value()) {
+      return *shared.result;
+    }
+  }
+
+  if (!cancel.CanBeCancelled()) {
+    absl::StatusOr<T> result = future.Await(deadline);
+    if (cancel_future_on_abort && !result.ok() && !future.IsReady()) {
+      future.Cancel().IgnoreError();
+    }
+    return result;
+  }
+
+  if (cancel.IsCancelled()) {
+    if (cancel_future_on_abort) {
+      future.Cancel().IgnoreError();
+    }
+    return failed(cancel.Status());
+  }
+
+  if (thread::GetPerThreadFiberPtr() != nullptr) {
+    const int selected = thread::SelectUntil(
+        deadline,
+        {thread::OnCancel(), cancel.OnCancel(), future.OnReadyCase()});
+    if (selected == 2) {
+      return future.Await();
+    }
+    if (cancel_future_on_abort) {
+      future.Cancel().IgnoreError();
+    }
+    if (selected == 1) {
+      return failed(cancel.Status());
+    }
+    if (selected == 0) {
+      return failed(absl::CancelledError("Future wait cancelled"));
+    }
+    return failed(
+        absl::DeadlineExceededError("Future was not ready before deadline"));
+  }
+
+  absl::Status wait_status;
+  {
+    thread::MutexLock lock(&shared.mu);
+    while (!shared.result.has_value()) {
+      if (!shared.cv.has_value()) {
+        shared.cv.emplace();
+      }
+      wait_status = WaitCancelable(&*shared.cv, &shared.mu, deadline, cancel);
+      if (!wait_status.ok()) {
+        if (shared.result.has_value()) {
+          return *shared.result;
+        }
+        break;
+      }
+    }
+    if (shared.result.has_value()) {
+      return *shared.result;
+    }
+  }
+  if (cancel_future_on_abort) {
+    future.Cancel().IgnoreError();
+  }
+  return failed(std::move(wait_status));
+}
+
+/**
+ * @brief Stackless timer Task completing at @p deadline (zero fibers
+ *   allocated).
+ *
+ * Cancels immediately if @p cancel fires (preserving `cancel.Status()`) or if
+ * `Task::Cancel()` is invoked (resolving with `CancelledError`).
+ */
+inline Task DelayUntil(absl::Time deadline, CancellationToken cancel = {}) {
+  if (cancel.IsCancelled()) {
+    return FailedTask(cancel.Status());
+  }
+  if (deadline <= absl::Now()) {
+    return ReadyTask();
+  }
+
+  struct DelayState final {
+    std::atomic<bool> settled{false};
+    thread::Mutex mu;
+    thread::Timer timer ABSL_GUARDED_BY(mu);
+    std::unique_ptr<CancellationCallback> cancel_cb ABSL_GUARDED_BY(mu);
+    SharedPromise<Unit> promise ABSL_GUARDED_BY(mu);
+
+    void Finish(absl::Status status) {
+      if (settled.exchange(true, std::memory_order_acq_rel)) {
+        return;
+      }
+      thread::Timer timer_to_cancel;
+      std::unique_ptr<CancellationCallback> cb_to_destroy;
+      SharedPromise<Unit> out;
+      {
+        thread::MutexLock lock(&mu);
+        timer_to_cancel = std::move(timer);
+        cb_to_destroy = std::move(cancel_cb);
+        out = std::move(promise);
+      }
+      timer_to_cancel.Cancel();
+      cb_to_destroy.reset();
+      ResolveTask(&out, std::move(status)).IgnoreError();
+    }
+  };
+
+  auto state = std::make_shared<DelayState>();
+  SharedPromise<Unit> promise_handle;
+  {
+    thread::MutexLock lock(&state->mu);
+    promise_handle = state->promise;
+  }
+  Task task = promise_handle.future();
+  std::weak_ptr<DelayState> weak_state = state;
+
+  if (deadline == absl::InfiniteFuture()) {
+    // No timer owns `state`; retain `state` in the cancellation callback until
+    // settlement clears `FutureState::cancel` and `state->promise`.
+    promise_handle
+        .SetCancellationCallback([state]() {
+          state->Finish(absl::CancelledError("Delay cancelled"));
+        })
+        .IgnoreError();
+  } else {
+    promise_handle
+        .SetCancellationCallback([weak_state]() {
+          if (const std::shared_ptr<DelayState> locked = weak_state.lock();
+              locked != nullptr) {
+            locked->Finish(absl::CancelledError("Delay cancelled"));
+          }
+        })
+        .IgnoreError();
+
+    thread::Timer timer = thread::ScheduleAt(
+        deadline, [state]() { state->Finish(absl::OkStatus()); });
+    {
+      thread::MutexLock lock(&state->mu);
+      if (!state->settled.load(std::memory_order_acquire)) {
+        state->timer = std::move(timer);
+      }
+    }
+  }
+
+  if (cancel.CanBeCancelled() &&
+      !state->settled.load(std::memory_order_acquire)) {
+    auto cb =
+        std::make_unique<CancellationCallback>(cancel, [weak_state, cancel]() {
+          if (const std::shared_ptr<DelayState> locked = weak_state.lock();
+              locked != nullptr) {
+            locked->Finish(cancel.Status());
+          }
+        });
+    if (cb->IsArmed()) {
+      bool already_settled = false;
+      {
+        thread::MutexLock lock(&state->mu);
+        if (state->settled.load(std::memory_order_acquire)) {
+          already_settled = true;
+        } else {
+          state->cancel_cb = std::move(cb);
+        }
+      }
+      if (already_settled) {
+        cb.reset();
+      }
+    }
+  }
+
+  return task;
+}
+
+/**
+ * @brief Stackless timer Task completing after @p duration (zero fibers
+ *   allocated).
+ */
+inline Task Delay(absl::Duration duration, CancellationToken cancel = {}) {
+  if (cancel.IsCancelled()) {
+    return FailedTask(cancel.Status());
+  }
+  if (duration <= absl::ZeroDuration()) {
+    return ReadyTask();
+  }
+  if (duration == absl::InfiniteDuration()) {
+    return DelayUntil(absl::InfiniteFuture(), std::move(cancel));
+  }
+  return DelayUntil(absl::Now() + duration, std::move(cancel));
+}
+
+/**
+ * @brief Stackless timeout combinator racing @p future against @p timeout
+ *   (zero fibers allocated).
+ *
+ * Returns @p future directly if it is invalid, already ready, or if
+ * @p timeout is infinite. Otherwise races `future.OnReady` against a
+ * stackless `thread::ScheduleAfter(timeout, ...)` timer:
+ * - If @p future settles first, cancels the timer immediately and forwards
+ *   @p future's result.
+ * - If the timer fires first, optionally cancels @p future when
+ *   @p cancel_on_timeout is true and fails with `DeadlineExceededError`.
+ * - Outer `Cancel()` cancels both the timer and @p future.
+ */
+template <typename T>
+Future<T> WithTimeout(Future<T> future, absl::Duration timeout,
+                      bool cancel_on_timeout = true) {
+  if (!future.valid() || future.IsReady() ||
+      timeout == absl::InfiniteDuration()) {
+    return future;
+  }
+  if (timeout <= absl::ZeroDuration()) {
+    if (cancel_on_timeout) {
+      future.Cancel().IgnoreError();
+    }
+    return FailedFuture<T>(absl::DeadlineExceededError("Future timed out"));
+  }
+
+  struct WithTimeoutState final {
+    WithTimeoutState(Future<T> inner_future, bool cancel_inner_on_timeout)
+        : cancel_on_timeout(cancel_inner_on_timeout),
+          inner(std::move(inner_future)) {}
+
+    const bool cancel_on_timeout;
+    std::atomic<bool> settled{false};
+    thread::Mutex mu;
+    Future<T> inner ABSL_GUARDED_BY(mu);
+    thread::Timer timer ABSL_GUARDED_BY(mu);
+    SharedPromise<T> promise ABSL_GUARDED_BY(mu);
+
+    void OnFutureReady(const absl::StatusOr<T>& result) {
+      if (settled.exchange(true, std::memory_order_acq_rel)) {
+        return;
+      }
+      thread::Timer timer_to_cancel;
+      SharedPromise<T> out;
+      {
+        thread::MutexLock lock(&mu);
+        timer_to_cancel = std::move(timer);
+        inner = Future<T>{};
+        out = std::move(promise);
+      }
+      timer_to_cancel.Cancel();
+      out.SetResult(result).IgnoreError();
+    }
+
+    void OnTimeout() {
+      if (settled.exchange(true, std::memory_order_acq_rel)) {
+        return;
+      }
+      Future<T> inner_to_cancel;
+      thread::Timer timer_to_release;
+      SharedPromise<T> out;
+      {
+        thread::MutexLock lock(&mu);
+        timer_to_release = std::move(timer);
+        if (cancel_on_timeout) {
+          inner_to_cancel = std::move(inner);
+        } else {
+          inner = Future<T>{};
+        }
+        out = std::move(promise);
+      }
+      timer_to_release.Cancel();
+      if (inner_to_cancel.valid()) {
+        inner_to_cancel.Cancel().IgnoreError();
+      }
+      out.SetStatus(absl::DeadlineExceededError("Future timed out"))
+          .IgnoreError();
+    }
+
+    void OnOuterCancel() {
+      Future<T> inner_to_cancel;
+      thread::Timer timer_to_cancel;
+      {
+        thread::MutexLock lock(&mu);
+        inner_to_cancel = inner;
+        timer_to_cancel = std::move(timer);
+      }
+      timer_to_cancel.Cancel();
+      if (inner_to_cancel.valid()) {
+        inner_to_cancel.Cancel().IgnoreError();
+      }
+    }
+  };
+
+  auto state = std::make_shared<WithTimeoutState>(future, cancel_on_timeout);
+  SharedPromise<T> promise_handle;
+  {
+    thread::MutexLock lock(&state->mu);
+    promise_handle = state->promise;
+  }
+  Future<T> result_future = promise_handle.future();
+  std::weak_ptr<WithTimeoutState> weak_state = state;
+
+  promise_handle
+      .SetCancellationCallback([weak_state]() {
+        if (const std::shared_ptr<WithTimeoutState> locked = weak_state.lock();
+            locked != nullptr) {
+          locked->OnOuterCancel();
+        }
+      })
+      .IgnoreError();
+
+  future.OnReady([state](const absl::StatusOr<T>& result) {
+    state->OnFutureReady(result);
+  });
+
+  if (!state->settled.load(std::memory_order_acquire)) {
+    thread::Timer timer = thread::ScheduleAfter(timeout, [weak_state]() {
+      if (const std::shared_ptr<WithTimeoutState> locked = weak_state.lock();
+          locked != nullptr) {
+        locked->OnTimeout();
+      }
+    });
+    {
+      thread::MutexLock lock(&state->mu);
+      if (!state->settled.load(std::memory_order_acquire)) {
+        state->timer = std::move(timer);
+      }
+    }
+  }
+
+  return result_future;
 }
 
 }  // namespace a11

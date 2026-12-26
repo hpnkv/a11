@@ -54,6 +54,61 @@ std::shared_ptr<PythonLoop>& RememberedLoop() {
   return *loop;
 }
 
+struct CachedAsyncio {
+  PyObject* absl_nullable get_running_loop = nullptr;
+  PyObject* absl_nullable create_native_future = nullptr;
+  PyObject* absl_nullable complete_future = nullptr;
+  PyObject* absl_nullable schedule_awaitable_threadsafe = nullptr;
+  PyObject* absl_nullable invoke_async = nullptr;
+  bool atexit_registered = false;
+  bool shutdown = false;
+
+  void ClearWithGilHeld() {
+    shutdown = true;
+    Py_CLEAR(get_running_loop);
+    Py_CLEAR(create_native_future);
+    Py_CLEAR(complete_future);
+    Py_CLEAR(schedule_awaitable_threadsafe);
+    Py_CLEAR(invoke_async);
+  }
+};
+
+CachedAsyncio& AsyncioCache() {
+  static absl::NoDestructor<CachedAsyncio> cache;
+  return *cache;
+}
+
+void EnsureAsyncioAtexit(CachedAsyncio* absl_nonnull cache) {
+  if (cache->atexit_registered) {
+    return;
+  }
+  cache->atexit_registered = true;
+  try {
+    py::module_::import("atexit").attr("register")(
+        py::cpp_function([cache] { cache->ClearWithGilHeld(); }));
+  } catch (const py::error_already_set&) {
+    PyErr_Clear();
+  }
+}
+
+py::object CachedAttr(PyObject* absl_nullable* absl_nonnull slot,
+                      const char* absl_nonnull module_name,
+                      const char* absl_nonnull attr_name) {
+  CachedAsyncio& cache = AsyncioCache();
+  if (!InterpreterIsGoingAway() && !cache.shutdown) {
+    if (*slot != nullptr) {
+      return py::reinterpret_borrow<py::object>(*slot);
+    }
+    py::object loaded = py::module_::import(module_name).attr(attr_name);
+    EnsureAsyncioAtexit(&cache);
+    if (!cache.shutdown && *slot == nullptr) {
+      *slot = loaded.inc_ref().ptr();
+    }
+    return loaded;
+  }
+  return py::module_::import(module_name).attr(attr_name);
+}
+
 absl::StatusCode CanonicalStatusCode(int value) {
   if (value < static_cast<int>(absl::StatusCode::kOk) ||
       value > static_cast<int>(absl::StatusCode::kUnauthenticated)) {
@@ -92,7 +147,7 @@ std::shared_ptr<PythonLoop> PythonLoop::CaptureRunning() {
   py::gil_scoped_acquire acquire;
   py::object running;
   try {
-    running = py::module_::import("asyncio").attr("get_running_loop")();
+    running = GetRunningLoop();
   } catch (const py::error_already_set&) {
     PyErr_Clear();
     return nullptr;
@@ -184,9 +239,9 @@ absl::StatusOr<std::shared_ptr<PythonLoop::Cancellation>> PythonLoop::Schedule(
     const py::object& awaitable, const py::object& completion) const {
   try {
     auto loop = py::reinterpret_borrow<py::object>(loop_);
-    py::object cancellation = py::module_::import("a11._asyncio")
-                                  .attr("_schedule_awaitable_threadsafe")(
-                                      loop, awaitable, completion);
+    py::object cancellation = CachedAttr(
+        &AsyncioCache().schedule_awaitable_threadsafe, "a11._asyncio",
+        "_schedule_awaitable_threadsafe")(loop, awaitable, completion);
     return std::make_shared<Cancellation>(cancellation);
   } catch (py::error_already_set& error) {
     return StatusFromPythonException(error);
@@ -469,6 +524,30 @@ py::object PythonReferences::completion() const {
 bool PythonReferences::OnLoopThread() const {
   return PyThread_get_thread_ident() == loop_thread_;
 }
+
+py::object GetRunningLoop() {
+  return CachedAttr(&AsyncioCache().get_running_loop, "asyncio",
+                    "get_running_loop")();
+}
+
+namespace future_internal {
+
+py::object CreateNativeFutureFn() {
+  return CachedAttr(&AsyncioCache().create_native_future, "a11._asyncio",
+                    "_create_native_future");
+}
+
+py::object CompleteFutureFn() {
+  return CachedAttr(&AsyncioCache().complete_future, "a11._asyncio",
+                    "_complete_future");
+}
+
+py::object InvokeAsyncFn() {
+  return CachedAttr(&AsyncioCache().invoke_async, "a11._asyncio",
+                    "_invoke_async");
+}
+
+}  // namespace future_internal
 
 void PythonReferences::ClearWithGilHeld() {
   Py_CLEAR(loop_);

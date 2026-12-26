@@ -481,7 +481,6 @@ class Http3Connection final
         server_(server),
         options_(std::move(options)),
         handler_(internal::GuardRequestHandler(std::move(handler))),
-        ready_(std::make_shared<Promise<Unit>>()),
         context_(std::move(context)) {}
 
   ~Http3Connection() override {
@@ -500,7 +499,7 @@ class Http3Connection final
     }
   }
 
-  Task Ready() const override { return ready_->future(); }
+  Task Ready() const override { return ready_.future(); }
 
   bool connected() const override { return connected_.load(); }
 
@@ -1369,7 +1368,7 @@ class Http3Connection final
         return NGHTTP3_ERR_CALLBACK_FAILURE;
       }
       self->connected_.store(true);
-      self->ready_->SetValue(Unit{}).IgnoreError();
+      ResolveTask(&self->ready_, absl::OkStatus()).IgnoreError();
       return 0;
     };
     nghttp3_settings settings;
@@ -1760,7 +1759,11 @@ class Http3Connection final
       timer_->stop();
       timer_->close();
     }
-    ready_->SetStatus(status).IgnoreError();
+    ready_
+        .SetStatus(status.ok()
+                       ? absl::CancelledError("HTTP/3 connection closed")
+                       : status)
+        .IgnoreError();
     for (auto& [id, stream] : streams_) {
       FinishReaders(*stream, status);
     }
@@ -1778,7 +1781,7 @@ class Http3Connection final
   bool server_;
   Http2Options options_;
   Http2RequestHandler handler_;
-  std::shared_ptr<Promise<Unit>> ready_;
+  Promise<Unit> ready_;
   std::atomic<bool> connected_{false};
   std::atomic<size_t> queued_write_bytes_{0};
   std::atomic<size_t> queued_write_count_{0};
@@ -1913,7 +1916,7 @@ Future<std::shared_ptr<HttpSession>> ConnectHttp3(std::string host,
       [host = std::move(host), port, options = std::move(options)]()
           -> absl::StatusOr<std::shared_ptr<HttpSession>> {
         // DNS runs on A11's blocking executor through the existing libuv resolver.
-        auto resolved = std::make_shared<Promise<sockaddr_storage>>();
+        SharedPromise<sockaddr_storage> resolved;
         auto resolving = RunStatusOnUv([resolved, host, port] {
           auto resolver =
               UvExecutor::Instance().loop()->resource<uvw::get_addr_info_req>();
@@ -1921,16 +1924,15 @@ Future<std::shared_ptr<HttpSession>> ConnectHttp3(std::string host,
                                                         auto&) {
             sockaddr_storage address{};
             if (event.data == nullptr) {
-              resolved->SetStatus(absl::UnavailableError("No QUIC address"))
+              resolved.SetStatus(absl::UnavailableError("No QUIC address"))
                   .IgnoreError();
               return;
             }
             std::memcpy(&address, event.data->ai_addr, event.data->ai_addrlen);
-            resolved->SetValue(address).IgnoreError();
+            resolved.SetValue(address).IgnoreError();
           });
           resolver->on<uvw::error_event>([resolved](const auto& event, auto&) {
-            resolved->SetStatus(UvError(event.code(), "QUIC DNS"))
-                .IgnoreError();
+            resolved.SetStatus(UvError(event.code(), "QUIC DNS")).IgnoreError();
           });
           addrinfo hints{};
           hints.ai_family = AF_UNSPEC;
@@ -1940,7 +1942,7 @@ Future<std::shared_ptr<HttpSession>> ConnectHttp3(std::string host,
         });
         ABSL_RETURN_IF_ERROR(resolving);
         ABSL_ASSIGN_OR_RETURN(
-            auto peer, resolved->future().Await(std::min(
+            auto peer, resolved.future().Await(std::min(
                            options.deadline,
                            absl::Now() + options.http3_connect_timeout)));
         ABSL_ASSIGN_OR_RETURN(

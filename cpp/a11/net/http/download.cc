@@ -15,7 +15,6 @@
 #include "a11/net/http/download.h"
 
 #include <array>
-#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -34,11 +33,13 @@
 #include <openssl/evp.h>
 
 #include "a11/concurrency/blocking_pool.h"
+#include "a11/concurrency/cancellation.h"
 #include "a11/concurrency/executor.h"
 #include "a11/concurrency/future.h"
 #include "a11/io/atomic_file.h"
 #include "a11/io/internal/native_path.h"
 #include "a11/net/http/fetch.h"
+#include "thread/selectables.h"
 
 namespace a11::net {
 namespace {
@@ -199,23 +200,16 @@ absl::StatusOr<std::string> FileSha1(const std::filesystem::path& path) {
 
 a11::Future<std::filesystem::path> Download(std::string url,
                                             DownloadOptions options) {
-  struct Cancellation {
-    std::atomic_flag requested = ATOMIC_FLAG_INIT;
-    thread::PermanentEvent event;
-
-    void Request() {
-      if (!requested.test_and_set()) {
-        event.Notify();
-      }
-    }
-  };
-
-  auto cancellation = std::make_shared<Cancellation>();
+  auto cancel_source = std::make_shared<a11::CancellationSource>();
+  const a11::CancellationToken cancel_token = cancel_source->Token();
   return a11::SubmitWithCancellationHook<std::filesystem::path>(
       [url = std::move(url), options = std::move(options),
-       cancellation]() mutable -> absl::StatusOr<std::filesystem::path> {
+       cancel_token]() mutable -> absl::StatusOr<std::filesystem::path> {
+        thread::PermanentEvent cancel_event;
+        const a11::CancellationCallback cancel_bridge(
+            cancel_token, [&cancel_event]() { cancel_event.Notify(); });
         const auto caller_control = options.fetch.control;
-        options.fetch.control.cancel = &cancellation->event;
+        options.fetch.control.cancel = &cancel_event;
         options.fetch.control.parent = &caller_control;
         auto pool = options.io_pool;
         if (pool) {
@@ -231,7 +225,10 @@ a11::Future<std::filesystem::path> Download(std::string url,
         }
         return RunDownload(std::move(url), std::move(options));
       },
-      [cancellation] { cancellation->Request(); }, {});
+      [cancel_source = std::move(cancel_source)] {
+        (void)cancel_source->RequestCancel();
+      },
+      {});
 }
 
 }  // namespace a11::net

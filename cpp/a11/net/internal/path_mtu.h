@@ -30,20 +30,16 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 
+#include <absl/base/nullability.h>
 #include <absl/base/thread_annotations.h>
 #include <absl/status/status.h>
 #include <absl/time/time.h>
 
 #include "thread/boost_primitives.h"
-
-namespace thread {
-class PermanentEvent;
-}  // namespace thread
 
 namespace a11::net::internal {
 
@@ -248,13 +244,13 @@ class PathMtuDiscovery {
   const PathMtuProber prober_;
 
   mutable thread::Mutex mu_;
+  thread::CondVar changed_;
   PathMtuState state_ ABSL_GUARDED_BY(mu_) = PathMtuState::kDisabled;
   size_t confirmed_ ABSL_GUARDED_BY(mu_) = 0;
   int failures_ ABSL_GUARDED_BY(mu_) = 0;
   int probes_sent_ ABSL_GUARDED_BY(mu_) = 0;
   bool stopped_ ABSL_GUARDED_BY(mu_) = false;
   bool black_hole_ ABSL_GUARDED_BY(mu_) = false;
-  std::shared_ptr<thread::PermanentEvent> changed_ ABSL_GUARDED_BY(mu_);
 };
 
 }  // namespace a11::net::internal

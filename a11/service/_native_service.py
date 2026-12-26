@@ -56,12 +56,19 @@ class _ServiceDoneEvent:
 
     def __init__(self, service: Service) -> None:
         self._service = service
-        self._future = _native_wait_done(service)
+        self._future: asyncio.Future[None] | None = None
 
     def is_set(self) -> bool:
         return not self._service.accepting and self._service.session_count == 0
 
     async def wait(self) -> bool:
+        loop = asyncio.get_running_loop()
+        if (
+            self._future is None
+            or self._future.cancelled()
+            or self._future.get_loop() is not loop
+        ):
+            self._future = _native_wait_done(self._service)
         # One cancelled Python waiter must not cancel the service-wide native
         # completion future shared by every caller.
         await asyncio.shield(self._future)

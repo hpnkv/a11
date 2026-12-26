@@ -31,9 +31,6 @@
 #include "a11/net/internal/exception_guarded_callbacks.h"
 #include "a11/net/wire_stream.h"
 #include "thread/boost_primitives.h"
-#include "thread/fiber.h"
-#include "thread/select.h"
-#include "thread/selectables.h"
 
 namespace a11::net {
 namespace {
@@ -47,13 +44,12 @@ struct ReceiveCancellation {
 
 struct WireStreamWithRecv::State {
   mutable thread::Mutex mu;
+  thread::CondVar changed;
   std::deque<std::optional<data::WireMessage>> queue ABSL_GUARDED_BY(mu);
   std::optional<absl::Status> error ABSL_GUARDED_BY(mu);
   bool done ABSL_GUARDED_BY(mu) = false;
   bool remote_half_closed ABSL_GUARDED_BY(mu) = false;
   bool eof_delivered ABSL_GUARDED_BY(mu) = false;
-  std::shared_ptr<thread::PermanentEvent> changed ABSL_GUARDED_BY(mu) =
-      std::make_shared<thread::PermanentEvent>();
 };
 
 WireStreamWithRecv::WireStreamWithRecv(std::shared_ptr<WireStream> stream)
@@ -165,62 +161,55 @@ a11::Future<std::optional<data::WireMessage>> WireStreamWithRecv::Receive(
         const absl::Time deadline = timeout == absl::InfiniteDuration()
                                         ? absl::InfiniteFuture()
                                         : absl::Now() + timeout;
-        while (true) {
-          self->RecordCurrentStatus();
-          std::shared_ptr<thread::PermanentEvent> changed;
-          std::shared_ptr<thread::PermanentEvent> notify;
-          std::optional<data::WireMessage> result;
-          bool has_result = false;
-          {
-            thread::MutexLock lock(&self->state_->mu);
-            if (cancellation->requested) {
-              return absl::CancelledError("WireStream receive was cancelled");
-            }
-            if (self->state_->error.has_value()) {
-              return *self->state_->error;
-            }
-            if (self->state_->eof_delivered) {
-              return absl::FailedPreconditionError(
-                  "The remote WireStream half-close was already received");
-            }
-            if (!self->state_->queue.empty()) {
-              result = std::move(self->state_->queue.front());
-              self->state_->queue.pop_front();
-              has_result = true;
-              if (!result.has_value()) {
-                self->state_->eof_delivered = true;
-              }
-              notify =
-                  std::exchange(self->state_->changed,
-                                std::make_shared<thread::PermanentEvent>());
-            } else if (self->state_->done) {
-              return absl::InternalError(
-                  "WireStream finished without a remote half-close");
-            } else {
-              changed = self->state_->changed;
-            }
-          }
-          if (notify) {
-            notify->Notify();
-          }
-          if (has_result) {
-            return result;
-          }
-
-          const int selected = thread::SelectUntil(
-              deadline, {thread::OnCancel(), changed->OnEvent()});
-          if (selected == 0) {
+        self->RecordCurrentStatus();
+        std::optional<data::WireMessage> result;
+        {
+          thread::MutexLock lock(&self->state_->mu);
+          const thread::WaitResult waited = self->state_->changed.WaitUntil(
+              &self->state_->mu,
+              [&]() {
+                self->state_->mu.AssertHeld();
+                return cancellation->requested ||
+                       self->state_->error.has_value() ||
+                       self->state_->eof_delivered ||
+                       !self->state_->queue.empty() || self->state_->done;
+              },
+              deadline);
+          if (cancellation->requested ||
+              waited == thread::WaitResult::kCancelled) {
             return absl::CancelledError("WireStream receive was cancelled");
           }
-          if (selected < 0) {
+          if (waited == thread::WaitResult::kTimedOut) {
             return absl::DeadlineExceededError(
                 "WireStream receive timed out before a message was available");
           }
+          if (self->state_->error.has_value()) {
+            return *self->state_->error;
+          }
+          if (self->state_->eof_delivered) {
+            return absl::FailedPreconditionError(
+                "The remote WireStream half-close was already received");
+          }
+          if (!self->state_->queue.empty()) {
+            result = std::move(self->state_->queue.front());
+            self->state_->queue.pop_front();
+            if (!result.has_value()) {
+              self->state_->eof_delivered = true;
+            }
+          } else {
+            return absl::InternalError(
+                "WireStream finished without a remote half-close");
+          }
         }
+        self->state_->changed.SignalAll();
+        return result;
       },
       [state = std::move(state), cancellation]() {
-        thread::MutexLock lock(&state->mu);
-        cancellation->requested = true;
+        {
+          thread::MutexLock lock(&state->mu);
+          cancellation->requested = true;
+        }
+        state->changed.SignalAll();
       },
       {.stack_size = 256 * 1024});
 }
@@ -231,45 +220,32 @@ a11::Task WireStreamWithRecv::HandleMessage(
   return a11::SubmitTask(
       [self = std::move(self), observer = std::move(observer),
        message = std::move(message)]() mutable -> absl::Status {
-        while (true) {
-          std::shared_ptr<thread::PermanentEvent> changed;
-          std::shared_ptr<thread::PermanentEvent> notify;
-          {
-            thread::MutexLock lock(&self->state_->mu);
-            if (self->state_->error.has_value()) {
-              return absl::OkStatus();
-            }
-
-            if (self->state_->remote_half_closed) {
-              return absl::InternalError(
-                  "WireStream delivered data after remote half-close");
-            }
-
-            if (self->state_->queue.empty()) {
-              if (!message.has_value()) {
-                self->state_->remote_half_closed = true;
-              }
-              self->state_->queue.push_back(message);
-              notify =
-                  std::exchange(self->state_->changed,
-                                std::make_shared<thread::PermanentEvent>());
-            } else {
-              changed = self->state_->changed;
-            }
-          }
-
-          if (notify) {
-            notify->Notify();
-            break;
-          }
-
-          const int selected =
-              thread::Select({thread::OnCancel(), changed->OnEvent()});
-          if (selected == 0) {
+        {
+          thread::MutexLock lock(&self->state_->mu);
+          const thread::WaitResult waited =
+              self->state_->changed.WaitUntil(&self->state_->mu, [&]() {
+                self->state_->mu.AssertHeld();
+                return self->state_->error.has_value() ||
+                       self->state_->remote_half_closed ||
+                       self->state_->queue.empty();
+              });
+          if (waited == thread::WaitResult::kCancelled) {
             return absl::CancelledError(
                 "WireStream receive callback was cancelled");
           }
+          if (self->state_->error.has_value()) {
+            return absl::OkStatus();
+          }
+          if (self->state_->remote_half_closed) {
+            return absl::InternalError(
+                "WireStream delivered data after remote half-close");
+          }
+          if (!message.has_value()) {
+            self->state_->remote_half_closed = true;
+          }
+          self->state_->queue.push_back(message);
         }
+        self->state_->changed.SignalAll();
 
         if (!observer) {
           return absl::OkStatus();
@@ -285,7 +261,6 @@ a11::Task WireStreamWithRecv::HandleDone(OnDone observer) {
       [self = std::move(self),
        observer = std::move(observer)]() mutable -> absl::Status {
         const absl::Status stream_status = self->GetStatus();
-        std::shared_ptr<thread::PermanentEvent> notify;
         {
           thread::MutexLock lock(&self->state_->mu);
           self->state_->done = true;
@@ -293,10 +268,8 @@ a11::Task WireStreamWithRecv::HandleDone(OnDone observer) {
             self->state_->error = stream_status;
             self->state_->queue.clear();
           }
-          notify = std::exchange(self->state_->changed,
-                                 std::make_shared<thread::PermanentEvent>());
         }
-        notify->Notify();
+        self->state_->changed.SignalAll();
 
         if (!observer) {
           return absl::OkStatus();
@@ -316,7 +289,6 @@ void WireStreamWithRecv::SignalError(absl::Status status) const {
   if (status.ok()) {
     return;
   }
-  std::shared_ptr<thread::PermanentEvent> notify;
   {
     thread::MutexLock lock(&state_->mu);
     if (state_->error.has_value()) {
@@ -324,10 +296,8 @@ void WireStreamWithRecv::SignalError(absl::Status status) const {
     }
     state_->error = std::move(status);
     state_->queue.clear();
-    notify = std::exchange(state_->changed,
-                           std::make_shared<thread::PermanentEvent>());
   }
-  notify->Notify();
+  state_->changed.SignalAll();
 }
 
 }  // namespace a11::net

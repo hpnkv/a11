@@ -82,6 +82,8 @@ struct ChunkStoreReader::State final : public ChunkStoreReader {
 
     std::atomic<bool> completed = false;
     a11::Promise<NextResult> promise;
+    // Guarded by State::mu while State is alive.
+    thread::Timer timeout_timer;
   };
 
   enum class CompletionKind { kFragment, kEnd, kError };
@@ -91,6 +93,7 @@ struct ChunkStoreReader::State final : public ChunkStoreReader {
     CompletionKind kind;
     std::optional<data::NodeFragment> fragment;
     absl::Status status;
+    thread::Timer timeout_timer;
   };
 
   struct Fetch {
@@ -131,6 +134,23 @@ struct ChunkStoreReader::State final : public ChunkStoreReader {
         schedule = true;
       }
     }
+    if (schedule) {
+      Scheduler().Schedule([self = SharedSelf()] { self->Drive(); });
+    }
+  }
+
+  void OnRequestAborted(Request* absl_nonnull request) {
+    thread::Timer timer;
+    bool schedule = false;
+    {
+      thread::MutexLock lock(&mu);
+      timer = std::move(request->timeout_timer);
+      if (!queued) {
+        queued = true;
+        schedule = true;
+      }
+    }
+    timer.Cancel();
     if (schedule) {
       Scheduler().Schedule([self = SharedSelf()] { self->Drive(); });
     }
@@ -440,7 +460,7 @@ struct ChunkStoreReader::State final : public ChunkStoreReader {
               .IgnoreError();
           const std::shared_ptr<State> state = weak_state.lock();
           if (state != nullptr) {
-            state->Wake();
+            state->OnRequestAborted(pending.get());
           }
         });
     (void)cancellation_callback;
@@ -457,24 +477,32 @@ struct ChunkStoreReader::State final : public ChunkStoreReader {
     // Fetch on the caller's thread before scheduling the pump.
     Drive();
 
-    // Arm a timer only while the request remains outstanding.
+    // Arm a cancellable timer only while the request remains outstanding.
     const bool settled = request->completed.load(std::memory_order_acquire);
     if (!settled && timeout != absl::InfiniteDuration()) {
-      thread::PostAt(absl::Now() + timeout, [weak_state, weak_request] {
-        const std::shared_ptr<Request> pending = weak_request.lock();
-        if (pending == nullptr || !pending->TryClaim()) {
-          return;
+      thread::Timer timer =
+          thread::ScheduleAfter(timeout, [weak_state, weak_request] {
+            const std::shared_ptr<Request> pending = weak_request.lock();
+            if (pending == nullptr || !pending->TryClaim()) {
+              return;
+            }
+            pending->promise
+                .SetStatus(absl::DeadlineExceededError(
+                    "ChunkStoreReader Next timed out before a fragment was "
+                    "available"))
+                .IgnoreError();
+            const std::shared_ptr<State> state = weak_state.lock();
+            if (state != nullptr) {
+              state->OnRequestAborted(pending.get());
+            }
+          });
+      {
+        thread::MutexLock lock(&mu);
+        if (!request->completed.load(std::memory_order_acquire)) {
+          request->timeout_timer = std::move(timer);
         }
-        pending->promise
-            .SetStatus(absl::DeadlineExceededError(
-                "ChunkStoreReader Next timed out before a fragment was "
-                "available"))
-            .IgnoreError();
-        const std::shared_ptr<State> state = weak_state.lock();
-        if (state != nullptr) {
-          state->Wake();
-        }
-      });
+      }
+      // If settled concurrently, ~Timer() cancels `timer` outside `mu`.
     }
     return future;
   }
@@ -916,28 +944,33 @@ struct ChunkStoreReader::State final : public ChunkStoreReader {
       }
       data::NodeFragment fragment = std::move(buffer.front());
       buffer.pop_front();
+      thread::Timer timer = std::move(request->timeout_timer);
       completions->push_back(Completion{
           .request = std::move(request),
           .kind = CompletionKind::kFragment,
           .fragment = std::move(fragment),
           .status = absl::OkStatus(),
+          .timeout_timer = std::move(timer),
       });
     }
     if (!status.has_value() || !buffer.empty()) {
       return;
     }
     while (std::shared_ptr<Request> request = PopPendingReadLocked()) {
+      thread::Timer timer = std::move(request->timeout_timer);
       completions->push_back(Completion{
           .request = std::move(request),
           .kind = status->ok() ? CompletionKind::kEnd : CompletionKind::kError,
           .fragment = std::nullopt,
           .status = *status,
+          .timeout_timer = std::move(timer),
       });
     }
   }
 
   static void Complete(absl::InlinedVector<Completion, 2> completions) {
     for (Completion& completion : completions) {
+      completion.timeout_timer.Cancel();
       switch (completion.kind) {
         case CompletionKind::kFragment:
           completion.request->promise

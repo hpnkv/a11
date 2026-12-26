@@ -282,11 +282,16 @@ net::OnFetchProgress ProgressFromPython(const py::object& on_progress) {
   if (on_progress.is_none()) {
     return {};
   }
-  auto shared = std::make_shared<py::object>(on_progress);
-  return [shared](std::uint64_t done, std::uint64_t total) {
+  auto retained = std::shared_ptr<PyObject>(on_progress.inc_ref().ptr(),
+                                            &DeferredPythonRefs::Retire);
+  return [retained](std::uint64_t done, std::uint64_t total) {
+    if (InterpreterIsGoingAway()) {
+      return;
+    }
     py::gil_scoped_acquire acquire;
+    DeferredPythonRefs::Drain();
     try {
-      (*shared)(done, total);
+      py::reinterpret_borrow<py::object>(retained.get())(done, total);
     } catch (const py::error_already_set& error) {
       PyErr_WarnFormat(PyExc_RuntimeWarning, 1,
                        "a11 progress callback raised: %s", error.what());

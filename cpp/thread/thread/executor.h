@@ -17,6 +17,7 @@
 #ifndef THREAD_EXECUTOR_H_
 #define THREAD_EXECUTOR_H_
 
+#include <memory>
 #include <utility>
 
 #include <absl/functional/any_invocable.h>
@@ -24,6 +25,44 @@
 #include <absl/time/time.h>
 
 namespace thread {
+
+namespace internal {
+struct TimerEntry;
+}  // namespace internal
+
+// RAII handle for a stackless timer scheduled on Thread's shared worker pool
+// (zero fiber allocated). Cancel() or destruction immediately destroys the
+// pending callback (releasing captured state before the deadline) and prevents
+// it from running if it has not yet fired.
+class [[nodiscard]] Timer final {
+ public:
+  Timer() noexcept = default;
+  Timer(Timer&& other) noexcept;
+  Timer& operator=(Timer&& other) noexcept;
+
+  ~Timer() { Cancel(); }
+
+  Timer(const Timer&) = delete;
+  Timer& operator=(const Timer&) = delete;
+
+  // Cancels the timer if still pending, immediately destroying the captured
+  // callback. Idempotent and safe to call concurrently with firing.
+  void Cancel() noexcept;
+
+  // Releases ownership so the timer fires even after this handle is destroyed.
+  void Detach() noexcept;
+
+  // Returns true if this handle still owns a pending, uncancelled timer.
+  [[nodiscard]] bool Active() const noexcept;
+
+ private:
+  friend Timer ScheduleAt(absl::Time deadline,
+                          absl::AnyInvocable<void() &&> work);
+
+  explicit Timer(std::shared_ptr<internal::TimerEntry> entry) noexcept;
+
+  std::shared_ptr<internal::TimerEntry> entry_;
+};
 
 // Runs a short, non-blocking callback on Thread's shared worker pool without
 // allocating a fiber stack. Callbacks may start asynchronous work and register
@@ -36,6 +75,15 @@ void PostAt(absl::Time deadline, absl::AnyInvocable<void() &&> work);
 inline void PostAfter(absl::Duration delay,
                       absl::AnyInvocable<void() &&> work) {
   PostAt(absl::Now() + delay, std::move(work));
+}
+
+// Like PostAt()/PostAfter(), but returns a cancellable RAII Timer handle.
+[[nodiscard]] Timer ScheduleAt(absl::Time deadline,
+                               absl::AnyInvocable<void() &&> work);
+
+[[nodiscard]] inline Timer ScheduleAfter(absl::Duration delay,
+                                         absl::AnyInvocable<void() &&> work) {
+  return ScheduleAt(absl::Now() + delay, std::move(work));
 }
 
 /**

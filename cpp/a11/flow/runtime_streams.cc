@@ -838,7 +838,12 @@ absl::Status Scope::ProduceStage(RefId ref, const Sink& sink) {
         [&](const ItemPtr& item, std::vector<ItemPtr>& out) -> absl::Status {
           const absl::Time now = absl::Now();
           if (now < next) {
-            thread::SleepFor(next - now);
+            thread::MutexLock lock(&monitor().mu());
+            const absl::Status waited =
+                monitor().WaitUntil(next, [] { return false; });
+            if (!waited.ok() && !absl::IsDeadlineExceeded(waited)) {
+              return waited;
+            }
           }
           next = std::max(now, next) + duration;
           out.push_back(item);

@@ -16,7 +16,6 @@
 
 #include <algorithm>
 #include <cstddef>
-#include <memory>
 #include <optional>
 #include <string_view>
 #include <utility>
@@ -28,9 +27,6 @@
 #include <absl/time/time.h>
 
 #include "thread/boost_primitives.h"
-#include "thread/fiber.h"
-#include "thread/select.h"
-#include "thread/selectables.h"
 
 namespace a11::net::internal {
 
@@ -86,21 +82,17 @@ absl::Status PathMtuOptions::Validate() const {
 }
 
 PathMtuDiscovery::PathMtuDiscovery(PathMtuOptions options, PathMtuProber prober)
-    : options_(options),
-      prober_(std::move(prober)),
-      changed_(std::make_shared<thread::PermanentEvent>()) {}
+    : options_(options), prober_(std::move(prober)) {}
 
 void PathMtuDiscovery::SetState(PathMtuState state) {
-  std::shared_ptr<thread::PermanentEvent> event;
   {
     thread::MutexLock lock(&mu_);
     if (state_ == state) {
       return;
     }
     state_ = state;
-    event = std::exchange(changed_, std::make_shared<thread::PermanentEvent>());
   }
-  event->Notify();
+  changed_.SignalAll();
 }
 
 PathMtuState PathMtuDiscovery::state() const {
@@ -119,17 +111,17 @@ int PathMtuDiscovery::probes_sent() const {
 }
 
 void PathMtuDiscovery::Stop() {
-  std::shared_ptr<thread::PermanentEvent> event;
   {
     thread::MutexLock lock(&mu_);
+    if (stopped_) {
+      return;
+    }
     stopped_ = true;
-    event = std::exchange(changed_, std::make_shared<thread::PermanentEvent>());
   }
-  event->Notify();
+  changed_.SignalAll();
 }
 
 void PathMtuDiscovery::ReportSendFailure() {
-  std::shared_ptr<thread::PermanentEvent> event;
   {
     thread::MutexLock lock(&mu_);
     if (state_ == PathMtuState::kDisabled || state_ == PathMtuState::kError) {
@@ -146,11 +138,8 @@ void PathMtuDiscovery::ReportSendFailure() {
       return;
     }
     black_hole_ = true;
-    event = std::exchange(changed_, std::make_shared<thread::PermanentEvent>());
   }
-  if (event != nullptr) {
-    event->Notify();
-  }
+  changed_.SignalAll();
 }
 
 void PathMtuDiscovery::ReportSendSuccess() {
@@ -323,15 +312,15 @@ void PathMtuDiscovery::Run() {
     // Nothing confirmed and not an error means the transport was not ready --
     // no association yet, so no size could even be applied.
     if (confirmed == 0) {
-      std::shared_ptr<thread::PermanentEvent> changed;
-      {
-        thread::MutexLock lock(&mu_);
-        changed = changed_;
-      }
-      const int selected =
-          thread::SelectUntil(absl::Now() + options_.startup_retry,
-                              {thread::OnCancel(), changed->OnEvent()});
-      if (selected == 0) {
+      thread::MutexLock lock(&mu_);
+      const thread::WaitResult waited = changed_.WaitUntil(
+          &mu_,
+          [this]() {
+            mu_.AssertHeld();
+            return stopped_ || black_hole_;
+          },
+          absl::Now() + options_.startup_retry);
+      if (waited == thread::WaitResult::kCancelled || stopped_) {
         return;
       }
       continue;
@@ -341,30 +330,19 @@ void PathMtuDiscovery::Run() {
     // because the path may have grown and nothing else would notice; or a
     // black-hole report, because it certainly shrank.
     const absl::Time wake = absl::Now() + options_.raise_timer;
-    while (true) {
-      std::shared_ptr<thread::PermanentEvent> changed;
-      {
-        thread::MutexLock lock(&mu_);
-        if (stopped_) {
-          return;
-        }
-        if (black_hole_) {
-          break;
-        }
-        changed = changed_;
-      }
-      const int selected =
-          thread::SelectUntil(wake, {thread::OnCancel(), changed->OnEvent()});
-      if (selected == 0) {
-        return;  // Cancelled.
-      }
-      if (selected < 0) {
-        break;  // Raise timer expired.
-      }
-    }
     bool shrank = false;
     {
       thread::MutexLock lock(&mu_);
+      const thread::WaitResult waited = changed_.WaitUntil(
+          &mu_,
+          [this]() {
+            mu_.AssertHeld();
+            return stopped_ || black_hole_;
+          },
+          wake);
+      if (waited == thread::WaitResult::kCancelled || stopped_) {
+        return;
+      }
       shrank = black_hole_;
     }
     if (shrank) {

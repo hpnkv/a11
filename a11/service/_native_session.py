@@ -53,12 +53,19 @@ class _SessionDoneEvent:
 
     def __init__(self, session: Session) -> None:
         self._session = session
-        self._future = _native_wait_done(session)
+        self._future: asyncio.Future[None] | None = None
 
     def is_set(self) -> bool:
         return self._session.is_done()
 
     async def wait(self) -> bool:
+        loop = asyncio.get_running_loop()
+        if (
+            self._future is None
+            or self._future.cancelled()
+            or self._future.get_loop() is not loop
+        ):
+            self._future = _native_wait_done(self._session)
         # One cancelled Python waiter must not cancel the Session-wide native
         # completion future shared by every caller.
         await asyncio.shield(self._future)

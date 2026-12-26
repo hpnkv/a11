@@ -17,9 +17,15 @@ set(A11_CONCURRENCY_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/callback_scheduler.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/executor.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/parallel.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/semaphore.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/strand.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/task_group.cc
     PARENT_SCOPE)
 
 set(A11_BLOCKING_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/blocking_pool.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/blocking_boundary.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/cancellation.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/notification.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/wait_group.cc
     PARENT_SCOPE)

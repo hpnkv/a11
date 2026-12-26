@@ -15,7 +15,6 @@
 #include "a11/nodes/node_map.h"
 
 #include <algorithm>
-#include <atomic>
 #include <limits>
 #include <memory>
 #include <string>
@@ -409,7 +408,7 @@ bool NodeMap::Contains(std::string_view node_id) const {
 a11::Task NodeMap::Retire(std::string_view node_id, absl::Time deadline) {
   auto found = GetIfExists(node_id);
   if (!found.ok()) {
-    return a11::FailedFuture<a11::Unit>(found.status());
+    return a11::FailedTask(found.status());
   }
   if (*found == nullptr) {
     return a11::ReadyTask();
@@ -419,71 +418,44 @@ a11::Task NodeMap::Retire(std::string_view node_id, absl::Time deadline) {
       write_status.has_value() && write_status->has_value()) {
     const auto removed = Discard(node_id, *found);
     if (!removed.ok()) {
-      return a11::FailedFuture<a11::Unit>(removed.status());
+      return a11::FailedTask(removed.status());
     }
     return a11::ReadyTask();
   }
   // Sequence identities are uint32_t, so this arrival rank cannot exist.
   // Its non-consuming read settles only at write closure or the deadline.
-  auto closed = (*found)->GetChunkStore()->GetByArrivalOrder(
-      std::numeric_limits<std::uint64_t>::max(), deadline);
-  auto cancelled = std::make_shared<std::atomic_bool>(false);
-  a11::Promise<a11::Unit> promise;
-  auto retired = promise.future();
-  promise
-      .SetCancellationCallback([closed, cancelled]() mutable {
-        cancelled->store(true, std::memory_order_release);
-        (void)closed.Cancel();
-      })
-      .IgnoreError();
-  closed.OnReady([owner = weak_from_this(), expected = std::weak_ptr(*found),
-                  id = std::string(node_id), cancelled,
-                  promise = std::move(promise)](
-                     const absl::StatusOr<data::NodeFragment>& result) mutable {
-    if (cancelled->load(std::memory_order_acquire)) {
-      promise.SetStatus(result.status()).IgnoreError();
-      return;
-    }
-    if (result.ok()) {
-      promise
-          .SetStatus(absl::InternalError(
-              "A chunk store exceeded the sequence identity space"))
-          .IgnoreError();
-      return;
-    }
-    auto node = expected.lock();
-    if (node == nullptr) {
-      promise.SetValue(a11::Unit{}).IgnoreError();
-      return;
-    }
-    node->GetChunkStore()->GetWriteStatus().OnReady(
-        [owner, expected, id = std::move(id), cancelled,
-         observed = result.status(), promise = std::move(promise)](
-            const absl::StatusOr<std::optional<absl::Status>>&
-                terminal) mutable {
-          if (cancelled->load(std::memory_order_acquire)) {
-            promise.SetStatus(absl::CancelledError("Node retirement cancelled"))
-                .IgnoreError();
-            return;
-          }
-          if (!terminal.ok() || !terminal->has_value()) {
-            promise.SetStatus(terminal.ok() ? observed : terminal.status())
-                .IgnoreError();
-            return;
-          }
-          auto map = owner.lock();
-          auto current = expected.lock();
-          if (map != nullptr && current != nullptr) {
-            const auto removed = map->Discard(id, current);
-            if (!removed.ok()) {
-              promise.SetStatus(removed.status()).IgnoreError();
-              return;
-            }
-          }
-          promise.SetValue(a11::Unit{}).IgnoreError();
-        });
-  });
-  return retired;
+  a11::Future<data::NodeFragment> closed =
+      (*found)->GetChunkStore()->GetByArrivalOrder(
+          std::numeric_limits<std::uint64_t>::max(), deadline);
+  return a11::ThenAsync(
+      closed,
+      [owner = weak_from_this(), expected = std::weak_ptr(*found),
+       id = std::string(node_id)](
+          const absl::StatusOr<data::NodeFragment>& result) -> a11::Task {
+        if (result.ok()) {
+          return a11::FailedTask(absl::InternalError(
+              "A chunk store exceeded the sequence identity space"));
+        }
+        const std::shared_ptr<AsyncNode> node = expected.lock();
+        if (node == nullptr) {
+          return a11::ReadyTask();
+        }
+        return a11::Then(
+            node->GetChunkStore()->GetWriteStatus(),
+            [owner, expected, id = std::move(id), observed = result.status()](
+                const absl::StatusOr<std::optional<absl::Status>>& terminal)
+                -> absl::StatusOr<a11::Unit> {
+              if (!terminal.ok() || !terminal->has_value()) {
+                return terminal.ok() ? observed : terminal.status();
+              }
+              const std::shared_ptr<NodeMap> map = owner.lock();
+              const std::shared_ptr<AsyncNode> current = expected.lock();
+              if (map != nullptr && current != nullptr) {
+                ABSL_RETURN_IF_ERROR(map->Discard(id, current).status());
+              }
+              return a11::Unit{};
+            });
+      });
 }
 
 size_t NodeMap::Size() const {

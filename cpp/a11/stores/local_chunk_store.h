@@ -49,7 +49,7 @@
 #include "a11/factory.h"
 #include "a11/stores/chunk_store.h"
 #include "thread/boost_primitives.h"
-#include "thread/selectables.h"
+#include "thread/executor.h"
 
 namespace a11::stores {
 
@@ -167,11 +167,14 @@ class LocalChunkStore final
     std::uint64_t value;
     std::atomic<bool> completed = false;
     a11::Promise<data::NodeFragment> promise;
+    // Guarded by LocalChunkStore::mu_ while the store is alive.
+    thread::Timer timeout_timer;
   };
 
   struct ReadCompletion {
     std::shared_ptr<ReadRequest> request;
     absl::StatusOr<data::NodeFragment> result;
+    thread::Timer timeout_timer;
   };
 
   explicit LocalChunkStore(std::string node_id);
@@ -200,16 +203,14 @@ class LocalChunkStore final
   void CollectReadsLocked(
       absl::InlinedVector<ReadCompletion, 2>* absl_nonnull completions)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
-  void RemoveRead(const ReadRequest* absl_nonnull request);
+  void RemoveRead(ReadRequest* absl_nonnull request);
   static void CompleteReads(absl::InlinedVector<ReadCompletion, 2> completions);
 
   a11::Future<data::NodeFragment> Read(ReadKind kind, std::uint64_t value,
                                        absl::Time deadline);
-  std::optional<absl::Status> CollectNext(
+  std::optional<absl::Status> CollectNextLocked(
       std::vector<std::optional<data::NodeFragment>>* absl_nonnull fragments,
-      size_t limit,
-      std::shared_ptr<thread::PermanentEvent>* absl_nonnull waiter)
-      ABSL_LOCKS_EXCLUDED(mu_);
+      size_t limit) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   absl::StatusOr<std::uint32_t> PutOneSync(data::NodeFragment fragment);
   absl::StatusOr<std::vector<std::uint32_t>> PutManySync(
       std::vector<data::NodeFragment> fragments);
@@ -230,7 +231,7 @@ class LocalChunkStore final
   std::uint64_t forgotten_before_ ABSL_GUARDED_BY(mu_) = 0;
   std::optional<absl::Status> status_ ABSL_GUARDED_BY(mu_);
   std::vector<std::shared_ptr<ReadRequest>> pending_reads_ ABSL_GUARDED_BY(mu_);
-  std::weak_ptr<thread::PermanentEvent> changed_ ABSL_GUARDED_BY(mu_);
+  thread::CondVar changed_cv_;
 };
 
 }  // namespace a11::stores

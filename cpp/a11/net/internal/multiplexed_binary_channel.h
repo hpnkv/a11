@@ -36,10 +36,6 @@
 #include "a11/net/internal/binary_channel.h"
 #include "thread/boost_primitives.h"
 
-namespace thread {
-class PermanentEvent;
-}  // namespace thread
-
 namespace a11::net::internal {
 
 /// Creates a fresh member channel for background replenishment. Returning a
@@ -149,7 +145,6 @@ class MultiplexedBinaryChannel
       std::vector<std::shared_ptr<BinaryChannel>> initial_members,
       MemberChannelFactory factory, MultiplexedChannelOptions options);
 
-  void NotifyLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   // Appends a member under the lock and returns it; the caller wires its
   // transport callbacks with WireMember() after releasing the lock.
   std::shared_ptr<Member> AppendMemberLocked(
@@ -180,6 +175,7 @@ class MultiplexedBinaryChannel
   const MultiplexedChannelOptions options_;
 
   mutable thread::Mutex mu_;
+  thread::CondVar changed_;
   std::vector<std::shared_ptr<Member>> members_ ABSL_GUARDED_BY(mu_);
   std::uint64_t next_member_id_ ABSL_GUARDED_BY(mu_) = 1;
   std::uint64_t round_robin_ ABSL_GUARDED_BY(mu_) = 0;
@@ -200,7 +196,6 @@ class MultiplexedBinaryChannel
   bool replenish_gave_up_ ABSL_GUARDED_BY(mu_) = false;
   size_t replenish_failures_ ABSL_GUARDED_BY(mu_) = 0;
   BinaryChannelCallbacks callbacks_ ABSL_GUARDED_BY(mu_);
-  std::shared_ptr<thread::PermanentEvent> changed_ ABSL_GUARDED_BY(mu_);
 };
 
 }  // namespace a11::net::internal

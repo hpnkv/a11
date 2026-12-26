@@ -26,6 +26,7 @@
 
 #include <absl/base/thread_annotations.h>
 #include <absl/container/flat_hash_map.h>
+#include <absl/functional/any_invocable.h>
 #include <absl/log/log.h>
 #include <absl/status/status.h>
 #include <absl/status/status_macros.h>
@@ -37,6 +38,7 @@
 
 #include "a11/concurrency/executor.h"
 #include "a11/concurrency/future.h"
+#include "a11/concurrency/strand.h"
 #include "a11/data/types.h"
 #include "a11/factory.h"
 #include "a11/net/http/url.h"
@@ -140,26 +142,30 @@ struct WebSocketSignallingClient::State {
       : identity(std::move(value_identity)),
         max_pending_messages(pending_messages),
         max_pending_bytes(pending_bytes),
-        startup_promise(
-            std::make_shared<
-                a11::Promise<std::shared_ptr<WebSocketSignallingClient>>>()),
-        startup(startup_promise->future()) {}
+        delivery_strand([](absl::AnyInvocable<void() &&> turn) {
+          a11::Schedule(std::move(turn));
+        }),
+        startup(startup_promise.future()) {}
+
+  ~State() {
+    startup_promise.Abandon();
+    delivery_strand.Close();
+  }
 
   mutable thread::Mutex mu;
   const std::string identity;
   const size_t max_pending_messages;
   const size_t max_pending_bytes;
+  a11::Strand delivery_strand;
   std::shared_ptr<internal::BinaryChannel> channel ABSL_GUARDED_BY(mu);
   std::shared_ptr<WebSocketSignallingClient> pending_client ABSL_GUARDED_BY(mu);
   OnSignallingMessage on_message ABSL_GUARDED_BY(mu);
   std::deque<std::pair<SignallingMessage, size_t>> incoming ABSL_GUARDED_BY(mu);
   size_t incoming_bytes ABSL_GUARDED_BY(mu) = 0;
-  bool pumping ABSL_GUARDED_BY(mu) = false;
   bool connected ABSL_GUARDED_BY(mu) = false;
   bool closed ABSL_GUARDED_BY(mu) = false;
   absl::Status status ABSL_GUARDED_BY(mu);
-  const std::shared_ptr<
-      a11::Promise<std::shared_ptr<WebSocketSignallingClient>>>
+  const a11::SharedPromise<std::shared_ptr<WebSocketSignallingClient>>
       startup_promise;
   const a11::Future<std::shared_ptr<WebSocketSignallingClient>> startup;
 };
@@ -255,7 +261,7 @@ WebSocketSignallingClient::Connect(std::string url, std::string identity,
               held_client = std::move(held_state->pending_client);
             }
             if (held_client != nullptr) {
-              (void)held_state->startup_promise->SetValue(
+              (void)held_state->startup_promise.SetValue(
                   std::move(held_client));
             }
           },
@@ -288,11 +294,11 @@ WebSocketSignallingClient::Connect(std::string url, std::string identity,
                                           held_state->incoming_bytes) {
                 queue_full = true;
               } else {
+                const bool was_empty = held_state->incoming.empty();
                 held_state->incoming.emplace_back(std::move(*message),
                                                   raw.size());
                 held_state->incoming_bytes += raw.size();
-                if (held_state->on_message && !held_state->pumping) {
-                  held_state->pumping = true;
+                if (held_state->on_message && was_empty) {
                   start = true;
                 }
               }
@@ -309,7 +315,10 @@ WebSocketSignallingClient::Connect(std::string url, std::string identity,
               return;
             }
             if (start) {
-              a11::Schedule([held_state]() { Pump(held_state); });
+              (void)held_state->delivery_strand.PostTask([held_state]() {
+                Pump(held_state);
+                return absl::OkStatus();
+              });
             }
           },
       .on_error =
@@ -344,13 +353,13 @@ WebSocketSignallingClient::Connect(std::string url, std::string identity,
 }
 
 void WebSocketSignallingClient::Pump(const std::shared_ptr<State>& state) {
+  state->delivery_strand.AssertOnStrand();
   while (true) {
     SignallingMessage message;
     OnSignallingMessage callback;
     {
       thread::MutexLock lock(&state->mu);
       if (state->closed || state->incoming.empty() || !state->on_message) {
-        state->pumping = false;
         return;
       }
       state->incoming_bytes -= state->incoming.front().second;
@@ -390,7 +399,8 @@ void WebSocketSignallingClient::Fail(const std::shared_ptr<State>& state,
     channel = state->channel;
   }
   pending.reset();
-  (void)state->startup_promise->SetStatus(status);
+  state->delivery_strand.Close(status);
+  (void)state->startup_promise.SetStatus(status);
   if (channel != nullptr) {
     (void)channel->ResetCallbacks();
     (void)channel->Close();
@@ -436,13 +446,15 @@ absl::Status WebSocketSignallingClient::SetOnMessage(
     // Guarded on the way in; see net/internal/exception_guarded_callbacks.h.
     state_->on_message =
         internal::GuardOnSignallingMessage(std::move(on_message));
-    if (!state_->pumping && !state_->incoming.empty()) {
-      state_->pumping = true;
+    if (!state_->incoming.empty()) {
       start = true;
     }
   }
   if (start) {
-    a11::Schedule([state = state_]() { Pump(state); });
+    (void)state_->delivery_strand.PostTask([state = state_]() {
+      Pump(state);
+      return absl::OkStatus();
+    });
   }
   return absl::OkStatus();
 }
@@ -467,8 +479,10 @@ absl::Status WebSocketSignallingClient::Close() {
     channel = state_->channel;
   }
   pending.reset();
-  (void)state_->startup_promise->SetStatus(
-      absl::CancelledError("Signalling WebSocket closed"));
+  const absl::Status closed_status =
+      absl::CancelledError("Signalling WebSocket closed");
+  state_->delivery_strand.Close(closed_status);
+  (void)state_->startup_promise.SetStatus(closed_status);
   if (channel == nullptr) {
     return absl::OkStatus();
   }
@@ -519,7 +533,7 @@ struct WebSocketSignallingServer::State final
   struct Connection {
     std::shared_ptr<internal::BinaryChannel> channel;
     std::shared_ptr<SignallingEndpoint> endpoint;
-    std::shared_ptr<a11::Promise<a11::Unit>> open_ready;
+    std::optional<a11::SharedPromise<a11::Unit>> open_ready;
     std::uint64_t serial = 0;
   };
 
@@ -663,10 +677,10 @@ a11::Task WebSocketSignallingServer::Register(
     return a11::FailedTask(channel.status());
   }
   std::weak_ptr<internal::BinaryChannel> weak_channel = *channel;
-  auto open_ready = std::make_shared<a11::Promise<a11::Unit>>();
+  a11::SharedPromise<a11::Unit> open_ready;
   // Await open completion on SignallingService::Pump before sending so early
   // messages delivered while Open() runs do not fail with "not open".
-  const a11::Task open_gate = open_ready->future();
+  const a11::Task open_gate = open_ready.future();
   absl::StatusOr<std::shared_ptr<SignallingEndpoint>> endpoint =
       held_state->service->Connect(
           identity,
@@ -690,6 +704,7 @@ a11::Task WebSocketSignallingServer::Register(
             return sent.ok() ? a11::ReadyTask() : a11::FailedTask(sent);
           });
   if (!endpoint.ok()) {
+    open_ready.Abandon(endpoint.status());
     return a11::FailedTask(endpoint.status());
   }
 
@@ -775,7 +790,7 @@ a11::Task WebSocketSignallingServer::Register(
   };
   absl::Status validation = (*channel)->SetCallbacks(std::move(callbacks));
   if (!validation.ok()) {
-    open_ready->SetStatus(validation).IgnoreError();
+    open_ready.SetStatus(validation).IgnoreError();
     (void)(*endpoint)->Close();
     return a11::FailedTask(validation);
   }
@@ -805,13 +820,13 @@ a11::Task WebSocketSignallingServer::Register(
   if (server_stopped) {
     const absl::Status stopped =
         absl::CancelledError("Signalling server stopped");
-    open_ready->SetStatus(stopped).IgnoreError();
+    open_ready.SetStatus(stopped).IgnoreError();
     (void)(*channel)->ResetCallbacks();
     (void)(*channel)->Close();
     (void)(*endpoint)->Close();
     return a11::FailedTask(stopped);
   }
-  if (displaced.open_ready != nullptr) {
+  if (displaced.open_ready.has_value()) {
     displaced.open_ready
         ->SetStatus(absl::CancelledError("Signalling WebSocket disconnected"))
         .IgnoreError();
@@ -825,7 +840,7 @@ a11::Task WebSocketSignallingServer::Register(
   }
   validation = (*channel)->Open();
   if (!validation.ok()) {
-    open_ready->SetStatus(validation).IgnoreError();
+    open_ready.SetStatus(validation).IgnoreError();
     Remove(held_state, identity, serial);
     return a11::FailedTask(validation);
   }
@@ -840,13 +855,13 @@ a11::Task WebSocketSignallingServer::Register(
   if (!still_registered) {
     const absl::Status disconnected =
         absl::CancelledError("Signalling WebSocket disconnected");
-    open_ready->SetStatus(disconnected).IgnoreError();
+    open_ready.SetStatus(disconnected).IgnoreError();
     (void)(*channel)->ResetCallbacks();
     (void)(*channel)->Close();
     (void)(*endpoint)->Close();
     return a11::FailedTask(disconnected);
   }
-  open_ready->SetValue(a11::Unit{}).IgnoreError();
+  a11::ResolveTask(&open_ready, absl::OkStatus()).IgnoreError();
   return a11::ReadyTask();
 }
 
@@ -879,7 +894,7 @@ void WebSocketSignallingServer::Remove(const std::shared_ptr<State>& state,
     connection = std::move(found->second);
     state->connections.erase(found);
   }
-  if (connection.open_ready != nullptr) {
+  if (connection.open_ready.has_value()) {
     connection.open_ready
         ->SetStatus(absl::CancelledError("Signalling WebSocket disconnected"))
         .IgnoreError();
@@ -910,7 +925,7 @@ absl::Status WebSocketSignallingServer::Stop() {
   }
   for (auto& [identity, connection] : connections) {
     (void)identity;
-    if (connection.open_ready != nullptr) {
+    if (connection.open_ready.has_value()) {
       connection.open_ready
           ->SetStatus(absl::CancelledError("Signalling server stopped"))
           .IgnoreError();

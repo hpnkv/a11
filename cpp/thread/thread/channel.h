@@ -352,6 +352,9 @@ requires std::is_move_assignable_v<T> class Channel {
 
   bool Get(T* absl_nonnull dst);
 
+  void Put(const T& item) requires(std::is_copy_constructible_v<T>);
+  void Put(T&& item);
+
   size_t Length() const {
     thread::MutexLock lock(&mu_);
     return queue_.size();
@@ -404,9 +407,56 @@ requires std::is_move_assignable_v<T> void Channel<T>::Close() {
 template <typename T>
 requires std::is_move_assignable_v<T> bool Channel<T>::Get(
     T* absl_nonnull dst) {
+  if (capacity_ > 0) {
+    thread::MutexLock lock(&mu_);
+    DCHECK(Invariants());
+    if (!queue_.empty() && waiters_.writers == nullptr) {
+      *dst = std::move(queue_.front());
+      queue_.pop_front();
+      DCHECK(Invariants());
+      return true;
+    }
+    if (queue_.empty() && closed_) {
+      DCHECK(Invariants());
+      return false;
+    }
+  }
   bool result;
   Select({OnRead(dst, &result)});
   return result;
+}
+
+template <typename T>
+requires std::is_move_assignable_v<T> void Channel<T>::Put(const T& item)
+    requires(std::is_copy_constructible_v<T>) {
+  if (capacity_ > 0) {
+    thread::MutexLock lock(&mu_);
+    DCHECK(Invariants());
+    CHECK(!closed_) << "Calling Write() on closed channel";
+    if (waiters_.readers == nullptr && waiters_.writers == nullptr &&
+        queue_.size() < capacity_) {
+      queue_.push_back(item);
+      DCHECK(Invariants());
+      return;
+    }
+  }
+  Select({OnWrite(item)});
+}
+
+template <typename T>
+requires std::is_move_assignable_v<T> void Channel<T>::Put(T&& item) {
+  if (capacity_ > 0) {
+    thread::MutexLock lock(&mu_);
+    DCHECK(Invariants());
+    CHECK(!closed_) << "Calling Write() on closed channel";
+    if (waiters_.readers == nullptr && waiters_.writers == nullptr &&
+        queue_.size() < capacity_) {
+      queue_.push_back(std::move(item));
+      DCHECK(Invariants());
+      return;
+    }
+  }
+  Select({OnWrite(std::move(item))});
 }
 
 template <typename T>
@@ -428,12 +478,12 @@ Writer<T>::Writer(Channel<T>* absl_nonnull channel_state)
 
 template <typename T>
 void Writer<T>::Write(const T& item) {
-  Select({OnWrite(item)});
+  channel_->Put(item);
 }
 
 template <typename T>
 void Writer<T>::Write(T&& item) {
-  Select({OnWrite(std::move(item))});
+  channel_->Put(std::move(item));
 }
 
 template <typename T>

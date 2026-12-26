@@ -64,6 +64,7 @@
 #include "a11/stores/internal/chunk_store_common.h"
 #include "absl/strings/match.h"
 #include "thread/boost_primitives.h"
+#include "thread/executor.h"
 
 namespace a11::net {
 
@@ -736,20 +737,7 @@ class Http2Connection final : public internal::HttpTransport,
     std::shared_ptr<Http2Connection> self = Self();
     return RunStatusOnUvForConnection([self = std::move(self), stream_id,
                                        status = std::move(status)]() mutable {
-      Stream* stream = self->FindStream(stream_id);
-      if (stream == nullptr) {
-        return absl::OkStatus();
-      }
-      if (stream->response != nullptr) {
-        stream->response->Finish(status);
-      }
-      const int submitted =
-          nghttp2_submit_rst_stream(self->session_, NGHTTP2_FLAG_NONE,
-                                    stream->id, StatusToHttp2Error(status));
-      if (submitted != 0 && submitted != NGHTTP2_ERR_STREAM_CLOSED) {
-        return Nghttp2Error(submitted, "nghttp2_submit_rst_stream");
-      }
-      return self->SendSession();
+      return self->CancelRequestOnLoop(stream_id, std::move(status));
     });
   }
 
@@ -1061,6 +1049,47 @@ class Http2Connection final : public internal::HttpTransport,
     }
   }
 
+  absl::Status CancelRequestOnLoop(std::int32_t stream_id,
+                                   absl::Status status) {
+    Stream* stream = FindStream(stream_id);
+    if (stream == nullptr) {
+      return absl::OkStatus();
+    }
+    if (stream->response != nullptr) {
+      stream->response->Finish(status);
+    }
+    const int submitted = nghttp2_submit_rst_stream(
+        session_, NGHTTP2_FLAG_NONE, stream->id, StatusToHttp2Error(status));
+    if (submitted != 0 && submitted != NGHTTP2_ERR_STREAM_CLOSED) {
+      return Nghttp2Error(submitted, "nghttp2_submit_rst_stream");
+    }
+    return SendSession();
+  }
+
+  void ScheduleStreamDeadline(
+      std::int32_t stream_id,
+      const std::shared_ptr<Http2ResponseStream>& response,
+      std::string_view message) {
+    if (options_.deadline == absl::InfiniteFuture()) {
+      return;
+    }
+    std::weak_ptr<Http2Connection> weak = Self();
+    auto timer = std::make_shared<thread::Timer>(thread::ScheduleAt(
+        options_.deadline,
+        [weak, stream_id, message = std::string(message)]() mutable {
+          if (const std::shared_ptr<Http2Connection> self = weak.lock()) {
+            const HttpTransport* order_key = self.get();
+            (void)UvExecutor::Instance().Post(
+                [self, stream_id, message = std::move(message)]() mutable {
+                  (void)self->CancelRequestOnLoop(
+                      stream_id, absl::DeadlineExceededError(message));
+                },
+                order_key);
+          }
+        }));
+    response->Done().OnReady([timer](const auto&) { timer->Cancel(); });
+  }
+
   Stream* FindStream(HttpStreamId stream_id) {
     if (stream_id < 0 || stream_id > std::numeric_limits<std::int32_t>::max()) {
       return nullptr;
@@ -1151,24 +1180,8 @@ class Http2Connection final : public internal::HttpTransport,
       streams_.erase(stream_id);
       return sent;
     }
-    if (options_.deadline != absl::InfiniteFuture()) {
-      a11::Task done = response->Done();
-      std::weak_ptr<Http2ResponseStream> response_weak = response;
-      const absl::Time deadline = options_.deadline;
-      a11::Schedule([done = std::move(done), response_weak, deadline]() {
-        if (const absl::Status completion_status =
-                done.Await(deadline).status();
-            absl::IsDeadlineExceeded(completion_status)) {
-          if (const std::shared_ptr<Http2ResponseStream> held_stream =
-                  response_weak.lock()) {
-            held_stream
-                ->Cancel(absl::DeadlineExceededError(
-                    "HTTP/2 request exceeded its deadline"))
-                .IgnoreError();
-          }
-        }
-      });
-    }
+    ScheduleStreamDeadline(stream_id, response,
+                           "HTTP/2 request exceeded its deadline");
     return response;
   }
 
@@ -1269,24 +1282,8 @@ class Http2Connection final : public internal::HttpTransport,
       streams_.erase(stream_id);
       return send_status;
     }
-    if (options_.deadline != absl::InfiniteFuture()) {
-      a11::Task done = response->Done();
-      std::weak_ptr<Http2ResponseStream> response_weak = response;
-      const absl::Time deadline = options_.deadline;
-      a11::Schedule([done = std::move(done), response_weak, deadline]() {
-        if (const absl::Status completion_status =
-                done.Await(deadline).status();
-            absl::IsDeadlineExceeded(completion_status)) {
-          if (const std::shared_ptr<Http2ResponseStream> active =
-                  response_weak.lock()) {
-            active
-                ->Cancel(absl::DeadlineExceededError(
-                    "HTTP/2 duplex stream exceeded its deadline"))
-                .IgnoreError();
-          }
-        }
-      });
-    }
+    ScheduleStreamDeadline(stream_id, response,
+                           "HTTP/2 duplex stream exceeded its deadline");
     return duplex;
   }
 
@@ -2626,18 +2623,19 @@ namespace {
 
 // Resource fields are accessed only on the libuv loop. Cancellation posts here.
 struct PendingHttpConnection {
-  std::shared_ptr<a11::Promise<std::shared_ptr<Http2Client>>> promise =
-      std::make_shared<a11::Promise<std::shared_ptr<Http2Client>>>();
+  ~PendingHttpConnection() { promise.Abandon(); }
+
+  a11::SharedPromise<std::shared_ptr<Http2Client>> promise;
   std::shared_ptr<uvw::get_addr_info_req> resolver;
   std::shared_ptr<uvw::tcp_handle> tcp;
   std::shared_ptr<HttpTransport> transport;
   a11::Future<std::shared_ptr<Http2Client>> retry;
 
   void Fail(const absl::Status& status) {
-    if (promise->future().IsReady()) {
+    if (promise.future().IsReady()) {
       return;
     }
-    promise->SetStatus(status).IgnoreError();
+    promise.SetStatus(status).IgnoreError();
     auto resolving = std::move(resolver);
     auto connecting = std::move(tcp);
     auto handshaking = std::move(transport);
@@ -2700,10 +2698,10 @@ a11::Future<std::shared_ptr<Http2Client>> Http2Client::Connect(
         tls_context.status());
   }
   auto pending = std::make_shared<PendingHttpConnection>();
-  auto promise = pending->promise;
-  a11::Future<std::shared_ptr<Http2Client>> future = promise->future();
+  a11::SharedPromise<std::shared_ptr<Http2Client>> promise = pending->promise;
+  a11::Future<std::shared_ptr<Http2Client>> future = promise.future();
   promise
-      ->SetCancellationCallback(
+      .SetCancellationCallback(
           [weak = std::weak_ptr<PendingHttpConnection>(pending)] {
             if (auto owner = weak.lock()) {
               UvExecutor::Instance()
@@ -2718,7 +2716,7 @@ a11::Future<std::shared_ptr<Http2Client>> Http2Client::Connect(
   absl::Status queued = UvExecutor::Instance().Post(
       [pending, promise, host = std::move(host), port, options,
        tls_context = std::move(*tls_context)]() mutable {
-        if (promise->future().IsReady()) {
+        if (promise.future().IsReady()) {
           return;
         }
         std::shared_ptr<uvw::get_addr_info_req> resolver;
@@ -2742,7 +2740,7 @@ a11::Future<std::shared_ptr<Http2Client>> Http2Client::Connect(
                                       const uvw::addr_info_event& event,
                                       uvw::get_addr_info_req&) mutable {
           pending->resolver.reset();
-          if (promise->future().IsReady()) {
+          if (promise.future().IsReady()) {
             return;
           }
           const addrinfo* address = event.data.get();
@@ -2752,7 +2750,7 @@ a11::Future<std::shared_ptr<Http2Client>> Http2Client::Connect(
           }
           if (address == nullptr || address->ai_addr == nullptr) {
             promise
-                ->SetStatus(absl::UnavailableError(
+                .SetStatus(absl::UnavailableError(
                     "HTTP/2 DNS lookup returned no TCP address"))
                 .IgnoreError();
             return;
@@ -2784,11 +2782,12 @@ a11::Future<std::shared_ptr<Http2Client>> Http2Client::Connect(
               }
               return;
             }
-            auto promise = pending->promise;
+            a11::SharedPromise<std::shared_ptr<Http2Client>> promise =
+                pending->promise;
             const std::shared_ptr<uvw::tcp_handle> tcp_handle =
                 std::static_pointer_cast<uvw::tcp_handle>(
                     handle.shared_from_this());
-            if (promise->future().IsReady()) {
+            if (promise.future().IsReady()) {
               if (!handle.closing()) {
                 handle.close();
               }
@@ -2830,7 +2829,7 @@ a11::Future<std::shared_ptr<Http2Client>> Http2Client::Connect(
             ready_connection->Ready().OnReady(
                 [pending, promise, host, port, options, tried_http1,
                  ready_connection](const absl::StatusOr<a11::Unit>& ready) {
-                  if (promise->future().IsReady()) {
+                  if (promise.future().IsReady()) {
                     ready_connection
                         ->Close(absl::CancelledError("HTTP attempt ended"))
                         .IgnoreError();
@@ -2858,7 +2857,7 @@ a11::Future<std::shared_ptr<Http2Client>> Http2Client::Connect(
                             UvExecutor::Instance()
                                 .Post([pending, promise, out] {
                                   if (out.ok()) {
-                                    promise->SetResult(out).IgnoreError();
+                                    promise.SetResult(out).IgnoreError();
                                   } else {
                                     pending->Fail(out.status());
                                   }
@@ -2881,7 +2880,7 @@ a11::Future<std::shared_ptr<Http2Client>> Http2Client::Connect(
                       std::make_shared<MakeSharedEnabler>(host, port, options,
                                                           ready_connection);
                   pending->transport.reset();
-                  promise->SetValue(std::move(client)).IgnoreError();
+                  promise.SetValue(std::move(client)).IgnoreError();
                 });
           });
           if (const int connected = tcp->connect(*address->ai_addr);
@@ -2901,24 +2900,23 @@ a11::Future<std::shared_ptr<Http2Client>> Http2Client::Connect(
         }
       });
   if (!queued.ok()) {
-    promise->SetStatus(queued).IgnoreError();
+    promise.SetStatus(queued).IgnoreError();
     return future;
   }
   if (options.deadline != absl::InfiniteFuture()) {
     std::weak_ptr<PendingHttpConnection> weak = pending;
-    a11::Schedule([future, weak, deadline = options.deadline]() {
-      absl::Status status = future.Await(deadline).status();
-      if (absl::IsDeadlineExceeded(status)) {
-        if (auto owner = weak.lock()) {
-          UvExecutor::Instance()
-              .Post([owner] {
-                owner->Fail(absl::DeadlineExceededError(
-                    "HTTP/2 connect deadline exceeded"));
-              })
-              .IgnoreError();
-        }
-      }
-    });
+    auto timer = std::make_shared<thread::Timer>(
+        thread::ScheduleAt(options.deadline, [weak]() {
+          if (auto owner = weak.lock()) {
+            UvExecutor::Instance()
+                .Post([owner] {
+                  owner->Fail(absl::DeadlineExceededError(
+                      "HTTP/2 connect deadline exceeded"));
+                })
+                .IgnoreError();
+          }
+        }));
+    future.OnReady([timer](const auto&) { timer->Cancel(); });
   }
   return future;
 }

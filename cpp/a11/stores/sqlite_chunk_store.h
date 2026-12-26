@@ -95,7 +95,7 @@ class SQLiteChunkStoreFactory;
  * support owner, timestamp, and node-reference queries; large payloads use
  * separate blob files. Node references index targets, offsets, and lengths.
  * Mutations use `BEGIN IMMEDIATE` transactions. Readers wait on per-node
- * generation events, with optional polling for cross-process writes. */
+ * condition variables, with optional polling for cross-process writes. */
 class SQLiteChunkStore final : public ChunkStore,
                                public a11::Factory<SQLiteChunkStore> {
   friend class a11::Factory<SQLiteChunkStore>;

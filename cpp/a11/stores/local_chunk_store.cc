@@ -39,17 +39,10 @@
 #include "a11/concurrency/future.h"
 #include "a11/data/types.h"
 #include "a11/stores/chunk_store.h"
-#include "a11/stores/internal/chunk_store_common.h"
 #include "thread/boost_primitives.h"
 #include "thread/executor.h"
-#include "thread/selectables.h"
 
 namespace a11::stores {
-namespace {
-
-using internal::WaitForChange;
-
-}  // namespace
 
 absl::StatusOr<std::shared_ptr<LocalChunkStore>> LocalChunkStore::CreateShared(
     std::string node_id) {
@@ -252,22 +245,29 @@ void LocalChunkStore::CollectReadsLocked(
     completions->push_back(ReadCompletion{
         .request = *request,
         .result = std::move(*result),
+        .timeout_timer = std::move((*request)->timeout_timer),
     });
     request = pending_reads_.erase(request);
   }
 }
 
-void LocalChunkStore::RemoveRead(const ReadRequest* absl_nonnull request) {
-  thread::MutexLock lock(&mu_);
-  std::erase_if(pending_reads_,
-                [request](const std::shared_ptr<ReadRequest>& pending) {
-                  return pending.get() == request;
-                });
+void LocalChunkStore::RemoveRead(ReadRequest* absl_nonnull request) {
+  thread::Timer timer;
+  {
+    thread::MutexLock lock(&mu_);
+    timer = std::move(request->timeout_timer);
+    std::erase_if(pending_reads_,
+                  [request](const std::shared_ptr<ReadRequest>& pending) {
+                    return pending.get() == request;
+                  });
+  }
+  timer.Cancel();
 }
 
 void LocalChunkStore::CompleteReads(
     absl::InlinedVector<ReadCompletion, 2> completions) {
   for (ReadCompletion& completion : completions) {
+    completion.timeout_timer.Cancel();
     completion.request->promise.SetResult(std::move(completion.result))
         .IgnoreError();
   }
@@ -306,6 +306,7 @@ a11::Future<data::NodeFragment> LocalChunkStore::Read(ReadKind kind,
   callback_status.IgnoreError();
 
   absl::InlinedVector<ReadCompletion, 2> completions;
+  bool queued = false;
   {
     thread::MutexLock lock(&mu_);
     std::optional<absl::StatusOr<data::NodeFragment>> result =
@@ -315,39 +316,46 @@ a11::Future<data::NodeFragment> LocalChunkStore::Read(ReadKind kind,
           .request = request,
           .result = std::move(*result),
       });
-    } else {
+    } else if (!request->completed.load(std::memory_order_acquire)) {
       pending_reads_.push_back(request);
+      queued = true;
     }
   }
   if (!completions.empty()) {
     CompleteReads(std::move(completions));
   }
 
-  if (!request->completed.load(std::memory_order_acquire) &&
+  if (queued && !request->completed.load(std::memory_order_acquire) &&
       deadline != absl::InfiniteFuture()) {
-    thread::PostAt(deadline, [weak_self, weak_request] {
-      const std::shared_ptr<ReadRequest> pending = weak_request.lock();
-      if (pending == nullptr || !pending->TryClaim()) {
-        return;
+    thread::Timer timer =
+        thread::ScheduleAt(deadline, [weak_self, weak_request] {
+          const std::shared_ptr<ReadRequest> pending = weak_request.lock();
+          if (pending == nullptr || !pending->TryClaim()) {
+            return;
+          }
+          pending->promise
+              .SetStatus(absl::DeadlineExceededError(
+                  "Chunk store fragment was not available before the deadline"))
+              .IgnoreError();
+          const std::shared_ptr<LocalChunkStore> self = weak_self.lock();
+          if (self != nullptr) {
+            self->RemoveRead(pending.get());
+          }
+        });
+    {
+      thread::MutexLock lock(&mu_);
+      if (!request->completed.load(std::memory_order_acquire)) {
+        request->timeout_timer = std::move(timer);
       }
-      pending->promise
-          .SetStatus(absl::DeadlineExceededError(
-              "Chunk store fragment was not available before the deadline"))
-          .IgnoreError();
-      const std::shared_ptr<LocalChunkStore> self = weak_self.lock();
-      if (self != nullptr) {
-        self->RemoveRead(pending.get());
-      }
-    });
+    }
+    // If settled concurrently, ~Timer() cancels `timer` outside `mu_`.
   }
   return future;
 }
 
-std::optional<absl::Status> LocalChunkStore::CollectNext(
+std::optional<absl::Status> LocalChunkStore::CollectNextLocked(
     std::vector<std::optional<data::NodeFragment>>* absl_nonnull fragments,
-    size_t limit,
-    std::shared_ptr<thread::PermanentEvent>* absl_nonnull waiter) {
-  thread::MutexLock lock(&mu_);
+    size_t limit) {
   while (true) {
     if (total_chunks_read_ > std::numeric_limits<std::uint32_t>::max()) {
       fragments->emplace_back(std::nullopt);
@@ -385,11 +393,6 @@ std::optional<absl::Status> LocalChunkStore::CollectNext(
       return absl::OkStatus();
     }
     if (found == nullptr) {
-      *waiter = changed_.lock();
-      if (*waiter == nullptr) {
-        *waiter = std::make_shared<thread::PermanentEvent>();
-        changed_ = *waiter;
-      }
       return std::nullopt;
     }
     ++total_chunks_read_;
@@ -408,7 +411,6 @@ absl::StatusOr<std::uint32_t> LocalChunkStore::PutOneSync(
 
   std::uint32_t seq = 0;
   absl::InlinedVector<ReadCompletion, 2> read_completions;
-  std::shared_ptr<thread::PermanentEvent> notify;
   {
     thread::MutexLock lock(&mu_);
     if (status_.has_value()) {
@@ -464,8 +466,6 @@ absl::StatusOr<std::uint32_t> LocalChunkStore::PutOneSync(
     StoreLivePayloadLocked(seq, std::move(fragment.data));
     AppendArrivalLocked(seq);
     final_seq_ = pending_final;
-    notify = changed_.lock();
-    changed_.reset();
     if (!pending_reads_.empty()) {
       CollectReadsLocked(&read_completions);
     }
@@ -473,9 +473,7 @@ absl::StatusOr<std::uint32_t> LocalChunkStore::PutOneSync(
   if (!read_completions.empty()) {
     CompleteReads(std::move(read_completions));
   }
-  if (notify != nullptr) {
-    notify->Notify();
-  }
+  changed_cv_.SignalAll();
   return seq;
 }
 
@@ -507,7 +505,6 @@ absl::StatusOr<std::vector<std::uint32_t>> LocalChunkStore::PutManySync(
 
   std::vector<std::uint32_t> assigned;
   absl::InlinedVector<ReadCompletion, 2> read_completions;
-  std::shared_ptr<thread::PermanentEvent> notify;
   {
     thread::MutexLock lock(&mu_);
     if (status_.has_value()) {
@@ -602,8 +599,6 @@ absl::StatusOr<std::vector<std::uint32_t>> LocalChunkStore::PutManySync(
       AppendArrivalLocked(seq);
     }
     final_seq_ = pending_final;
-    notify = changed_.lock();
-    changed_.reset();
     if (!pending_reads_.empty()) {
       CollectReadsLocked(&read_completions);
     }
@@ -611,9 +606,7 @@ absl::StatusOr<std::vector<std::uint32_t>> LocalChunkStore::PutManySync(
   if (!read_completions.empty()) {
     CompleteReads(std::move(read_completions));
   }
-  if (notify != nullptr) {
-    notify->Notify();
-  }
+  changed_cv_.SignalAll();
   return assigned;
 }
 
@@ -621,7 +614,6 @@ absl::StatusOr<absl::Status> LocalChunkStore::CloseWritesSync(
     absl::Status status, bool return_status_if_already_closed) {
   absl::Status published;
   absl::InlinedVector<ReadCompletion, 2> read_completions;
-  std::shared_ptr<thread::PermanentEvent> notify;
   {
     thread::MutexLock lock(&mu_);
     if (status_.has_value()) {
@@ -635,8 +627,6 @@ absl::StatusOr<absl::Status> LocalChunkStore::CloseWritesSync(
     }
     status_ = std::move(status);
     published = *status_;
-    notify = changed_.lock();
-    changed_.reset();
     if (!pending_reads_.empty()) {
       CollectReadsLocked(&read_completions);
     }
@@ -644,9 +634,7 @@ absl::StatusOr<absl::Status> LocalChunkStore::CloseWritesSync(
   if (!read_completions.empty()) {
     CompleteReads(std::move(read_completions));
   }
-  if (notify != nullptr) {
-    notify->Notify();
-  }
+  changed_cv_.SignalAll();
   return absl::StatusOr<absl::Status>(std::in_place, std::move(published));
 }
 
@@ -713,41 +701,57 @@ LocalChunkStore::Next(absl::Time deadline, size_t limit) {
   // wait pays for a fiber.
   std::vector<std::optional<data::NodeFragment>> fragments;
   fragments.reserve(limit + 1);
-  std::shared_ptr<thread::PermanentEvent> changed;
-  std::optional<absl::Status> settled =
-      CollectNext(&fragments, limit, &changed);
-  if (settled.has_value()) {
-    if (!settled->ok()) {
-      return a11::FailedFuture<std::vector<std::optional<data::NodeFragment>>>(
-          *settled);
+  {
+    thread::MutexLock lock(&mu_);
+    if (std::optional<absl::Status> settled =
+            CollectNextLocked(&fragments, limit);
+        settled.has_value()) {
+      if (!settled->ok()) {
+        return a11::FailedFuture<
+            std::vector<std::optional<data::NodeFragment>>>(*settled);
+      }
+      return a11::CompletedFuture<
+          std::vector<std::optional<data::NodeFragment>>>(std::move(fragments));
     }
-    return a11::CompletedFuture<std::vector<std::optional<data::NodeFragment>>>(
-        std::move(fragments));
   }
 
   std::shared_ptr<LocalChunkStore> self = shared_from_this();
   return a11::Submit<std::vector<std::optional<data::NodeFragment>>>(
       [self = std::move(self), deadline, limit,
-       fragments = std::move(fragments), changed = std::move(changed)]() mutable
+       fragments = std::move(fragments)]() mutable
           -> absl::StatusOr<std::vector<std::optional<data::NodeFragment>>> {
+        thread::MutexLock lock(&self->mu_);
         while (true) {
-          absl::Status wait = WaitForChange(
-              changed, deadline,
-              absl::StrCat("Expected seq was not available before the "
-                           "deadline"));
-          if (!wait.ok()) {
-            if (!fragments.empty()) {
-              return fragments;
-            }
-            return wait;
-          }
-          std::optional<absl::Status> collected =
-              self->CollectNext(&fragments, limit, &changed);
-          if (collected.has_value()) {
+          if (std::optional<absl::Status> collected =
+                  self->CollectNextLocked(&fragments, limit);
+              collected.has_value()) {
             if (!collected->ok()) {
               return *collected;
             }
             return fragments;
+          }
+          const thread::WaitResult wait =
+              self->changed_cv_.WaitCancelable(&self->mu_, deadline);
+          if (wait == thread::WaitResult::kCancelled) {
+            if (!fragments.empty()) {
+              return fragments;
+            }
+            return absl::CancelledError("Chunk store operation was cancelled");
+          }
+          if (wait == thread::WaitResult::kTimedOut) {
+            if (std::optional<absl::Status> collected =
+                    self->CollectNextLocked(&fragments, limit);
+                collected.has_value()) {
+              if (!collected->ok()) {
+                return *collected;
+              }
+              return fragments;
+            }
+            if (!fragments.empty()) {
+              return fragments;
+            }
+            return absl::DeadlineExceededError(
+                "Expected seq was not available before the deadline");
           }
         }
       });

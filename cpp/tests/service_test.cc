@@ -31,6 +31,7 @@
 #include "a11/net/in_process_wire_stream.h"
 #include "a11/service/serving.h"
 #include "a11/service/session.h"
+#include "thread/fiber.h"
 
 namespace a11::service {
 namespace {
@@ -271,6 +272,49 @@ TEST(ServiceTest, AcceptIntoNoOpsOnceItsServiceIsGone) {
   auto pair = Pair();
   const absl::Status status = accept(pair.first).Await().status();
   EXPECT_EQ(status.code(), absl::StatusCode::kFailedPrecondition);
+}
+
+TEST(ServiceTest, DoneAndDrainAreStacklessAndTrackLifecycle) {
+  (void)thread::Fiber::Current();
+  {
+    // Abort on an empty service resolves Done() without spawning a waiter
+    // fiber.
+    const auto service = Service::CreateShared(EchoRegistry());
+    ASSERT_TRUE(service.ok()) << service.status();
+    const size_t before = thread::internal::CreatedFiberCountForTesting();
+    a11::Task done = (*service)->Done();
+    a11::Task drained = (*service)->Drain();
+    EXPECT_EQ(thread::internal::CreatedFiberCountForTesting(), before);
+    EXPECT_TRUE(drained.IsReady());
+    EXPECT_FALSE(done.IsReady());
+    ASSERT_TRUE((*service)->Abort(absl::CancelledError("empty abort")).ok());
+    EXPECT_TRUE(done.IsReady());
+  }
+
+  {
+    // Done() waits for both StopAccepting() and active session completion, and
+    // Drain() resolves when sessions finish without spawning a waiter fiber.
+    const auto service = Service::CreateShared(EchoRegistry());
+    ASSERT_TRUE(service.ok()) << service.status();
+    auto [server, client] = Pair();
+    ASSERT_TRUE((*service)->StartStreamHandler(server).ok());
+
+    const size_t before = thread::internal::CreatedFiberCountForTesting();
+    a11::Task done = (*service)->Done();
+    a11::Task drained = (*service)->Drain();
+    EXPECT_EQ(thread::internal::CreatedFiberCountForTesting(), before);
+    EXPECT_FALSE(done.IsReady());
+    EXPECT_FALSE(drained.IsReady());
+
+    ASSERT_TRUE((*service)->StopAccepting().ok());
+    EXPECT_FALSE(done.IsReady());
+    EXPECT_FALSE(drained.IsReady());
+
+    ASSERT_TRUE((*service)->Abort(absl::CancelledError("shutdown")).ok());
+    EXPECT_TRUE(drained.Await(absl::Now() + absl::Seconds(5)).ok());
+    EXPECT_TRUE(done.Await(absl::Now() + absl::Seconds(5)).ok());
+    EXPECT_EQ((*service)->SessionCount(), 0u);
+  }
 }
 
 }  // namespace

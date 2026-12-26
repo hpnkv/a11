@@ -32,6 +32,7 @@
 #include <string_view>
 #include <vector>
 
+#include <absl/base/thread_annotations.h>
 #include <absl/container/flat_hash_map.h>
 #include <absl/functional/any_invocable.h>
 #include <absl/status/status.h>
@@ -40,7 +41,7 @@
 
 #include "a11/factory.h"
 #include "thread/boost_primitives.h"
-#include "thread/selectables.h"
+#include "thread/executor.h"
 
 struct sqlite3;
 struct sqlite3_stmt;
@@ -233,18 +234,43 @@ class SqliteDatabase : public std::enable_shared_from_this<SqliteDatabase>,
 
   /**
    * @brief
-   *   Snapshot the wakeup event for @p node_id before checking node state.
+   *   Snapshot the change generation for @p node_id before checking node state.
    *
    * Take this snapshot *before* the read that decides whether to wait, and
-   * retake it on every retry: a stale handle both misses the next notification
-   * and may already be latched.
+   * retake it on every retry: a generation read after the query can miss an
+   * intervening commit.
    *
    * @param node_id
    *   The node whose changes are of interest.
    * @return
-   *   The current generation event for that node.
+   *   The current monotonic change generation for that node.
    */
-  std::shared_ptr<thread::PermanentEvent> WatchNode(std::string_view node_id);
+  std::uint64_t WatchNode(std::string_view node_id);
+
+  /**
+   * @brief
+   *   Block the calling fiber until @p node_id's generation advances past
+   *   @p observed_generation, the fiber is cancelled, or @p deadline elapses.
+   *
+   * Uses a cancel-aware `thread::CondVar` with zero per-transition heap
+   * allocations.
+   *
+   * @param node_id
+   *   The node being waited on.
+   * @param observed_generation
+   *   The generation returned by WatchNode() before the state check.
+   * @param deadline
+   *   The absolute time after which the wait gives up.
+   * @param timeout_message
+   *   The message carried by `DeadlineExceededError` on timeout.
+   * @return
+   *   OK when the node changed, `CancelledError` when the fiber was cancelled,
+   *   or `DeadlineExceededError` carrying @p timeout_message.
+   */
+  absl::Status WaitForNodeChange(std::string_view node_id,
+                                 std::uint64_t observed_generation,
+                                 absl::Time deadline,
+                                 std::string_view timeout_message);
 
   /**
    * @brief Write @p data to a new blob file and return its UUID filename.
@@ -296,11 +322,11 @@ class SqliteDatabase : public std::enable_shared_from_this<SqliteDatabase>,
 
   SqliteDatabase(std::filesystem::path root, SqliteDatabaseOptions options);
 
-  /** Per-node wakeup generation, mirroring LocalChunkStore's event swap. */
+  /** Per-node wakeup generation backed by a cancel-aware CondVar. */
   struct NodeWaitState {
     thread::Mutex mu;
-    std::shared_ptr<thread::PermanentEvent> changed ABSL_GUARDED_BY(mu) =
-        std::make_shared<thread::PermanentEvent>();
+    thread::CondVar cv;
+    std::uint64_t generation ABSL_GUARDED_BY(mu) = 0;
   };
 
   absl::Status Initialize();
@@ -309,6 +335,7 @@ class SqliteDatabase : public std::enable_shared_from_this<SqliteDatabase>,
       bool read_only) const;
   std::shared_ptr<NodeWaitState> WaitStateFor(std::string_view node_id);
   void NotifyNodes(const std::vector<std::string>& node_ids);
+  void NotifyAllNodes();
   void PollCrossProcess();
 
   const std::filesystem::path root_;
@@ -316,6 +343,10 @@ class SqliteDatabase : public std::enable_shared_from_this<SqliteDatabase>,
 
   std::unique_ptr<SqliteHookState> hooks_;
   std::unique_ptr<Workers> workers_;
+
+  thread::Mutex poll_mu_;
+  bool poll_stopped_ ABSL_GUARDED_BY(poll_mu_) = false;
+  thread::Timer poll_timer_ ABSL_GUARDED_BY(poll_mu_);
 
   thread::Mutex waiters_mu_;
   absl::flat_hash_map<std::string, std::shared_ptr<NodeWaitState>> waiters_

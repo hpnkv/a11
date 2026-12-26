@@ -865,13 +865,13 @@ Examples:
           "start_stream_handler",
           [](const std::shared_ptr<service::Service>& self,
              std::shared_ptr<net::WireStream> stream, const py::object& mode) {
+            const service::StreamMode converted =
+                ValueOrThrow(StreamModeFromPython(mode));
             // Blocking: it awaits the connection hook and the stream handshake
             // on a fiber. Without releasing the GIL the libuv loop cannot take
             // it to complete either, and this deadlocks.
-            return ValueWithoutGil([&self, &stream, &mode] {
-              const service::StreamMode converted =
-                  ValueOrThrow(StreamModeFromPython(mode));
-              return self->StartStreamHandler(stream, converted);
+            return ValueWithoutGil([&self, &stream, converted] {
+              return self->StartStreamHandler(std::move(stream), converted);
             });
           },
           "Begin serving a stream and return its session immediately.",
@@ -881,10 +881,11 @@ Examples:
           [](const std::shared_ptr<service::Service>& self,
              std::string session_id, std::shared_ptr<net::WireStream> stream,
              const py::object& mode) {
-            CallWithoutGil([&self, &session_id, &stream, &mode] {
-              const service::StreamMode converted =
-                  ValueOrThrow(StreamModeFromPython(mode));
-              return self->AddStreamToSession(session_id, stream, converted);
+            const service::StreamMode converted =
+                ValueOrThrow(StreamModeFromPython(mode));
+            CallWithoutGil([&self, &session_id, &stream, converted] {
+              return self->AddStreamToSession(session_id, std::move(stream),
+                                              converted);
             });
           },
           "Attach another transport to an existing session.",

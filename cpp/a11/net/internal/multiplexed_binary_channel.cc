@@ -33,9 +33,6 @@
 #include "a11/concurrency/executor.h"
 #include "a11/net/internal/binary_channel.h"
 #include "thread/boost_primitives.h"
-#include "thread/fiber.h"
-#include "thread/select.h"
-#include "thread/selectables.h"
 
 namespace a11::net::internal {
 namespace {
@@ -72,9 +69,7 @@ std::uint64_t DecodeSequence(std::string_view framed) {
 MultiplexedBinaryChannel::MultiplexedBinaryChannel(
     std::vector<std::shared_ptr<BinaryChannel>> initial_members,
     MemberChannelFactory factory, MultiplexedChannelOptions options)
-    : factory_(std::move(factory)),
-      options_(options),
-      changed_(std::make_shared<thread::PermanentEvent>()) {
+    : factory_(std::move(factory)), options_(options) {
   for (std::shared_ptr<BinaryChannel>& channel : initial_members) {
     if (channel != nullptr) {
       members_.push_back(std::make_shared<Member>(
@@ -103,12 +98,6 @@ std::shared_ptr<MultiplexedBinaryChannel> MultiplexedBinaryChannel::Create(
 
 MultiplexedBinaryChannel::~MultiplexedBinaryChannel() {
   (void)Close();
-}
-
-void MultiplexedBinaryChannel::NotifyLocked() {
-  std::shared_ptr<thread::PermanentEvent> event =
-      std::exchange(changed_, std::make_shared<thread::PermanentEvent>());
-  event->Notify();
 }
 
 size_t MultiplexedBinaryChannel::LiveCountLocked() const {
@@ -260,8 +249,8 @@ void MultiplexedBinaryChannel::OnMemberOpen(std::uint64_t id) {
       announce = true;
       on_open = callbacks_.on_open;
     }
-    NotifyLocked();
   }
+  changed_.SignalAll();
   FlushPending();
   if (announce && on_open) {
     on_open();
@@ -534,8 +523,8 @@ absl::Status MultiplexedBinaryChannel::Close() {
     pending_out_.clear();
     pending_out_bytes_ = 0;
     reorder_.clear();
-    NotifyLocked();
   }
+  changed_.SignalAll();
   for (const std::shared_ptr<Member>& member : members) {
     (void)member->channel->ResetCallbacks();
     (void)member->channel->Close();
@@ -563,8 +552,8 @@ absl::Status MultiplexedBinaryChannel::Abort(absl::Status status) {
     pending_out_.clear();
     pending_out_bytes_ = 0;
     reorder_.clear();
-    NotifyLocked();
   }
+  changed_.SignalAll();
   for (const std::shared_ptr<Member>& member : members) {
     (void)member->channel->ResetCallbacks();
     (void)member->channel->Abort(status);
@@ -596,8 +585,8 @@ bool MultiplexedBinaryChannel::AddMember(
     }
     member = AppendMemberLocked(std::move(channel));
     wire = callbacks_set_;
-    NotifyLocked();
   }
+  changed_.SignalAll();
   if (wire) {
     WireMember(member);
   }
@@ -642,8 +631,8 @@ void MultiplexedBinaryChannel::DropMember(std::uint64_t id,
       fatal = true;
       on_closed = callbacks_.on_closed;
     }
-    NotifyLocked();
   }
+  changed_.SignalAll();
   if (dropped != nullptr) {
     (void)dropped->channel->ResetCallbacks();
     (void)dropped->channel->Close();
@@ -657,37 +646,28 @@ void MultiplexedBinaryChannel::DropMember(std::uint64_t id,
 
 bool MultiplexedBinaryChannel::WaitMemberOpen(std::uint64_t id) {
   const absl::Time deadline = absl::Now() + options_.open_timeout;
-  while (true) {
-    std::shared_ptr<thread::PermanentEvent> changed;
-    {
-      thread::MutexLock lock(&mu_);
-      if (closed_) {
-        return false;
-      }
-      bool present = false;
-      for (const std::shared_ptr<Member>& member : members_) {
-        if (member->id == id) {
-          present = true;
-          if (member->open) {
-            return true;
-          }
-          break;
+  thread::MutexLock lock(&mu_);
+  bool opened = false;
+  const thread::WaitResult waited = changed_.WaitUntil(
+      &mu_,
+      [this, id, &opened]() {
+        mu_.AssertHeld();
+        if (closed_) {
+          return true;
         }
-      }
-      if (!present) {
-        return false;  // Dropped before opening.
-      }
-      changed = changed_;
-    }
-    const int selected =
-        thread::SelectUntil(deadline, {thread::OnCancel(), changed->OnEvent()});
-    if (selected == 0) {
-      return false;
-    }
-    if (selected < 0) {
-      return false;  // Timed out.
-    }
-  }
+        for (const std::shared_ptr<Member>& member : members_) {
+          if (member->id == id) {
+            if (member->open) {
+              opened = true;
+              return true;
+            }
+            return false;
+          }
+        }
+        return true;  // Dropped before opening.
+      },
+      deadline);
+  return waited == thread::WaitResult::kSignaled && opened;
 }
 
 void MultiplexedBinaryChannel::MaybeReplenish() {
@@ -758,8 +738,8 @@ void MultiplexedBinaryChannel::Replenish() {
         return;
       }
       member = AppendMemberLocked(*created);
-      NotifyLocked();
     }
+    changed_.SignalAll();
     WireMember(member);
     if (WaitMemberOpen(member->id)) {
       thread::MutexLock lock(&mu_);

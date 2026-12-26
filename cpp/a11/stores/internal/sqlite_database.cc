@@ -56,7 +56,6 @@
 #include "a11/uuid.h"
 #include "thread/boost_primitives.h"
 #include "thread/executor.h"
-#include "thread/selectables.h"
 
 namespace a11::stores::internal {
 namespace {
@@ -431,6 +430,13 @@ SqliteDatabase::SqliteDatabase(std::filesystem::path root,
       workers_(std::make_unique<Workers>()) {}
 
 SqliteDatabase::~SqliteDatabase() {
+  thread::Timer timer;
+  {
+    thread::MutexLock lock(&poll_mu_);
+    poll_stopped_ = true;
+    timer = std::move(poll_timer_);
+  }
+  timer.Cancel();
   // Join before anything else is destroyed: a worker mid-task would otherwise
   // touch freed queues, connections and hook state.
   workers_->Shutdown();
@@ -580,39 +586,31 @@ absl::Status SqliteDatabase::Initialize() {
 
 absl::Status SqliteDatabase::RunRead(
     absl::AnyInvocable<absl::Status(SqliteConnection&)> body) {
-  a11::Promise<absl::Status> promise;
-  a11::Future<absl::Status> future = promise.future();
+  a11::Promise<a11::Unit> promise;
+  a11::Task future = promise.future();
   const bool submitted = workers_->SubmitRead(
       [body = std::move(body),
        promise = std::move(promise)](SqliteConnection& connection) mutable {
-        promise.SetValue(std::move(body)(connection)).IgnoreError();
+        a11::ResolveTask(&promise, std::move(body)(connection)).IgnoreError();
       });
   if (!submitted) {
     return absl::UnavailableError("Chunk store database is shutting down");
   }
-  ABSL_ASSIGN_OR_RETURN(absl::Status result, future.Await());
-  return result;
+  return future.Await().status();
 }
 
 absl::Status SqliteDatabase::RunWrite(
     absl::AnyInvocable<
         absl::StatusOr<std::vector<std::string>>(SqliteConnection&)>
         body) {
-  // Result of the transaction plus the ids to wake, resolved on the writer
-  // thread and consumed back on the caller's fiber.
-  struct Outcome {
-    absl::Status status;
-    std::vector<std::string> touched;
-  };
-
-  a11::Promise<Outcome> promise;
-  a11::Future<Outcome> future = promise.future();
+  a11::Promise<std::vector<std::string>> promise;
+  a11::Future<std::vector<std::string>> future = promise.future();
   SqliteHookState* hooks = hooks_.get();
 
   const bool submitted = workers_->SubmitWrite(
       [body = std::move(body), promise = std::move(promise),
        hooks](SqliteConnection& connection) mutable {
-        Outcome outcome;
+        absl::StatusOr<std::vector<std::string>> result;
         absl::Duration backoff = kBusyRetryInitialBackoff;
         const absl::Time give_up = absl::Now() + kBusyRetryBudget;
         while (true) {
@@ -628,7 +626,7 @@ absl::Status SqliteDatabase::RunWrite(
                   status = absl::InternalError(
                       "SQLite commit completed without firing the commit hook");
                 } else {
-                  outcome.touched = *std::move(touched);
+                  result = *std::move(touched);
                 }
               }
             } else {
@@ -640,7 +638,9 @@ absl::Status SqliteDatabase::RunWrite(
             }
           }
           if (!IsBusy(status) || absl::Now() >= give_up) {
-            outcome.status = std::move(status);
+            if (!status.ok()) {
+              result = std::move(status);
+            }
             break;
           }
           connection.ResetAll();
@@ -650,18 +650,17 @@ absl::Status SqliteDatabase::RunWrite(
               std::chrono::nanoseconds(absl::ToInt64Nanoseconds(backoff)));
           backoff = std::min(backoff * 2, kBusyRetryMaximumBackoff);
         }
-        promise.SetValue(std::move(outcome)).IgnoreError();
+        promise.SetResult(std::move(result)).IgnoreError();
       });
   if (!submitted) {
     return absl::UnavailableError("Chunk store database is shutting down");
   }
 
-  ABSL_ASSIGN_OR_RETURN(Outcome outcome, future.Await());
-  ABSL_RETURN_IF_ERROR(outcome.status);
-  // Strictly after COMMIT returned. Swapping the generation event any earlier
-  // would let a reader snapshot the new event, read the pre-commit snapshot,
-  // park on it, and then miss a notification aimed at the old one.
-  NotifyNodes(outcome.touched);
+  ABSL_ASSIGN_OR_RETURN(const std::vector<std::string> touched, future.Await());
+  // Strictly after COMMIT returned. Advancing the generation any earlier
+  // would let a reader snapshot the new generation, read the pre-commit
+  // snapshot, park on it, and miss the notification.
+  NotifyNodes(touched);
   return absl::OkStatus();
 }
 
@@ -677,65 +676,125 @@ std::shared_ptr<SqliteDatabase::NodeWaitState> SqliteDatabase::WaitStateFor(
   return state;
 }
 
-std::shared_ptr<thread::PermanentEvent> SqliteDatabase::WatchNode(
-    std::string_view node_id) {
+std::uint64_t SqliteDatabase::WatchNode(std::string_view node_id) {
   const std::shared_ptr<NodeWaitState> state = WaitStateFor(node_id);
   thread::MutexLock lock(&state->mu);
-  return state->changed;
+  return state->generation;
+}
+
+absl::Status SqliteDatabase::WaitForNodeChange(
+    std::string_view node_id, std::uint64_t observed_generation,
+    absl::Time deadline, std::string_view timeout_message) {
+  const std::shared_ptr<NodeWaitState> state = WaitStateFor(node_id);
+  thread::MutexLock lock(&state->mu);
+  const thread::WaitResult wait = state->cv.WaitUntil(
+      &state->mu,
+      [&state, observed_generation]() {
+        state->mu.AssertHeld();
+        return state->generation != observed_generation;
+      },
+      deadline);
+  if (wait == thread::WaitResult::kCancelled) {
+    return absl::CancelledError("Chunk store operation was cancelled");
+  }
+  if (wait == thread::WaitResult::kTimedOut) {
+    return absl::DeadlineExceededError(timeout_message);
+  }
+  return absl::OkStatus();
 }
 
 void SqliteDatabase::NotifyNodes(const std::vector<std::string>& node_ids) {
-  std::vector<std::shared_ptr<thread::PermanentEvent>> to_notify;
-  to_notify.reserve(node_ids.size());
-  for (const std::string& node_id : node_ids) {
-    const std::shared_ptr<NodeWaitState> state = WaitStateFor(node_id);
-    thread::MutexLock lock(&state->mu);
-    to_notify.push_back(std::exchange(
-        state->changed, std::make_shared<thread::PermanentEvent>()));
+  if (node_ids.empty()) {
+    return;
   }
-  // Fire outside every lock: a woken fiber immediately re-reads, and doing that
-  // while we still held the wait-state mutex would serialize the wakeups.
-  for (const std::shared_ptr<thread::PermanentEvent>& event : to_notify) {
-    event->Notify();
+  std::vector<std::shared_ptr<NodeWaitState>> to_notify;
+  {
+    thread::MutexLock lock(&waiters_mu_);
+    if (waiters_.empty()) {
+      return;
+    }
+    to_notify.reserve(node_ids.size());
+    for (const std::string& node_id : node_ids) {
+      const auto found = waiters_.find(node_id);
+      if (found != waiters_.end()) {
+        to_notify.push_back(found->second);
+      }
+    }
+  }
+  // Signal outside every lock: a woken fiber immediately re-reads, and doing
+  // that while we still held the wait-state mutex would serialize the wakeups.
+  for (const std::shared_ptr<NodeWaitState>& state : to_notify) {
+    {
+      thread::MutexLock lock(&state->mu);
+      ++state->generation;
+    }
+    state->cv.SignalAll();
+  }
+}
+
+void SqliteDatabase::NotifyAllNodes() {
+  std::vector<std::shared_ptr<NodeWaitState>> to_notify;
+  {
+    thread::MutexLock lock(&waiters_mu_);
+    if (waiters_.empty()) {
+      return;
+    }
+    to_notify.reserve(waiters_.size());
+    for (const auto& [node_id, state] : waiters_) {
+      to_notify.push_back(state);
+    }
+  }
+  for (const std::shared_ptr<NodeWaitState>& state : to_notify) {
+    {
+      thread::MutexLock lock(&state->mu);
+      ++state->generation;
+    }
+    state->cv.SignalAll();
   }
 }
 
 void SqliteDatabase::PollCrossProcess() {
   // SQLite bumps PRAGMA data_version on a connection whenever *another*
   // connection -- in this or any other process -- commits.
-  const std::weak_ptr<SqliteDatabase> weak = weak_from_this();
-  thread::PostAt(absl::Now() + options_.cross_process_poll_interval, [weak] {
-    const std::shared_ptr<SqliteDatabase> database = weak.lock();
-    if (database == nullptr) {
+  thread::Timer previous;
+  {
+    thread::MutexLock lock(&poll_mu_);
+    if (poll_stopped_) {
       return;
     }
-    std::int64_t version = -1;
-    database
-        ->RunRead([&version](SqliteConnection& connection) -> absl::Status {
-          ABSL_ASSIGN_OR_RETURN(sqlite3_stmt * statement,
-                                connection.Prepare("PRAGMA data_version"));
-          if (sqlite3_step(statement) == SQLITE_ROW) {
-            version = sqlite3_column_int64(statement, 0);
+    const std::weak_ptr<SqliteDatabase> weak = weak_from_this();
+    previous = std::exchange(
+        poll_timer_,
+        thread::ScheduleAfter(options_.cross_process_poll_interval, [weak] {
+          const std::shared_ptr<SqliteDatabase> database = weak.lock();
+          if (database == nullptr) {
+            return;
           }
-          return absl::OkStatus();
-        })
-        .IgnoreError();
+          std::int64_t version = -1;
+          database
+              ->RunRead(
+                  [&version](SqliteConnection& connection) -> absl::Status {
+                    ABSL_ASSIGN_OR_RETURN(
+                        sqlite3_stmt * statement,
+                        connection.Prepare("PRAGMA data_version"));
+                    if (sqlite3_step(statement) == SQLITE_ROW) {
+                      version = sqlite3_column_int64(statement, 0);
+                    }
+                    return absl::OkStatus();
+                  })
+              .IgnoreError();
 
-    const std::int64_t previous = database->last_data_version_.exchange(
-        version, std::memory_order_acq_rel);
-    if (version >= 0 && previous >= 0 && version != previous) {
-      std::vector<std::string> all_nodes;
-      {
-        thread::MutexLock lock(&database->waiters_mu_);
-        all_nodes.reserve(database->waiters_.size());
-        for (const auto& [node_id, state] : database->waiters_) {
-          all_nodes.push_back(node_id);
-        }
-      }
-      database->NotifyNodes(all_nodes);
-    }
-    database->PollCrossProcess();
-  });
+          const std::int64_t previous_version =
+              database->last_data_version_.exchange(version,
+                                                    std::memory_order_acq_rel);
+          if (version >= 0 && previous_version >= 0 &&
+              version != previous_version) {
+            database->NotifyAllNodes();
+          }
+          database->PollCrossProcess();
+        }));
+  }
+  previous.Cancel();
 }
 
 // -------------------------------------------------------------------------

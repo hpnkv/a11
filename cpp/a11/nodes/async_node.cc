@@ -15,7 +15,6 @@
 #include "a11/nodes/async_node.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -34,7 +33,6 @@
 #include <absl/time/clock.h>
 #include <absl/time/time.h>
 
-#include "a11/concurrency/callback_scheduler.h"
 #include "a11/concurrency/executor.h"
 #include "a11/concurrency/future.h"
 #include "a11/data/serialization.h"
@@ -48,130 +46,157 @@
 namespace a11::nodes {
 namespace {
 
-a11::internal::CallbackScheduler& CompletionScheduler() {
-  static auto* scheduler = new a11::internal::CallbackScheduler();
-  return *scheduler;
+// Performs one stackless observation cycle on `store`:
+// - Ok(true): a new fragment arrived while the store is still open; check again
+// - Ok(false): logical completion reached (or store closed cleanly)
+// - Error: store failed/aborted or the step was cancelled
+a11::Future<bool> ObserveCompletionStep(
+    const std::shared_ptr<stores::ChunkStore>& store) {
+  return a11::ThenAsync(
+      store->GetWriteStatus(),
+      [store](const absl::StatusOr<std::optional<absl::Status>>& status)
+          -> a11::Future<bool> {
+        if (!status.ok()) {
+          return a11::FailedFuture<bool>(status.status());
+        }
+        if (status->has_value()) {
+          return (*status)->ok() ? a11::ReadyFuture<bool>(false)
+                                 : a11::FailedFuture<bool>(**status);
+        }
+        return a11::ThenAsync(
+            store->Size(),
+            [store](const absl::StatusOr<size_t>& size) -> a11::Future<bool> {
+              if (!size.ok()) {
+                return a11::FailedFuture<bool>(size.status());
+              }
+              return a11::ThenAsync(
+                  store->GetFinalSeq(),
+                  [store, count = *size](
+                      const absl::StatusOr<std::optional<std::uint32_t>>& final)
+                      -> a11::Future<bool> {
+                    if (!final.ok()) {
+                      return a11::FailedFuture<bool>(final.status());
+                    }
+                    if (final->has_value() &&
+                        count >= static_cast<std::uint64_t>(**final) + 1) {
+                      return a11::ReadyFuture<bool>(false);
+                    }
+                    return a11::ThenAsync(
+                        store->GetByArrivalOrder(count),
+                        [store](
+                            const absl::StatusOr<data::NodeFragment>& arrived)
+                            -> a11::Future<bool> {
+                          if (arrived.ok()) {
+                            return a11::ReadyFuture<bool>(true);
+                          }
+                          return a11::Then(
+                              store->GetWriteStatus(),
+                              [reason = arrived.status()](
+                                  const absl::StatusOr<
+                                      std::optional<absl::Status>>&
+                                      write_status) -> absl::StatusOr<bool> {
+                                const absl::Status terminal =
+                                    write_status.ok() &&
+                                            write_status->has_value()
+                                        ? **write_status
+                                        : reason;
+                                if (terminal.ok()) {
+                                  return false;
+                                }
+                                return terminal;
+                              });
+                        });
+                  });
+            });
+      });
 }
 
-struct CompletionWatch : std::enable_shared_from_this<CompletionWatch> {
-  std::shared_ptr<stores::ChunkStore> store;
-  a11::Promise<a11::Unit> result;
-  thread::Mutex mu;
-  bool finished ABSL_GUARDED_BY(mu) = false;
-  std::function<void()> cancel_pending ABSL_GUARDED_BY(mu);
+// Drives repeated ObserveCompletionStep() cycles in O(1) memory and stack
+// depth (avoiding unbounded recursive ThenAsync chains across long streams).
+struct CompletionLoop final : std::enable_shared_from_this<CompletionLoop> {
+  explicit CompletionLoop(std::shared_ptr<stores::ChunkStore> backing_store)
+      : store(std::move(backing_store)) {}
 
-  void Finish(absl::Status status) {
-    std::function<void()> cancel;
+  std::shared_ptr<stores::ChunkStore> store;
+  a11::SharedPromise<a11::Unit> promise;
+  thread::Mutex mu;
+  bool cancelled ABSL_GUARDED_BY(mu) = false;
+  a11::Future<bool> pending ABSL_GUARDED_BY(mu);
+
+  void Cancel() {
+    a11::Future<bool> to_cancel;
     {
       thread::MutexLock lock(&mu);
-      if (finished) {
+      if (cancelled) {
         return;
       }
-      finished = true;
-      cancel = std::move(cancel_pending);
+      cancelled = true;
+      to_cancel = std::move(pending);
     }
-    if (cancel) {
-      cancel();
+    if (to_cancel.valid()) {
+      to_cancel.Cancel().IgnoreError();
     }
-    if (status.ok()) {
-      result.SetValue(a11::Unit{}).IgnoreError();
-    } else {
-      result.SetStatus(std::move(status)).IgnoreError();
-    }
+    a11::ResolveTask(
+        &promise, absl::CancelledError("Node completion observation cancelled"))
+        .IgnoreError();
   }
 
-  template <typename T, typename F>
-  void Observe(a11::Future<T> future, F continuation) {
-    bool stopped;
-    {
-      thread::MutexLock lock(&mu);
-      stopped = finished;
-      if (!stopped) {
-        cancel_pending = [future] {
-          future.Cancel().IgnoreError();
-        };
-      }
-    }
-    if (stopped) {
-      future.Cancel().IgnoreError();
-      return;
-    }
-    const std::weak_ptr<CompletionWatch> weak = weak_from_this();
-    future.OnReady([weak,
-                    continuation](const absl::StatusOr<T>& value) mutable {
-      auto state = weak.lock();
-      if (state == nullptr) {
-        return;
-      }
-      CompletionScheduler().Schedule([state, continuation, value]() mutable {
+  void Drive(a11::Future<bool> step) {
+    while (true) {
+      if (step.IsReady()) {
+        const absl::StatusOr<bool> result = step.Await();
+        if (!result.ok()) {
+          a11::ResolveTask(&promise, result.status()).IgnoreError();
+          return;
+        }
+        if (!*result) {
+          a11::ResolveTask(&promise, absl::OkStatus()).IgnoreError();
+          return;
+        }
         {
-          thread::MutexLock lock(&state->mu);
-          if (state->finished) {
+          thread::MutexLock lock(&mu);
+          if (cancelled) {
             return;
           }
-          state->cancel_pending = {};
         }
-        continuation(*state, value);
-      });
-    });
-  }
+        step = ObserveCompletionStep(store);
+        continue;
+      }
 
-  void Check() {
-    Observe(store->GetWriteStatus(),
-            [](CompletionWatch& state,
-               const absl::StatusOr<std::optional<absl::Status>>& status) {
-              if (!status.ok()) {
-                state.Finish(status.status());
-              } else if (status->has_value()) {
-                state.Finish(**status);
-              } else {
-                state.CheckFragments();
-              }
-            });
-  }
-
-  void CheckFragments() {
-    Observe(store->Size(), [](CompletionWatch& state,
-                              const absl::StatusOr<size_t>& size) {
-      if (!size.ok()) {
-        state.Finish(size.status());
+      bool already_cancelled = false;
+      {
+        thread::MutexLock lock(&mu);
+        already_cancelled = cancelled;
+        if (!already_cancelled) {
+          pending = step;
+        }
+      }
+      if (already_cancelled) {
+        step.Cancel().IgnoreError();
         return;
       }
-      state.Observe(
-          state.store->GetFinalSeq(),
-          [count = *size](
-              CompletionWatch& state,
-              const absl::StatusOr<std::optional<uint32_t>>& final) {
-            if (!final.ok()) {
-              state.Finish(final.status());
+
+      step.OnReady(
+          [self = shared_from_this()](const absl::StatusOr<bool>& result) {
+            {
+              thread::MutexLock lock(&self->mu);
+              if (self->cancelled) {
+                return;
+              }
+              self->pending = {};
+            }
+            if (!result.ok()) {
+              a11::ResolveTask(&self->promise, result.status()).IgnoreError();
               return;
             }
-            if (final->has_value() &&
-                count >= static_cast<uint64_t>(**final) + 1) {
-              state.Finish(absl::OkStatus());
+            if (!*result) {
+              a11::ResolveTask(&self->promise, absl::OkStatus()).IgnoreError();
               return;
             }
-            state.Observe(
-                state.store->GetByArrivalOrder(count),
-                [](CompletionWatch& state,
-                   const absl::StatusOr<data::NodeFragment>& arrived) {
-                  if (!arrived.ok()) {
-                    state.Observe(
-                        state.store->GetWriteStatus(),
-                        [reason = arrived.status()](
-                            CompletionWatch& state,
-                            const absl::StatusOr<std::optional<absl::Status>>&
-                                status) {
-                          state.Finish(status.ok() && status->has_value()
-                                           ? **status
-                                           : reason);
-                        });
-                  } else {
-                    state.Check();
-                  }
-                });
+            self->Drive(ObserveCompletionStep(self->store));
           });
-    });
+      return;
+    }
   }
 };
 
@@ -717,17 +742,31 @@ absl::Status AsyncNode::GetWriterStatus() const {
 }
 
 a11::Task AsyncNode::ObserveCompletion() {
-  auto watch = std::make_shared<CompletionWatch>();
-  watch->store = store_;
-  auto future = watch->result.future();
-  watch->result
-      .SetCancellationCallback([watch] {
-        watch->Finish(
-            absl::CancelledError("Node completion observation cancelled"));
-      })
-      .IgnoreError();
-  CompletionScheduler().Schedule([watch] { watch->Check(); });
-  return future;
+  while (true) {
+    a11::Future<bool> step = ObserveCompletionStep(store_);
+    if (!step.IsReady()) {
+      auto loop = std::make_shared<CompletionLoop>(store_);
+      a11::Task task = loop->promise.future();
+      std::weak_ptr<CompletionLoop> weak = loop;
+      loop->promise
+          .SetCancellationCallback([weak = std::move(weak)] {
+            if (const std::shared_ptr<CompletionLoop> active = weak.lock();
+                active != nullptr) {
+              active->Cancel();
+            }
+          })
+          .IgnoreError();
+      loop->Drive(std::move(step));
+      return task;
+    }
+    const absl::StatusOr<bool> settled = step.Await();
+    if (!settled.ok()) {
+      return a11::FailedTask(settled.status());
+    }
+    if (!*settled) {
+      return a11::ReadyTask();
+    }
+  }
 }
 
 std::optional<absl::Status> AsyncNode::GetWriterAbortStatus() const {

@@ -454,25 +454,63 @@ class PythonReferences {
   unsigned long loop_thread_ = 0;
 };
 
+py::object GetRunningLoop();
+
+namespace future_internal {
+
+py::object CreateNativeFutureFn();
+py::object CompleteFutureFn();
+py::object InvokeAsyncFn();
+
+template <typename T>
+struct SharedPromiseAbandonGuard {
+  a11::SharedPromise<T> promise;
+
+  explicit SharedPromiseAbandonGuard(a11::SharedPromise<T> p) noexcept
+      : promise(std::move(p)) {}
+
+  SharedPromiseAbandonGuard(const SharedPromiseAbandonGuard&) = delete;
+  SharedPromiseAbandonGuard& operator=(const SharedPromiseAbandonGuard&) =
+      delete;
+  SharedPromiseAbandonGuard(SharedPromiseAbandonGuard&&) noexcept = default;
+  SharedPromiseAbandonGuard& operator=(SharedPromiseAbandonGuard&&) noexcept =
+      default;
+
+  ~SharedPromiseAbandonGuard() {
+    if (!promise.valid()) {
+      return;
+    }
+    if (!InterpreterIsGoingAway() && PyGILState_Check() != 0) {
+      WithoutGil([&] { promise.Abandon(); });
+    } else {
+      promise.Abandon();
+    }
+  }
+};
+
+}  // namespace future_internal
+
 template <typename T, typename Converter>
 py::object FutureToPythonConverted(a11::Future<T> future, Converter converter) {
-  py::module_ asyncio = py::module_::import("asyncio");
-  py::object loop = asyncio.attr("get_running_loop")();
-  py::module_ coordination = py::module_::import("a11._asyncio");
+  py::object loop = GetRunningLoop();
 
-  // Hand back a future that is *already* resolved when the native one is.
-  // Both calls release the GIL while taking the future's fiber-aware lock.
-  if (WithoutGil([&] { return future.IsReady(); })) {
-    absl::StatusOr<T> result = WithoutGil([&] { return future.Await(); });
-    py::object resolved = coordination.attr("_create_native_future")(
-        loop, py::cpp_function([]() {}));
+  // Hand back a plain resolved asyncio.Future when the native future is already
+  // ready. Combine IsReady() and Await() in a single GIL release so the common
+  // inline-ready path pays one GIL round-trip and skips _NativeFuture.
+  std::optional<absl::StatusOr<T>> ready_result;
+  WithoutGil([&] {
+    if (future.IsReady()) {
+      ready_result.emplace(future.Await());
+    }
+  });
+  if (ready_result.has_value()) {
+    py::object resolved = loop.attr("create_future")();
+    const absl::StatusOr<T>& result = *ready_result;
     try {
       if (result.ok()) {
-        coordination.attr("_complete_future")(resolved, converter(*result),
-                                              py::none());
+        resolved.attr("set_result")(converter(*result));
       } else {
-        coordination.attr("_complete_future")(resolved, py::none(),
-                                              StatusException(result.status()));
+        resolved.attr("set_exception")(StatusException(result.status()));
       }
     } catch (const py::error_already_set&) {
       PyErr_Clear();
@@ -480,7 +518,7 @@ py::object FutureToPythonConverted(a11::Future<T> future, Converter converter) {
     return resolved;
   }
 
-  py::object py_future = coordination.attr("_create_native_future")(
+  py::object py_future = future_internal::CreateNativeFutureFn()(
       loop,
       // Without the GIL: cancelling reaches into the producing operation and
       // can park in the fiber scheduler, and this runs on the event-loop thread
@@ -491,7 +529,7 @@ py::object FutureToPythonConverted(a11::Future<T> future, Converter converter) {
         // the ordinary race rather than an error.
         WithoutGil([&] { return future.Cancel(); }).IgnoreError();
       }));
-  py::object completion = coordination.attr("_complete_future");
+  py::object completion = future_internal::CompleteFutureFn();
   auto references =
       std::make_shared<PythonReferences>(loop, py_future, completion);
 
@@ -499,25 +537,32 @@ py::object FutureToPythonConverted(a11::Future<T> future, Converter converter) {
   // only for that handover; constructing the callable retains Python objects.
   auto on_ready = [references, converter = std::move(converter)](
                       const absl::StatusOr<T>& result) mutable {
+    if (InterpreterIsGoingAway()) {
+      return;
+    }
     py::gil_scoped_acquire acquire;
+    DeferredPythonRefs::Drain();
     try {
-      py::object value = py::none();
-      py::object exception = py::none();
-      if (result.ok()) {
-        value = converter(*result);
-      } else {
-        exception = StatusException(result.status());
-      }
-      if (references->OnLoopThread()) {
-        // Resolve directly: the work finished on the loop's own thread, so an
-        // await that follows in the same coroutine step sees a finished future
-        // and never yields.
-        references->completion()(references->future(), std::move(value),
-                                 std::move(exception));
-      } else {
-        references->loop().attr("call_soon_threadsafe")(
-            references->completion(), references->future(), std::move(value),
-            std::move(exception));
+      py::object target = references->future();
+      if (!target.attr("done")().cast<bool>()) {
+        py::object value = py::none();
+        py::object exception = py::none();
+        if (result.ok()) {
+          value = converter(*result);
+        } else {
+          exception = StatusException(result.status());
+        }
+        if (references->OnLoopThread()) {
+          // Resolve directly: the work finished on the loop's own thread, so an
+          // await that follows in the same coroutine step sees a finished
+          // future and never yields.
+          references->completion()(std::move(target), std::move(value),
+                                   std::move(exception));
+        } else {
+          references->loop().attr("call_soon_threadsafe")(
+              references->completion(), std::move(target), std::move(value),
+              std::move(exception));
+        }
       }
     } catch (const py::error_already_set&) {
       // The loop may have closed concurrently. There is no live Python waiter
@@ -557,50 +602,93 @@ PyFuture<future_internal::PayloadType<T>> FutureToPython(
 template <typename T>
 a11::Future<T> PythonAwaitableToFuture(const std::shared_ptr<PythonLoop>& loop,
                                        const py::object& awaitable) {
-  auto promise = std::make_shared<a11::Promise<T>>();
-  a11::Future<T> future = promise->future();
+  a11::SharedPromise<T> promise;
+  a11::Future<T> future = promise.future();
+  // Declare completion outside the try block so a Schedule() failure cannot
+  // destroy the closure and abandon the promise before schedule_error is set.
+  py::object completion;
+  absl::Status schedule_error;
+  std::shared_ptr<PythonLoop::Cancellation> cancellation;
   try {
-    py::object completion =
-        py::cpp_function([promise](const py::object& completed) {
-          try {
-            py::object value = completed.attr("result")();
-            if constexpr (std::is_same_v<T, a11::Unit>) {
+    completion =
+        py::cpp_function([guard = future_internal::SharedPromiseAbandonGuard<T>(
+                              promise)](const py::object& completed) mutable {
+          a11::SharedPromise<T> local = std::move(guard.promise);
+          if constexpr (std::is_same_v<T, a11::Unit>) {
+            absl::Status status;
+            try {
+              py::object value = completed.attr("result")();
               if (!value.is_none()) {
-                (void)promise->SetStatus(absl::InvalidArgumentError(
-                    "Python async callback must return None"));
-              } else {
-                (void)promise->SetValue(a11::Unit{});
+                status = absl::InvalidArgumentError(
+                    "Python async callback must return None");
               }
-            } else if constexpr (std::is_same_v<T, absl::Status>) {
-              (void)promise->SetValue(StatusFromPython(value));
-            } else {
-              (void)promise->SetValue(value.cast<T>());
+            } catch (py::error_already_set& error) {
+              status = StatusFromPythonException(error);
+            } catch (const std::exception& error) {
+              status = absl::InvalidArgumentError(error.what());
+            } catch (...) {
+              status = absl::UnknownError(
+                  "Converting a Python async result raised an exception");
             }
-          } catch (py::error_already_set& error) {
-            (void)promise->SetStatus(StatusFromPythonException(error));
-          } catch (const std::exception& error) {
-            (void)promise->SetStatus(absl::InvalidArgumentError(error.what()));
-          } catch (...) {
-            (void)promise->SetStatus(absl::UnknownError(
-                "Converting a Python async result raised an exception"));
+            WithoutGil([&] {
+              a11::ResolveTask(&local, std::move(status)).IgnoreError();
+            });
+          } else {
+            absl::StatusOr<T> outcome;
+            const auto assign_error = [&outcome](absl::Status status) {
+              if (status.ok()) {
+                status = absl::UnknownError("Python async callback failed");
+              }
+              outcome.AssignStatus(std::move(status));
+            };
+            try {
+              py::object value = completed.attr("result")();
+              if constexpr (std::is_same_v<T, absl::Status>) {
+                outcome.emplace(StatusFromPython(value));
+              } else {
+                outcome.emplace(value.cast<T>());
+              }
+            } catch (py::error_already_set& error) {
+              assign_error(StatusFromPythonException(error));
+            } catch (const std::exception& error) {
+              assign_error(absl::InvalidArgumentError(error.what()));
+            } catch (...) {
+              assign_error(absl::UnknownError(
+                  "Converting a Python async result raised an exception"));
+            }
+            WithoutGil(
+                [&] { local.SetResult(std::move(outcome)).IgnoreError(); });
           }
         });
     absl::StatusOr<std::shared_ptr<PythonLoop::Cancellation>> scheduled =
         loop->Schedule(awaitable, completion);
     if (!scheduled.ok()) {
-      (void)promise->SetStatus(scheduled.status());
+      schedule_error = std::move(scheduled).status();
     } else {
-      const absl::Status installed = promise->SetCancellationCallback(
-          [cancellation = std::move(*scheduled)] { cancellation->Cancel(); });
-      (void)installed;
+      cancellation = std::move(*scheduled);
     }
   } catch (py::error_already_set& error) {
-    (void)promise->SetStatus(StatusFromPythonException(error));
+    schedule_error = StatusFromPythonException(error);
+    if (schedule_error.ok()) {
+      schedule_error = absl::UnknownError(
+          "Scheduling a Python awaitable raised an exception");
+    }
   } catch (const std::exception& error) {
-    (void)promise->SetStatus(absl::UnknownError(error.what()));
+    schedule_error = absl::UnknownError(error.what());
   } catch (...) {
-    (void)promise->SetStatus(absl::UnknownError(
-        "Scheduling a Python awaitable raised an exception"));
+    schedule_error =
+        absl::UnknownError("Scheduling a Python awaitable raised an exception");
+  }
+  if (!schedule_error.ok()) {
+    WithoutGil(
+        [&] { promise.SetStatus(std::move(schedule_error)).IgnoreError(); });
+  } else if (cancellation != nullptr) {
+    WithoutGil([&] {
+      promise
+          .SetCancellationCallback(
+              [cancel = std::move(cancellation)] { cancel->Cancel(); })
+          .IgnoreError();
+    });
   }
   return future;
 }
@@ -617,8 +705,7 @@ a11::Future<T> CallPythonAsync(const std::shared_ptr<PythonLoop>& loop,
     // worker can execute Python before its asyncio loop is current. Defer the
     // invocation itself into the captured loop as well as awaiting its result.
     py::object awaitable =
-        py::module_::import("a11._asyncio")
-            .attr("_invoke_async")(function, std::forward<Args>(args)...);
+        future_internal::InvokeAsyncFn()(function, std::forward<Args>(args)...);
     return PythonAwaitableToFuture<T>(loop, awaitable);
   } catch (py::error_already_set& error) {
     return a11::FailedFuture<T>(StatusFromPythonException(error));

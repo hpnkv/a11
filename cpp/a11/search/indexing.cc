@@ -24,6 +24,8 @@
 #include <absl/status/status_macros.h>
 #include <absl/time/clock.h>
 
+#include "a11/concurrency/notification.h"
+#include "a11/concurrency/wait_group.h"
 #include "a11/exception_guard.h"
 #include "a11/io/internal/source_adapter.h"
 #include "a11/search/internal/index_budget.h"
@@ -342,13 +344,25 @@ IndexTreeResult IndexTree(TreeProvider& provider, TrigramBuilder& builder,
     thread::Mutex mu;
     thread::CondVar cv;
     std::deque<Job> queue ABSL_GUARDED_BY(mu);
-    size_t workers ABSL_GUARDED_BY(mu) = 0;
     bool done ABSL_GUARDED_BY(mu) = false;
     io::Offset reserved ABSL_GUARDED_BY(mu) = 0;
     io::Offset metadata ABSL_GUARDED_BY(mu) = 1024;
     IndexTreeResult result ABSL_GUARDED_BY(mu);
     absl::Time next_progress ABSL_GUARDED_BY(mu) = absl::InfinitePast();
-    thread::PermanentEvent stop;
+    a11::WaitGroup workers_wg;
+    a11::Notification stop;
+    thread::PermanentEvent stop_event;
+
+    void RequestStop() noexcept {
+      if (stop.Notify()) {
+        stop_event.Notify();
+        cv.SignalAll();
+      }
+    }
+
+    [[nodiscard]] bool Stopped() const noexcept {
+      return stop.HasBeenNotified();
+    }
   } shared;
 
   if (options.max_discovery_memory_bytes < 1024) {
@@ -383,24 +397,24 @@ IndexTreeResult IndexTree(TreeProvider& provider, TrigramBuilder& builder,
           shared.result.status = std::move(status);
         }
         shared.result.stop = FailureReason(shared.result.status);
-        if (!shared.stop.HasBeenNotified()) {
-          shared.stop.Notify();
-        }
+        shared.RequestStop();
       }
     }
   };
+  auto fail_locked = [&](absl::Status status, StopReason reason)
+                         ABSL_EXCLUSIVE_LOCKS_REQUIRED(shared.mu) {
+                           if (shared.result.status.ok() &&
+                               shared.result.stop == StopReason::kComplete) {
+                             shared.result.status = std::move(status);
+                             shared.result.stop = reason;
+                           }
+                           shared.result.incomplete = true;
+                           shared.RequestStop();
+                           shared.cv.SignalAll();
+                         };
   auto fail = [&](absl::Status status, StopReason reason) {
     thread::MutexLock lock(&shared.mu);
-    if (shared.result.status.ok() &&
-        shared.result.stop == StopReason::kComplete) {
-      shared.result.status = std::move(status);
-      shared.result.stop = reason;
-    }
-    shared.result.incomplete = true;
-    if (!shared.stop.HasBeenNotified()) {
-      shared.stop.Notify();
-    }
-    shared.cv.SignalAll();
+    fail_locked(std::move(status), reason);
   };
   auto report = [&](const TreeEntry& entry, std::string_view path,
                     const absl::Status& status) {
@@ -412,9 +426,7 @@ IndexTreeResult IndexTree(TreeProvider& provider, TrigramBuilder& builder,
       if (!reported.ok()) {
         shared.result.status = std::move(reported);
         shared.result.stop = FailureReason(shared.result.status);
-        if (!shared.stop.HasBeenNotified()) {
-          shared.stop.Notify();
-        }
+        shared.RequestStop();
       }
     }
     publish(false);
@@ -427,7 +439,7 @@ IndexTreeResult IndexTree(TreeProvider& provider, TrigramBuilder& builder,
     if (!status.ok()) {
       fail(status, FailureReason(status));
     }
-    return !shared.stop.HasBeenNotified();
+    return !shared.Stopped();
   };
   const auto extraction_limit = std::min(
       builder.workspace_limit(),
@@ -477,10 +489,16 @@ IndexTreeResult IndexTree(TreeProvider& provider, TrigramBuilder& builder,
             thread::MutexLock lock(&shared.mu);
             while (shared.result.progress.bytes_read + shared.reserved ==
                        options.max_total_bytes &&
-                   shared.reserved != 0 && !shared.stop.HasBeenNotified()) {
-              shared.cv.WaitWithTimeout(&shared.mu, absl::Milliseconds(10));
+                   shared.reserved != 0 && !shared.Stopped()) {
+              const thread::WaitResult wait_result = shared.cv.WaitCancelable(
+                  &shared.mu, absl::Now() + absl::Milliseconds(10));
+              if (wait_result == thread::WaitResult::kCancelled) {
+                fail_locked(absl::CancelledError("Tree indexing stopped"),
+                            StopReason::kError);
+                break;
+              }
             }
-            if (shared.stop.HasBeenNotified()) {
+            if (shared.Stopped()) {
               return absl::CancelledError("Tree indexing stopped");
             }
             allowed = static_cast<size_t>(std::min<io::Offset>(
@@ -490,9 +508,7 @@ IndexTreeResult IndexTree(TreeProvider& provider, TrigramBuilder& builder,
             if (allowed == 0) {
               shared.result.stop = StopReason::kByteBudget;
               shared.result.incomplete = true;
-              if (!shared.stop.HasBeenNotified()) {
-                shared.stop.Notify();
-              }
+              shared.RequestStop();
               shared.cv.SignalAll();
               return absl::ResourceExhaustedError(
                   "Tree indexing byte budget exhausted");
@@ -516,7 +532,7 @@ IndexTreeResult IndexTree(TreeProvider& provider, TrigramBuilder& builder,
         });
     extractor.Reset();
     io::TransferOptions input = options.input;
-    input.control.cancel = &shared.stop;
+    input.control.cancel = &shared.stop_event;
     input.control.parent = &options.input.control;
     Discard discard;
     const auto copied = io::Transfer(
@@ -541,7 +557,7 @@ IndexTreeResult IndexTree(TreeProvider& provider, TrigramBuilder& builder,
         fail(indexed.status, FailureReason(indexed.status));
         return;
       }
-      if (!indexed.status.ok() && !shared.stop.HasBeenNotified()) {
+      if (!indexed.status.ok() && !shared.Stopped()) {
         report(job.entry, job.path, indexed.status);
       }
       if (indexed.stop == StopReason::kByteBudget) {
@@ -554,9 +570,7 @@ IndexTreeResult IndexTree(TreeProvider& provider, TrigramBuilder& builder,
             shared.result.status.ok()) {
           shared.result.stop = StopReason::kByteBudget;
           shared.result.incomplete = true;
-          if (!shared.stop.HasBeenNotified()) {
-            shared.stop.Notify();
-          }
+          shared.RequestStop();
         }
       }
     } else {
@@ -585,7 +599,7 @@ IndexTreeResult IndexTree(TreeProvider& provider, TrigramBuilder& builder,
           }
         }
       }
-      if (!merged.ok() && !shared.stop.HasBeenNotified()) {
+      if (!merged.ok() && !shared.Stopped()) {
         if (callback_failed || absl::IsResourceExhausted(merged)) {
           fail(merged, FailureReason(merged));
         } else {
@@ -595,6 +609,9 @@ IndexTreeResult IndexTree(TreeProvider& provider, TrigramBuilder& builder,
     }
   };
   auto worker = [&] {
+    absl::Cleanup worker_done = [&] {
+      shared.workers_wg.Done();
+    };
     TrigramExtractor extractor(options.max_document_trigrams, extraction_limit);
     while (true) {
       std::optional<Job> job;
@@ -612,25 +629,20 @@ IndexTreeResult IndexTree(TreeProvider& provider, TrigramBuilder& builder,
       }
       process(*job, extractor);
     }
-    thread::MutexLock lock(&shared.mu);
-    --shared.workers;
-    shared.cv.SignalAll();
   };
+  bool has_workers = false;
   if (options.pool != nullptr && !options.pool->IsWorker()) {
     const size_t workers = std::min(
         options.pool->concurrency(),
         options.workers == 0 ? options.pool->concurrency() : options.workers);
     for (size_t i = 0; i < workers; ++i) {
-      {
-        thread::MutexLock lock(&shared.mu);
-        ++shared.workers;
-      }
+      shared.workers_wg.Add(1);
       auto admitted = options.pool->TryPost(worker);
       if (!admitted.ok()) {
-        thread::MutexLock lock(&shared.mu);
-        --shared.workers;
+        shared.workers_wg.Done();
         break;
       }
+      has_workers = true;
     }
   }
   absl::flat_hash_set<DocumentId> seen;
@@ -748,23 +760,32 @@ IndexTreeResult IndexTree(TreeProvider& provider, TrigramBuilder& builder,
                  entry.revision.empty() ? IndexCoverage::kObserved
                                         : IndexCoverage::kImmutable},
                 charge};
-        bool inline_work = false;
-        {
+        if (has_workers) {
           thread::MutexLock lock(&shared.mu);
-          inline_work = shared.workers == 0;
-          while (!inline_work &&
-                 shared.queue.size() >= options.max_pending_sources &&
-                 !shared.stop.HasBeenNotified()) {
-            shared.cv.WaitWithTimeout(&shared.mu, absl::Milliseconds(10));
+          while (shared.queue.size() >= options.max_pending_sources &&
+                 !shared.Stopped()) {
+            const thread::WaitResult wait_result = shared.cv.WaitCancelable(
+                &shared.mu, absl::Now() + absl::Milliseconds(10));
+            if (wait_result == thread::WaitResult::kCancelled) {
+              fail_locked(absl::CancelledError("Operation cancelled"),
+                          StopReason::kError);
+              break;
+            }
+            auto control_status = options.traversal.control.Check();
+            if (control_status.ok()) {
+              control_status = options.input.control.Check();
+            }
+            if (!control_status.ok()) {
+              fail_locked(control_status, FailureReason(control_status));
+              break;
+            }
           }
-          if (shared.stop.HasBeenNotified()) {
+          if (shared.Stopped()) {
             return WalkDecision::kStop;
           }
-          if (!inline_work) {
-            shared.queue.push_back(std::move(job));
-            shared.cv.SignalAll();
-            return WalkDecision::kContinue;
-          }
+          shared.queue.push_back(std::move(job));
+          shared.cv.SignalAll();
+          return WalkDecision::kContinue;
         }
         if (!inline_extractor) {
           inline_extractor.emplace(options.max_document_trigrams,
@@ -786,25 +807,18 @@ IndexTreeResult IndexTree(TreeProvider& provider, TrigramBuilder& builder,
   {
     thread::MutexLock lock(&shared.mu);
     shared.done = true;
-    if (shared.stop.HasBeenNotified()) {
+    if (shared.Stopped()) {
       shared.queue.clear();
     }
     shared.cv.SignalAll();
-    while (shared.workers != 0) {
-      shared.cv.WaitWithTimeout(&shared.mu, absl::Milliseconds(10));
-      const auto status = options.traversal.control.Check();
-      if (!status.ok()) {
-        if (shared.result.status.ok()) {
-          shared.result.status = status;
-          shared.result.stop = FailureReason(shared.result.status);
-        }
-        shared.result.incomplete = true;
-        if (!shared.stop.HasBeenNotified()) {
-          shared.stop.Notify();
-        }
-        shared.queue.clear();
-        shared.cv.SignalAll();
-      }
+  }
+  while (!shared.workers_wg.Wait(absl::Now() + absl::Milliseconds(10))) {
+    const auto status = options.traversal.control.Check();
+    if (!status.ok()) {
+      thread::MutexLock lock(&shared.mu);
+      fail_locked(status, FailureReason(status));
+      shared.queue.clear();
+      shared.cv.SignalAll();
     }
   }
   bool complete = false;

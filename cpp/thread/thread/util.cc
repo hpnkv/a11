@@ -14,34 +14,38 @@
 
 #include "thread/util.h"
 
-#include <atomic>
+#include <cstdint>
 
-#include <absl/base/call_once.h>
+#include <absl/base/optimization.h>
 #include <absl/random/distributions.h>
 #include <absl/random/random.h>
 
 namespace thread {
-static std::atomic<uint32_t> last_rand32;
-static absl::once_flag init_rand32_once;
+namespace {
 
-static void InitRand32() {
+uint32_t InitThreadRand32Seed() {
   uint32_t seed = absl::Uniform<uint32_t>(absl::BitGen());
   // Avoid 0 which generates a sequence of 0s.
   if (seed == 0) {
     seed = 1;
   }
-  last_rand32.store(seed, std::memory_order_release);
+  return seed;
 }
+
+}  // namespace
 
 uint32_t Rand32() {
   // Primitive polynomial: x^32+x^22+x^2+x^1+1
-  static constexpr uint32_t poly = 1 << 22 | 1 << 2 | 1 << 1 | 1 << 0;
+  static constexpr uint32_t kPoly = (1u << 22) | (1u << 2) | (1u << 1) | 1u;
 
-  absl::call_once(init_rand32_once, InitRand32);
-  uint32_t r = last_rand32.load(std::memory_order_relaxed);
-  r = r << 1 ^ ((static_cast<int32_t>(r) >> 31) & poly);
-  // shift sign-extends
-  last_rand32.store(r, std::memory_order_relaxed);
+  thread_local uint32_t state = 0;
+  uint32_t r = state;
+  if (ABSL_PREDICT_FALSE(r == 0)) {
+    r = InitThreadRand32Seed();
+  }
+  // Signed right shift sign-extends bit 31 across all 32 bits.
+  r = (r << 1) ^ ((static_cast<int32_t>(r) >> 31) & kPoly);
+  state = r;
   return r;
 }
 }  // namespace thread

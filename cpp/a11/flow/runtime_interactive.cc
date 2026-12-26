@@ -48,15 +48,12 @@ absl::StatusOr<NodePtr> Scope::ExportNode(RefId ref) {
 }
 
 absl::StatusOr<ReaderPtr> Scope::ExportSource(RefId ref) {
-  std::shared_ptr<a11::Promise<std::shared_ptr<Buffer>>> ready;
+  std::optional<a11::SharedPromise<std::shared_ptr<Buffer>>> ready;
   bool first = false;
   {
     thread::MutexLock lock(&monitor().mu());
     const auto [found, created] = exports_.try_emplace(ref);
     first = created;
-    if (created) {
-      found->second = std::make_shared<a11::Promise<std::shared_ptr<Buffer>>>();
-    }
     ready = found->second;
   }
   if (first) {

@@ -37,6 +37,7 @@
 #include "a11/concurrency/executor.h"
 #include "a11/concurrency/future.h"
 #include "a11/data/types.h"
+#include "a11/net/channel_wire_stream.h"
 #include "a11/net/describe_endpoint.h"
 #include "a11/net/in_process_wire_stream.h"
 #include "a11/net/websocket_wire_stream.h"
@@ -407,6 +408,19 @@ class PyWireStream : public net::WireStream,
   mutable absl::Status override_status_;
 };
 
+// ChannelWireStream::Start/Accept runs open_operation() / channel->Open()
+// synchronously before returning its startup future, which blocks on
+// transport handshakes and deadlocks when client and server share one Python
+// asyncio event loop. Non-blocking streams (InProcessWireStream,
+// HttpSseWireStream, PyWireStream) start directly without a proxy fiber.
+bool StartMayBlockCaller(const net::WireStream* absl_nullable stream) {
+  while (const auto* wrapped =
+             dynamic_cast<const net::WireStreamWithRecv*>(stream)) {
+    stream = wrapped->wrapped_stream().get();
+  }
+  return dynamic_cast<const net::ChannelWireStream*>(stream) != nullptr;
+}
+
 PyFuture<py::none> StartStream(const std::shared_ptr<net::WireStream>& stream,
                                bool accept, const py::object& on_message,
                                const py::object& on_done) {
@@ -415,14 +429,25 @@ PyFuture<py::none> StartStream(const std::shared_ptr<net::WireStream>& stream,
   if (!callbacks.ok()) {
     return FutureToPython(a11::FailedTask(callbacks.status()));
   }
-  a11::Task task = a11::SubmitTask(
-      [stream, accept, callbacks = std::move(*callbacks)]() mutable {
+  if (StartMayBlockCaller(stream.get())) {
+    a11::Task task = WithoutGil([&] {
+      return a11::SubmitTask([stream, accept,
+                              callbacks = std::move(*callbacks)]() mutable {
         a11::Task started = accept ? stream->Accept(std::move(callbacks.first),
                                                     std::move(callbacks.second))
                                    : stream->Start(std::move(callbacks.first),
                                                    std::move(callbacks.second));
-        return started.Await().status();
+        return a11::Await(started).status();
       });
+    });
+    return FutureToPython(std::move(task));
+  }
+  a11::Task task = WithoutGil([&] {
+    return accept ? stream->Accept(std::move(callbacks->first),
+                                   std::move(callbacks->second))
+                  : stream->Start(std::move(callbacks->first),
+                                  std::move(callbacks->second));
+  });
   return FutureToPython(std::move(task));
 }
 
@@ -831,16 +856,26 @@ Examples:
       .def(
           "start",
           [](const std::shared_ptr<net::WireStreamWithRecv>& self) {
-            return FutureToPython(a11::SubmitTask(
-                [self] { return self->Start().Await().status(); }));
+            if (StartMayBlockCaller(self.get())) {
+              return FutureToPython(WithoutGil([&] {
+                return a11::SubmitTask(
+                    [self] { return a11::Await(self->Start()).status(); });
+              }));
+            }
+            return FutureToPython(WithoutGil([&] { return self->Start(); }));
           },
           "Start the wrapped stream as the initiating side; returns an "
           "awaitable.")
       .def(
           "accept",
           [](const std::shared_ptr<net::WireStreamWithRecv>& self) {
-            return FutureToPython(a11::SubmitTask(
-                [self] { return self->Accept().Await().status(); }));
+            if (StartMayBlockCaller(self.get())) {
+              return FutureToPython(WithoutGil([&] {
+                return a11::SubmitTask(
+                    [self] { return a11::Await(self->Accept()).status(); });
+              }));
+            }
+            return FutureToPython(WithoutGil([&] { return self->Accept(); }));
           },
           "Accept on the wrapped stream as the responding side; returns an "
           "awaitable.")

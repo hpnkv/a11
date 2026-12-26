@@ -52,7 +52,6 @@
 #include "a11/net/wire_stream.h"
 #include "a11/status.h"
 #include "a11/uuid.h"
-#include "absl/strings/match.h"
 #include "thread/boost_primitives.h"
 
 namespace a11::net {
@@ -198,8 +197,7 @@ struct HttpSseWireStream::State {
   State(std::string value_id, HttpSseOptions value_options)
       : id(std::move(value_id)),
         options(std::move(value_options)),
-        headers_promise(std::make_shared<a11::Promise<a11::Unit>>()),
-        headers_future(headers_promise->future()) {}
+        headers_future(headers_promise.future()) {}
 
   mutable thread::Mutex mu;
   std::string id ABSL_GUARDED_BY(mu);
@@ -217,7 +215,7 @@ struct HttpSseWireStream::State {
   // prefix-served port.
   std::string request_path ABSL_GUARDED_BY(mu);
   std::optional<HttpHeaders> response_headers ABSL_GUARDED_BY(mu);
-  const std::shared_ptr<a11::Promise<a11::Unit>> headers_promise;
+  a11::Promise<a11::Unit> headers_promise;
   const a11::Task headers_future;
 };
 
@@ -568,7 +566,7 @@ void HttpSseWireStream::MarkHttpHeadersReady(HttpHeaders headers) {
     }
   }
   if (publish) {
-    (void)state_->headers_promise->SetValue(a11::Unit{});
+    (void)a11::ResolveTask(&state_->headers_promise, absl::OkStatus());
   }
 }
 
@@ -987,21 +985,31 @@ absl::Status HttpSseClientWireStream::TransmitOnStream(std::string_view payload,
 absl::Status HttpSseClientWireStream::ClaimPostSlot() {
   const absl::Time until = deadline();
   thread::MutexLock lock(&client_state_->mu);
-  while (client_state_->posts_in_flight >= client_state_->max_posts_in_flight) {
-    if (client_state_->posts_changed.WaitWithDeadline(&client_state_->mu,
-                                                      until)) {
-      return absl::DeadlineExceededError(
-          "Outbound SSE POSTs did not drain before the stream deadline");
-    }
+  const thread::WaitResult waited = client_state_->posts_changed.WaitUntil(
+      &client_state_->mu,
+      [this]() {
+        client_state_->mu.AssertHeld();
+        return client_state_->posts_in_flight <
+               client_state_->max_posts_in_flight;
+      },
+      until);
+  if (waited == thread::WaitResult::kCancelled) {
+    return absl::CancelledError("Outbound SSE POST wait was cancelled");
+  }
+  if (waited == thread::WaitResult::kTimedOut) {
+    return absl::DeadlineExceededError(
+        "Outbound SSE POSTs did not drain before the stream deadline");
   }
   ++client_state_->posts_in_flight;
   return absl::OkStatus();
 }
 
 void HttpSseClientWireStream::ReleasePostSlot() {
-  thread::MutexLock lock(&client_state_->mu);
-  if (client_state_->posts_in_flight > 0) {
-    --client_state_->posts_in_flight;
+  {
+    thread::MutexLock lock(&client_state_->mu);
+    if (client_state_->posts_in_flight > 0) {
+      --client_state_->posts_in_flight;
+    }
   }
   client_state_->posts_changed.SignalAll();
 }
@@ -1009,12 +1017,19 @@ void HttpSseClientWireStream::ReleasePostSlot() {
 absl::Status HttpSseClientWireStream::AwaitPostsDelivered() {
   const absl::Time until = deadline();
   thread::MutexLock lock(&client_state_->mu);
-  while (client_state_->posts_in_flight > 0) {
-    if (client_state_->posts_changed.WaitWithDeadline(&client_state_->mu,
-                                                      until)) {
-      return absl::DeadlineExceededError(
-          "Outbound SSE POSTs did not drain before the stream deadline");
-    }
+  const thread::WaitResult waited = client_state_->posts_changed.WaitUntil(
+      &client_state_->mu,
+      [this]() {
+        client_state_->mu.AssertHeld();
+        return client_state_->posts_in_flight == 0;
+      },
+      until);
+  if (waited == thread::WaitResult::kCancelled) {
+    return absl::CancelledError("Outbound SSE POST drain was cancelled");
+  }
+  if (waited == thread::WaitResult::kTimedOut) {
+    return absl::DeadlineExceededError(
+        "Outbound SSE POSTs did not drain before the stream deadline");
   }
   return absl::OkStatus();
 }
@@ -1146,12 +1161,12 @@ struct HttpSseServerWireStream::ServerStreamState {
   ServerStreamState(std::shared_ptr<Http2ResponseWriter> value_response,
                     std::function<void(std::string)> remove_callback)
       : response(std::move(value_response)),
+        accepted(accepted_promise.future()),
         remove(std::move(remove_callback)) {}
 
   const std::shared_ptr<Http2ResponseWriter> response;
-  const std::shared_ptr<a11::Promise<a11::Unit>> accepted_promise =
-      std::make_shared<a11::Promise<a11::Unit>>();
-  const a11::Task accepted = accepted_promise->future();
+  a11::Promise<a11::Unit> accepted_promise;
+  const a11::Task accepted;
   const std::function<void(std::string)> remove;
 };
 
@@ -1202,7 +1217,7 @@ a11::Task HttpSseServerWireStream::OpenTransport() {
     }
   });
   MarkHttpHeadersReady(std::move(headers));
-  (void)server_state_->accepted_promise->SetValue(a11::Unit{});
+  (void)a11::ResolveTask(&server_state_->accepted_promise, absl::OkStatus());
   return a11::ReadyTask();
 }
 
@@ -1257,9 +1272,8 @@ struct HttpSseServer::State final : public HttpSseServer,
       streams ABSL_GUARDED_BY(mu);
   std::deque<std::shared_ptr<HttpSseServerWireStream>> incoming
       ABSL_GUARDED_BY(mu);
-  std::deque<
-      std::shared_ptr<a11::Promise<std::shared_ptr<HttpSseServerWireStream>>>>
-      waiters ABSL_GUARDED_BY(mu);
+  std::deque<a11::Promise<std::shared_ptr<HttpSseServerWireStream>>> waiters
+      ABSL_GUARDED_BY(mu);
 
  private:
   State(std::string bind_address, std::uint16_t port,
@@ -1481,7 +1495,7 @@ a11::Task HttpSseServer::HandleConnect(
           .status();
     }
     std::shared_ptr<HttpSseServerWireStream> stream = std::move(*created);
-    std::shared_ptr<a11::Promise<std::shared_ptr<HttpSseServerWireStream>>>
+    std::optional<a11::Promise<std::shared_ptr<HttpSseServerWireStream>>>
         waiter;
     OnHttpSseConnect on_connect;
     bool stopped = false;
@@ -1493,7 +1507,7 @@ a11::Task HttpSseServer::HandleConnect(
         on_connect = state->on_connect;
         if (!on_connect) {
           if (!state->waiters.empty()) {
-            waiter = std::move(state->waiters.front());
+            waiter.emplace(std::move(state->waiters.front()));
             state->waiters.pop_front();
           } else {
             state->incoming.push_back(stream);
@@ -1524,7 +1538,7 @@ a11::Task HttpSseServer::HandleConnect(
                          .Await()
                          .status();
       }
-    } else if (waiter != nullptr) {
+    } else if (waiter.has_value()) {
       (void)waiter->SetValue(stream);
     }
     absl::Status accepted = stream->Accepted().Await(deadline).status();
@@ -1739,19 +1753,16 @@ HttpSseServer::WaitForStream() {
     state()->incoming.pop_front();
     return a11::ReadyFuture(std::move(stream));
   }
-  auto promise = std::make_shared<
-      a11::Promise<std::shared_ptr<HttpSseServerWireStream>>>();
+  a11::Promise<std::shared_ptr<HttpSseServerWireStream>> promise;
   a11::Future<std::shared_ptr<HttpSseServerWireStream>> future =
-      promise->future();
+      promise.future();
   state()->waiters.push_back(std::move(promise));
   return future;
 }
 
 absl::Status HttpSseServer::Stop() {
   std::vector<std::shared_ptr<HttpSseServerWireStream>> streams;
-  std::deque<
-      std::shared_ptr<a11::Promise<std::shared_ptr<HttpSseServerWireStream>>>>
-      waiters;
+  std::deque<a11::Promise<std::shared_ptr<HttpSseServerWireStream>>> waiters;
   std::shared_ptr<Http2Server> server;
   {
     thread::MutexLock lock(&state()->mu);
@@ -1772,8 +1783,8 @@ absl::Status HttpSseServer::Stop() {
   for (const auto& stream : streams) {
     stream->FailTransport(stopped);
   }
-  for (const auto& waiter : waiters) {
-    (void)waiter->SetStatus(stopped);
+  for (auto& waiter : waiters) {
+    (void)waiter.SetStatus(stopped);
   }
   return server != nullptr ? server->Stop() : absl::OkStatus();
 }

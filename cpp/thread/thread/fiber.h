@@ -29,6 +29,7 @@
 
 #include "thread/boost_primitives.h"
 #include "thread/fiber_diagnostics.h"
+#include "thread/internal/spinlock.h"
 #include "thread/selectables.h"
 
 namespace thread {
@@ -65,6 +66,8 @@ InvocableWork MakeInvocable(F&& f) requires
 class Fiber;
 
 namespace internal {
+class CondVarWaiter;
+void WakeCondVarWaiter(CondVarWaiter* absl_nonnull waiter) noexcept;
 std::unique_ptr<Fiber> CreateTree(InvocableWork f, TreeOptions&& tree_options);
 size_t LiveFiberCountForTesting();
 size_t CreatedFiberCountForTesting();
@@ -158,7 +161,32 @@ class Fiber {
     }
   }
 
+  bool TryRegisterCondVarWaiter(
+      internal::CondVarWaiter* absl_nonnull waiter) noexcept
+      ABSL_LOCKS_EXCLUDED(cancel_splk_) {
+    internal::SpinLockGuard lock(&cancel_splk_);
+    if (cancel_flag_) {
+      return false;
+    }
+    DCHECK(active_waiter_ == nullptr);
+    active_waiter_ = waiter;
+    return true;
+  }
+
+  void UnregisterCondVarWaiter(
+      internal::CondVarWaiter* absl_nonnull waiter) noexcept
+      ABSL_LOCKS_EXCLUDED(cancel_splk_) {
+    internal::SpinLockGuard lock(&cancel_splk_);
+    DCHECK(active_waiter_ == waiter);
+    active_waiter_ = nullptr;
+  }
+
   mutable thread::Mutex mu_;
+
+  internal::SpinLock cancel_splk_ ABSL_ACQUIRED_AFTER(mu_);
+  bool cancel_flag_ ABSL_GUARDED_BY(cancel_splk_) = false;
+  internal::CondVarWaiter* absl_nullable active_waiter_
+      ABSL_GUARDED_BY(cancel_splk_) = nullptr;
 
   InvocableWork work_;
 
@@ -186,6 +214,13 @@ class Fiber {
   Fiber* absl_nullable next_sibling_;
   Fiber* absl_nullable prev_sibling_;
 
+  // Set by ReapWhenFinished() when the fiber is not yet joinable. Owned
+  // exclusively by `this` until MarkFinished() or the last child's
+  // MarkJoined() fires joinable_.Notify() and transfers ownership to the
+  // ready-to-reap queue.
+  bool reap_registered_ ABSL_GUARDED_BY(mu_) = false;
+  absl::AnyInvocable<void() &&> reap_on_finished_ ABSL_GUARDED_BY(mu_);
+
   PermanentEvent cancellation_;
   PermanentEvent joinable_;
 
@@ -194,9 +229,12 @@ class Fiber {
   friend std::unique_ptr<Fiber> internal::CreateTree(
       InvocableWork f, TreeOptions&& tree_options);
 
+  friend class CondVar;
   friend struct ThreadLocalFiber;
   friend bool IsFiberDetached(const Fiber* absl_nonnull fiber);
   friend void Detach(std::unique_ptr<Fiber> fiber);
+  friend void ReapWhenFinished(std::unique_ptr<Fiber> fiber,
+                               absl::AnyInvocable<void() &&> on_finished);
 };
 
 namespace internal {

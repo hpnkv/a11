@@ -17,7 +17,9 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 
+#include <absl/base/attributes.h>
 #include <absl/base/nullability.h>
 #include <absl/base/thread_annotations.h>
 #include <absl/time/clock.h>
@@ -36,6 +38,7 @@ class ABSL_LOCKABLE ABSL_ATTRIBUTE_WARN_UNUSED Mutex {
 
   void Lock() noexcept ABSL_EXCLUSIVE_LOCK_FUNCTION();
   void Unlock() noexcept ABSL_UNLOCK_FUNCTION();
+  void AssertHeld() const noexcept ABSL_ASSERT_EXCLUSIVE_LOCK();
 
   void lock() noexcept ABSL_EXCLUSIVE_LOCK_FUNCTION() { Lock(); }
 
@@ -45,8 +48,9 @@ class ABSL_LOCKABLE ABSL_ATTRIBUTE_WARN_UNUSED Mutex {
 
   /// The `boost::fibers::context*` holding this mutex, or null. Recorded so a
   /// fiber blocked here names its blocker; see thread/introspect.h.
-  const void* absl_nullable HolderContext() const {
-    return holder_context_.load(std::memory_order_relaxed);
+  const void* absl_nullable HolderContext() const noexcept {
+    return reinterpret_cast<const void*>(
+        state_.load(std::memory_order_relaxed) & ~uintptr_t{3});
   }
 
  private:
@@ -57,15 +61,19 @@ class ABSL_LOCKABLE ABSL_ATTRIBUTE_WARN_UNUSED Mutex {
   Impl* absl_nonnull GetImpl();
   const Impl* absl_nonnull GetImpl() const;
 
+  void LockSlow(uintptr_t observed, uintptr_t self_bits) noexcept;
+  void UnlockSlow() noexcept;
+
   alignas(kImplAlignment) std::byte impl_[kImplSize];
 
-  // One relaxed store per Lock and per Unlock, and a relaxed load on Lock to
-  // decide whether the caller is about to block. Boost's own mutex keeps the
-  // same value privately; A11_FIBER_OWNER_TRACKING=0 skips these.
-  std::atomic<const void* absl_nullable> holder_context_{nullptr};
+  // Single-word atomic lock state packing `owner_ctx | kLockedBit | kWaitersBit`.
+  // Low 2 bits: bit 0 = locked, bit 1 = waiters present.
+  // Upper bits: owning `boost::fibers::context*` (aligned >= 4), or 0 when
+  // unlocked, on a schedulerless thread, or when A11_FIBER_OWNER_TRACKING=0.
+  std::atomic<uintptr_t> state_{0};
 };
 
-class ABSL_SCOPED_LOCKABLE MutexLock {
+class [[nodiscard]] ABSL_SCOPED_LOCKABLE MutexLock {
  public:
   explicit MutexLock(Mutex* absl_nonnull mu) ABSL_EXCLUSIVE_LOCK_FUNCTION(mu)
       : mu_(mu) {
@@ -81,6 +89,27 @@ class ABSL_SCOPED_LOCKABLE MutexLock {
 
  private:
   Mutex* absl_nonnull const mu_;
+};
+
+enum class WaitResult {
+  kSignaled,
+  kCancelled,
+  kTimedOut,
+};
+
+struct ExternalCancelHook {
+  // Called before parking with a callback `wake(ctx)` that may be invoked
+  // from any thread to wake this waiter. Must return false if ALREADY cancelled
+  // (in which case WaitCancelable aborts immediately without unlocking `mu`).
+  // `disarm(state)` is always called before the waiter is destroyed if
+  // `arm` returned true.
+  using WakeFn = void (*)(void* absl_nonnull) noexcept;
+  void* absl_nullable state = nullptr;
+  bool (*absl_nullable arm)(void* absl_nonnull state, WakeFn wake,
+                            void* absl_nonnull wake_ctx) noexcept = nullptr;
+  void (*absl_nullable disarm)(void* absl_nonnull state) noexcept = nullptr;
+  bool (*absl_nullable is_cancelled)(void* absl_nonnull state) noexcept =
+      nullptr;
 };
 
 class CondVar {
@@ -102,6 +131,49 @@ class CondVar {
                         const absl::Time& deadline) noexcept
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu);
 
+  WaitResult WaitCancelable(
+      Mutex* absl_nonnull mu,
+      absl::Time deadline = absl::InfiniteFuture()) noexcept
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu);
+
+  WaitResult WaitCancelable(Mutex* absl_nonnull mu, absl::Time deadline,
+                            const ExternalCancelHook& external_cancel) noexcept
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu);
+
+  template <typename Pred>
+  WaitResult WaitUntil(Mutex* absl_nonnull mu, Pred&& pred,
+                       absl::Time deadline = absl::InfiniteFuture())
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu) {
+    while (!pred()) {
+      const WaitResult result = WaitCancelable(mu, deadline);
+      if (result == WaitResult::kSignaled) {
+        continue;
+      }
+      if (pred()) {
+        return WaitResult::kSignaled;
+      }
+      return result;
+    }
+    return WaitResult::kSignaled;
+  }
+
+  template <typename Pred>
+  WaitResult WaitUntil(Mutex* absl_nonnull mu, Pred&& pred, absl::Time deadline,
+                       const ExternalCancelHook& external_cancel)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu) {
+    while (!pred()) {
+      const WaitResult result = WaitCancelable(mu, deadline, external_cancel);
+      if (result == WaitResult::kSignaled) {
+        continue;
+      }
+      if (pred()) {
+        return WaitResult::kSignaled;
+      }
+      return result;
+    }
+    return WaitResult::kSignaled;
+  }
+
   void Signal() noexcept;
   void SignalAll() noexcept;
 
@@ -112,6 +184,11 @@ class CondVar {
 
   Impl* absl_nonnull GetImpl();
   const Impl* absl_nonnull GetImpl() const;
+
+  WaitResult WaitInternal(
+      Mutex* absl_nonnull mu, absl::Time deadline, bool check_fiber_cancel,
+      const ExternalCancelHook* absl_nullable external_cancel) noexcept
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu);
 
   alignas(kImplAlignment) std::byte impl_[kImplSize];
 };

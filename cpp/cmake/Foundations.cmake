@@ -34,6 +34,9 @@ if(A11_BUILD_SEARCH)
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/a11/internal)
 endif()
 install(FILES a11/concurrency/blocking_pool.h
+              a11/concurrency/cancellation.h
+              a11/concurrency/notification.h
+              a11/concurrency/wait_group.h
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/a11/concurrency)
 install(FILES a11/exception_guard.h a11/utf8.h a11/percent.h
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/a11)

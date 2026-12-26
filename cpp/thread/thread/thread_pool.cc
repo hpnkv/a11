@@ -72,6 +72,7 @@
 #include "thread/fiber.h"
 #include "thread/fiber_diagnostics.h"
 #include "thread/internal/native_park.h"
+#include "thread/internal/spinlock.h"
 #include "thread/internal/stack_walk.h"
 #include "thread/internal/work_queue.h"
 #include "thread/introspect.h"
@@ -745,6 +746,23 @@ bool SetThisThreadCpu(int cpu) {
 
 namespace internal {
 
+struct TimerEntry {
+  enum class State : std::uint8_t {
+    kPending = 0,
+    kFired = 1,
+    kCancelled = 2,
+  };
+
+  explicit TimerEntry(absl::AnyInvocable<void() &&> cb) noexcept
+      : work(std::move(cb)) {}
+
+  // Protects `work` extraction/destruction against concurrent Cancel() and
+  // firing. Never held while invoking or destroying `work`.
+  SpinLock mu;
+  std::atomic<State> state{State::kPending};
+  absl::AnyInvocable<void() &&> work ABSL_GUARDED_BY(mu);
+};
+
 // Read the process mask to respect taskset, cgroup and container CPU limits.
 std::vector<int> ProcessAllowedCpus() {
 #if defined(__linux__)
@@ -1185,6 +1203,8 @@ class PoolState {
   }
 
   void PostAt(absl::Time deadline, PoolWork work);
+  void ScheduleAt(absl::Time deadline,
+                  std::shared_ptr<internal::TimerEntry> entry);
   // Moves every due timer into `index`'s callback queue. Returns whether any
   // moved.
   bool CollectDueTimers(size_t index);
@@ -1232,7 +1252,10 @@ class PoolState {
     absl::Time deadline;
     std::uint64_t sequence = 0;
     PoolWork work;
+    std::shared_ptr<internal::TimerEntry> entry;
   };
+
+  void EnqueueTimedWork(TimedWork item);
 
   struct LaterDeadline {
     bool operator()(const TimedWork& left, const TimedWork& right) const {
@@ -1330,16 +1353,13 @@ class PoolState {
       std::numeric_limits<std::int64_t>::max()};
 };
 
-void PoolState::PostAt(absl::Time deadline, PoolWork work) {
+void PoolState::EnqueueTimedWork(TimedWork item) {
   bool became_head = false;
   std::int64_t head = 0;
   {
     std::lock_guard<std::mutex> lock(timed_mu_);
-    timed_work_.push_back(TimedWork{
-        .deadline = deadline,
-        .sequence = next_timed_sequence_++,
-        .work = std::move(work),
-    });
+    item.sequence = next_timed_sequence_++;
+    timed_work_.push_back(std::move(item));
     std::push_heap(timed_work_.begin(), timed_work_.end(), LaterDeadline{});
     head = absl::ToUnixNanos(timed_work_.front().deadline);
     // seq_cst, and paired with the seq_cst read of it on the park path: the
@@ -1355,6 +1375,21 @@ void PoolState::PostAt(absl::Time deadline, PoolWork work) {
   }
 }
 
+void PoolState::PostAt(absl::Time deadline, PoolWork work) {
+  EnqueueTimedWork(TimedWork{
+      .deadline = deadline,
+      .work = std::move(work),
+  });
+}
+
+void PoolState::ScheduleAt(absl::Time deadline,
+                           std::shared_ptr<internal::TimerEntry> entry) {
+  EnqueueTimedWork(TimedWork{
+      .deadline = deadline,
+      .entry = std::move(entry),
+  });
+}
+
 absl::Time PoolState::EarliestTimer() const {
   const std::int64_t nanos = earliest_timer_ns_.load(std::memory_order_seq_cst);
   if (nanos == std::numeric_limits<std::int64_t>::max()) {
@@ -1364,18 +1399,20 @@ absl::Time PoolState::EarliestTimer() const {
 }
 
 bool PoolState::CollectDueTimers(size_t index) {
-  if (absl::ToUnixNanos(absl::Now()) <
-      earliest_timer_ns_.load(std::memory_order_acquire)) {
+  const std::int64_t earliest =
+      earliest_timer_ns_.load(std::memory_order_acquire);
+  if (earliest == std::numeric_limits<std::int64_t>::max() ||
+      absl::ToUnixNanos(absl::Now()) < earliest) {
     return false;
   }
 
-  absl::InlinedVector<PoolWork, 4> due;
+  absl::InlinedVector<TimedWork, 4> popped;
   {
     std::lock_guard<std::mutex> lock(timed_mu_);
     const absl::Time now = absl::Now();
     while (!timed_work_.empty() && timed_work_.front().deadline <= now) {
       std::pop_heap(timed_work_.begin(), timed_work_.end(), LaterDeadline{});
-      due.push_back(std::move(timed_work_.back().work));
+      popped.push_back(std::move(timed_work_.back()));
       timed_work_.pop_back();
     }
     earliest_timer_ns_.store(
@@ -1384,17 +1421,38 @@ bool PoolState::CollectDueTimers(size_t index) {
         std::memory_order_release);
   }
 
-  if (due.empty()) {
+  if (popped.empty()) {
     return false;
   }
   // Into this worker's own slot, so the timer runs here unless somebody else
   // is idle enough to steal it. Due timers keep their deadline order, which the
   // queue preserves.
-  for (PoolWork& work : due) {
-    slots_[index].callbacks.Push(std::move(work));
-    Published(slots_[index].callback_depth);
+  bool pushed_any = false;
+  for (TimedWork& item : popped) {
+    PoolWork work;
+    if (item.entry != nullptr) {
+      if (item.entry->state.load(std::memory_order_acquire) !=
+          internal::TimerEntry::State::kPending) {
+        continue;
+      }
+      internal::SpinLockGuard lock(&item.entry->mu);
+      if (item.entry->state.load(std::memory_order_relaxed) !=
+          internal::TimerEntry::State::kPending) {
+        continue;
+      }
+      item.entry->state.store(internal::TimerEntry::State::kFired,
+                              std::memory_order_release);
+      work = std::move(item.entry->work);
+    } else {
+      work = std::move(item.work);
+    }
+    if (work != nullptr) {
+      slots_[index].callbacks.Push(std::move(work));
+      Published(slots_[index].callback_depth);
+      pushed_any = true;
+    }
   }
-  return true;
+  return pushed_any;
 }
 
 // The pool's scheduling algorithm. One instance per worker thread, all sharing
@@ -1512,6 +1570,8 @@ class WorkerThreadPool {
   void Schedule(const boost::intrusive_ptr<boost::fibers::context>& context);
   void Post(PoolWork work);
   void PostAt(absl::Time deadline, PoolWork work);
+  void ScheduleAt(absl::Time deadline,
+                  std::shared_ptr<internal::TimerEntry> entry);
 
   static WorkerThreadPool& Instance();
 
@@ -1814,6 +1874,13 @@ void WorkerThreadPool::PostAt(absl::Time deadline, PoolWork work) {
   state_.PostAt(deadline, std::move(work));
 }
 
+void WorkerThreadPool::ScheduleAt(absl::Time deadline,
+                                  std::shared_ptr<internal::TimerEntry> entry) {
+  CHECK(!state_.shutting_down())
+      << "Cannot schedule timed work after worker-pool shutdown.";
+  state_.ScheduleAt(deadline, std::move(entry));
+}
+
 WorkerThreadPool& WorkerThreadPool::Instance() {
   static absl::NoDestructor<WorkerThreadPool> instance;
   static const bool started = [] {
@@ -1906,7 +1973,7 @@ Fiber* absl_nullable GetScheduledFiberPtr() {
   }
 
   const auto* properties =
-      dynamic_cast<const FiberProperties*>(context->get_properties());
+      static_cast<const FiberProperties*>(context->get_properties());
   return properties == nullptr ? nullptr : properties->GetFiber();
 }
 
@@ -1917,7 +1984,7 @@ FiberDiagnostics* absl_nullable CurrentFiberDiagnostics() {
     return nullptr;
   }
   const auto* properties =
-      dynamic_cast<const FiberProperties*>(context->get_properties());
+      static_cast<const FiberProperties*>(context->get_properties());
   return properties == nullptr ? nullptr
                                : &properties->GetFiber()->Diagnostics();
 }
@@ -1943,6 +2010,46 @@ void SetSchedulerParkGuard(SchedulerParkGuard guard) {
   ParkGuard().store(installed, std::memory_order_release);
 }
 
+Timer::Timer(std::shared_ptr<internal::TimerEntry> entry) noexcept
+    : entry_(std::move(entry)) {}
+
+Timer::Timer(Timer&& other) noexcept : entry_(std::move(other.entry_)) {}
+
+Timer& Timer::operator=(Timer&& other) noexcept {
+  if (this != &other) {
+    Cancel();
+    entry_ = std::move(other.entry_);
+  }
+  return *this;
+}
+
+void Timer::Cancel() noexcept {
+  std::shared_ptr<internal::TimerEntry> entry = std::move(entry_);
+  if (entry == nullptr) {
+    return;
+  }
+  absl::AnyInvocable<void() &&> discarded;
+  {
+    internal::SpinLockGuard lock(&entry->mu);
+    if (entry->state.load(std::memory_order_relaxed) ==
+        internal::TimerEntry::State::kPending) {
+      entry->state.store(internal::TimerEntry::State::kCancelled,
+                         std::memory_order_release);
+      discarded = std::move(entry->work);
+    }
+  }
+  // `discarded` is destroyed here, outside `entry->mu`.
+}
+
+void Timer::Detach() noexcept {
+  entry_.reset();
+}
+
+bool Timer::Active() const noexcept {
+  return entry_ != nullptr && entry_->state.load(std::memory_order_acquire) ==
+                                  internal::TimerEntry::State::kPending;
+}
+
 void Post(absl::AnyInvocable<void() &&> work) {
   EnsureWorkerThreadPool();
   WorkerThreadPool::Instance().Post(std::move(work));
@@ -1951,6 +2058,16 @@ void Post(absl::AnyInvocable<void() &&> work) {
 void PostAt(absl::Time deadline, absl::AnyInvocable<void() &&> work) {
   EnsureWorkerThreadPool();
   WorkerThreadPool::Instance().PostAt(deadline, std::move(work));
+}
+
+Timer ScheduleAt(absl::Time deadline, absl::AnyInvocable<void() &&> work) {
+  if (work == nullptr) {
+    return Timer{};
+  }
+  EnsureWorkerThreadPool();
+  auto entry = std::make_shared<internal::TimerEntry>(std::move(work));
+  WorkerThreadPool::Instance().ScheduleAt(deadline, entry);
+  return Timer(std::move(entry));
 }
 
 }  // namespace thread

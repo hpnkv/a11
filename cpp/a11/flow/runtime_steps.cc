@@ -94,9 +94,9 @@ absl::Status Scope::Execute(StepId step) {
                 continue;
               }
               if (join.expression) {
-                auto cleanup = ExpressionCleanup(join.target);
-                if (cleanup != nullptr) {
-                  ABSL_RETURN_IF_ERROR(cleanup->future().Await().status());
+                a11::Task cleanup = ExpressionCleanup(join.target);
+                if (cleanup.valid()) {
+                  ABSL_RETURN_IF_ERROR(cleanup.Await().status());
                 }
               } else {
                 ABSL_RETURN_IF_ERROR(StepDone(join.target));
@@ -115,9 +115,9 @@ absl::Status Scope::Execute(StepId step) {
         SkipRef(sources[id]);
       }
       for (const auto expr : one.expression_cleanups) {
-        auto cleanup = ExpressionCleanup(expr);
-        if (cleanup != nullptr) {
-          const auto status = cleanup->future().Await().status();
+        a11::Task cleanup = ExpressionCleanup(expr);
+        if (cleanup.valid()) {
+          const auto status = cleanup.Await().status();
           if (!status.ok()) {
             Record(step, status);
           }
@@ -163,7 +163,7 @@ absl::Status Scope::Execute(StepId step) {
       }
       if (runner_layout().step_captures[step] ==
               runner_layout().result_capture &&
-          expression_result_ != nullptr) {
+          expression_result_.has_value()) {
         expression_result_->SetValue(value).IgnoreError();
       }
       thread::MutexLock lock(&monitor().mu());
@@ -181,9 +181,9 @@ absl::Status Scope::Execute(StepId step) {
           if (graph().exprs[expr].pipeline_owned) {
             continue;
           }
-          auto cleanup = ExpressionCleanup(expr);
-          if (cleanup != nullptr) {
-            ABSL_RETURN_IF_ERROR(cleanup->future().Await().status());
+          a11::Task cleanup = ExpressionCleanup(expr);
+          if (cleanup.valid()) {
+            ABSL_RETURN_IF_ERROR(cleanup.Await().status());
           }
         }
         absl::flat_hash_set<StepId> joined;

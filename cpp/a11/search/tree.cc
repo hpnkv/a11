@@ -24,12 +24,15 @@
 #include <utility>
 
 #include <absl/base/thread_annotations.h>
+#include <absl/cleanup/cleanup.h>
 #include <absl/container/flat_hash_map.h>
 #include <absl/container/flat_hash_set.h>
 #include <absl/status/status_macros.h>
 #include <absl/strings/str_cat.h>
 #include <absl/time/clock.h>
 
+#include "a11/concurrency/notification.h"
+#include "a11/concurrency/wait_group.h"
 #include "a11/exception_guard.h"
 #include "a11/io/file.h"
 #include "a11/io/internal/source_adapter.h"
@@ -72,13 +75,23 @@ struct Shared {
   thread::Mutex mu;
   thread::CondVar cv;
   std::deque<Job> jobs ABSL_GUARDED_BY(mu);
-  size_t workers ABSL_GUARDED_BY(mu) = 0;
   bool done ABSL_GUARDED_BY(mu) = false;
   thread::Mutex output_mu;
   TreeResult result ABSL_GUARDED_BY(output_mu);
   io::Offset reserved_bytes ABSL_GUARDED_BY(output_mu) = 0;
   absl::Time next_progress ABSL_GUARDED_BY(output_mu) = absl::InfinitePast();
-  thread::PermanentEvent stop;
+  a11::WaitGroup workers_wg;
+  a11::Notification stop;
+  thread::PermanentEvent stop_event;
+
+  void RequestStop() noexcept {
+    if (stop.Notify()) {
+      stop_event.Notify();
+      cv.SignalAll();
+    }
+  }
+
+  [[nodiscard]] bool Stopped() const noexcept { return stop.HasBeenNotified(); }
 };
 }  // namespace
 
@@ -133,9 +146,7 @@ TreeResult SearchTreeWithFork(TreeProvider& provider, const Query& query,
         if (!status.ok()) {
           shared.result.status = status;
           shared.result.stop = StopReason::kError;
-          if (!shared.stop.HasBeenNotified()) {
-            shared.stop.Notify();
-          }
+          shared.RequestStop();
         }
       };
   auto identify = exception_guard::WrapNoexcept(options.identify,
@@ -167,9 +178,7 @@ TreeResult SearchTreeWithFork(TreeProvider& provider, const Query& query,
       shared.result.status = std::move(status);
       shared.result.stop = reason;
     }
-    if (!shared.stop.HasBeenNotified()) {
-      shared.stop.Notify();
-    }
+    shared.RequestStop();
   };
   auto report = [&](const TreeEntry& entry, std::string_view path,
                     const absl::Status& status) {
@@ -182,14 +191,12 @@ TreeResult SearchTreeWithFork(TreeProvider& provider, const Query& query,
       if (!reported.ok()) {
         shared.result.status = reported;
         shared.result.stop = StopReason::kError;
-        if (!shared.stop.HasBeenNotified()) {
-          shared.stop.Notify();
-        }
+        shared.RequestStop();
       }
     }
   };
   auto scan = [&](const Job& job, internal::ScanScratch& scratch) {
-    if (shared.stop.HasBeenNotified()) {
+    if (shared.Stopped()) {
       return;
     }
     std::optional<DocumentId> document_id = job.entry.index_id;
@@ -222,13 +229,13 @@ TreeResult SearchTreeWithFork(TreeProvider& provider, const Query& query,
       return;
     }
     ScanOptions scan_options = options.scan;
-    scan_options.control.cancel = &shared.stop;
+    scan_options.control.cancel = &shared.stop_event;
     scan_options.control.parent = &options.scan.control;
     if (context) {
       scan_options.context.visit =
           [&](const ContextLine& line) -> absl::StatusOr<bool> {
         thread::MutexLock lock(&shared.output_mu);
-        if (shared.stop.HasBeenNotified()) {
+        if (shared.Stopped()) {
           return false;
         }
         auto next = context(line);
@@ -239,9 +246,7 @@ TreeResult SearchTreeWithFork(TreeProvider& provider, const Query& query,
           } else {
             shared.result.stop = StopReason::kVisitor;
           }
-          if (!shared.stop.HasBeenNotified()) {
-            shared.stop.Notify();
-          }
+          shared.RequestStop();
         }
         return next;
       };
@@ -278,9 +283,7 @@ TreeResult SearchTreeWithFork(TreeProvider& provider, const Query& query,
             if (remaining == 0) {
               shared.result.stop = StopReason::kByteBudget;
               shared.result.incomplete = true;
-              if (!shared.stop.HasBeenNotified()) {
-                shared.stop.Notify();
-              }
+              shared.RequestStop();
               return absl::ResourceExhaustedError("Tree byte budget exhausted");
             }
             request =
@@ -301,14 +304,12 @@ TreeResult SearchTreeWithFork(TreeProvider& provider, const Query& query,
         source, query,
         [&](const Event& event) -> absl::StatusOr<bool> {
           thread::MutexLock lock(&shared.output_mu);
-          if (shared.stop.HasBeenNotified()) {
+          if (shared.Stopped()) {
             return false;
           }
           if (shared.result.matches >= options.scan.max_matches) {
             shared.result.stop = StopReason::kResultLimit;
-            if (!shared.stop.HasBeenNotified()) {
-              shared.stop.Notify();
-            }
+            shared.RequestStop();
             return false;
           }
           ++shared.result.matches;
@@ -318,25 +319,19 @@ TreeResult SearchTreeWithFork(TreeProvider& provider, const Query& query,
             if (!next.ok()) {
               shared.result.status = next.status();
               shared.result.stop = StopReason::kError;
-              if (!shared.stop.HasBeenNotified()) {
-                shared.stop.Notify();
-              }
+              shared.RequestStop();
               return false;
             }
             if (!*next) {
               shared.result.stop = StopReason::kVisitor;
-              if (!shared.stop.HasBeenNotified()) {
-                shared.stop.Notify();
-              }
+              shared.RequestStop();
               return false;
             }
           }
           if (shared.result.matches == options.scan.max_matches ||
               options.scan.mode == ResultMode::kExists) {
             shared.result.stop = StopReason::kResultLimit;
-            if (!shared.stop.HasBeenNotified()) {
-              shared.stop.Notify();
-            }
+            shared.RequestStop();
             return false;
           }
           return true;
@@ -353,9 +348,7 @@ TreeResult SearchTreeWithFork(TreeProvider& provider, const Query& query,
         shared.result.matches += std::min(remaining, result.matches);
         if (shared.result.matches == options.scan.max_matches) {
           shared.result.stop = StopReason::kResultLimit;
-          if (!shared.stop.HasBeenNotified()) {
-            shared.stop.Notify();
-          }
+          shared.RequestStop();
         }
       }
       if (result.stop == StopReason::kBinary ||
@@ -363,7 +356,7 @@ TreeResult SearchTreeWithFork(TreeProvider& provider, const Query& query,
         shared.result.incomplete = true;
       }
     }
-    if (!result.status.ok() && !shared.stop.HasBeenNotified()) {
+    if (!result.status.ok() && !shared.Stopped()) {
       report(job.entry, job.path, result.status);
     }
   };
@@ -372,11 +365,11 @@ TreeResult SearchTreeWithFork(TreeProvider& provider, const Query& query,
     if (!status.ok()) {
       fail(status);
     }
-    return !shared.stop.HasBeenNotified();
+    return !shared.Stopped();
   };
   WalkOptions traversal{options.scan.control, options.max_sources,
                         options.max_depth};
-  traversal.control.cancel = &shared.stop;
+  traversal.control.cancel = &shared.stop_event;
   traversal.control.parent = &options.scan.control;
   auto walk_issue = [&](const Issue& problem) -> absl::Status {
     TreeEntry entry;
@@ -454,7 +447,7 @@ TreeResult SearchTreeWithFork(TreeProvider& provider, const Query& query,
           return walk_issue({problem.identity, relative, problem.status,
                              problem.invalidates_matches});
         });
-    if (!walked.status.ok() && !shared.stop.HasBeenNotified()) {
+    if (!walked.status.ok() && !shared.Stopped()) {
       fail(walked.status);
     }
   };
@@ -466,7 +459,7 @@ TreeResult SearchTreeWithFork(TreeProvider& provider, const Query& query,
     if (fork && options.pool->IsWorker()) {
       {
         thread::MutexLock lock(&shared.mu);
-        if (shared.stop.HasBeenNotified()) {
+        if (shared.Stopped()) {
           return;
         }
         if (shared.jobs.size() < options.max_pending_sources) {
@@ -479,22 +472,35 @@ TreeResult SearchTreeWithFork(TreeProvider& provider, const Query& query,
       process(job, scratch);
       return;
     }
-    thread::MutexLock lock(&shared.mu);
-    while (shared.jobs.size() >= options.max_pending_sources &&
-           !shared.stop.HasBeenNotified()) {
-      shared.cv.WaitWithTimeout(&shared.mu, absl::Milliseconds(10));
-      const auto status = options.scan.control.Check();
-      if (!status.ok()) {
-        fail(status);
-        break;
+    absl::Status cancel_status;
+    {
+      thread::MutexLock lock(&shared.mu);
+      while (shared.jobs.size() >= options.max_pending_sources &&
+             !shared.Stopped()) {
+        const thread::WaitResult wait_result = shared.cv.WaitCancelable(
+            &shared.mu, absl::Now() + absl::Milliseconds(10));
+        if (wait_result == thread::WaitResult::kCancelled) {
+          cancel_status = absl::CancelledError("Operation cancelled");
+          break;
+        }
+        cancel_status = options.scan.control.Check();
+        if (!cancel_status.ok()) {
+          break;
+        }
+      }
+      if (cancel_status.ok() && !shared.Stopped()) {
+        shared.jobs.push_back(std::move(job));
+        shared.cv.SignalAll();
       }
     }
-    if (!shared.stop.HasBeenNotified()) {
-      shared.jobs.push_back(std::move(job));
-      shared.cv.SignalAll();
+    if (!cancel_status.ok()) {
+      fail(std::move(cancel_status));
     }
   };
   auto worker = [&] {
+    absl::Cleanup worker_done = [&] {
+      shared.workers_wg.Done();
+    };
     Scratch scratch;
     while (true) {
       std::array<Job, 4> jobs{};
@@ -520,9 +526,6 @@ TreeResult SearchTreeWithFork(TreeProvider& provider, const Query& query,
         process(jobs[i], scratch);
       }
     }
-    thread::MutexLock lock(&shared.mu);
-    --shared.workers;
-    shared.cv.SignalAll();
   };
   if (options.pool != nullptr && !options.pool->IsWorker() &&
       options.ordering == Ordering::kUnordered) {
@@ -530,14 +533,10 @@ TreeResult SearchTreeWithFork(TreeProvider& provider, const Query& query,
         options.pool->concurrency(),
         options.workers == 0 ? options.pool->concurrency() : options.workers);
     for (size_t i = 0; i < count; ++i) {
-      {
-        thread::MutexLock lock(&shared.mu);
-        ++shared.workers;
-      }
+      shared.workers_wg.Add(1);
       auto status = options.pool->TryPost(worker);
       if (!status.ok()) {
-        thread::MutexLock lock(&shared.mu);
-        --shared.workers;
+        shared.workers_wg.Done();
         break;
       }
       ++accepted;
@@ -556,25 +555,25 @@ TreeResult SearchTreeWithFork(TreeProvider& provider, const Query& query,
         return discover(entry, path, selected, inline_scratch);
       },
       traversal, walk_issue);
-  if (!walked.status.ok() && !shared.stop.HasBeenNotified()) {
+  if (!walked.status.ok() && !shared.Stopped()) {
     fail(walked.status);
   }
 
   {
     thread::MutexLock lock(&shared.mu);
     shared.done = true;
-    if (shared.stop.HasBeenNotified()) {
+    if (shared.Stopped()) {
       shared.jobs.clear();
     }
     shared.cv.SignalAll();
-    while (shared.workers != 0) {
-      shared.cv.WaitWithTimeout(&shared.mu, absl::Milliseconds(10));
-      const auto status = options.scan.control.Check();
-      if (!status.ok()) {
-        fail(status);
-        shared.jobs.clear();
-        shared.cv.SignalAll();
-      }
+  }
+  while (!shared.workers_wg.Wait(absl::Now() + absl::Milliseconds(10))) {
+    const auto status = options.scan.control.Check();
+    if (!status.ok()) {
+      fail(status);
+      thread::MutexLock lock(&shared.mu);
+      shared.jobs.clear();
+      shared.cv.SignalAll();
     }
   }
   thread::MutexLock lock(&shared.output_mu);

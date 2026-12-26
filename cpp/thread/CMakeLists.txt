@@ -40,6 +40,7 @@ target_sources(
         thread/fiber_diagnostics.h
         thread/internal/stack_walk.h
         thread/internal/native_park.h
+        thread/internal/spinlock.h
         thread/internal/work_queue.h
         thread/introspect.h
         thread/channel.h

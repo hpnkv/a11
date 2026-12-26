@@ -237,17 +237,17 @@ absl::StatusOr<Value> Scope::EvaluateWith(ExprId expr, const Value& it,
     child->resource_owner_ =
         join ? child.get()
              : (resource_owner_ == nullptr ? this : resource_owner_);
-    child->expression_result_ = std::make_shared<a11::Promise<Value>>();
+    child->expression_result_.emplace();
     child->expression_it_ = it;
     auto result = child->expression_result_->future();
-    auto done = std::make_shared<a11::Promise<a11::Unit>>();
-    auto completed = done->future();
+    a11::Promise<a11::Unit> done;
+    a11::Task completed = done.future();
     if (!join) {
       thread::MutexLock lock(&monitor().mu());
-      expression_cleanups_.insert_or_assign(expr, done);
+      expression_cleanups_.insert_or_assign(expr, completed);
     }
     const bool pipeline_owned = one.pipeline_owned;
-    work_->Spawn([child = std::move(child), done, join,
+    work_->Spawn([child = std::move(child), done = std::move(done), join,
                   pipeline_owned]() mutable -> absl::Status {
       const absl::Status status = child->Run();
       if (!status.ok()) {
@@ -256,9 +256,7 @@ absl::StatusOr<Value> Scope::EvaluateWith(ExprId expr, const Value& it,
         child->expression_result_->SetValue(Value::Null()).IgnoreError();
       }
       child.reset();
-      done->SetResult(status.ok() ? absl::StatusOr<a11::Unit>(a11::Unit{})
-                                  : absl::StatusOr<a11::Unit>(status))
-          .IgnoreError();
+      a11::ResolveTask(&done, status).IgnoreError();
       return join || pipeline_owned ? absl::OkStatus() : status;
     });
     auto value = result.Await();
@@ -348,7 +346,7 @@ absl::StatusOr<Value> Scope::EvaluateWith(ExprId expr, const Value& it,
   };
   auto value = flow::Evaluate(*one.node, context);
   for (const RefId ref : one.refs) {
-    if (taken_value(ref) != nullptr && expression_result_ != nullptr &&
+    if (taken_value(ref) != nullptr && expression_result_.has_value() &&
         graph().refs[ref].owner == body_) {
       const auto cursor = cursors_.find(ref);
       if (cursor != cursors_.end()) {

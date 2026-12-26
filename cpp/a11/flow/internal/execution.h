@@ -77,7 +77,7 @@ class Scope {
   absl::Status AbortNode(StepId step);
   absl::StatusOr<absl::Time> DeadlineAt(const graph::Step& step);
 
-  std::shared_ptr<a11::Promise<a11::Unit>> ExpressionCleanup(ExprId expr);
+  a11::Task ExpressionCleanup(ExprId expr);
 
   absl::Status RunWait(StepId step);
   absl::Status RunWaitMany(StepId step);
@@ -233,8 +233,7 @@ class Scope {
   }
 
   absl::flat_hash_map<RefId, absl::StatusOr<NodePtr>> nodes_;
-  absl::flat_hash_map<RefId,
-                      std::shared_ptr<a11::Promise<std::shared_ptr<Buffer>>>>
+  absl::flat_hash_map<RefId, a11::SharedPromise<std::shared_ptr<Buffer>>>
       exports_;
   absl::flat_hash_set<RefId> opening_;
   std::vector<RefId> unwritten_;
@@ -248,10 +247,9 @@ class Scope {
   std::vector<OwnedNode> owned_nodes_;
   Scope* absl_nullable resource_owner_ = nullptr;
   Group* absl_nullable work_ = nullptr;
-  std::shared_ptr<a11::Promise<Value>> expression_result_;
+  std::optional<a11::Promise<Value>> expression_result_;
   Value expression_it_;
-  absl::flat_hash_map<ExprId, std::shared_ptr<a11::Promise<a11::Unit>>>
-      expression_cleanups_;
+  absl::flat_hash_map<ExprId, a11::Task> expression_cleanups_;
 };
 
 /// One execution of one flow, against the action it is running as.

@@ -161,7 +161,6 @@ class HttpConnectionPool
     /// Weak on purpose: the leases own the connection, not the pool.
     std::weak_ptr<Http2Client> client;
     /// The in-flight dial, so concurrent askers wait rather than each dialling.
-    std::shared_ptr<a11::Promise<std::shared_ptr<Http2Client>>> dialling;
     a11::Future<std::shared_ptr<Http2Client>> dial;
   };
 

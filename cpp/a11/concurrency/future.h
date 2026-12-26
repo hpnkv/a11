@@ -118,6 +118,17 @@ struct FutureState {
     return &*result;
   }
 
+  /// Move the published result out when the caller is the sole remaining owner
+  /// of `FutureState` after `ready` has been observed true; otherwise copy it.
+  [[nodiscard]] absl::StatusOr<T> TakeOrCopyPublished(bool unique_owner)
+      ABSL_NO_THREAD_SAFETY_ANALYSIS {
+    if (unique_owner) {
+      std::atomic_thread_fence(std::memory_order_acquire);
+      return std::move(*result);
+    }
+    return *result;
+  }
+
   absl::Status SetCancellationCallback(std::function<void()> on_cancel) {
     thread::MutexLock lock(&mu);
     if (result.has_value()) {
@@ -359,7 +370,7 @@ class Future {
    * Wait failures remain outer errors when T is absl::Status; a producer uses
    * SetValue() to publish a Status as data.
    */
-  absl::StatusOr<T> Await(absl::Time deadline = absl::InfiniteFuture()) const {
+  absl::StatusOr<T> Await(absl::Time deadline = absl::InfiniteFuture()) const& {
     if (const auto* ready = std::get_if<kReady>(&state_); ready != nullptr) {
       return *ready;
     }
@@ -426,6 +437,86 @@ class Future {
           absl::InternalError("Future wake-up did not publish a result"));
     }
     return *shared.result;
+  }
+
+  /// Move-enabled overload for temporary/rvalue Futures: avoids copying T when
+  /// the Future holds an inline result or is the sole remaining owner of the
+  /// completed FutureState.
+  absl::StatusOr<T> Await(absl::Time deadline = absl::InfiniteFuture()) && {
+    if (auto* ready = std::get_if<kReady>(&state_); ready != nullptr) {
+      absl::StatusOr<T> out = std::move(*ready);
+      state_.template emplace<kEmpty>();
+      return out;
+    }
+    auto* state = std::get_if<kPending>(&state_);
+    if (state == nullptr || *state == nullptr) {
+      absl::StatusOr<T> result;
+      result.AssignStatus(absl::FailedPreconditionError("Future is not valid"));
+      return result;
+    }
+    internal::FutureState<T>& shared = **state;
+    const auto take_or_copy = [&]() -> absl::StatusOr<T> {
+      std::shared_ptr<internal::FutureState<T>> owned = std::move(*state);
+      state_.template emplace<kEmpty>();
+      return owned->TakeOrCopyPublished(owned.use_count() == 1);
+    };
+    if (shared.ready.load(std::memory_order_acquire)) {
+      return take_or_copy();
+    }
+    const auto failed = [](absl::Status status) {
+      absl::StatusOr<T> result;
+      result.AssignStatus(std::move(status));
+      return result;
+    };
+    if (thread::GetPerThreadFiberPtr() != nullptr) {
+      thread::PermanentEvent* event = nullptr;
+      {
+        thread::MutexLock lock(&shared.mu);
+        if (shared.result.has_value()) {
+          // Drop lock before moving out.
+        } else {
+          if (!shared.event.has_value()) {
+            shared.event.emplace();
+          }
+          event = &*shared.event;
+        }
+      }
+      if (event == nullptr) {
+        return take_or_copy();
+      }
+      const int selected =
+          thread::SelectUntil(deadline, {thread::OnCancel(), event->OnEvent()});
+      if (selected == 0) {
+        return failed(absl::CancelledError("Future wait cancelled"));
+      }
+      if (selected < 0) {
+        return failed(absl::DeadlineExceededError(
+            "Future was not ready before deadline"));
+      }
+      if (shared.ready.load(std::memory_order_acquire)) {
+        return take_or_copy();
+      }
+      thread::MutexLock lock(&shared.mu);
+      if (!shared.result.has_value()) {
+        return failed(
+            absl::InternalError("Future wake-up did not publish a result"));
+      }
+      return *shared.result;
+    }
+    {
+      thread::MutexLock lock(&shared.mu);
+      while (!shared.result.has_value()) {
+        if (!shared.cv.has_value()) {
+          shared.cv.emplace();
+        }
+        if (shared.cv->WaitWithDeadline(&shared.mu, deadline) &&
+            !shared.result.has_value()) {
+          return failed(absl::DeadlineExceededError(
+              "Future was not ready before deadline"));
+        }
+      }
+    }
+    return take_or_copy();
   }
 
   /**

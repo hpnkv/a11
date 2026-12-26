@@ -587,8 +587,24 @@ class NodeMapReferenceResolver final : public stores::ReferenceResolver {
 };
 }  // namespace
 
+struct AsyncNode::DirectChunkWait {
+  explicit DirectChunkWait(absl::Duration wait_timeout)
+      : timeout(wait_timeout) {}
+
+  [[nodiscard]] bool TryClaim() {
+    return !claimed.exchange(true, std::memory_order_acq_rel);
+  }
+
+  std::atomic<bool> claimed{false};
+  absl::Duration timeout;
+  a11::Promise<std::optional<data::Chunk>> promise;
+  std::shared_ptr<void> read_handle;
+  thread::Timer timeout_timer;
+};
+
 absl::StatusOr<std::shared_ptr<stores::LogicalChunkStoreReader>>
 AsyncNode::logical_reader() {
+  EscalatePendingDirectRead();
   while (true) {
     stores::ChunkStoreReaderOptions options;
     stores::LogicalReaderResumeState resume;
@@ -704,6 +720,9 @@ AsyncNode::TryNextLogicalFragmentSync(
         result =
             absl::StatusOr<std::optional<data::NodeFragment>>(logical_status_);
         break;
+      }
+      if (HasFlagLocked(kDirectReadPending)) {
+        return std::nullopt;
       }
       if (HasFlagLocked(kLogicalEnded)) {
         result =
@@ -892,7 +911,7 @@ bool AsyncNode::CanUseDirectWriteLocked() const {
 
 absl::StatusOr<std::uint32_t> AsyncNode::RunDirectPutSync(
     data::Chunk* absl_nonnull chunk, std::optional<std::uint32_t> seq,
-    bool final, bool release_in_flight) {
+    bool final, bool release_in_flight, bool already_validated) {
   absl::StatusOr<std::uint32_t> result = std::uint32_t{0};
   if (!store_->HoldsObjects() && chunk->HasObject()) {
     const absl::Status materialized = chunk->Materialize();
@@ -908,7 +927,8 @@ absl::StatusOr<std::uint32_t> AsyncNode::RunDirectPutSync(
         .continued = !final,
     };
     std::optional<absl::StatusOr<std::uint32_t>> sync =
-        store_->TryPutSync(&fragment);
+        already_validated ? store_->TryPutSyncValidated(&fragment)
+                          : store_->TryPutSync(&fragment);
     if (!sync.has_value()) {
       result =
           absl::InternalError("Sync chunk store did not complete TryPutSync");
@@ -1274,6 +1294,46 @@ a11::Future<std::uint32_t> AsyncNode::PutFragment(data::NodeFragment fragment) {
                         fragment.seq, !fragment.continued);
   }
   return PutChunk(std::move(**chunk), fragment.seq, !fragment.continued);
+}
+
+a11::Future<std::uint32_t> AsyncNode::PutFragmentValidated(
+    data::NodeFragment fragment) {
+  auto* chunk = std::get_if<data::Chunk>(&fragment.data);
+  if (chunk == nullptr) {
+    return PutReference(std::get<data::NodeRef>(std::move(fragment.data)),
+                        fragment.seq, !fragment.continued);
+  }
+  const std::optional<std::uint32_t> seq = fragment.seq;
+  const bool final = !fragment.continued;
+  bool use_direct = false;
+  std::optional<absl::Status> already_stopped;
+  {
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (CanUseDirectWriteLocked()) {
+      if (HasFlagLocked(kHasDirectWriterStatus)) {
+        already_stopped = direct_writer_status_.ok()
+                              ? absl::FailedPreconditionError(
+                                    "ChunkStoreWriter has already stopped")
+                              : direct_writer_status_;
+      } else {
+        ++direct_writes_in_flight_;
+        use_direct = true;
+      }
+    }
+  }
+  if (already_stopped.has_value()) {
+    return a11::FailedFuture<std::uint32_t>(std::move(*already_stopped));
+  }
+  if (use_direct) {
+    return a11::CompletedFuture<std::uint32_t>(
+        RunDirectPutSync(chunk, seq, final, /*release_in_flight=*/true,
+                         /*already_validated=*/true));
+  }
+  absl::StatusOr<std::shared_ptr<stores::ChunkStoreWriter>> output = writer();
+  if (!output.ok()) {
+    return a11::FailedFuture<std::uint32_t>(output.status());
+  }
+  return (*output)->PutChunk(std::move(*chunk), seq, final);
 }
 
 a11::Future<std::uint32_t> AsyncNode::PutReference(
@@ -1685,6 +1745,274 @@ a11::Future<std::optional<data::NodeFragment>> AsyncNode::NextFragment(
       });
 }
 
+void AsyncNode::EscalatePendingDirectRead() {
+  std::shared_ptr<DirectChunkWait> op;
+  std::shared_ptr<void> read_handle;
+  thread::Timer timer;
+  {
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (!HasFlagLocked(kDirectReadPending) || direct_read_wait_ == nullptr) {
+      return;
+    }
+    op = std::move(direct_read_wait_);
+    flags_ &= ~kDirectReadPending;
+    read_handle = std::move(op->read_handle);
+    timer = std::move(op->timeout_timer);
+  }
+  timer.Cancel();
+  if (!op->TryClaim()) {
+    return;
+  }
+  if (read_handle != nullptr) {
+    store_->CancelDirectRead(read_handle);
+  }
+  auto slow_future = NextLogicalFragmentSlow(op->timeout);
+  slow_future.OnReady(
+      [op = std::move(op)](
+          const absl::StatusOr<std::optional<data::NodeFragment>>& fragment) {
+        if (!fragment.ok()) {
+          op->promise.SetStatus(fragment.status()).IgnoreError();
+          return;
+        }
+        if (!fragment->has_value()) {
+          op->promise.SetValue(std::nullopt).IgnoreError();
+          return;
+        }
+        absl::StatusOr<const data::Chunk*> chunk = (*fragment)->GetChunk();
+        if (!chunk.ok()) {
+          op->promise.SetStatus(chunk.status()).IgnoreError();
+          return;
+        }
+        data::Chunk value = **chunk;
+        if (const absl::Status s = value.Materialize(); !s.ok()) {
+          op->promise.SetStatus(s).IgnoreError();
+          return;
+        }
+        op->promise.SetValue(std::optional<data::Chunk>(std::move(value)))
+            .IgnoreError();
+      });
+}
+
+std::optional<a11::Future<std::optional<data::Chunk>>>
+AsyncNode::TryNextChunkDirectAsync(absl::Duration timeout) {
+  if (!store_->SupportsDirectRead()) {
+    return std::nullopt;
+  }
+  auto op = std::make_shared<DirectChunkWait>(timeout);
+  {
+    thread::internal::SpinLockGuard lock(&mu_);
+    if (slow_ != nullptr || !logical_status_.ok() ||
+        HasFlagLocked(kLogicalEnded) || HasFlagLocked(kDirectReadPending) ||
+        logical_position_ != 0) {
+      return std::nullopt;
+    }
+    flags_ |= kLogicalStarted | kDirectReadPending;
+    direct_read_wait_ = op;
+  }
+
+  a11::Future<std::optional<data::Chunk>> future = op->promise.future();
+  std::weak_ptr<AsyncNode> weak_self = weak_from_this();
+  std::weak_ptr<DirectChunkWait> weak_op = op;
+  op->promise
+      .SetCancellationCallback([weak_self, weak_op] {
+        const std::shared_ptr<DirectChunkWait> pending = weak_op.lock();
+        if (pending == nullptr || !pending->TryClaim()) {
+          return;
+        }
+        std::shared_ptr<void> read_handle;
+        thread::Timer timer;
+        const std::shared_ptr<AsyncNode> self = weak_self.lock();
+        if (self != nullptr) {
+          thread::internal::SpinLockGuard lock(&self->mu_);
+          if (self->direct_read_wait_ == pending) {
+            self->direct_read_wait_.reset();
+            self->flags_ &= ~kDirectReadPending;
+          }
+          read_handle = std::move(pending->read_handle);
+          timer = std::move(pending->timeout_timer);
+        }
+        timer.Cancel();
+        if (self != nullptr && read_handle != nullptr) {
+          self->store_->CancelDirectRead(read_handle);
+        }
+        pending->promise
+            .SetStatus(
+                absl::CancelledError("ChunkStoreReader Next was cancelled"))
+            .IgnoreError();
+      })
+      .IgnoreError();
+
+  std::shared_ptr<void> handle = store_->ReadDirect(
+      /*ordered=*/true, /*position=*/0,
+      [self = shared_from_this(), op,
+       timeout](absl::StatusOr<data::NodeFragment> fetched) mutable {
+        if (!op->TryClaim()) {
+          return;
+        }
+        thread::Timer timer;
+        absl::Status cancelled_status;
+        bool need_escalate = false;
+        std::optional<std::uint32_t> consume_seq;
+        std::optional<data::Chunk> ready_chunk;
+        bool ready_eof = false;
+        absl::Status ready_error;
+        {
+          thread::internal::SpinLockGuard lock(&self->mu_);
+          if (self->direct_read_wait_ == op) {
+            self->direct_read_wait_.reset();
+            self->flags_ &= ~kDirectReadPending;
+          }
+          op->read_handle.reset();
+          timer = std::move(op->timeout_timer);
+          if (!self->logical_status_.ok()) {
+            cancelled_status = self->logical_status_;
+          } else if (!fetched.ok()) {
+            if (absl::IsNotFound(fetched.status())) {
+              self->flags_ |= kLogicalEnded;
+              ready_eof = true;
+            } else {
+              self->logical_status_ = fetched.status();
+              ready_error = fetched.status();
+            }
+          } else if (!fetched->seq.has_value()) {
+            self->logical_status_ = absl::DataLossError(
+                "ChunkStore returned a fragment without a sequence number");
+            ready_error = self->logical_status_;
+          } else if (auto* chunk = std::get_if<data::Chunk>(&fetched->data);
+                     chunk != nullptr &&
+                     (!chunk->IsNull() || !fetched->continued)) {
+            self->logical_position_ = 1;
+            if (self->store_->GetRetentionPolicy() ==
+                stores::RetentionPolicy::kConsumeOnce) {
+              consume_seq = *fetched->seq;
+            }
+            if (!fetched->continued) {
+              self->flags_ |= kLogicalSawFinal | kLogicalEnded;
+            }
+            if (chunk->IsNull()) {
+              self->flags_ |= kLogicalEnded;
+              ready_eof = true;
+            } else {
+              if (fetched->continued && chunk->metadata.has_value() &&
+                  !chunk->metadata->mimetype.empty()) {
+                self->EnsureSlowLocked()->logical_mimetype =
+                    chunk->metadata->mimetype;
+              }
+              self->logical_emitted_ = 1;
+              ready_chunk.emplace(std::move(*chunk));
+            }
+          } else {
+            need_escalate = true;
+          }
+        }
+        timer.Cancel();
+        if (consume_seq.has_value()) {
+          self->store_->ConsumeThrough(*consume_seq);
+        }
+        if (!cancelled_status.ok()) {
+          op->promise.SetStatus(std::move(cancelled_status)).IgnoreError();
+          return;
+        }
+        if (!ready_error.ok()) {
+          op->promise.SetStatus(std::move(ready_error)).IgnoreError();
+          return;
+        }
+        if (ready_eof) {
+          op->promise.SetValue(std::nullopt).IgnoreError();
+          return;
+        }
+        if (ready_chunk.has_value()) {
+          if (const absl::Status s = ready_chunk->Materialize(); !s.ok()) {
+            op->promise.SetStatus(s).IgnoreError();
+            return;
+          }
+          op->promise.SetValue(std::move(ready_chunk)).IgnoreError();
+          return;
+        }
+        if (need_escalate) {
+          auto slow_future = self->NextLogicalFragmentSlow(timeout);
+          slow_future.OnReady(
+              [op = std::move(op)](
+                  const absl::StatusOr<std::optional<data::NodeFragment>>&
+                      fragment) {
+                if (!fragment.ok()) {
+                  op->promise.SetStatus(fragment.status()).IgnoreError();
+                  return;
+                }
+                if (!fragment->has_value()) {
+                  op->promise.SetValue(std::nullopt).IgnoreError();
+                  return;
+                }
+                absl::StatusOr<const data::Chunk*> chunk =
+                    (*fragment)->GetChunk();
+                if (!chunk.ok()) {
+                  op->promise.SetStatus(chunk.status()).IgnoreError();
+                  return;
+                }
+                data::Chunk value = **chunk;
+                if (const absl::Status s = value.Materialize(); !s.ok()) {
+                  op->promise.SetStatus(s).IgnoreError();
+                  return;
+                }
+                op->promise
+                    .SetValue(std::optional<data::Chunk>(std::move(value)))
+                    .IgnoreError();
+              });
+        }
+      });
+
+  if (handle != nullptr) {
+    bool cancel_now = false;
+    {
+      thread::internal::SpinLockGuard lock(&mu_);
+      if (!op->claimed.load(std::memory_order_acquire) &&
+          direct_read_wait_ == op && logical_status_.ok()) {
+        op->read_handle = handle;
+      } else {
+        cancel_now = true;
+      }
+    }
+    if (cancel_now) {
+      store_->CancelDirectRead(handle);
+    } else if (!op->claimed.load(std::memory_order_acquire) &&
+               timeout != absl::InfiniteDuration()) {
+      thread::Timer timer =
+          thread::ScheduleAfter(timeout, [weak_self, weak_op] {
+            const std::shared_ptr<DirectChunkWait> pending = weak_op.lock();
+            if (pending == nullptr || !pending->TryClaim()) {
+              return;
+            }
+            std::shared_ptr<void> read_handle;
+            const std::shared_ptr<AsyncNode> self = weak_self.lock();
+            if (self != nullptr) {
+              thread::internal::SpinLockGuard lock(&self->mu_);
+              if (self->direct_read_wait_ == pending) {
+                self->direct_read_wait_.reset();
+                self->flags_ &= ~kDirectReadPending;
+              }
+              read_handle = std::move(pending->read_handle);
+            }
+            if (self != nullptr && read_handle != nullptr) {
+              self->store_->CancelDirectRead(read_handle);
+            }
+            pending->promise
+                .SetStatus(absl::DeadlineExceededError(
+                    "ChunkStoreReader Next timed out before a fragment was "
+                    "available"))
+                .IgnoreError();
+          });
+      {
+        thread::internal::SpinLockGuard lock(&mu_);
+        if (!op->claimed.load(std::memory_order_acquire) &&
+            direct_read_wait_ == op) {
+          op->timeout_timer = std::move(timer);
+        }
+      }
+    }
+  }
+  return future;
+}
+
 a11::Future<std::optional<data::Chunk>> AsyncNode::NextChunk(
     absl::Duration timeout) {
   if (timeout < absl::ZeroDuration() && timeout != absl::InfiniteDuration()) {
@@ -1706,6 +2034,11 @@ a11::Future<std::optional<data::Chunk>> AsyncNode::NextChunk(
       return a11::FailedFuture<std::optional<data::Chunk>>(materialized);
     }
     return a11::CompletedFuture<std::optional<data::Chunk>>(std::move(value));
+  }
+  if (std::optional<a11::Future<std::optional<data::Chunk>>> direct =
+          TryNextChunkDirectAsync(timeout);
+      direct.has_value()) {
+    return *std::move(direct);
   }
   // `Then`, not `Submit`: this only reshapes what NextFragment produces, and a
   // fiber whose whole life is "await one future, unwrap it" is a fiber spent
@@ -1815,16 +2148,34 @@ absl::Status AsyncNode::DetachStream(
 void AsyncNode::CancelReader() {
   std::shared_ptr<stores::ChunkStoreReader> reader;
   std::shared_ptr<stores::LogicalChunkStoreReader> logical;
+  std::shared_ptr<DirectChunkWait> direct_op;
+  std::shared_ptr<void> direct_handle;
+  thread::Timer direct_timer;
   {
     thread::internal::SpinLockGuard lock(&mu_);
     if (slow_ != nullptr) {
       reader = slow_->reader;
       logical = slow_->logical_reader;
     }
+    if (HasFlagLocked(kDirectReadPending) && direct_read_wait_ != nullptr) {
+      direct_op = std::move(direct_read_wait_);
+      flags_ &= ~kDirectReadPending;
+      direct_handle = std::move(direct_op->read_handle);
+      direct_timer = std::move(direct_op->timeout_timer);
+    }
     if (HasFlagLocked(kLogicalStarted) && logical == nullptr &&
         logical_status_.ok() && !HasFlagLocked(kLogicalEnded)) {
       logical_status_ = absl::CancelledError("Logical reader cancelled");
     }
+  }
+  direct_timer.Cancel();
+  if (direct_op != nullptr && direct_op->TryClaim()) {
+    if (direct_handle != nullptr) {
+      store_->CancelDirectRead(direct_handle);
+    }
+    direct_op->promise
+        .SetStatus(absl::CancelledError("Logical reader cancelled"))
+        .IgnoreError();
   }
   if (reader != nullptr) {
     reader->Cancel();

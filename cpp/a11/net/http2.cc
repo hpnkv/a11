@@ -227,6 +227,9 @@ std::uint32_t StatusToHttp2Error(const absl::Status& status) {
 
 size_t DefaultIoThreads() {
   const size_t hw = std::thread::hardware_concurrency();
+  if (hw >= 8) {
+    return 8;
+  }
   return std::clamp<size_t>(hw / 2, 1, 8);
 }
 
@@ -255,15 +258,24 @@ class WorkerUvLoop {
     if (!work) {
       return absl::InvalidArgumentError("uv work must be callable");
     }
-    thread::MutexLock lock(&mu_);
-    if (!accepting_) {
-      return absl::FailedPreconditionError(
-          "The HTTP/2 worker libuv loop is stopped");
+    std::shared_ptr<uvw::async_handle> async;
+    {
+      thread::MutexLock lock(&mu_);
+      if (!accepting_) {
+        return absl::FailedPreconditionError(
+            "The HTTP/2 worker libuv loop is stopped");
+      }
+      work_.push_back(Item{.key = order_key, .work = std::move(work)});
+      if (!async_pending_.exchange(true, std::memory_order_acq_rel)) {
+        async = async_;
+      }
     }
-    work_.push_back(Item{.key = order_key, .work = std::move(work)});
-    const int result = async_->send();
-    if (result != 0) {
-      return UvError(result, "uv_async_send");
+    if (async != nullptr) {
+      const int result = async->send();
+      if (result != 0) {
+        async_pending_.store(false, std::memory_order_release);
+        return UvError(result, "uv_async_send");
+      }
     }
     return absl::OkStatus();
   }
@@ -401,6 +413,7 @@ class WorkerUvLoop {
 
   void Drain() {
     while (true) {
+      async_pending_.store(false, std::memory_order_seq_cst);
       std::deque<Item> batch;
       bool should_close = false;
       {
@@ -422,6 +435,7 @@ class WorkerUvLoop {
 
   mutable thread::Mutex mu_;
   thread::CondVar cv_;
+  std::atomic<bool> async_pending_{false};
   bool started_ ABSL_GUARDED_BY(mu_) = false;
   bool accepting_ ABSL_GUARDED_BY(mu_) = true;
   bool stop_requested_ ABSL_GUARDED_BY(mu_) = false;

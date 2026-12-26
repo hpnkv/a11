@@ -52,6 +52,8 @@ enum class End { kNone, kHalfClose, kAbort };
 
 constexpr size_t kMaxQueuedMessages = 1024;
 constexpr size_t kMaxQueuedBytes = kMaxSingleMessageSize;
+// Merged frames stay small on purpose.
+constexpr size_t kMergeCeilingBytes = 64 * 1024;
 
 absl::Status InvokeMessageCallback(const OnMessage& callback,
                                    std::optional<data::WireMessage> message) {
@@ -235,8 +237,14 @@ absl::Status InProcessWireStream::Send(data::WireMessage message) {
     if (state_->transport_finished) {
       return absl::FailedPreconditionError("The transport has finished");
     }
+    const bool can_coalesce_back =
+        end == End::kNone && !state_->outbound.empty() &&
+        state_->outbound.back().end == End::kNone &&
+        state_->outbound.back().message.headers == message.headers &&
+        state_->outbound.back().bytes < kMergeCeilingBytes &&
+        message_bytes <= kMergeCeilingBytes - state_->outbound.back().bytes;
     if (end == End::kNone && (!state_->outbound.empty() || state_->sending)) {
-      if (state_->outbound.size() >= kMaxQueuedMessages) {
+      if (!can_coalesce_back && state_->outbound.size() >= kMaxQueuedMessages) {
         return absl::ResourceExhaustedError(
             "Local WireStream outgoing message limit exceeded");
       }
@@ -271,6 +279,21 @@ absl::Status InProcessWireStream::Send(data::WireMessage message) {
       if (end == End::kNone && state_->outbound.empty() && !state_->sending) {
         state_->sending = true;
         claimed = true;
+      } else if (can_coalesce_back) {
+        State::Outbound& back = state_->outbound.back();
+        auto& fragments = back.message.node_fragments;
+        fragments.insert(
+            fragments.end(),
+            std::make_move_iterator(message.node_fragments.begin()),
+            std::make_move_iterator(message.node_fragments.end()));
+        auto& actions = back.message.actions;
+        actions.insert(actions.end(),
+                       std::make_move_iterator(message.actions.begin()),
+                       std::make_move_iterator(message.actions.end()));
+        back.bytes += message_bytes;
+        state_->outbound_bytes += message_bytes;
+        queued = true;
+        spawn_sender = state_->MaybeClaimSenderLocked();
       } else {
         state_->outbound.push_back(State::Outbound{
             .message = std::move(message), .bytes = message_bytes, .end = end});
@@ -548,9 +571,6 @@ std::string InProcessWireStream::GetId() const {
 void* absl_nullable InProcessWireStream::GetImpl() const {
   return nullptr;
 }
-
-// Merged frames stay small on purpose.
-constexpr size_t kMergeCeilingBytes = 64 * 1024;
 
 void InProcessWireStream::Sender(const std::shared_ptr<State>& state) {
   // Holds `State::sending` while this Sender is delivering one message, and

@@ -67,6 +67,7 @@
 #include "a11/obs/tracer.h"
 #include "a11/uuid.h"
 #include "thread/boost_primitives.h"
+#include "thread/internal/spinlock.h"
 
 namespace a11::net {
 namespace {
@@ -103,8 +104,10 @@ void IgnoreSigPipeIfDefaulted() {
 
 size_t ResolveAutoIoThreads() {
   const unsigned int hw = std::thread::hardware_concurrency();
-  const size_t half = static_cast<size_t>(hw / 2U);
-  return std::clamp<size_t>(half, 1, kMaxAutoIoThreads);
+  if (hw >= kMaxAutoIoThreads) {
+    return kMaxAutoIoThreads;
+  }
+  return std::clamp<size_t>(static_cast<size_t>(hw / 2U), 1, kMaxAutoIoThreads);
 }
 
 void ConfigureTcpSocket(uv_tcp_t* absl_nonnull handle,
@@ -144,7 +147,7 @@ class TcpIoLoop {
       return UvStatus(async_rc, "uv_async_init");
     }
     {
-      thread::MutexLock lock(&loop->mu_);
+      thread::internal::SpinLockGuard lock(&loop->queue_mu_);
       loop->running_ = true;
     }
     loop->thread_ = std::thread([raw = loop.get()]() { raw->RunLoop(); });
@@ -167,15 +170,18 @@ class TcpIoLoop {
       return absl::InvalidArgumentError("TCP loop work must be callable");
     }
     {
-      thread::MutexLock lock(&mu_);
+      thread::internal::SpinLockGuard lock(&queue_mu_);
       if (!running_ || stop_requested_) {
         return absl::FailedPreconditionError("TCP I/O loop is stopped");
       }
       queue_.push_back(std::move(work));
     }
-    const int rc = uv_async_send(&async_);
-    if (rc != 0) {
-      return UvStatus(rc, "uv_async_send");
+    if (!async_pending_.exchange(true, std::memory_order_acq_rel)) {
+      const int rc = uv_async_send(&async_);
+      if (rc != 0) {
+        async_pending_.store(false, std::memory_order_release);
+        return UvStatus(rc, "uv_async_send");
+      }
     }
     return absl::OkStatus();
   }
@@ -195,7 +201,7 @@ class TcpIoLoop {
   void StopAndJoin() {
     bool should_signal = false;
     {
-      thread::MutexLock lock(&mu_);
+      thread::internal::SpinLockGuard lock(&queue_mu_);
       if (!stop_requested_ && running_) {
         stop_requested_ = true;
         should_signal = true;
@@ -228,7 +234,7 @@ class TcpIoLoop {
     }
     (void)uv_run(&loop_, UV_RUN_DEFAULT);
     {
-      thread::MutexLock lock(&mu_);
+      thread::internal::SpinLockGuard lock(&queue_mu_);
       running_ = false;
       queue_.clear();
     }
@@ -244,10 +250,11 @@ class TcpIoLoop {
 
   void DrainQueue() {
     for (;;) {
+      async_pending_.store(false, std::memory_order_seq_cst);
       std::deque<std::function<void()>> batch;
       bool should_close_async = false;
       {
-        thread::MutexLock lock(&mu_);
+        thread::internal::SpinLockGuard lock(&queue_mu_);
         batch.swap(queue_);
         if (batch.empty()) {
           if (stop_requested_ && !async_closing_) {
@@ -274,11 +281,13 @@ class TcpIoLoop {
   std::thread thread_;
   mutable thread::Mutex mu_;
   thread::CondVar cv_;
-  std::deque<std::function<void()>> queue_ ABSL_GUARDED_BY(mu_);
+  mutable thread::internal::SpinLock queue_mu_;
+  std::deque<std::function<void()>> queue_ ABSL_GUARDED_BY(queue_mu_);
   std::optional<std::thread::id> thread_id_ ABSL_GUARDED_BY(mu_);
+  std::atomic<bool> async_pending_{false};
   bool started_ ABSL_GUARDED_BY(mu_) = false;
-  bool running_ ABSL_GUARDED_BY(mu_) = false;
-  bool stop_requested_ ABSL_GUARDED_BY(mu_) = false;
+  bool running_ ABSL_GUARDED_BY(queue_mu_) = false;
+  bool stop_requested_ ABSL_GUARDED_BY(queue_mu_) = false;
   bool async_closing_ = false;  // Loop-thread only.
 };
 
@@ -389,6 +398,10 @@ struct TcpWireStream::State : public std::enable_shared_from_this<State> {
   void BeginAcceptedOnLoop();
   void StartReadingOnLoop();
   void WriteBytesOnLoop(std::string bytes);
+  void FlushWritesOnLoop();
+  absl::Status EnqueueWriteBytes(std::string bytes);
+  void BeginSendBatch();
+  void EndSendBatch();
   void OnTcpBytesOnLoop(std::string_view data);
   void OnTcpClosedOnLoop(bool eof, absl::Status error);
   void CloseSocketOnLoop(bool graceful);
@@ -399,7 +412,7 @@ struct TcpWireStream::State : public std::enable_shared_from_this<State> {
   static void Notify(const std::shared_ptr<State>& state);
   static void Sender(const std::shared_ptr<State>& state);
   static void DeliverClaimed(const std::shared_ptr<State>& state,
-                             const data::WireMessage& message);
+                             data::WireMessage message);
   static void Receiver(const std::shared_ptr<State>& state);
   static void WatchTiming(const std::shared_ptr<State>& state);
   static void MarkActivity(const std::shared_ptr<State>& state);
@@ -444,6 +457,11 @@ struct TcpWireStream::State : public std::enable_shared_from_this<State> {
   std::string partial_frame;
   io::ReadBuffer read_scratch;
 
+  // Batched outbound byte buffer drained on io_loop in a single write syscall.
+  mutable thread::internal::SpinLock write_mu;
+  std::string staged_write_bytes ABSL_GUARDED_BY(write_mu);
+  bool write_flush_scheduled ABSL_GUARDED_BY(write_mu) = false;
+
   // Shared state protected by `mu`.
   absl::Time deadline ABSL_GUARDED_BY(mu);
   absl::Time last_activity ABSL_GUARDED_BY(mu) = absl::Now();
@@ -452,21 +470,31 @@ struct TcpWireStream::State : public std::enable_shared_from_this<State> {
   bool started ABSL_GUARDED_BY(mu) = false;
   bool open ABSL_GUARDED_BY(mu) = false;
   bool sending ABSL_GUARDED_BY(mu) = false;
-  bool peer_compact_envelopes ABSL_GUARDED_BY(mu) = true;
-  bool read_paused ABSL_GUARDED_BY(mu) = false;
+  bool write_in_flight ABSL_GUARDED_BY(mu) = false;
+  size_t send_batch_depth ABSL_GUARDED_BY(mu) = 0;
   bool finished ABSL_GUARDED_BY(mu) = false;
   bool done_called ABSL_GUARDED_BY(mu) = false;
+  std::atomic<size_t> outbound_waiters{0};
+  std::atomic<size_t> flush_waiters{0};
+  std::atomic<size_t> tcp_queued_bytes{0};
+  std::atomic<bool> recv_closed{false};
   TcpEnd local_end ABSL_GUARDED_BY(mu) = TcpEnd::kNone;
   TcpEnd local_end_sent ABSL_GUARDED_BY(mu) = TcpEnd::kNone;
   bool remote_half_closed ABSL_GUARDED_BY(mu) = false;
   bool remote_aborted ABSL_GUARDED_BY(mu) = false;
-  bool remote_tcp_eof ABSL_GUARDED_BY(mu) = false;
   absl::Status status ABSL_GUARDED_BY(mu);
   std::optional<data::ByteMap> trailers ABSL_GUARDED_BY(mu);
   std::deque<Outbound> outgoing ABSL_GUARDED_BY(mu);
-  std::deque<std::string> incoming ABSL_GUARDED_BY(mu);
-  size_t incoming_bytes ABSL_GUARDED_BY(mu) = 0;
-  size_t tcp_queued_bytes ABSL_GUARDED_BY(mu) = 0;
+
+  // Inbound receive queue decoupled from TX `mu` so OnRead/Receiver never
+  // contend with SendValidated/FlushWritesOnLoop. Lock order: mu -> incoming_mu.
+  mutable thread::Mutex incoming_mu;
+  bool peer_compact_envelopes ABSL_GUARDED_BY(incoming_mu) = true;
+  bool read_paused ABSL_GUARDED_BY(incoming_mu) = false;
+  bool remote_tcp_eof ABSL_GUARDED_BY(incoming_mu) = false;
+  bool incoming_finished ABSL_GUARDED_BY(incoming_mu) = false;
+  std::deque<std::string> incoming ABSL_GUARDED_BY(incoming_mu);
+  size_t incoming_bytes ABSL_GUARDED_BY(incoming_mu) = 0;
   const a11::SharedPromise<a11::Unit> startup_promise;
   const a11::Task startup_future;
   const a11::SharedPromise<a11::Unit> drain_promise;
@@ -557,28 +585,235 @@ void TcpWireStream::State::ScheduleFinishOffLoop(absl::Status error) {
 }
 
 void TcpWireStream::State::AccountWriteDrained(size_t drained_bytes) {
-  bool wake_outbound = false;
-  bool wake_flush = false;
-  {
-    thread::MutexLock lock(&mu);
-    const size_t before = tcp_queued_bytes;
-    tcp_queued_bytes = drained_bytes >= tcp_queued_bytes
-                           ? 0
-                           : tcp_queued_bytes - drained_bytes;
-    if (before >= tcp_options.write_high_water_bytes &&
-        tcp_queued_bytes <= tcp_options.write_low_water_bytes) {
-      wake_outbound = true;
-    }
-    if (tcp_queued_bytes == 0) {
-      wake_outbound = true;
-      wake_flush = true;
+  size_t before = tcp_queued_bytes.load(std::memory_order_relaxed);
+  size_t after = 0;
+  for (;;) {
+    after = drained_bytes >= before ? 0 : before - drained_bytes;
+    if (tcp_queued_bytes.compare_exchange_weak(before, after,
+                                               std::memory_order_acq_rel,
+                                               std::memory_order_relaxed)) {
+      break;
     }
   }
-  if (wake_outbound) {
+  const bool want_outbound =
+      outbound_waiters.load(std::memory_order_acquire) > 0 &&
+      ((before > tcp_options.write_low_water_bytes &&
+        after <= tcp_options.write_low_water_bytes) ||
+       after == 0);
+  const bool want_flush =
+      flush_waiters.load(std::memory_order_acquire) > 0 && after == 0;
+  if (!want_outbound && !want_flush) {
+    return;
+  }
+  {
+    // Take mu briefly so waiters testing tcp_queued_bytes under mu cannot miss
+    // the signal.
+    thread::MutexLock lock(&mu);
+  }
+  if (want_outbound) {
     outbound_cv.SignalAll();
   }
-  if (wake_flush) {
+  if (want_flush) {
     flush_cv.SignalAll();
+  }
+}
+
+absl::Status TcpWireStream::State::EnqueueWriteBytes(std::string bytes) {
+  if (bytes.empty()) {
+    return absl::OkStatus();
+  }
+  const size_t frame_bytes = bytes.size();
+  bool need_post = false;
+  {
+    thread::internal::SpinLockGuard lock(&write_mu);
+    if (staged_write_bytes.empty()) {
+      staged_write_bytes = std::move(bytes);
+    } else {
+      staged_write_bytes.append(bytes);
+    }
+    if (!write_flush_scheduled) {
+      write_flush_scheduled = true;
+      need_post = true;
+    }
+  }
+  if (!need_post) {
+    return absl::OkStatus();
+  }
+  const absl::Status posted = io_loop->Post(
+      [self = shared_from_this()]() { self->FlushWritesOnLoop(); });
+  if (!posted.ok()) {
+    size_t dropped_bytes = 0;
+    {
+      thread::internal::SpinLockGuard lock(&write_mu);
+      dropped_bytes = staged_write_bytes.size();
+      staged_write_bytes.clear();
+      write_flush_scheduled = false;
+    }
+    AccountWriteDrained(dropped_bytes > 0 ? dropped_bytes : frame_bytes);
+    return posted;
+  }
+  return absl::OkStatus();
+}
+
+void TcpWireStream::State::BeginSendBatch() {
+  thread::MutexLock lock(&mu);
+  ++send_batch_depth;
+}
+
+void TcpWireStream::State::EndSendBatch() {
+  std::optional<data::WireMessage> claimed_first;
+  bool wake_sender = false;
+  {
+    thread::MutexLock lock(&mu);
+    if (send_batch_depth > 0) {
+      --send_batch_depth;
+    }
+    if (send_batch_depth == 0 && !finished && !sending && !write_in_flight &&
+        !outgoing.empty()) {
+      if (started && open && outgoing.front().end == TcpEnd::kNone &&
+          tcp_queued_bytes.load(std::memory_order_acquire) <
+              tcp_options.write_high_water_bytes) {
+        sending = true;
+        write_in_flight = true;
+        claimed_first = std::move(outgoing.front().message);
+        outgoing.pop_front();
+      } else {
+        wake_sender = true;
+      }
+    }
+  }
+  if (claimed_first.has_value()) {
+    DeliverClaimed(shared_from_this(), std::move(*claimed_first));
+  } else if (wake_sender) {
+    outbound_cv.SignalAll();
+  }
+}
+
+void TcpWireStream::State::FlushWritesOnLoop() {
+  const std::shared_ptr<State> self = shared_from_this();
+  absl::InlinedVector<Outbound, 32> to_merge;
+  for (;;) {
+    std::string batch;
+    {
+      thread::internal::SpinLockGuard lock(&write_mu);
+      if (!staged_write_bytes.empty()) {
+        batch.swap(staged_write_bytes);
+      }
+    }
+    if (!batch.empty()) {
+      WriteBytesOnLoop(std::move(batch));
+      continue;
+    }
+
+    std::optional<data::WireMessage> next_msg;
+    to_merge.clear();
+    bool wake_sender = false;
+    bool wake_flush = false;
+    bool retry_staged = false;
+    {
+      thread::MutexLock lock(&mu);
+      if (!finished && started && open && !sending && send_batch_depth == 0 &&
+          !outgoing.empty() && outgoing.front().end == TcpEnd::kNone &&
+          tcp_queued_bytes.load(std::memory_order_acquire) <
+              tcp_options.write_high_water_bytes) {
+        sending = true;
+        next_msg.emplace(std::move(outgoing.front().message));
+        outgoing.pop_front();
+        size_t approx = next_msg->ApproxBytes();
+        while (approx < kMergeCeilingBytes && !outgoing.empty()) {
+          const Outbound& peek = outgoing.front();
+          if (peek.end != TcpEnd::kNone ||
+              peek.message.headers != next_msg->headers) {
+            break;
+          }
+          const size_t addition = peek.message.ApproxBytes();
+          if (approx + addition > kMergeCeilingBytes) {
+            break;
+          }
+          approx += addition;
+          to_merge.push_back(std::move(outgoing.front()));
+          outgoing.pop_front();
+        }
+      } else {
+        thread::internal::SpinLockGuard wlock(&write_mu);
+        if (!staged_write_bytes.empty()) {
+          retry_staged = true;
+        } else {
+          write_flush_scheduled = false;
+          if (!sending) {
+            write_in_flight = false;
+          }
+          wake_sender =
+              !finished && !sending && !write_in_flight && !outgoing.empty() &&
+              (send_batch_depth == 0 || outgoing.front().end != TcpEnd::kNone);
+          wake_flush = flush_waiters.load(std::memory_order_acquire) > 0 &&
+                       !sending && !write_in_flight && outgoing.empty() &&
+                       tcp_queued_bytes.load(std::memory_order_acquire) == 0;
+        }
+      }
+    }
+    if (retry_staged) {
+      continue;
+    }
+    if (next_msg.has_value()) {
+      if (!to_merge.empty()) {
+        size_t extra_frags = 0;
+        size_t extra_actions = 0;
+        for (const Outbound& m : to_merge) {
+          extra_frags += m.message.node_fragments.size();
+          extra_actions += m.message.actions.size();
+        }
+        if (extra_frags > 0) {
+          next_msg->node_fragments.reserve(next_msg->node_fragments.size() +
+                                           extra_frags);
+        }
+        if (extra_actions > 0) {
+          next_msg->actions.reserve(next_msg->actions.size() + extra_actions);
+        }
+        for (Outbound& m : to_merge) {
+          auto& fragments = next_msg->node_fragments;
+          fragments.insert(
+              fragments.end(),
+              std::make_move_iterator(m.message.node_fragments.begin()),
+              std::make_move_iterator(m.message.node_fragments.end()));
+          auto& actions = next_msg->actions;
+          actions.insert(actions.end(),
+                         std::make_move_iterator(m.message.actions.begin()),
+                         std::make_move_iterator(m.message.actions.end()));
+        }
+        to_merge.clear();
+      }
+      absl::StatusOr<std::string> framed = EncodeFramed(self, *next_msg);
+      const size_t frame_bytes = framed.ok() ? framed->size() : 0;
+      if (framed.ok()) {
+        tcp_queued_bytes.fetch_add(frame_bytes, std::memory_order_acq_rel);
+      }
+      {
+        thread::MutexLock lock(&mu);
+        sending = false;
+        if (!framed.ok()) {
+          write_in_flight = false;
+        }
+      }
+      if (!framed.ok()) {
+        {
+          thread::internal::SpinLockGuard wlock(&write_mu);
+          write_flush_scheduled = false;
+        }
+        ScheduleFinishOffLoop(framed.status());
+        return;
+      }
+      MarkActivity(self);
+      WriteBytesOnLoop(std::move(*framed));
+      continue;
+    }
+    if (wake_sender) {
+      outbound_cv.SignalAll();
+    }
+    if (wake_flush) {
+      flush_cv.SignalAll();
+    }
+    return;
   }
 }
 
@@ -740,7 +975,7 @@ void TcpWireStream::State::OnTcpBytesOnLoop(std::string_view data) {
     }
     peer_preface_done = true;
     {
-      thread::MutexLock lock(&mu);
+      thread::MutexLock lock(&incoming_mu);
       peer_compact_envelopes = (mode == 0x01);
     }
   }
@@ -817,16 +1052,13 @@ void TcpWireStream::State::OnTcpBytesOnLoop(std::string_view data) {
 
   bool pause_read = false;
   {
-    thread::MutexLock lock(&mu);
-    if (finished) {
+    thread::MutexLock lock(&incoming_mu);
+    if (incoming_finished) {
       return;
     }
     for (std::string& frame : completed) {
       incoming_bytes += frame.size();
       incoming.push_back(std::move(frame));
-    }
-    if (options.message_timeout != absl::InfiniteDuration()) {
-      last_activity = absl::Now();
     }
     if (!read_paused &&
         (incoming.size() >= options.max_buffered_incoming_messages ||
@@ -834,6 +1066,10 @@ void TcpWireStream::State::OnTcpBytesOnLoop(std::string_view data) {
       read_paused = true;
       pause_read = true;
     }
+  }
+  if (options.message_timeout != absl::InfiniteDuration()) {
+    thread::MutexLock lock(&mu);
+    last_activity = absl::Now();
   }
   if (pause_read && tcp_box != nullptr) {
     (void)uv_read_stop(reinterpret_cast<uv_stream_t*>(&tcp_box->handle));
@@ -845,7 +1081,7 @@ void TcpWireStream::State::OnTcpClosedOnLoop(bool eof, absl::Status error) {
   CloseSocketOnLoop(/*graceful=*/false);
   if (eof) {
     {
-      thread::MutexLock lock(&mu);
+      thread::MutexLock lock(&incoming_mu);
       remote_tcp_eof = true;
     }
     incoming_cv.SignalAll();
@@ -865,10 +1101,7 @@ void TcpWireStream::State::BeginAcceptedOnLoop() {
     preface_sent = true;
     std::string preface(tcp_options.compact_envelopes ? kTcpPrefaceCompact
                                                       : kTcpPrefaceMsgpack);
-    {
-      thread::MutexLock lock(&mu);
-      tcp_queued_bytes += preface.size();
-    }
+    tcp_queued_bytes.fetch_add(preface.size(), std::memory_order_acq_rel);
     WriteBytesOnLoop(std::move(preface));
   }
   if (socket_closed) {
@@ -905,10 +1138,8 @@ void TcpWireStream::State::OnConnectComplete(uv_connect_t* absl_nonnull raw_req,
     std::string preface(state->tcp_options.compact_envelopes
                             ? kTcpPrefaceCompact
                             : kTcpPrefaceMsgpack);
-    {
-      thread::MutexLock lock(&state->mu);
-      state->tcp_queued_bytes += preface.size();
-    }
+    state->tcp_queued_bytes.fetch_add(preface.size(),
+                                      std::memory_order_acq_rel);
     state->WriteBytesOnLoop(std::move(preface));
   }
   if (state->socket_closed) {
@@ -1015,10 +1246,16 @@ absl::StatusOr<std::string> TcpWireStream::State::EncodeFramed(
     const std::shared_ptr<State>& state, const data::WireMessage& message) {
   std::string frame(kFrameHeaderBytes, '\0');
   if (state->tcp_options.compact_envelopes) {
-    ABSL_RETURN_IF_ERROR(state->compact_encoder.EncodeInto(message, &frame));
+    ABSL_RETURN_IF_ERROR(
+        state->compact_encoder.EncodeIntoValidated(message, &frame));
   } else {
-    ABSL_ASSIGN_OR_RETURN(std::string encoded, message.ToMsgpack());
-    frame.append(encoded);
+    A11_CREATE_OR_RETURN(auto writer, data::MsgpackWriter::Create());
+    const size_t encoded_size = message.EncodedMsgpackSize();
+    if (!writer->Reserve(encoded_size)) {
+      return absl::OutOfRangeError("MessagePack record is too large");
+    }
+    ABSL_RETURN_IF_ERROR(message.ToMsgpackInto(&*writer));
+    frame.append(writer->TakeBytes());
   }
   const size_t payload_size = frame.size() - kFrameHeaderBytes;
   if (payload_size >
@@ -1032,37 +1269,157 @@ absl::StatusOr<std::string> TcpWireStream::State::EncodeFramed(
 }
 
 void TcpWireStream::State::DeliverClaimed(const std::shared_ptr<State>& state,
-                                          const data::WireMessage& message) {
+                                          data::WireMessage current) {
   absl::Status failure;
-  absl::StatusOr<std::string> framed = EncodeFramed(state, message);
-  if (!framed.ok()) {
-    failure = framed.status();
-  } else {
-    const size_t frame_bytes = framed->size();
+  std::string framed_batch;
+  auto append_message = [&](const data::WireMessage& msg) -> absl::Status {
+    const size_t start = framed_batch.size();
+    framed_batch.append(kFrameHeaderBytes, '\0');
+    if (state->tcp_options.compact_envelopes) {
+      ABSL_RETURN_IF_ERROR(
+          state->compact_encoder.EncodeIntoValidated(msg, &framed_batch));
+    } else {
+      A11_CREATE_OR_RETURN(auto writer, data::MsgpackWriter::Create());
+      const size_t encoded_size = msg.EncodedMsgpackSize();
+      if (!writer->Reserve(encoded_size)) {
+        return absl::OutOfRangeError("MessagePack record is too large");
+      }
+      ABSL_RETURN_IF_ERROR(msg.ToMsgpackInto(&*writer));
+      framed_batch.append(writer->TakeBytes());
+    }
+    const size_t payload_size = framed_batch.size() - start - kFrameHeaderBytes;
+    if (payload_size >
+        std::numeric_limits<std::uint32_t>::max() - kFrameHeaderBytes) {
+      return absl::OutOfRangeError("Encoded WireMessage exceeds uint32 length");
+    }
+    io::StoreBigEndian<std::uint32_t>(
+        std::span<char>(framed_batch.data() + start, kFrameHeaderBytes),
+        static_cast<std::uint32_t>(payload_size));
+    return absl::OkStatus();
+  };
+
+  auto merge_queued = [&](data::WireMessage* absl_nonnull target) {
+    size_t approximate = target->ApproxBytes();
+    if (approximate >= kMergeCeilingBytes) {
+      return;
+    }
+    absl::InlinedVector<Outbound, 32> extra;
     {
       thread::MutexLock lock(&state->mu);
-      state->tcp_queued_bytes += frame_bytes;
+      if (state->finished || state->outgoing.empty()) {
+        return;
+      }
+      while (!state->outgoing.empty()) {
+        const Outbound& next = state->outgoing.front();
+        if (next.end != TcpEnd::kNone ||
+            next.message.headers != target->headers) {
+          break;
+        }
+        const size_t addition = next.message.ApproxBytes();
+        if (approximate + addition > kMergeCeilingBytes) {
+          break;
+        }
+        approximate += addition;
+        extra.push_back(std::move(state->outgoing.front()));
+        state->outgoing.pop_front();
+      }
     }
-    const absl::Status posted =
-        state->io_loop->Post([state, bytes = std::move(*framed)]() mutable {
-          state->WriteBytesOnLoop(std::move(bytes));
-        });
-    if (!posted.ok()) {
-      state->AccountWriteDrained(frame_bytes);
-      failure = posted;
+    if (extra.empty()) {
+      return;
     }
+    size_t extra_frags = 0;
+    size_t extra_actions = 0;
+    for (const Outbound& m : extra) {
+      extra_frags += m.message.node_fragments.size();
+      extra_actions += m.message.actions.size();
+    }
+    if (extra_frags > 0) {
+      target->node_fragments.reserve(target->node_fragments.size() +
+                                     extra_frags);
+    }
+    if (extra_actions > 0) {
+      target->actions.reserve(target->actions.size() + extra_actions);
+    }
+    for (Outbound& merged : extra) {
+      auto& fragments = target->node_fragments;
+      fragments.insert(
+          fragments.end(),
+          std::make_move_iterator(merged.message.node_fragments.begin()),
+          std::make_move_iterator(merged.message.node_fragments.end()));
+      auto& actions = target->actions;
+      actions.insert(actions.end(),
+                     std::make_move_iterator(merged.message.actions.begin()),
+                     std::make_move_iterator(merged.message.actions.end()));
+    }
+  };
+
+  for (int pass = 0; pass < 4; ++pass) {
+    merge_queued(&current);
+    failure = append_message(current);
+    if (!failure.ok()) {
+      break;
+    }
+    if (framed_batch.size() >= kMergeCeilingBytes || pass >= 3) {
+      break;
+    }
+    std::optional<data::WireMessage> next_msg;
+    {
+      thread::MutexLock lock(&state->mu);
+      if (!state->finished && !state->outgoing.empty() &&
+          state->outgoing.front().end == TcpEnd::kNone &&
+          state->tcp_queued_bytes.load(std::memory_order_acquire) +
+                  framed_batch.size() <
+              state->tcp_options.write_high_water_bytes) {
+        next_msg = std::move(state->outgoing.front().message);
+        state->outgoing.pop_front();
+      }
+    }
+    if (!next_msg.has_value()) {
+      break;
+    }
+    current = std::move(*next_msg);
+  }
+  if (failure.ok() && !framed_batch.empty()) {
+    state->tcp_queued_bytes.fetch_add(framed_batch.size(),
+                                      std::memory_order_acq_rel);
+    {
+      thread::MutexLock lock(&state->mu);
+      state->sending = false;
+    }
+    failure = state->EnqueueWriteBytes(std::move(framed_batch));
+    if (!failure.ok()) {
+      {
+        thread::MutexLock lock(&state->mu);
+        state->write_in_flight = false;
+      }
+      a11::Schedule([state, failure = std::move(failure)]() mutable {
+        Finish(state, std::move(failure));
+      });
+      return;
+    }
+    MarkActivity(state);
+    return;
   }
 
   bool wake_outbound = false;
+  bool wake_flush = false;
   {
     thread::MutexLock lock(&state->mu);
     state->sending = false;
-    wake_outbound = !state->outgoing.empty();
+    state->write_in_flight = false;
+    wake_outbound = !state->outgoing.empty() &&
+                    (state->send_batch_depth == 0 ||
+                     state->outgoing.front().end != TcpEnd::kNone);
+    wake_flush = state->flush_waiters.load(std::memory_order_acquire) > 0 &&
+                 state->outgoing.empty() &&
+                 state->tcp_queued_bytes.load(std::memory_order_acquire) == 0;
   }
   if (wake_outbound) {
     state->outbound_cv.SignalAll();
   }
-  state->flush_cv.SignalAll();
+  if (wake_flush) {
+    state->flush_cv.SignalAll();
+  }
   if (!failure.ok()) {
     a11::Schedule([state, failure = std::move(failure)]() mutable {
       Finish(state, std::move(failure));
@@ -1083,15 +1440,21 @@ void TcpWireStream::State::Sender(const std::shared_ptr<State>& state) {
 
     ~Claim() {
       bool wake_outbound = false;
+      bool wake_flush = false;
       {
         thread::MutexLock lock(&state_->mu);
         state_->sending = false;
         wake_outbound = !state_->outgoing.empty();
+        wake_flush =
+            state_->flush_waiters.load(std::memory_order_acquire) > 0 &&
+            state_->tcp_queued_bytes.load(std::memory_order_acquire) == 0;
       }
       if (wake_outbound) {
         state_->outbound_cv.SignalAll();
       }
-      state_->flush_cv.SignalAll();
+      if (wake_flush) {
+        state_->flush_cv.SignalAll();
+      }
     }
 
    private:
@@ -1102,24 +1465,30 @@ void TcpWireStream::State::Sender(const std::shared_ptr<State>& state) {
     Outbound outbound;
     {
       thread::MutexLock lock(&state->mu);
+      state->outbound_waiters.fetch_add(1, std::memory_order_acq_rel);
       while (!state->finished &&
              !(state->started && state->open && !state->outgoing.empty() &&
-               !state->sending)) {
+               !state->sending && !state->write_in_flight &&
+               (state->send_batch_depth == 0 ||
+                state->outgoing.front().end != TcpEnd::kNone))) {
         state->outbound_cv.Wait(&state->mu);
       }
+      state->outbound_waiters.fetch_sub(1, std::memory_order_acq_rel);
       if (state->finished) {
         return;
       }
       // Outbound write backpressure: wait for the socket queue to drop to the
       // low watermark before encoding and posting additional non-abort frames.
       if (state->outgoing.front().end != TcpEnd::kAbort &&
-          state->tcp_queued_bytes >=
+          state->tcp_queued_bytes.load(std::memory_order_acquire) >=
               state->tcp_options.write_high_water_bytes) {
+        state->outbound_waiters.fetch_add(1, std::memory_order_acq_rel);
         while (!state->finished &&
-               state->tcp_queued_bytes >
+               state->tcp_queued_bytes.load(std::memory_order_acquire) >
                    state->tcp_options.write_low_water_bytes) {
           state->outbound_cv.Wait(&state->mu);
         }
+        state->outbound_waiters.fetch_sub(1, std::memory_order_acq_rel);
         continue;
       }
       outbound = std::move(state->outgoing.front());
@@ -1164,16 +1533,9 @@ void TcpWireStream::State::Sender(const std::shared_ptr<State>& state) {
         return;
       }
       const size_t frame_bytes = framed->size();
-      {
-        thread::MutexLock lock(&state->mu);
-        state->tcp_queued_bytes += frame_bytes;
-      }
-      const absl::Status posted =
-          state->io_loop->Post([state, bytes = std::move(*framed)]() mutable {
-            state->WriteBytesOnLoop(std::move(bytes));
-          });
+      state->tcp_queued_bytes.fetch_add(frame_bytes, std::memory_order_acq_rel);
+      const absl::Status posted = state->EnqueueWriteBytes(std::move(*framed));
       if (!posted.ok()) {
-        state->AccountWriteDrained(frame_bytes);
         Finish(state, posted);
         return;
       }
@@ -1182,9 +1544,12 @@ void TcpWireStream::State::Sender(const std::shared_ptr<State>& state) {
     if (outbound.end != TcpEnd::kNone) {
       {
         thread::MutexLock lock(&state->mu);
-        while (!state->finished && state->tcp_queued_bytes > 0) {
+        state->outbound_waiters.fetch_add(1, std::memory_order_acq_rel);
+        while (!state->finished &&
+               state->tcp_queued_bytes.load(std::memory_order_acquire) > 0) {
           state->outbound_cv.Wait(&state->mu);
         }
+        state->outbound_waiters.fetch_sub(1, std::memory_order_acq_rel);
         if (state->finished) {
           return;
         }
@@ -1204,32 +1569,31 @@ void TcpWireStream::State::Receiver(const std::shared_ptr<State>& state) {
       std::max<size_t>(1, state->options.max_buffered_incoming_messages / 2);
   const size_t low_bytes =
       std::max<size_t>(1, state->options.max_buffered_incoming_bytes / 2);
+  std::deque<std::string> batch;
+  OnMessage callback;
+  {
+    thread::MutexLock lock(&state->mu);
+    callback = state->on_message;
+  }
 
   while (true) {
-    std::string bytes;
     bool use_compact = true;
     bool resume_read = false;
     bool eof_without_data = false;
-    bool expected_eof = false;
     {
-      thread::MutexLock lock(&state->mu);
-      while (state->incoming.empty() && !state->finished &&
+      thread::MutexLock lock(&state->incoming_mu);
+      while (state->incoming.empty() && !state->incoming_finished &&
              !state->remote_tcp_eof) {
-        state->incoming_cv.Wait(&state->mu);
+        state->incoming_cv.Wait(&state->incoming_mu);
       }
-      if (state->finished) {
+      if (state->incoming_finished) {
         return;
       }
       if (state->incoming.empty() && state->remote_tcp_eof) {
         eof_without_data = true;
-        expected_eof = state->remote_aborted ||
-                       state->local_end_sent == TcpEnd::kAbort ||
-                       (state->local_end_sent == TcpEnd::kHalfClose &&
-                        state->remote_half_closed);
       } else {
-        bytes = std::move(state->incoming.front());
-        state->incoming.pop_front();
-        state->incoming_bytes -= bytes.size();
+        batch.swap(state->incoming);
+        state->incoming_bytes = 0;
         use_compact = state->peer_compact_envelopes;
         if (state->read_paused && state->incoming.size() < low_messages &&
             state->incoming_bytes < low_bytes) {
@@ -1239,6 +1603,17 @@ void TcpWireStream::State::Receiver(const std::shared_ptr<State>& state) {
       }
     }
     if (eof_without_data) {
+      bool expected_eof = false;
+      {
+        thread::MutexLock lock(&state->mu);
+        if (state->finished) {
+          return;
+        }
+        expected_eof = state->remote_aborted ||
+                       state->local_end_sent == TcpEnd::kAbort ||
+                       (state->local_end_sent == TcpEnd::kHalfClose &&
+                        state->remote_half_closed);
+      }
       if (!expected_eof) {
         Finish(state, absl::UnavailableError(
                           "TCP peer closed before A11 termination"));
@@ -1251,8 +1626,8 @@ void TcpWireStream::State::Receiver(const std::shared_ptr<State>& state) {
       (void)state->io_loop->Post([state]() {
         bool still_unpaused = false;
         {
-          thread::MutexLock lock(&state->mu);
-          still_unpaused = !state->finished && !state->read_paused;
+          thread::MutexLock lock(&state->incoming_mu);
+          still_unpaused = !state->incoming_finished && !state->read_paused;
         }
         if (still_unpaused) {
           state->StartReadingOnLoop();
@@ -1260,76 +1635,116 @@ void TcpWireStream::State::Receiver(const std::shared_ptr<State>& state) {
       });
     }
 
-    absl::StatusOr<data::WireMessage> message =
-        use_compact ? state->compact_decoder.Decode(bytes)
-                    : data::WireMessage::FromMsgpack(bytes);
-    if (!message.ok()) {
-      ForceAbort(state, message.status());
-      continue;
-    }
-    MarkActivity(state);
-    if (!data::IsHalfCloseMessage(*message)) {
-      OnMessage callback;
-      bool invalid = false;
-      {
-        thread::MutexLock lock(&state->mu);
-        invalid = state->remote_half_closed || state->remote_aborted;
-        callback = state->on_message;
+    const bool can_batch_actions = batch.size() > 1;
+    bool batching_sends = false;
+    size_t processed_in_batch = 0;
+    while (!batch.empty()) {
+      std::string bytes = std::move(batch.front());
+      batch.pop_front();
+      absl::StatusOr<data::WireMessage> message =
+          use_compact ? state->compact_decoder.Decode(bytes)
+                      : data::WireMessage::FromMsgpack(bytes);
+      if (!message.ok()) {
+        if (batching_sends) {
+          state->EndSendBatch();
+          batching_sends = false;
+        }
+        ForceAbort(state, message.status());
+        batch.clear();
+        break;
       }
-      if (invalid) {
-        ForceAbort(state, absl::FailedPreconditionError(
-                              "Peer sent data after a terminal message"));
+      MarkActivity(state);
+      if (!data::IsHalfCloseMessage(*message)) {
+        if (state->recv_closed.load(std::memory_order_acquire)) {
+          if (batching_sends) {
+            state->EndSendBatch();
+            batching_sends = false;
+          }
+          ForceAbort(state, absl::FailedPreconditionError(
+                                "Peer sent data after a terminal message"));
+          batch.clear();
+          break;
+        }
+        if (can_batch_actions && !message->actions.empty()) {
+          if (!batching_sends) {
+            state->BeginSendBatch();
+            batching_sends = true;
+            processed_in_batch = 0;
+          }
+        } else if (batching_sends) {
+          state->EndSendBatch();
+          batching_sends = false;
+          processed_in_batch = 0;
+        }
+        const absl::Status callback_status =
+            callback(std::move(*message)).Await().status();
+        if (!callback_status.ok()) {
+          if (batching_sends) {
+            state->EndSendBatch();
+            batching_sends = false;
+          }
+          ForceAbort(state, callback_status);
+          batch.clear();
+          break;
+        }
+        if (batching_sends && ++processed_in_batch >= 32) {
+          processed_in_batch = 0;
+          state->EndSendBatch();
+          batching_sends = false;
+        }
         continue;
       }
-      const absl::Status callback_status =
-          callback(std::move(*message)).Await().status();
-      if (!callback_status.ok()) {
-        ForceAbort(state, callback_status);
-      }
-      continue;
-    }
 
-    absl::StatusOr<data::ByteMap> headers =
-        NormalizeWireHeaders(std::move(message->headers));
-    if (!headers.ok()) {
-      ForceAbort(state, headers.status());
-      continue;
-    }
-    const auto abort_it = headers->find(kAbortStatusHeader);
-    if (abort_it != headers->end()) {
-      absl::StatusOr<absl::Status> decoded =
-          data::UnpackStatus(abort_it->second);
-      absl::Status remote_status = decoded.ok() ? *decoded : decoded.status();
-      if (remote_status.ok()) {
-        remote_status =
-            absl::AbortedError(std::string(remote_status.message()));
+      if (batching_sends) {
+        state->EndSendBatch();
+        batching_sends = false;
+      }
+      absl::StatusOr<data::ByteMap> headers =
+          NormalizeWireHeaders(std::move(message->headers));
+      if (!headers.ok()) {
+        ForceAbort(state, headers.status());
+        batch.clear();
+        break;
+      }
+      const auto abort_it = headers->find(kAbortStatusHeader);
+      if (abort_it != headers->end()) {
+        absl::StatusOr<absl::Status> decoded =
+            data::UnpackStatus(abort_it->second);
+        absl::Status remote_status = decoded.ok() ? *decoded : decoded.status();
+        if (remote_status.ok()) {
+          remote_status =
+              absl::AbortedError(std::string(remote_status.message()));
+        }
+        {
+          thread::MutexLock lock(&state->mu);
+          state->remote_aborted = true;
+          state->recv_closed.store(true, std::memory_order_release);
+          state->trailers.reset();
+          if (state->status.ok()) {
+            state->status = remote_status;
+          }
+        }
+        Finish(state);
+        return;
       }
       {
         thread::MutexLock lock(&state->mu);
-        state->remote_aborted = true;
-        state->trailers.reset();
-        if (state->status.ok()) {
-          state->status = remote_status;
-        }
+        state->remote_half_closed = true;
+        state->recv_closed.store(true, std::memory_order_release);
+        state->trailers = std::move(*headers);
       }
-      Finish(state);
+      const absl::Status callback_status =
+          callback(std::nullopt).Await().status();
+      if (!callback_status.ok()) {
+        ForceAbort(state, callback_status);
+      } else {
+        MaybeFinish(state);
+      }
       return;
     }
-    OnMessage callback;
-    {
-      thread::MutexLock lock(&state->mu);
-      state->remote_half_closed = true;
-      state->trailers = std::move(*headers);
-      callback = state->on_message;
+    if (batching_sends) {
+      state->EndSendBatch();
     }
-    const absl::Status callback_status =
-        callback(std::nullopt).Await().status();
-    if (!callback_status.ok()) {
-      ForceAbort(state, callback_status);
-    } else {
-      MaybeFinish(state);
-    }
-    return;
   }
 }
 
@@ -1449,12 +1864,17 @@ void TcpWireStream::State::Finish(const std::shared_ptr<State>& state,
       return;
     }
     state->finished = true;
+    state->recv_closed.store(true, std::memory_order_release);
     if (terminal_error.has_value() && state->status.ok()) {
       state->status = *terminal_error;
     }
     graceful_close = !terminal_error.has_value() && state->status.ok();
-    state->incoming.clear();
-    state->incoming_bytes = 0;
+    {
+      thread::MutexLock in_lock(&state->incoming_mu);
+      state->incoming_finished = true;
+      state->incoming.clear();
+      state->incoming_bytes = 0;
+    }
     if (!state->done_called && state->on_done) {
       state->done_called = true;
       callback = state->on_done;
@@ -1513,14 +1933,19 @@ TcpWireStream::~TcpWireStream() {
     thread::MutexLock lock(&state_->mu);
     if (!state_->finished) {
       state_->finished = true;
+      state_->recv_closed.store(true, std::memory_order_release);
       if (state_->status.ok()) {
         state_->status = absl::CancelledError(
             "TcpWireStream released without an explicit close");
       }
       state_->on_message = {};
       state_->on_done = {};
-      state_->incoming.clear();
-      state_->incoming_bytes = 0;
+      {
+        thread::MutexLock in_lock(&state_->incoming_mu);
+        state_->incoming_finished = true;
+        state_->incoming.clear();
+        state_->incoming_bytes = 0;
+      }
       need_close = true;
     }
   }
@@ -1533,6 +1958,10 @@ TcpWireStream::~TcpWireStream() {
 
 absl::Status TcpWireStream::Send(data::WireMessage message) {
   ABSL_RETURN_IF_ERROR(message.Validate());
+  return SendValidated(std::move(message));
+}
+
+absl::Status TcpWireStream::SendValidated(data::WireMessage message) {
   bool claimed = false;
   TcpEnd end = TcpEnd::kNone;
   if (data::IsHalfCloseMessage(message)) {
@@ -1544,6 +1973,8 @@ absl::Status TcpWireStream::Send(data::WireMessage message) {
               : TcpEnd::kHalfClose;
   }
   bool queued = false;
+  bool wake_sender = false;
+  bool expired = false;
   {
     thread::MutexLock lock(&state_->mu);
     if (state_->remote_aborted) {
@@ -1553,8 +1984,9 @@ absl::Status TcpWireStream::Send(data::WireMessage message) {
       return absl::FailedPreconditionError(
           "This endpoint has already terminated");
     }
-    if (state_->deadline <= absl::Now()) {
-      // Abort after releasing the mutex.
+    if (state_->deadline != absl::InfiniteFuture() &&
+        state_->deadline <= absl::Now()) {
+      expired = true;
     } else {
       state_->local_end = end;
       if (end == TcpEnd::kAbort) {
@@ -1569,32 +2001,41 @@ absl::Status TcpWireStream::Send(data::WireMessage message) {
               absl::StrCat(message.node_fragments.size())},
              {"a11.wire.bytes", absl::StrCat(message.ApproxBytes())}});
       }
-      if (end == TcpEnd::kNone && state_->outgoing.empty() &&
-          !state_->sending && state_->started && state_->open &&
-          state_->tcp_queued_bytes <
+      if (end == TcpEnd::kNone && state_->send_batch_depth == 0 &&
+          state_->outgoing.empty() && !state_->sending &&
+          !state_->write_in_flight && state_->started && state_->open &&
+          state_->tcp_queued_bytes.load(std::memory_order_acquire) <
               state_->tcp_options.write_high_water_bytes) {
         state_->sending = true;
+        state_->write_in_flight = true;
         claimed = true;
       } else {
         state_->outgoing.push_back(
             State::Outbound{.message = std::move(message), .end = end});
         queued = true;
+        wake_sender = !state_->sending && !state_->write_in_flight &&
+                      (state_->send_batch_depth == 0 || end != TcpEnd::kNone);
       }
     }
   }
   if (claimed) {
     // NOLINTNEXTLINE(bugprone-use-after-move)
-    State::DeliverClaimed(state_, message);
+    State::DeliverClaimed(state_, std::move(message));
     return absl::OkStatus();
   }
   if (queued) {
-    state_->outbound_cv.SignalAll();
+    if (wake_sender) {
+      state_->outbound_cv.SignalAll();
+    }
     return absl::OkStatus();
   }
-  State::ForceAbort(state_,
-                    absl::DeadlineExceededError("WireStream deadline exceeded"),
-                    /*can_communicate=*/false);
-  return absl::FailedPreconditionError("WireStream deadline exceeded");
+  if (expired) {
+    State::ForceAbort(
+        state_, absl::DeadlineExceededError("WireStream deadline exceeded"),
+        /*can_communicate=*/false);
+    return absl::FailedPreconditionError("WireStream deadline exceeded");
+  }
+  return absl::OkStatus();
 }
 
 a11::Task TcpWireStream::Start(OnMessage on_message, OnDone on_done) {
@@ -1698,13 +2139,16 @@ a11::Task TcpWireStream::FlushOutgoingMessages() {
     if (!state->started) {
       return absl::FailedPreconditionError("WireStream has not started");
     }
+    state->flush_waiters.fetch_add(1, std::memory_order_acq_rel);
     const thread::WaitResult waited =
         state->flush_cv.WaitUntil(&state->mu, [&]() {
           state->mu.AssertHeld();
           return state->finished ||
-                 (!state->sending && state->outgoing.empty() &&
-                  state->tcp_queued_bytes == 0);
+                 (!state->sending && !state->write_in_flight &&
+                  state->outgoing.empty() &&
+                  state->tcp_queued_bytes.load(std::memory_order_acquire) == 0);
         });
+    state->flush_waiters.fetch_sub(1, std::memory_order_acq_rel);
     if (waited == thread::WaitResult::kCancelled) {
       return absl::CancelledError("WireStream flush waiter cancelled");
     }
@@ -1798,6 +2242,14 @@ void* absl_nullable TcpWireStream::GetImpl() const {
 
 bool TcpWireStream::compact_envelopes() const {
   return state_->tcp_options.compact_envelopes;
+}
+
+void TcpWireStream::BeginSendBatch() {
+  state_->BeginSendBatch();
+}
+
+void TcpWireStream::EndSendBatch() {
+  state_->EndSendBatch();
 }
 
 // --- TcpWireServer ---

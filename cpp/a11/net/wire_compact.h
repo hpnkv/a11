@@ -75,6 +75,10 @@ class CompactWireEncoder {
   absl::Status EncodeInto(const data::WireMessage& message,
                           std::string* absl_nonnull output);
 
+  /// Same as EncodeInto(), for callers that have already validated @p message.
+  absl::Status EncodeIntoValidated(const data::WireMessage& message,
+                                   std::string* absl_nonnull output);
+
   /// Resets both dynamic dictionaries to their initial empty state.
   void Reset();
 

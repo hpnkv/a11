@@ -269,38 +269,37 @@ struct ChunkStoreReader::LogicalState final : public LogicalChunkStoreReader {
           }
         })
         .IgnoreError();
-    const absl::Time deadline = timeout == absl::InfiniteDuration()
-                                    ? absl::InfiniteFuture()
-                                    : absl::Now() + timeout;
-    reader->Next(timeout).OnReady(
-        [self = SharedSelf(), completion = std::move(completion),
-         deadline](const absl::StatusOr<NextResult>& next) mutable {
-          ReadyResult accepted;
-          std::shared_ptr<ChunkStoreReader> retired;
-          {
-            thread::MutexLock lock(&self->mu);
-            accepted = self->ApplySingleRootResult(next, &retired);
-          }
-          if (retired != nullptr) {
-            retired->Cancel();
-          }
-          if (accepted.has_value()) {
-            completion.SetResult(*std::move(accepted)).IgnoreError();
-            return;
-          }
-          auto followed = a11::Submit<NextResult>([self, deadline] {
-            const absl::Duration remaining =
-                deadline == absl::InfiniteFuture()
-                    ? absl::InfiniteDuration()
-                    : std::max(absl::ZeroDuration(), deadline - absl::Now());
-            return self->NextBlocking(remaining);
-          });
-          followed.OnReady(
-              [completion = std::move(completion)](
-                  const absl::StatusOr<NextResult>& value) mutable {
-                completion.SetResult(value).IgnoreError();
-              });
-        });
+    reader->NextDirect(timeout, [self = SharedSelf(),
+                                 completion = std::move(completion), timeout](
+                                    absl::StatusOr<NextResult> next) mutable {
+      ReadyResult accepted;
+      std::shared_ptr<ChunkStoreReader> retired;
+      {
+        thread::MutexLock lock(&self->mu);
+        accepted = self->ApplySingleRootResult(std::move(next), &retired);
+      }
+      if (retired != nullptr) {
+        retired->Cancel();
+      }
+      if (accepted.has_value()) {
+        completion.SetResult(*std::move(accepted)).IgnoreError();
+        return;
+      }
+      const absl::Time deadline = timeout == absl::InfiniteDuration()
+                                      ? absl::InfiniteFuture()
+                                      : absl::Now() + timeout;
+      auto followed = a11::Submit<NextResult>([self, deadline] {
+        const absl::Duration remaining =
+            deadline == absl::InfiniteFuture()
+                ? absl::InfiniteDuration()
+                : std::max(absl::ZeroDuration(), deadline - absl::Now());
+        return self->NextBlocking(remaining);
+      });
+      followed.OnReady([completion = std::move(completion)](
+                           const absl::StatusOr<NextResult>& value) mutable {
+        completion.SetResult(value).IgnoreError();
+      });
+    });
     return result;
   }
 

@@ -299,6 +299,8 @@ class AsyncNode : public std::enable_shared_from_this<AsyncNode>,
    * @return An awaitable that resolves to the stored sequence number.
    */
   a11::Future<std::uint32_t> PutFragment(data::NodeFragment fragment);
+  /// Same as PutFragment(), for callers that have already validated @p fragment.
+  a11::Future<std::uint32_t> PutFragmentValidated(data::NodeFragment fragment);
   a11::Future<std::uint32_t> PutReference(
       data::NodeRef reference, std::optional<std::uint32_t> seq = std::nullopt,
       bool final = false);
@@ -753,6 +755,9 @@ class AsyncNode : public std::enable_shared_from_this<AsyncNode>,
   static constexpr std::uint32_t kDirectWriterCancelled = 1U << 6;
   static constexpr std::uint32_t kHasDirectWriterStatus = 1U << 7;
   static constexpr std::uint32_t kHasDirectWriterAbortStatus = 1U << 8;
+  static constexpr std::uint32_t kDirectReadPending = 1U << 9;
+
+  struct DirectChunkWait;
 
   static absl::StatusOr<std::shared_ptr<AsyncNode>> CreateSharedLocal(
       std::shared_ptr<stores::LocalChunkStore> store);
@@ -794,13 +799,16 @@ class AsyncNode : public std::enable_shared_from_this<AsyncNode>,
   TryNextLogicalFragmentsSync(size_t limit);
   a11::Future<std::optional<data::NodeFragment>> NextLogicalFragmentSlow(
       absl::Duration timeout);
+  std::optional<a11::Future<std::optional<data::Chunk>>>
+  TryNextChunkDirectAsync(absl::Duration timeout);
+  void EscalatePendingDirectRead();
   a11::Future<std::vector<std::optional<data::NodeFragment>>>
   NextLogicalFragmentsSlow(size_t limit, absl::Duration timeout);
   [[nodiscard]] bool CanUseDirectWriteLocked() const
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   absl::StatusOr<std::uint32_t> RunDirectPutSync(
       data::Chunk* absl_nonnull chunk, std::optional<std::uint32_t> seq,
-      bool final, bool release_in_flight);
+      bool final, bool release_in_flight, bool already_validated = false);
   absl::Status RunDirectCloseSync();
 
   AsyncNode(std::shared_ptr<stores::ChunkStore> store,
@@ -814,6 +822,7 @@ class AsyncNode : public std::enable_shared_from_this<AsyncNode>,
   const std::shared_ptr<stores::ChunkStore> store_;
   std::weak_ptr<NodeMap> owner_ ABSL_GUARDED_BY(mu_);
   std::unique_ptr<SlowState> slow_ ABSL_GUARDED_BY(mu_);
+  std::shared_ptr<DirectChunkWait> direct_read_wait_ ABSL_GUARDED_BY(mu_);
   std::uint64_t logical_position_ ABSL_GUARDED_BY(mu_) = 0;
   std::uint64_t logical_emitted_ ABSL_GUARDED_BY(mu_) = 0;
   absl::Status logical_status_ ABSL_GUARDED_BY(mu_) = absl::OkStatus();

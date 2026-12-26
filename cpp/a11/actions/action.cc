@@ -76,24 +76,32 @@ constexpr int kActionIdAttempts = 4;
 constexpr absl::Duration kDetachDrainWait = absl::Seconds(30);
 
 std::string NewActionId() {
-  return a11::NewShortId();
+  // Process-unique bijective 48-bit permutation over a random-seeded counter:
+  // uniformly distributed 12-hex-digit ids that cannot repeat within 2^48
+  // generations, avoiding per-RPC Session lookup locks when no custom user ids
+  // are present.
+  static const std::uint64_t kMask =
+      a11::RandomUint64() & UINT64_C(0x0000ffffffffffff);
+  static std::atomic<std::uint64_t> counter{a11::RandomUint64() &
+                                            UINT64_C(0x0000ffffffffffff)};
+  const std::uint64_t seq = counter.fetch_add(1, std::memory_order_relaxed);
+  std::uint64_t mixed =
+      ((seq * UINT64_C(0x5deece66d)) ^ kMask) & UINT64_C(0x0000ffffffffffff);
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out(12, '0');
+  for (int index = 11; index >= 0; --index) {
+    out[static_cast<size_t>(index)] = kHex[mixed & 0xfU];
+    mixed >>= 4U;
+  }
+  return out;
 }
 
 /**
  * @brief An id for a fresh action, unused by @p session if one is given.
- *
- * The generator's 48 bits already make a collision improbable; a session knows
- * which ids are live and can make it impossible, so where that knowledge is at
- * hand it is used. It usually is not -- an action built without a session has
- * nothing to check against, and does not need one, because the id only has to
- * be unique among the ids it will meet.
- *
- * Four collisions in a row is not luck, it is a session holding an implausible
- * number of live actions, so the last resort is a full UUID: longer than anyone
- * wanted, and certainly free.
  */
-std::string NewActionId(const std::shared_ptr<service::Session>& session) {
-  if (session == nullptr) {
+std::string NewActionId(const std::shared_ptr<service::Session>& session,
+                        bool check_collision) {
+  if (session == nullptr || !check_collision) {
     return NewActionId();
   }
   for (int attempt = 0; attempt < kActionIdAttempts; ++attempt) {
@@ -554,9 +562,13 @@ absl::StatusOr<std::shared_ptr<Action>> Action::CreateValidated(
         "Action concurrency limit must be positive");
   }
   if (action_id.empty()) {
-    action_id = NewActionId(session);
+    action_id = NewActionId(
+        session, session != nullptr && session->HasCustomActionIds());
   } else {
     ABSL_RETURN_IF_ERROR(data::ValidateName(action_id));
+    if (session != nullptr) {
+      session->MarkCustomActionId();
+    }
   }
   ABSL_RETURN_IF_ERROR(ValidateDefaultPortIds(action_id, *schema));
   if (node_map == nullptr && session != nullptr) {
@@ -615,9 +627,13 @@ absl::Status Action::Initialize() {
   }
   ABSL_RETURN_IF_ERROR(schema->Validate());
   if (id.empty()) {
-    id = NewActionId(bound_session);
+    id = NewActionId(bound_session, bound_session != nullptr &&
+                                        bound_session->HasCustomActionIds());
   } else {
     ABSL_RETURN_IF_ERROR(data::ValidateName(id));
+    if (bound_session != nullptr) {
+      bound_session->MarkCustomActionId();
+    }
   }
   ABSL_RETURN_IF_ERROR(ValidateDefaultPortIds(id, *schema));
   if (node_map == nullptr && bound_session != nullptr) {
@@ -1056,7 +1072,7 @@ absl::StatusOr<std::shared_ptr<nodes::AsyncNode>> Action::GetInput(
     return absl::FailedPreconditionError("Action has no NodeMap");
   }
   ABSL_ASSIGN_OR_RETURN(std::shared_ptr<nodes::AsyncNode> node,
-                        node_map->Get(std::move(node_id)));
+                        node_map->GetValidated(std::move(node_id)));
   const bool sync_fast_path = node->GetChunkStore()->SupportsSyncFastPath();
   bool has_stream = false;
   bool defer_bind = false;
@@ -1118,7 +1134,7 @@ absl::StatusOr<std::shared_ptr<nodes::AsyncNode>> Action::GetOutput(
     return absl::FailedPreconditionError("Action has no NodeMap");
   }
   ABSL_ASSIGN_OR_RETURN(std::shared_ptr<nodes::AsyncNode> node,
-                        node_map->Get(std::move(node_id)));
+                        node_map->GetValidated(std::move(node_id)));
   const bool sync_fast_path = node->GetChunkStore()->SupportsSyncFastPath();
   const bool is_status_port = (name == kActionStatusOutput);
   const bool is_dispatch_status_port = (name == kActionDispatchStatusOutput);
@@ -2047,7 +2063,7 @@ a11::Future<std::shared_ptr<Action>> Action::Call(data::ByteMap wire_headers) {
 
   if (stream != nullptr) {
     for (data::WireMessage& wire : *outgoing) {
-      status = stream->Send(std::move(wire));
+      status = stream->SendValidated(std::move(wire));
       if (!status.ok()) {
         break;
       }
@@ -2185,11 +2201,11 @@ a11::Future<std::shared_ptr<Action>> Action::Wait(absl::Duration timeout) {
     }
     return self;
   };
+  if (done.IsReady()) {
+    return a11::CompletedFuture(resolve(done.Await()));
+  }
+  a11::SharedPromise<std::shared_ptr<Action>> waiter;
   if (timeout == absl::InfiniteDuration()) {
-    if (done.IsReady()) {
-      return a11::CompletedFuture(resolve(done.Await()));
-    }
-    a11::SharedPromise<std::shared_ptr<Action>> waiter;
     waiter
         .SetCancellationCallback([waiter]() {
           waiter.SetStatus(absl::CancelledError("Action wait cancelled"))
@@ -2202,8 +2218,79 @@ a11::Future<std::shared_ptr<Action>> Action::Wait(absl::Duration timeout) {
     });
     return waiter.future();
   }
-  return a11::ThenAfterWaiting(std::move(done), TimeoutDeadline(timeout),
-                               std::move(resolve));
+  if (timeout == absl::ZeroDuration()) {
+    return a11::FailedFuture<std::shared_ptr<Action>>(
+        absl::DeadlineExceededError("Timed out waiting for Action"));
+  }
+
+  struct WaitTimeoutState {
+    thread::internal::SpinLock mu;
+    bool settled = false;
+    thread::Timer timer;
+  };
+
+  auto timer_state = std::make_shared<WaitTimeoutState>();
+  waiter
+      .SetCancellationCallback([waiter, timer_state]() {
+        thread::Timer to_cancel;
+        {
+          thread::internal::SpinLockGuard lock(&timer_state->mu);
+          if (timer_state->settled) {
+            return;
+          }
+          timer_state->settled = true;
+          to_cancel = std::move(timer_state->timer);
+        }
+        to_cancel.Cancel();
+        waiter.SetStatus(absl::CancelledError("Action wait cancelled"))
+            .IgnoreError();
+      })
+      .IgnoreError();
+  done.OnReady([waiter, timer_state, resolve = std::move(resolve)](
+                   const absl::StatusOr<a11::Unit>& finished) mutable {
+    thread::Timer to_cancel;
+    {
+      thread::internal::SpinLockGuard lock(&timer_state->mu);
+      if (timer_state->settled) {
+        return;
+      }
+      timer_state->settled = true;
+      to_cancel = std::move(timer_state->timer);
+    }
+    to_cancel.Cancel();
+    waiter.SetResult(resolve(finished)).IgnoreError();
+  });
+  bool need_timer = false;
+  {
+    thread::internal::SpinLockGuard lock(&timer_state->mu);
+    need_timer = !timer_state->settled;
+  }
+  if (need_timer) {
+    thread::Timer timer = thread::ScheduleAfter(timeout, [waiter, timer_state] {
+      {
+        thread::internal::SpinLockGuard lock(&timer_state->mu);
+        if (timer_state->settled) {
+          return;
+        }
+        timer_state->settled = true;
+      }
+      waiter
+          .SetStatus(
+              absl::DeadlineExceededError("Timed out waiting for Action"))
+          .IgnoreError();
+    });
+    thread::Timer excess;
+    {
+      thread::internal::SpinLockGuard lock(&timer_state->mu);
+      if (timer_state->settled) {
+        excess = std::move(timer);
+      } else {
+        timer_state->timer = std::move(timer);
+      }
+    }
+    excess.Cancel();
+  }
+  return waiter.future();
 }
 
 a11::Task Action::WaitForCleanup(absl::Duration timeout) {
@@ -3027,7 +3114,7 @@ bool Action::TryCoalescedInlineFinish() {
                       &port_overflow);
     const std::string id(id_view);
     absl::StatusOr<std::shared_ptr<nodes::AsyncNode>> found =
-        node_map->GetIfExists(id_view);
+        node_map->GetIfExistsValidated(id_view);
     if (!found.ok()) {
       return false;
     }
@@ -3113,7 +3200,7 @@ bool Action::TryCoalescedInlineFinish() {
                                             kActionStatusOutput, port_buf,
                                             &port_overflow));
   absl::StatusOr<std::shared_ptr<nodes::AsyncNode>> existing_status =
-      node_map->GetIfExists(status_id);
+      node_map->GetIfExistsValidated(status_id);
   if (!existing_status.ok()) {
     return false;
   }
@@ -3214,7 +3301,7 @@ absl::Status Action::FinishCoalescedDispatch(
   }
 
   if (coalesce->finish_ready) {
-    const absl::Status sent = stream->Send(std::move(coalesce->reply));
+    const absl::Status sent = stream->SendValidated(std::move(coalesce->reply));
     CompleteFinishRun(sent.ok() ? absl::OkStatus() : sent);
     return sent;
   }
@@ -3483,7 +3570,7 @@ bool Action::TryCoalescedFinishRun(absl::Status* absl_nonnull final_status) {
                                             kActionStatusOutput, port_buf,
                                             &port_overflow));
   absl::StatusOr<std::shared_ptr<nodes::AsyncNode>> existing_status =
-      node_map->GetIfExists(status_id);
+      node_map->GetIfExistsValidated(status_id);
   if (!existing_status.ok()) {
     *final_status = existing_status.status();
     return false;
@@ -4179,6 +4266,21 @@ absl::Status Action::SendNodeAbortStatuses(
   return stream->Send(std::move(message));
 }
 
+bool Action::ClearOutputsAfterRunEnabled() const {
+  thread::internal::SpinLockGuard lock(&mu_);
+  return flag_locked(kFlagClearOutputsAfterRun);
+}
+
+void Action::MarkCoalescedLogClosed() {
+  thread::internal::SpinLockGuard lock(&mu_);
+  set_flag_locked(kFlagCoalescedLogClosed, true);
+}
+
+void Action::MarkCoalescedStatusClosed() {
+  thread::internal::SpinLockGuard lock(&mu_);
+  set_flag_locked(kFlagCoalescedStatusClosed, true);
+}
+
 absl::Status Action::ReleaseNodesAfterRun() {
   absl::Status first = DetachBoundStreamNodes();
   std::shared_ptr<nodes::NodeMap> node_map;
@@ -4191,6 +4293,8 @@ absl::Status Action::ReleaseNodesAfterRun() {
   bool receiving_outputs = false;
   bool streams_enabled = false;
   bool absent_log = false;
+  bool coalesced_log_closed = false;
+  bool coalesced_status_closed = false;
   {
     thread::internal::SpinLockGuard lock(&mu_);
     node_map = node_map_;
@@ -4210,6 +4314,8 @@ absl::Status Action::ReleaseNodesAfterRun() {
     if (clear_outputs) {
       receiving_outputs = mode_locked() == Mode::kCall;
       streams_enabled = flag_locked(kFlagStreamsEnabled);
+      coalesced_log_closed = flag_locked(kFlagCoalescedLogClosed);
+      coalesced_status_closed = flag_locked(kFlagCoalescedStatusClosed);
       absent_log =
           dispatch_ != nullptr && dispatch_->status.has_value() &&
           !dispatch_->status->ok() && WasDispatchRejected(*dispatch_->status) &&
@@ -4227,64 +4333,44 @@ absl::Status Action::ReleaseNodesAfterRun() {
     for (const auto& name : schema->inputs | std::views::keys) {
       const std::string_view id = ResolvePortId(
           input_overrides, action_id.view(), name, port_buf, &port_overflow);
-      auto node = node_map->GetIfExists(id);
-      if (!node.ok()) {
-        KeepFirstError(node.status(), &first);
-      } else if (*node != nullptr) {
-        (*node)->CancelReader();
-        (void)node_map->Retire(id);
-      }
+      (void)node_map->RetireValidated(id, absl::InfiniteFuture(),
+                                      /*cancel_reader=*/true);
     }
   }
   if (clear_outputs) {
     const auto* output_overrides =
         overrides.has_value() ? &overrides->outputs : nullptr;
-    char dispatch_buf[256];
-    std::string dispatch_overflow;
-    const std::string_view dispatch_status_id = ResolvePortId(
-        output_overrides, action_id.view(), kActionDispatchStatusOutput,
-        dispatch_buf, &dispatch_overflow);
-    char streams_buf[256];
-    std::string streams_overflow;
-    const std::string_view disabled_streams_id =
-        !streams_enabled ? ResolvePortId(output_overrides, action_id.view(),
-                                         kActionStreamsOutput, streams_buf,
-                                         &streams_overflow)
-                         : std::string_view{};
-    char log_buf[256];
-    std::string log_overflow;
-    const std::string_view absent_log_id =
-        absent_log ? ResolvePortId(output_overrides, action_id.view(),
-                                   kActionLogOutput, log_buf, &log_overflow)
-                   : std::string_view{};
-
     const auto release_output = [&](std::string_view port_name) {
       const std::string_view id =
           ResolvePortId(output_overrides, action_id.view(), port_name, port_buf,
                         &port_overflow);
-      if (id == dispatch_status_id) {
-        KeepFirstError(node_map->Discard(id).status(), &first);
+      if (port_name == kActionDispatchStatusOutput) {
+        KeepFirstError(node_map->DiscardValidated(id).status(), &first);
         return;
       }
-      if (receiving_outputs && id != disabled_streams_id &&
-          id != absent_log_id) {
+      if ((coalesced_status_closed && port_name == kActionStatusOutput) ||
+          (coalesced_log_closed && port_name == kActionLogOutput)) {
+        // Closed in the same coalesced reply before any node was created.
+        // Only retire if the caller materialized it explicitly.
+        (void)node_map->RetireValidated(id);
+        return;
+      }
+      const bool skip_mirror_create =
+          (!streams_enabled && port_name == kActionStreamsOutput) ||
+          (absent_log && port_name == kActionLogOutput);
+      if (receiving_outputs && !skip_mirror_create) {
         // Completion and output closure travel independently. Even an
         // unread/empty output needs its mirror retained until peer closure;
         // otherwise a later close marker recreates an unowned node.
-        const auto existing = node_map->GetIfExists(id);
-        if (!existing.ok()) {
-          KeepFirstError(existing.status(), &first);
-          return;
-        }
-        if (*existing == nullptr) {
-          const auto mirror = node_map->Get(std::string(id));
+        if (!node_map->Contains(id)) {
+          const auto mirror = node_map->GetValidated(std::string(id));
           if (!mirror.ok()) {
             KeepFirstError(mirror.status(), &first);
             return;
           }
         }
       }
-      (void)node_map->Retire(id);
+      (void)node_map->RetireValidated(id);
     };
 
     for (const std::string_view reserved :

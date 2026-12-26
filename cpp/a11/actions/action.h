@@ -637,6 +637,8 @@ class Action final : public std::enable_shared_from_this<Action>,
   static constexpr std::uint32_t kFlagHasCompletionStatus = 1u << 18;
   static constexpr std::uint32_t kFlagStatusNodeWritten = 1u << 19;
   static constexpr std::uint32_t kFlagStatusNodeRequested = 1u << 20;
+  static constexpr std::uint32_t kFlagCoalescedLogClosed = 1u << 21;
+  static constexpr std::uint32_t kFlagCoalescedStatusClosed = 1u << 22;
 
   [[nodiscard]] Mode mode_locked() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_) {
     return static_cast<Mode>(flags_ & kModeMask);
@@ -846,6 +848,9 @@ class Action final : public std::enable_shared_from_this<Action>,
   void UntrackFromSession();
   void SetDispatchStatus(absl::Status status);
   void SetCompletionStatus(const absl::Status& status);
+  [[nodiscard]] bool ClearOutputsAfterRunEnabled() const;
+  void MarkCoalescedLogClosed();
+  void MarkCoalescedStatusClosed();
 
   // Tracing hooks (a11::obs).
   absl::Status StartActionSpan(Mode mode);

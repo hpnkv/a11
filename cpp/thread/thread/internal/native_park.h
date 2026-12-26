@@ -24,11 +24,16 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#elif defined(__APPLE__)
+#include <pthread.h>
+#include <time.h>
 #endif
 
 namespace thread::internal {
 // A single native worker's park, paired with its native mutex and wake epoch.
 // Windows uses a high-resolution timer without changing process timer policy.
+// macOS uses pthread_cond_timedwait_relative_np to avoid libc++'s
+// steady_clock->system_clock gettimeofday() conversion on every timed park.
 class NativePark {
  public:
 #if defined(_WIN32)
@@ -45,6 +50,10 @@ class NativePark {
     CloseHandle(timer_);
     CloseHandle(wake_);
   }
+#elif defined(__APPLE__)
+  NativePark() { CHECK_EQ(pthread_cond_init(&cond_, nullptr), 0); }
+
+  ~NativePark() { (void)pthread_cond_destroy(&cond_); }
 #else
   NativePark() = default;
 #endif
@@ -54,6 +63,8 @@ class NativePark {
   void Notify() {
 #if defined(_WIN32)
     CHECK(SetEvent(wake_));
+#elif defined(__APPLE__)
+    (void)pthread_cond_signal(&cond_);
 #else
     cv_.notify_one();
 #endif
@@ -86,6 +97,25 @@ class NativePark {
       }
     }
     return true;
+#elif defined(__APPLE__)
+    while (!ready()) {
+      const auto remaining = deadline - std::chrono::steady_clock::now();
+      if (remaining <= std::chrono::steady_clock::duration::zero()) {
+        return false;
+      }
+      const auto nanos =
+          std::chrono::duration_cast<std::chrono::nanoseconds>(remaining)
+              .count();
+      struct timespec rel{};
+      rel.tv_sec = static_cast<time_t>(nanos / 1000000000LL);
+      rel.tv_nsec = static_cast<long>(nanos % 1000000000LL);
+      const int rc = pthread_cond_timedwait_relative_np(
+          &cond_, lock->mutex()->native_handle(), &rel);
+      if (rc == ETIMEDOUT) {
+        return ready();
+      }
+    }
+    return true;
 #else
     return cv_.wait_until(*lock, deadline, ready);
 #endif
@@ -95,6 +125,8 @@ class NativePark {
 #if defined(_WIN32)
   HANDLE absl_nullable wake_;
   HANDLE absl_nullable timer_;
+#elif defined(__APPLE__)
+  pthread_cond_t cond_{};
 #else
   std::condition_variable cv_;
 #endif

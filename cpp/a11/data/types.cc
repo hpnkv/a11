@@ -423,7 +423,8 @@ bool Chunk::IsEmpty() const {
 }
 
 bool Chunk::IsNull() const {
-  return IsEmpty() && GetMimetype() == "application/octet-stream";
+  return IsEmpty() && metadata.has_value() &&
+         metadata->mimetype == "application/octet-stream";
 }
 
 absl::Status Chunk::Validate() const {
@@ -520,7 +521,8 @@ absl::StatusOr<Chunk> MakeStatusChunk(const absl::Status& status,
 }
 
 bool IsStatusChunk(const Chunk& chunk) {
-  return chunk.GetMimetype() == kStatusMimetype;
+  return chunk.metadata.has_value() &&
+         chunk.metadata->mimetype == kStatusMimetype;
 }
 
 bool IsCloseStatusChunk(const Chunk& chunk) {

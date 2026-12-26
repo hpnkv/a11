@@ -37,6 +37,7 @@
 #include <absl/base/nullability.h>
 #include <absl/base/thread_annotations.h>
 #include <absl/container/inlined_vector.h>
+#include <absl/functional/any_invocable.h>
 #include <absl/status/status.h>
 #include <absl/status/statusor.h>
 #include <absl/time/time.h>
@@ -96,6 +97,14 @@ class LocalChunkStore final
 
   [[nodiscard]] bool SupportsSyncFastPath() const override { return true; }
 
+  [[nodiscard]] bool SupportsDirectRead() const override { return true; }
+
+  std::shared_ptr<void> ReadDirect(
+      bool ordered, std::uint64_t position,
+      absl::AnyInvocable<void(absl::StatusOr<data::NodeFragment>) &&> callback)
+      override;
+  void CancelDirectRead(const std::shared_ptr<void>& handle) override;
+
   void SetRetentionPolicy(RetentionPolicy policy) override;
   [[nodiscard]] RetentionPolicy GetRetentionPolicy() const override;
   void ConsumeThrough(std::uint32_t seq) override;
@@ -110,6 +119,8 @@ class LocalChunkStore final
   std::optional<absl::StatusOr<data::NodeFragment>> TryGetByArrivalOrderSync(
       std::uint64_t arrival_order) override;
   std::optional<absl::StatusOr<std::uint32_t>> TryPutSync(
+      data::NodeFragment* absl_nonnull fragment) override;
+  std::optional<absl::StatusOr<std::uint32_t>> TryPutSyncValidated(
       data::NodeFragment* absl_nonnull fragment) override;
   std::optional<absl::StatusOr<std::vector<std::uint32_t>>> TryPutManySync(
       std::vector<data::NodeFragment>* absl_nonnull fragments) override;
@@ -167,17 +178,38 @@ class LocalChunkStore final
   };
 
   struct ReadRequest {
+    using DirectCallback =
+        absl::AnyInvocable<void(absl::StatusOr<data::NodeFragment>) &&>;
+
     ReadRequest(ReadKind read_kind, std::uint64_t read_value)
-        : kind(read_kind), value(read_value) {}
+        : kind(read_kind),
+          value(read_value),
+          sink(std::in_place_type<a11::Promise<data::NodeFragment>>) {}
+
+    ReadRequest(ReadKind read_kind, std::uint64_t read_value,
+                DirectCallback callback)
+        : kind(read_kind),
+          value(read_value),
+          sink(std::in_place_type<DirectCallback>, std::move(callback)) {}
 
     [[nodiscard]] bool TryClaim() {
       return !completed.exchange(true, std::memory_order_acq_rel);
     }
 
+    void Deliver(absl::StatusOr<data::NodeFragment> result) {
+      if (auto* promise = std::get_if<a11::Promise<data::NodeFragment>>(&sink);
+          promise != nullptr) {
+        promise->SetResult(std::move(result)).IgnoreError();
+      } else if (auto* cb = std::get_if<DirectCallback>(&sink);
+                 cb != nullptr && *cb != nullptr) {
+        std::move (*cb)(std::move(result));
+      }
+    }
+
     ReadKind kind;
     std::uint64_t value;
     std::atomic<bool> completed = false;
-    a11::Promise<data::NodeFragment> promise;
+    std::variant<a11::Promise<data::NodeFragment>, DirectCallback> sink;
     // Guarded by LocalChunkStore::mu_ while the store is alive.
     thread::Timer timeout_timer;
   };
@@ -295,7 +327,8 @@ class LocalChunkStore final
   std::optional<absl::Status> CollectNextLocked(
       std::vector<std::optional<data::NodeFragment>>* absl_nonnull fragments,
       size_t limit) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
-  absl::StatusOr<std::uint32_t> PutOneSync(data::NodeFragment fragment);
+  absl::StatusOr<std::uint32_t> PutOneSync(data::NodeFragment fragment,
+                                           bool already_validated = false);
   absl::StatusOr<std::vector<std::uint32_t>> PutManySync(
       std::vector<data::NodeFragment> fragments);
   absl::StatusOr<absl::Status> CloseWritesSync(

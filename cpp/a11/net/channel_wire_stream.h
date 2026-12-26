@@ -80,6 +80,7 @@ class ChannelWireStream
   ~ChannelWireStream() override;
 
   absl::Status Send(data::WireMessage message) override;
+  absl::Status SendValidated(data::WireMessage message) override;
   a11::Task Start(OnMessage on_message, OnDone on_done) override;
   a11::Task Accept(OnMessage on_message, OnDone on_done) override;
   absl::Status HalfClose(data::ByteMap trailers) override;
@@ -103,6 +104,11 @@ class ChannelWireStream
   [[nodiscard]] std::string GetId() const override;
   [[nodiscard]] void* absl_nullable GetImpl() const override;
 
+  [[nodiscard]] bool ValidatesIncomingMessages() const override { return true; }
+
+  void BeginSendBatch() override;
+  void EndSendBatch() override;
+
  protected:
   struct State;
 
@@ -120,8 +126,10 @@ class ChannelWireStream
   /// Encodes, packetises and writes `message` on the calling thread. Called
   /// with the endpoint's send claim held; see Send.
   static void DeliverClaimed(const std::shared_ptr<State>& state,
-                             const data::WireMessage& message,
+                             data::WireMessage message,
                              std::uint64_t message_id);
+  static void BeginSendBatchState(const std::shared_ptr<State>& state);
+  static void EndSendBatchState(const std::shared_ptr<State>& state);
   static void Receiver(const std::shared_ptr<State>& state);
   static absl::Status ReceivePacket(const std::shared_ptr<State>& state,
                                     std::string packet, bool can_wait);

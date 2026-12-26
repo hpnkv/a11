@@ -355,6 +355,10 @@ class CompactFifo {
 
   const T& front() const { return data_[head_]; }
 
+  T& back() { return (*this)[count_ - 1]; }
+
+  const T& back() const { return (*this)[count_ - 1]; }
+
   T& operator[](size_t index) {
     return data_[(head_ + index) & (capacity_ - 1)];
   }

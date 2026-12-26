@@ -94,6 +94,12 @@ absl::StatusOr<std::shared_ptr<NodeMap>> NodeMap::CreateShared(
 // NOLINTNEXTLINE(performance-unnecessary-value-param)
 absl::StatusOr<std::shared_ptr<AsyncNode>> NodeMap::Get(std::string node_id) {
   ABSL_RETURN_IF_ERROR(data::ValidateName(node_id));
+  return GetValidated(std::move(node_id));
+}
+
+// NOLINTNEXTLINE(performance-unnecessary-value-param)
+absl::StatusOr<std::shared_ptr<AsyncNode>> NodeMap::GetValidated(
+    std::string node_id) {
   Shard* const shard = ShardFor(node_id);
   {
     thread::internal::SpinLockGuard lock(&shard->mu);
@@ -146,6 +152,11 @@ absl::StatusOr<std::shared_ptr<AsyncNode>> NodeMap::Get(std::string node_id) {
 absl::StatusOr<std::shared_ptr<AsyncNode>> NodeMap::GetIfExists(
     std::string_view node_id) const {
   ABSL_RETURN_IF_ERROR(data::ValidateName(node_id));
+  return GetIfExistsValidated(node_id);
+}
+
+absl::StatusOr<std::shared_ptr<AsyncNode>> NodeMap::GetIfExistsValidated(
+    std::string_view node_id) const {
   const Shard* const shard = ShardFor(node_id);
   thread::internal::SpinLockGuard lock(&shard->mu);
   const auto found = shard->nodes.find(node_id);
@@ -407,6 +418,11 @@ absl::Status NodeMap::Insert(const std::shared_ptr<AsyncNode>& node) {
 absl::StatusOr<std::shared_ptr<AsyncNode>> NodeMap::Discard(
     std::string_view node_id, const std::shared_ptr<AsyncNode>& expected) {
   ABSL_RETURN_IF_ERROR(data::ValidateName(node_id));
+  return DiscardValidated(node_id, expected);
+}
+
+absl::StatusOr<std::shared_ptr<AsyncNode>> NodeMap::DiscardValidated(
+    std::string_view node_id, const std::shared_ptr<AsyncNode>& expected) {
   Shard* const shard = ShardFor(node_id);
   std::shared_ptr<AsyncNode> result;
   {
@@ -431,30 +447,45 @@ bool NodeMap::Contains(std::string_view node_id) const {
 }
 
 a11::Task NodeMap::Retire(std::string_view node_id, absl::Time deadline) {
-  auto found = GetIfExists(node_id);
-  if (!found.ok()) {
-    return a11::FailedTask(found.status());
+  if (absl::Status valid = data::ValidateName(node_id); !valid.ok()) {
+    return a11::FailedTask(std::move(valid));
   }
-  if (*found == nullptr) {
-    return a11::ReadyTask();
-  }
-  if (std::optional<std::optional<absl::Status>> write_status =
-          (*found)->GetChunkStore()->TryGetWriteStatusSync();
-      write_status.has_value() && write_status->has_value()) {
-    const auto removed = Discard(node_id, *found);
-    if (!removed.ok()) {
-      return a11::FailedTask(removed.status());
+  return RetireValidated(node_id, deadline);
+}
+
+a11::Task NodeMap::RetireValidated(std::string_view node_id,
+                                   absl::Time deadline, bool cancel_reader) {
+  Shard* const shard = ShardFor(node_id);
+  std::shared_ptr<AsyncNode> node;
+  bool erased = false;
+  {
+    thread::internal::SpinLockGuard lock(&shard->mu);
+    const auto found = shard->nodes.find(node_id);
+    if (found == shard->nodes.end()) {
+      return a11::ReadyTask();
     }
+    node = *found;
+    if (std::optional<std::optional<absl::Status>> write_status =
+            node->GetChunkStore()->TryGetWriteStatusSync();
+        write_status.has_value() && write_status->has_value()) {
+      shard->nodes.erase(found);
+      erased = true;
+    }
+  }
+  if (cancel_reader) {
+    node->CancelReader();
+  }
+  if (erased) {
     return a11::ReadyTask();
   }
   // Sequence identities are uint32_t, so this arrival rank cannot exist.
   // Its non-consuming read settles only at write closure or the deadline.
   a11::Future<data::NodeFragment> closed =
-      (*found)->GetChunkStore()->GetByArrivalOrder(
+      node->GetChunkStore()->GetByArrivalOrder(
           std::numeric_limits<std::uint64_t>::max(), deadline);
   return a11::ThenAsync(
       closed,
-      [owner = weak_from_this(), expected = std::weak_ptr(*found),
+      [owner = weak_from_this(), expected = std::weak_ptr(node),
        id = std::string(node_id)](
           const absl::StatusOr<data::NodeFragment>& result) -> a11::Task {
         if (result.ok()) {

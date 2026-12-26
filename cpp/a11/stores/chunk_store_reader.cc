@@ -76,12 +76,30 @@ struct ChunkStoreReader::State final : public ChunkStoreReader {
   using NextResult = std::optional<data::NodeFragment>;
 
   struct Request {
+    using DirectCallback =
+        absl::AnyInvocable<void(absl::StatusOr<NextResult>) &&>;
+
+    Request() : sink(std::in_place_type<a11::Promise<NextResult>>) {}
+
+    explicit Request(DirectCallback callback)
+        : sink(std::in_place_type<DirectCallback>, std::move(callback)) {}
+
     [[nodiscard]] bool TryClaim() {
       return !completed.exchange(true, std::memory_order_acq_rel);
     }
 
+    void Deliver(absl::StatusOr<NextResult> result) {
+      if (auto* promise = std::get_if<a11::Promise<NextResult>>(&sink);
+          promise != nullptr) {
+        promise->SetResult(std::move(result)).IgnoreError();
+      } else if (auto* cb = std::get_if<DirectCallback>(&sink);
+                 cb != nullptr && *cb != nullptr) {
+        std::move (*cb)(std::move(result));
+      }
+    }
+
     std::atomic<bool> completed = false;
-    a11::Promise<NextResult> promise;
+    std::variant<a11::Promise<NextResult>, DirectCallback> sink;
     // Guarded by State::mu while State is alive.
     thread::Timer timeout_timer;
   };
@@ -99,6 +117,7 @@ struct ChunkStoreReader::State final : public ChunkStoreReader {
   struct Fetch {
     std::uint64_t position;
     a11::Future<data::NodeFragment> future;
+    std::shared_ptr<void> direct_handle;
   };
 
   enum class Operation { kNone, kFetch, kClear };
@@ -179,7 +198,9 @@ struct ChunkStoreReader::State final : public ChunkStoreReader {
       (void)active.Cancel();
     }
     for (Fetch& fetch : outstanding) {
-      if (fetch.future.valid()) {
+      if (fetch.direct_handle != nullptr) {
+        store->CancelDirectRead(fetch.direct_handle);
+      } else if (fetch.future.valid()) {
         (void)fetch.future.Cancel();
       }
     }
@@ -195,10 +216,13 @@ struct ChunkStoreReader::State final : public ChunkStoreReader {
     if (chunk == nullptr) {
       return;
     }
-    const std::string mimetype = chunk->GetMimetype();
+    const std::string_view mimetype =
+        chunk->metadata.has_value()
+            ? std::string_view(chunk->metadata->mimetype)
+            : std::string_view{};
     if (!mimetype.empty()) {
       if (mimetype != current_mimetype) {
-        current_mimetype = mimetype;
+        current_mimetype.assign(mimetype.data(), mimetype.size());
       }
     } else if (!current_mimetype.empty()) {
       if (!chunk->metadata.has_value()) {
@@ -474,19 +498,19 @@ struct ChunkStoreReader::State final : public ChunkStoreReader {
     }
 
     auto request = std::make_shared<Request>();
-    a11::Future<NextResult> future = request->promise.future();
+    a11::Promise<NextResult>& promise =
+        std::get<a11::Promise<NextResult>>(request->sink);
+    a11::Future<NextResult> future = promise.future();
     const std::weak_ptr<State> weak_state = WeakSelf();
     const std::weak_ptr<Request> weak_request = request;
     const absl::Status cancellation_callback =
-        request->promise.SetCancellationCallback([weak_state, weak_request] {
+        promise.SetCancellationCallback([weak_state, weak_request] {
           const std::shared_ptr<Request> pending = weak_request.lock();
           if (pending == nullptr || !pending->TryClaim()) {
             return;
           }
-          pending->promise
-              .SetStatus(
-                  absl::CancelledError("ChunkStoreReader Next was cancelled"))
-              .IgnoreError();
+          pending->Deliver(
+              absl::CancelledError("ChunkStoreReader Next was cancelled"));
           const std::shared_ptr<State> state = weak_state.lock();
           if (state != nullptr) {
             state->OnRequestAborted(pending.get());
@@ -494,6 +518,26 @@ struct ChunkStoreReader::State final : public ChunkStoreReader {
         });
     (void)cancellation_callback;
 
+    EnqueueAndDriveRequest(request, timeout);
+    return future;
+  }
+
+  void NextDirectImpl(
+      absl::Duration timeout,
+      absl::AnyInvocable<void(absl::StatusOr<NextResult>) &&> on_done) {
+    if (std::optional<absl::StatusOr<NextResult>> ready = TryNextSyncImpl();
+        ready.has_value()) {
+      if (on_done != nullptr) {
+        std::move(on_done)(std::move(*ready));
+      }
+      return;
+    }
+    auto request = std::make_shared<Request>(std::move(on_done));
+    EnqueueAndDriveRequest(request, timeout);
+  }
+
+  void EnqueueAndDriveRequest(const std::shared_ptr<Request>& request,
+                              absl::Duration timeout) {
     // Serve from the buffer on the caller's thread when it can be served.
     absl::InlinedVector<Completion, 2> completions;
     {
@@ -509,17 +553,17 @@ struct ChunkStoreReader::State final : public ChunkStoreReader {
     // Arm a cancellable timer only while the request remains outstanding.
     const bool settled = request->completed.load(std::memory_order_acquire);
     if (!settled && timeout != absl::InfiniteDuration()) {
+      const std::weak_ptr<State> weak_state = WeakSelf();
+      const std::weak_ptr<Request> weak_request = request;
       thread::Timer timer =
           thread::ScheduleAfter(timeout, [weak_state, weak_request] {
             const std::shared_ptr<Request> pending = weak_request.lock();
             if (pending == nullptr || !pending->TryClaim()) {
               return;
             }
-            pending->promise
-                .SetStatus(absl::DeadlineExceededError(
-                    "ChunkStoreReader Next timed out before a fragment was "
-                    "available"))
-                .IgnoreError();
+            pending->Deliver(absl::DeadlineExceededError(
+                "ChunkStoreReader Next timed out before a fragment was "
+                "available"));
             const std::shared_ptr<State> state = weak_state.lock();
             if (state != nullptr) {
               state->OnRequestAborted(pending.get());
@@ -533,7 +577,6 @@ struct ChunkStoreReader::State final : public ChunkStoreReader {
       }
       // If settled concurrently, ~Timer() cancels `timer` outside `mu`.
     }
-    return future;
   }
 
   /**
@@ -598,6 +641,34 @@ struct ChunkStoreReader::State final : public ChunkStoreReader {
                 : store->TryGetByArrivalOrderSync(pos);
     if (sync.has_value()) {
       return FetchArrived(pos, gen, std::move(*sync));
+    }
+
+    if (store->SupportsDirectRead()) {
+      std::shared_ptr<void> handle = store->ReadDirect(
+          ordered, pos,
+          [self = SharedSelf(), pos,
+           gen](absl::StatusOr<data::NodeFragment> result) {
+            if (self->FetchArrived(pos, gen, std::move(result))) {
+              self->Drive();
+            }
+          });
+      if (handle != nullptr) {
+        bool cancel = false;
+        {
+          thread::MutexLock lock(&mu);
+          if (gen != fetch_generation || status.has_value()) {
+            cancel = true;
+          } else if (fetches_in_flight > 0 && pos >= position &&
+                     arrived.find(pos) == arrived.end()) {
+            active_fetches.push_back(
+                Fetch{.position = pos, .direct_handle = handle});
+          }
+        }
+        if (cancel) {
+          store->CancelDirectRead(handle);
+        }
+      }
+      return false;
     }
 
     a11::Future<data::NodeFragment> pending =
@@ -739,6 +810,7 @@ struct ChunkStoreReader::State final : public ChunkStoreReader {
     std::uint64_t clear_generation = 0;
     bool terminal = false;
     a11::Future<data::NodeFragment> completed_fetch;
+    std::shared_ptr<void> completed_direct;
     {
       thread::MutexLock lock(&mu);
       if (generation != fetch_generation) {
@@ -751,6 +823,7 @@ struct ChunkStoreReader::State final : public ChunkStoreReader {
                        });
       if (completed != active_fetches.end()) {
         completed_fetch = std::move(completed->future);
+        completed_direct = std::move(completed->direct_handle);
         active_fetches.erase(completed);
       }
       if (fetches_in_flight > 0) {
@@ -774,6 +847,7 @@ struct ChunkStoreReader::State final : public ChunkStoreReader {
       terminal = status.has_value();
     }
     completed_fetch = {};
+    completed_direct.reset();
     Complete(std::move(completions));
     // Only when there is something for it to do.
     if (terminal) {
@@ -1018,16 +1092,14 @@ struct ChunkStoreReader::State final : public ChunkStoreReader {
       completion.timeout_timer.Cancel();
       switch (completion.kind) {
         case CompletionKind::kFragment:
-          completion.request->promise
-              .SetValue(NextResult(std::move(*completion.fragment)))
-              .IgnoreError();
+          completion.request->Deliver(
+              NextResult(std::move(*completion.fragment)));
           break;
         case CompletionKind::kEnd:
-          completion.request->promise.SetValue(std::nullopt).IgnoreError();
+          completion.request->Deliver(NextResult{});
           break;
         case CompletionKind::kError:
-          completion.request->promise.SetStatus(completion.status)
-              .IgnoreError();
+          completion.request->Deliver(completion.status);
           break;
       }
     }
@@ -1134,6 +1206,21 @@ std::optional<data::NodeFragment> ChunkStoreReader::TryTakeSimpleBuffered() {
 std::optional<absl::StatusOr<std::optional<data::NodeFragment>>>
 ChunkStoreReader::TryNextSync() {
   return state()->TryNextSyncImpl();
+}
+
+void ChunkStoreReader::NextDirect(
+    absl::Duration timeout,
+    absl::AnyInvocable<
+        void(absl::StatusOr<std::optional<data::NodeFragment>>) &&>
+        on_done) {
+  if (timeout < absl::ZeroDuration() && timeout != absl::InfiniteDuration()) {
+    if (on_done != nullptr) {
+      std::move(on_done)(absl::InvalidArgumentError(
+          "timeout must be non-negative or infinite"));
+    }
+    return;
+  }
+  state()->NextDirectImpl(timeout, std::move(on_done));
 }
 
 a11::Future<std::vector<std::optional<data::NodeFragment>>>

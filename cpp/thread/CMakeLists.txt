@@ -41,6 +41,7 @@ target_sources(
         thread/internal/stack_walk.h
         thread/internal/native_park.h
         thread/internal/spinlock.h
+        thread/internal/striped_rw_lock.h
         thread/internal/work_queue.h
         thread/introspect.h
         thread/channel.h

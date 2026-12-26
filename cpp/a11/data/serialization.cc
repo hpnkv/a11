@@ -19,6 +19,7 @@
 #include <cctype>
 #include <cstddef>
 #include <limits>
+#include <memory>
 #include <new>
 #include <string>
 #include <string_view>
@@ -44,6 +45,7 @@
 #include "a11/json_codec.h"
 #include "absl/strings/match.h"
 #include "thread/boost_primitives.h"
+#include "thread/internal/striped_rw_lock.h"
 
 namespace a11::data {
 
@@ -95,6 +97,74 @@ bool IsTokenChar(char value) {
   }
   constexpr std::string_view extra = "!#$%&'*+-.^_`|~";
   return absl::StrContains(extra, value);
+}
+
+bool IsSimpleLowerTokenChar(char value) {
+  if ((value >= 'a' && value <= 'z') || (value >= '0' && value <= '9')) {
+    return true;
+  }
+  constexpr std::string_view extra = "!#$%&'*+-.^_`|~";
+  return extra.find(value) != std::string_view::npos;
+}
+
+// Fast-path validation for canonical lowercase `type/subtype` without
+// parameters, whitespace, uppercase, or wildcards.
+bool IsSimpleCanonicalMediaType(std::string_view input) {
+  if (input.empty()) {
+    return false;
+  }
+  size_t slash = std::string_view::npos;
+  for (size_t i = 0; i < input.size(); ++i) {
+    const char c = input[i];
+    if (c == '/') {
+      if (slash != std::string_view::npos) {
+        return false;
+      }
+      slash = i;
+      continue;
+    }
+    if (c == '*' || !IsSimpleLowerTokenChar(c)) {
+      return false;
+    }
+  }
+  return slash != std::string_view::npos && slash > 0 &&
+         slash + 1 < input.size();
+}
+
+// Fast-path parser for canonical chunk mimetypes of the form
+// `type/subtype` or `type/subtype;type=<non-empty-unquoted-no-wildcard>`.
+// Returns false on any non-canonical form so callers fall back to full
+// ParseMimetype() with 100% identical validation and matching semantics.
+bool TryParseSimpleChunkMimetype(std::string_view input,
+                                 std::string_view* absl_nonnull media_type) {
+  const size_t semi = input.find(';');
+  if (semi == std::string_view::npos) {
+    if (!IsSimpleCanonicalMediaType(input)) {
+      return false;
+    }
+    *media_type = input;
+    return true;
+  }
+  const std::string_view base = input.substr(0, semi);
+  if (!IsSimpleCanonicalMediaType(base)) {
+    return false;
+  }
+  const std::string_view rest = input.substr(semi + 1);
+  if (rest.find(';') != std::string_view::npos) {
+    return false;
+  }
+  if (!rest.starts_with("type=")) {
+    return false;
+  }
+  const std::string_view value = rest.substr(5);
+  if (value.empty() || value.front() == '"' || value.back() == '"' ||
+      value.find('*') != std::string_view::npos ||
+      absl::ascii_isspace(static_cast<unsigned char>(value.front())) ||
+      absl::ascii_isspace(static_cast<unsigned char>(value.back()))) {
+    return false;
+  }
+  *media_type = base;
+  return true;
 }
 
 absl::StatusOr<Mimetype> ParseMimetype(std::string_view input,
@@ -286,6 +356,7 @@ struct SerializationRegistry::SerializerRegistration {
   std::type_index type;
   std::string type_name;
   Mimetype mimetype;
+  std::string exact_mimetype;
   ErasedSerializer serializer;
   size_t order;
 };
@@ -299,10 +370,18 @@ struct SerializationRegistry::DeserializerRegistration {
 };
 
 struct SerializationRegistry::Impl {
-  mutable thread::Mutex mu;
-  std::vector<SerializerRegistration> serializers ABSL_GUARDED_BY(mu);
-  std::vector<DeserializerRegistration> deserializers ABSL_GUARDED_BY(mu);
-  size_t next_order ABSL_GUARDED_BY(mu) = 0;
+  struct State {
+    mutable thread::internal::StripedRwLock lock;
+    absl::flat_hash_map<std::type_index, std::vector<SerializerRegistration>>
+        serializers_by_type;
+    absl::flat_hash_map<std::type_index, std::vector<DeserializerRegistration>>
+        deserializers_by_type;
+    size_t serializer_total = 0;
+    size_t deserializer_total = 0;
+    size_t next_order = 0;
+  };
+
+  std::unique_ptr<State> state = std::make_unique<State>();
 };
 
 SerializationRegistry::~SerializationRegistry() {
@@ -341,23 +420,26 @@ absl::Status SerializationRegistry::RegisterSerializerErased(
   // template argument, so any type parameter here is redundant.
   ABSL_ASSIGN_OR_RETURN(Mimetype parsed, ParseMimetype(mimetype, false));
   parsed = WithoutType(std::move(parsed));
-  Impl* impl = GetImpl();
-  thread::MutexLock lock(&impl->mu);
-  for (const SerializerRegistration& registration : impl->serializers) {
-    if (registration.type == type &&
-        registration.mimetype.media_type == parsed.media_type &&
+  std::string exact_mimetype = FormatExactMimetype(parsed, type_name);
+  Impl::State* state = GetImpl()->state.get();
+  thread::internal::StripedWriteLockGuard lock(&state->lock);
+  std::vector<SerializerRegistration>& list = state->serializers_by_type[type];
+  for (const SerializerRegistration& registration : list) {
+    if (registration.mimetype.media_type == parsed.media_type &&
         registration.mimetype.parameters == parsed.parameters) {
       return absl::AlreadyExistsError(
           "A serializer is already registered for this type and mimetype");
     }
   }
-  impl->serializers.push_back(SerializerRegistration{
+  list.push_back(SerializerRegistration{
       .type = type,
       .type_name = std::string(type_name),
       .mimetype = std::move(parsed),
+      .exact_mimetype = std::move(exact_mimetype),
       .serializer = std::move(serializer),
-      .order = impl->next_order++,
+      .order = state->next_order++,
   });
+  ++state->serializer_total;
   return absl::OkStatus();
 }
 
@@ -371,23 +453,25 @@ absl::Status SerializationRegistry::RegisterDeserializerErased(
   // template argument, so any type parameter here is redundant.
   ABSL_ASSIGN_OR_RETURN(Mimetype parsed, ParseMimetype(mimetype, false));
   parsed = WithoutType(std::move(parsed));
-  Impl* impl = GetImpl();
-  thread::MutexLock lock(&impl->mu);
-  for (const DeserializerRegistration& registration : impl->deserializers) {
-    if (registration.type == type &&
-        registration.mimetype.media_type == parsed.media_type &&
+  Impl::State* state = GetImpl()->state.get();
+  thread::internal::StripedWriteLockGuard lock(&state->lock);
+  std::vector<DeserializerRegistration>& list =
+      state->deserializers_by_type[type];
+  for (const DeserializerRegistration& registration : list) {
+    if (registration.mimetype.media_type == parsed.media_type &&
         registration.mimetype.parameters == parsed.parameters) {
       return absl::AlreadyExistsError(
           "A deserializer is already registered for this type and mimetype");
     }
   }
-  impl->deserializers.push_back(DeserializerRegistration{
+  list.push_back(DeserializerRegistration{
       .type = type,
       .type_name = std::string(type_name),
       .mimetype = std::move(parsed),
       .deserializer = std::move(deserializer),
-      .order = impl->next_order++,
+      .order = state->next_order++,
   });
+  ++state->deserializer_total;
   return absl::OkStatus();
 }
 
@@ -399,51 +483,68 @@ void SerializationRegistry::RemoveSerializer(std::type_index type,
     return;
   }
   *parsed = WithoutType(std::move(*parsed));
-  Impl* impl = GetImpl();
-  thread::MutexLock lock(&impl->mu);
-  std::erase_if(
-      impl->serializers, [&](const SerializerRegistration& registration) {
-        return registration.type == type &&
-               registration.type_name == type_name &&
+  Impl::State* state = GetImpl()->state.get();
+  thread::internal::StripedWriteLockGuard lock(&state->lock);
+  const auto found = state->serializers_by_type.find(type);
+  if (found == state->serializers_by_type.end()) {
+    return;
+  }
+  const size_t removed = std::erase_if(
+      found->second, [&](const SerializerRegistration& registration) {
+        return registration.type_name == type_name &&
                registration.mimetype.media_type == parsed->media_type &&
                registration.mimetype.parameters == parsed->parameters;
       });
+  state->serializer_total -= removed;
+  if (found->second.empty()) {
+    state->serializers_by_type.erase(found);
+  }
 }
 
 absl::StatusOr<Chunk> SerializationRegistry::ToChunkErased(
     std::type_index type, const void* absl_nonnull value,
     std::string_view mimetype) const {
+  const bool simple_media =
+      !mimetype.empty() && IsSimpleCanonicalMediaType(mimetype);
   std::optional<Mimetype> selection;
-  if (!mimetype.empty()) {
+  if (!mimetype.empty() && !simple_media) {
     ABSL_ASSIGN_OR_RETURN(Mimetype parsed, ParseMimetype(mimetype, true));
     selection = std::move(parsed);
   }
   ErasedSerializer serializer;
   std::string exact_mimetype;
   {
-    const Impl* impl = GetImpl();
-    thread::MutexLock lock(&impl->mu);
+    const Impl::State* state = GetImpl()->state.get();
+    thread::internal::StripedReadLockGuard lock(&state->lock);
+    const auto found = state->serializers_by_type.find(type);
+    if (found == state->serializers_by_type.end() || found->second.empty()) {
+      return absl::NotFoundError("No serializer matched the type and mimetype");
+    }
     const SerializerRegistration* selected = nullptr;
-    for (const SerializerRegistration& registration : impl->serializers) {
-      if (registration.type != type) {
-        continue;
+    if (mimetype.empty()) {
+      // Registrations per type are appended in ascending `order`.
+      selected = &found->second.front();
+    } else if (simple_media) {
+      for (const SerializerRegistration& registration : found->second) {
+        if (registration.mimetype.media_type == mimetype) {
+          selected = &registration;
+          break;
+        }
       }
-      // A selector picks a representation; the value's own type decides the
-      // tag, so a type parameter in it is ignored.
-      if (selection.has_value() &&
-          !Matches(registration.mimetype, *selection)) {
-        continue;
-      }
-      if (selected == nullptr || registration.order < selected->order) {
+    } else {
+      for (const SerializerRegistration& registration : found->second) {
+        if (!Matches(registration.mimetype, *selection)) {
+          continue;
+        }
         selected = &registration;
+        break;
       }
     }
     if (selected == nullptr) {
       return absl::NotFoundError("No serializer matched the type and mimetype");
     }
     serializer = selected->serializer;
-    exact_mimetype =
-        FormatExactMimetype(selected->mimetype, selected->type_name);
+    exact_mimetype = selected->exact_mimetype;
   }
   // No guard here: a codec is wrapped where it is registered, in the
   // translation unit that owns it -- see RegisterSerializer in serialization.h.
@@ -454,7 +555,7 @@ absl::StatusOr<Chunk> SerializationRegistry::ToChunkErased(
   if (!chunk->metadata.has_value()) {
     chunk->metadata.emplace();
   }
-  chunk->metadata->mimetype = exact_mimetype;
+  chunk->metadata->mimetype = std::move(exact_mimetype);
   ABSL_RETURN_IF_ERROR(chunk->Validate());
   return chunk;
 }
@@ -466,6 +567,34 @@ absl::StatusOr<std::any> SerializationRegistry::FromChunkErased(
     return absl::InvalidArgumentError(
         "A referenced chunk must be resolved before deserialization");
   }
+  if (mimetype_patterns.empty()) {
+    const std::string_view raw_mime =
+        chunk.metadata.has_value() ? std::string_view(chunk.metadata->mimetype)
+                                   : std::string_view{};
+    std::string_view simple_media;
+    if (!raw_mime.empty() &&
+        TryParseSimpleChunkMimetype(raw_mime, &simple_media)) {
+      ErasedDeserializer deserializer;
+      {
+        const Impl::State* state = GetImpl()->state.get();
+        thread::internal::StripedReadLockGuard lock(&state->lock);
+        const auto found = state->deserializers_by_type.find(requested_type);
+        if (found != state->deserializers_by_type.end()) {
+          for (const DeserializerRegistration& registration : found->second) {
+            if (registration.mimetype.media_type == simple_media) {
+              deserializer = registration.deserializer;
+              break;
+            }
+          }
+        }
+      }
+      if (deserializer == nullptr) {
+        return absl::NotFoundError("No deserializer matched the chunk");
+      }
+      return deserializer(chunk);
+    }
+  }
+
   std::vector<Mimetype> selectors;
   std::optional<Mimetype> actual;
   if (!chunk.GetMimetype().empty()) {
@@ -497,22 +626,21 @@ absl::StatusOr<std::any> SerializationRegistry::FromChunkErased(
   // "application/json;type=a11.sdk.Interaction" is still valid JSON, and.
   ErasedDeserializer deserializer;
   {
-    const Impl* impl = GetImpl();
-    thread::MutexLock lock(&impl->mu);
-    for (const Mimetype& selector : selectors) {
-      const DeserializerRegistration* selected = nullptr;
-      for (const DeserializerRegistration& registration : impl->deserializers) {
-        if (registration.type != requested_type ||
-            !Matches(registration.mimetype, selector)) {
-          continue;
+    const Impl::State* state = GetImpl()->state.get();
+    thread::internal::StripedReadLockGuard lock(&state->lock);
+    const auto found = state->deserializers_by_type.find(requested_type);
+    if (found != state->deserializers_by_type.end()) {
+      for (const Mimetype& selector : selectors) {
+        for (const DeserializerRegistration& registration : found->second) {
+          if (!Matches(registration.mimetype, selector)) {
+            continue;
+          }
+          deserializer = registration.deserializer;
+          break;
         }
-        if (selected == nullptr || registration.order < selected->order) {
-          selected = &registration;
+        if (deserializer != nullptr) {
+          break;
         }
-      }
-      if (selected != nullptr) {
-        deserializer = selected->deserializer;
-        break;
       }
     }
   }
@@ -542,15 +670,15 @@ absl::Status SerializationRegistry::RegisterDefaults() {
 }
 
 size_t SerializationRegistry::serializer_count() const {
-  const Impl* impl = GetImpl();
-  thread::MutexLock lock(&impl->mu);
-  return impl->serializers.size();
+  const Impl::State* state = GetImpl()->state.get();
+  thread::internal::StripedReadLockGuard lock(&state->lock);
+  return state->serializer_total;
 }
 
 size_t SerializationRegistry::deserializer_count() const {
-  const Impl* impl = GetImpl();
-  thread::MutexLock lock(&impl->mu);
-  return impl->deserializers.size();
+  const Impl::State* state = GetImpl()->state.get();
+  thread::internal::StripedReadLockGuard lock(&state->lock);
+  return state->deserializer_total;
 }
 
 SerializationRegistry& GlobalSerializationRegistry() {

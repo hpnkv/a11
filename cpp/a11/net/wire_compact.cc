@@ -589,6 +589,16 @@ void CompactWireEncoder::WriteActionMessage(const data::ActionMessage& action,
 absl::Status CompactWireEncoder::EncodeInto(const data::WireMessage& message,
                                             std::string* absl_nonnull output) {
   ABSL_RETURN_IF_ERROR(message.Validate());
+  return EncodeIntoValidated(message, output);
+}
+
+absl::Status CompactWireEncoder::EncodeIntoValidated(
+    const data::WireMessage& message, std::string* absl_nonnull output) {
+  const size_t approx = message.ApproxBytes();
+  const size_t estimate = approx < 65536 ? approx + 32 : approx + 256;
+  if (output->capacity() - output->size() < estimate) {
+    output->reserve(output->size() + estimate);
+  }
   std::uint8_t flags = 0;
   if (!message.node_fragments.empty()) {
     flags |= kMsgHasFragments;

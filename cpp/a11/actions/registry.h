@@ -58,6 +58,11 @@ class AuthorizationContextStore;
  */
 class ActionRegistry : public std::enable_shared_from_this<ActionRegistry> {
  public:
+  ActionRegistry();
+  ~ActionRegistry();
+
+  ActionRegistry(const ActionRegistry&) = delete;
+  ActionRegistry& operator=(const ActionRegistry&) = delete;
   /**
    * @brief Registers an action under @p action_name.
    *
@@ -137,17 +142,9 @@ class ActionRegistry : public std::enable_shared_from_this<ActionRegistry> {
                            std::shared_ptr<const ActionHandler>>>
   LookupShared(std::string_view action_name) const;
 
-  struct HandlerEntry {
-    ActionHandler raw;
-    std::shared_ptr<const ActionHandler> guarded;
-  };
+  struct State;
 
-  mutable thread::Mutex mu_;
-  absl::flat_hash_map<std::string, std::shared_ptr<const ActionSchema>> schemas_
-      ABSL_GUARDED_BY(mu_);
-  absl::flat_hash_map<std::string, HandlerEntry> handlers_ ABSL_GUARDED_BY(mu_);
-  std::shared_ptr<AuthorizationContextStore> authorization_contexts_
-      ABSL_GUARDED_BY(mu_);
+  std::unique_ptr<State> state_;
 
   friend class Action;
 };

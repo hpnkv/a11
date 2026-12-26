@@ -33,6 +33,7 @@
 #include <vector>
 
 #include <absl/base/nullability.h>
+#include <absl/functional/any_invocable.h>
 #include <absl/status/status.h>
 #include <absl/status/statusor.h>
 #include <absl/time/time.h>
@@ -236,6 +237,10 @@ class ChunkStoreReader : public std::enable_shared_from_this<ChunkStoreReader> {
   std::optional<data::NodeFragment> TryTakeSimpleBuffered();
   std::optional<absl::StatusOr<std::optional<data::NodeFragment>>>
   TryNextSync();
+  void NextDirect(absl::Duration timeout,
+                  absl::AnyInvocable<void(
+                      absl::StatusOr<std::optional<data::NodeFragment>>) &&>
+                      on_done);
 
   explicit ChunkStoreReader(std::shared_ptr<ReferenceResolver> resolver)
       : resolver_(std::move(resolver)) {}

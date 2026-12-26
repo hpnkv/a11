@@ -108,6 +108,7 @@ class TcpWireStream final : public WireStream,
   ~TcpWireStream() override;
 
   absl::Status Send(data::WireMessage message) override;
+  absl::Status SendValidated(data::WireMessage message) override;
   a11::Task Start(OnMessage on_message, OnDone on_done) override;
   a11::Task Accept(OnMessage on_message, OnDone on_done) override;
   absl::Status HalfClose(data::ByteMap trailers) override;
@@ -125,6 +126,11 @@ class TcpWireStream final : public WireStream,
   [[nodiscard]] std::optional<data::ByteMap> GetTrailers() const override;
   [[nodiscard]] std::string GetId() const override;
   [[nodiscard]] void* absl_nullable GetImpl() const override;
+
+  [[nodiscard]] bool ValidatesIncomingMessages() const override { return true; }
+
+  void BeginSendBatch() override;
+  void EndSendBatch() override;
 
   /// Whether this endpoint encodes outbound messages with CompactWireEncoder.
   [[nodiscard]] bool compact_envelopes() const;

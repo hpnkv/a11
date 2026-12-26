@@ -26,12 +26,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include <absl/base/nullability.h>
+#include <absl/functional/any_invocable.h>
 #include <absl/status/status.h>
 #include <absl/status/statusor.h>
 #include <absl/time/time.h>
@@ -253,11 +255,38 @@ class ChunkStore {
     return std::nullopt;
   }
 
+  /// Whether this store supports direct-callback single reads via ReadDirect().
+  [[nodiscard]] virtual bool SupportsDirectRead() const { return false; }
+
+  /// Direct-callback single read delivering the fragment by move without an
+  /// intermediate Future allocation or const-ref copy. Returns an opaque handle
+  /// for CancelDirectRead() if deferred, or nullptr if invoked synchronously.
+  virtual std::shared_ptr<void> ReadDirect(
+      bool ordered, std::uint64_t position,
+      absl::AnyInvocable<void(absl::StatusOr<data::NodeFragment>) &&>
+          callback) {
+    (void)ordered;
+    (void)position;
+    (void)callback;
+    return nullptr;
+  }
+
+  /// Cancel an outstanding deferred read returned by ReadDirect().
+  virtual void CancelDirectRead(const std::shared_ptr<void>& handle) {
+    (void)handle;
+  }
+
   /// Non-blocking synchronous single Put; leaves *fragment untouched on nullopt.
   virtual std::optional<absl::StatusOr<std::uint32_t>> TryPutSync(
       data::NodeFragment* absl_nonnull fragment) {
     (void)fragment;
     return std::nullopt;
+  }
+
+  /// Same as TryPutSync(), for callers that have already validated @p fragment.
+  virtual std::optional<absl::StatusOr<std::uint32_t>> TryPutSyncValidated(
+      data::NodeFragment* absl_nonnull fragment) {
+    return TryPutSync(fragment);
   }
 
   /// Non-blocking synchronous PutMany; leaves *fragments untouched on nullopt.

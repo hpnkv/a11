@@ -191,6 +191,26 @@ class WireStream {
   /// @return An opaque handle to the underlying transport object (advanced;
   ///   may be null).
   [[nodiscard]] virtual void* absl_nullable GetImpl() const = 0;
+
+  /// @return True when this transport already validates every incoming
+  ///   WireMessage before invoking OnMessage (e.g. via FromMsgpack /
+  ///   CompactWireDecoder), allowing Session to skip redundant re-validation.
+  [[nodiscard]] virtual bool ValidatesIncomingMessages() const { return false; }
+
+  /// Advisory hint that a burst of Send() calls is starting on this stream so
+  /// transports that buffer outbound bytes may coalesce them into fewer socket
+  /// writes until EndSendBatch() is called.
+  virtual void BeginSendBatch() {}
+
+  /// Ends a Send() burst started by BeginSendBatch() and flushes any coalesced
+  /// bytes immediately.
+  virtual void EndSendBatch() {}
+
+  /// Same as Send(), for internal callers that have already validated @p
+  /// message.
+  virtual absl::Status SendValidated(data::WireMessage message) {
+    return Send(std::move(message));
+  }
 };
 
 /// Validate and case-normalise a wire header map, returning the normalised copy

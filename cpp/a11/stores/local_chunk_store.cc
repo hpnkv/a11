@@ -653,9 +653,44 @@ void LocalChunkStore::CompleteReads(
     absl::InlinedVector<ReadCompletion, 2> completions) {
   for (ReadCompletion& completion : completions) {
     completion.timeout_timer.Cancel();
-    completion.request->promise.SetResult(std::move(completion.result))
-        .IgnoreError();
+    completion.request->Deliver(std::move(completion.result));
   }
+}
+
+std::shared_ptr<void> LocalChunkStore::ReadDirect(
+    bool ordered, std::uint64_t position,
+    absl::AnyInvocable<void(absl::StatusOr<data::NodeFragment>) &&> callback) {
+  const ReadKind kind = ordered ? ReadKind::kSequence : ReadKind::kArrivalOrder;
+  std::optional<absl::StatusOr<data::NodeFragment>> immediate;
+  std::shared_ptr<ReadRequest> request;
+  {
+    thread::internal::SpinLockGuard lock(&mu_);
+    immediate = LookupReadLocked(kind, position);
+    if (!immediate.has_value()) {
+      request =
+          std::make_shared<ReadRequest>(kind, position, std::move(callback));
+      EnsureColdLocked()->pending_reads.push_back(request);
+    }
+  }
+  if (immediate.has_value()) {
+    if (callback != nullptr) {
+      std::move(callback)(std::move(*immediate));
+    }
+    return nullptr;
+  }
+  return request;
+}
+
+void LocalChunkStore::CancelDirectRead(const std::shared_ptr<void>& handle) {
+  if (handle == nullptr) {
+    return;
+  }
+  auto request = std::static_pointer_cast<ReadRequest>(handle);
+  if (!request->TryClaim()) {
+    return;
+  }
+  RemoveRead(request.get());
+  request->Deliver(absl::CancelledError("Chunk store read was cancelled"));
 }
 
 void LocalChunkStore::CompleteNexts(
@@ -680,18 +715,19 @@ a11::Future<data::NodeFragment> LocalChunkStore::Read(ReadKind kind,
   }
 
   auto request = std::make_shared<ReadRequest>(kind, value);
-  a11::Future<data::NodeFragment> future = request->promise.future();
+  a11::Promise<data::NodeFragment>& promise =
+      std::get<a11::Promise<data::NodeFragment>>(request->sink);
+  a11::Future<data::NodeFragment> future = promise.future();
   const std::weak_ptr<LocalChunkStore> weak_self = weak_from_this();
   const std::weak_ptr<ReadRequest> weak_request = request;
   const absl::Status callback_status =
-      request->promise.SetCancellationCallback([weak_self, weak_request] {
+      promise.SetCancellationCallback([weak_self, weak_request] {
         const std::shared_ptr<ReadRequest> pending = weak_request.lock();
         if (pending == nullptr || !pending->TryClaim()) {
           return;
         }
-        pending->promise
-            .SetStatus(absl::CancelledError("Chunk store read was cancelled"))
-            .IgnoreError();
+        pending->Deliver(
+            absl::CancelledError("Chunk store read was cancelled"));
         const std::shared_ptr<LocalChunkStore> self = weak_self.lock();
         if (self != nullptr) {
           self->RemoveRead(pending.get());
@@ -727,10 +763,8 @@ a11::Future<data::NodeFragment> LocalChunkStore::Read(ReadKind kind,
           if (pending == nullptr || !pending->TryClaim()) {
             return;
           }
-          pending->promise
-              .SetStatus(absl::DeadlineExceededError(
-                  "Chunk store fragment was not available before the deadline"))
-              .IgnoreError();
+          pending->Deliver(absl::DeadlineExceededError(
+              "Chunk store fragment was not available before the deadline"));
           const std::shared_ptr<LocalChunkStore> self = weak_self.lock();
           if (self != nullptr) {
             self->RemoveRead(pending.get());
@@ -800,8 +834,10 @@ std::optional<absl::Status> LocalChunkStore::CollectNextLocked(
 }
 
 absl::StatusOr<std::uint32_t> LocalChunkStore::PutOneSync(
-    data::NodeFragment fragment) {
-  ABSL_RETURN_IF_ERROR(fragment.Validate());
+    data::NodeFragment fragment, bool already_validated) {
+  if (!already_validated) {
+    ABSL_RETURN_IF_ERROR(fragment.Validate());
+  }
 
   std::uint32_t seq = 0;
   absl::InlinedVector<Payload, 8> dropped;
@@ -1068,7 +1104,13 @@ LocalChunkStore::TryGetByArrivalOrderSync(std::uint64_t arrival_order) {
 
 std::optional<absl::StatusOr<std::uint32_t>> LocalChunkStore::TryPutSync(
     data::NodeFragment* absl_nonnull fragment) {
-  return PutOneSync(std::move(*fragment));
+  return PutOneSync(std::move(*fragment), /*already_validated=*/false);
+}
+
+std::optional<absl::StatusOr<std::uint32_t>>
+LocalChunkStore::TryPutSyncValidated(
+    data::NodeFragment* absl_nonnull fragment) {
+  return PutOneSync(std::move(*fragment), /*already_validated=*/true);
 }
 
 std::optional<absl::StatusOr<std::vector<std::uint32_t>>>

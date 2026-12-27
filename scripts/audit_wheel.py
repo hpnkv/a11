@@ -270,23 +270,41 @@ def _audit_linux(binary: Path) -> None:
                 raise RuntimeError(f"non-relocatable ELF loader path: {path}")
 
 
-def _audit_vendored_symbols(binary: Path) -> None:
+def _find_nm(is_android: bool = False) -> str:
+    if is_android:
+        ndk = os.environ.get("ANDROID_NDK_HOME") or os.environ.get(
+            "ANDROID_NDK_ROOT"
+        )
+        if ndk:
+            matches = list(
+                Path(ndk).glob("toolchains/llvm/prebuilt/*/bin/llvm-nm")
+            )
+            if matches:
+                return str(matches[0])
+        for candidate in ("llvm-nm", "nm"):
+            found = shutil.which(candidate)
+            if found:
+                return found
+        raise RuntimeError("Android ELF symbol audit requires llvm-nm or nm")
+    return "nm"
+
+
+def _audit_vendored_symbols(binary: Path, *, is_android: bool = False) -> None:
     """Fail if a statically vendored C library leaks into the dynamic table.
 
     SQLite is linked into the extension from the amalgamation, while CPython's
     own ``_sqlite3`` module loads the system ``libsqlite3`` into the same
-    process. On ELF, an exported duplicate would interpose on that library's
-    internal calls and corrupt its ``sqlite3_stmt`` state, so the vendored copy
-    must stay hidden. The build enforces this with hidden visibility; this
-    check is what notices if that ever stops working.
+    process. Hidden visibility keeps the vendored symbols local to the module.
     """
-    if sys.platform == "win32":
+    if sys.platform == "win32" and not is_android:
         exported = _llvm_readobj("--coff-exports", str(binary))
         leaked = re.findall(r"^  Name: (sqlite3_\w+)$", exported, re.MULTILINE)
         if leaked:
             raise RuntimeError(f"vendored SQLite PE exports: {leaked[:5]}")
         return
-    if sys.platform == "darwin":
+    if is_android:
+        exported = _output(_find_nm(is_android=True), "-D", "--defined-only", str(binary))
+    elif sys.platform == "darwin":
         exported = _output("nm", "-gU", str(binary))
     else:
         exported = _output("nm", "-D", "--defined-only", str(binary))
@@ -482,10 +500,10 @@ def main() -> None:
             elif sys.platform == "win32":
                 assert windows_tag is not None
                 _audit_windows(binary, windows_tag[2], windows_tag[1])
-        if mobile_match is None or not mobile_match.group(2).startswith(
-            "android_"
-        ):
-            _audit_vendored_symbols(native_binaries[0])
+        is_android_wheel = mobile_match is not None and mobile_match.group(
+            2
+        ).startswith("android_")
+        _audit_vendored_symbols(native_binaries[0], is_android=is_android_wheel)
 
     if mobile_match is not None:
         return

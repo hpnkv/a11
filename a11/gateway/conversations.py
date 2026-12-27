@@ -18,6 +18,7 @@ from pydantic_core import to_json
 import os
 import pathlib
 import sqlite3
+import sys
 from typing import Any, Iterator, Sequence
 
 from absl import logging
@@ -55,6 +56,25 @@ def _from_chunk(
 def default_root() -> pathlib.Path:
     if override := os.environ.get("A11_CHUNK_STORE_DIR", ""):
         return pathlib.Path(override).expanduser()
+    if sys.platform == "ios":
+        return (
+            pathlib.Path("~/Library/Application Support").expanduser()
+            / "a11"
+            / "gateway"
+            / "conversations"
+        )
+    if sys.platform == "android":
+        data_root = (
+            os.environ.get("A11_DATA_DIR", "")
+            or os.environ.get("XDG_DATA_HOME", "")
+            or "~"
+        )
+        return (
+            pathlib.Path(data_root).expanduser()
+            / "a11"
+            / "gateway"
+            / "conversations"
+        )
     cache = os.environ.get("XDG_CACHE_HOME", "") or "~/.cache"
     return (
         pathlib.Path(cache).expanduser() / "a11" / "gateway" / "conversations"

@@ -92,7 +92,9 @@ release maintainers.
 Mobile deliverables are validated separately from the desktop PyPI matrix.
 Passing `-f include_mobile=true` to `release.yml` invokes
 `.github/workflows/mobile.yml` and checks the mobile inventory with
-`scripts/check_release_artifacts.py --mobile mobile-assets`:
+`scripts/check_release_artifacts.py --mobile mobile-assets`.
+
+The full 14-artifact mobile release inventory consists of:
 
 - four relocatable C++ SDK archives (`a11-cpp-<version>-ios-arm64.tar.gz`,
   `a11-cpp-<version>-ios-sim-arm64.tar.gz`,
@@ -103,6 +105,12 @@ Passing `-f include_mobile=true` to `release.yml` invokes
 - eight embedded Python mobile wheels (`cp313` and `cp314` across
   `ios_17_4_arm64_iphoneos`, `ios_17_4_arm64_iphonesimulator`,
   `android_28_arm64_v8a`, and `android_28_x86_64`).
+
+`.github/workflows/mobile.yml` currently packages the six native artifacts
+(four C++ SDK archives, `A11C.xcframework`, and the Android AAR). Enabling
+`include_mobile=true` in `release.yml` requires supplying the eight embedded
+Python mobile wheels alongside them once target CPython SDKs and third-party
+mobile wheels are provisioned.
 
 Mobile wheels remain out of the desktop PyPI upload directory;
 `check_release_artifacts.py` rejects any `-ios_` or `-android_` wheel placed in

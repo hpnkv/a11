@@ -556,24 +556,46 @@ so Boost.Fiber waits with `os_sync_wait_on_address`. On Android, set
 
 ### Configure, build, and install mobile C++ SDKs
 
-Use the mobile presets in `CMakePresets.json`:
+Use the mobile presets in `CMakePresets.json` with `A11_DEPS_PREFIX` pointing
+at each target's bootstrapped prefix:
 
 ```sh
-cmake --preset ios-sim-arm64-release
-cmake --build --preset ios-sim-arm64-release --parallel 8
+A11_DEPS_PREFIX="$HOME/.cache/a11-deps/ios-sim-arm64" \
+  cmake --preset ios-sim-arm64-release
+A11_DEPS_PREFIX="$HOME/.cache/a11-deps/ios-sim-arm64" \
+  cmake --build --preset ios-sim-arm64-release --parallel 8
 cmake --install cmake-build-ios-sim-arm64-release --prefix dist/a11-cpp-ios-sim-arm64
 
-cmake --preset ios-arm64-release
-cmake --build --preset ios-arm64-release --parallel 8
+A11_DEPS_PREFIX="$HOME/.cache/a11-deps/ios-arm64" \
+  cmake --preset ios-arm64-release
+A11_DEPS_PREFIX="$HOME/.cache/a11-deps/ios-arm64" \
+  cmake --build --preset ios-arm64-release --parallel 8
 cmake --install cmake-build-ios-arm64-release --prefix dist/a11-cpp-ios-arm64
 
-cmake --preset android-arm64-v8a-release
-cmake --build --preset android-arm64-v8a-release --parallel 8
+A11_DEPS_PREFIX="$HOME/.cache/a11-deps/android-arm64-v8a" \
+  cmake --preset android-arm64-v8a-release
+A11_DEPS_PREFIX="$HOME/.cache/a11-deps/android-arm64-v8a" \
+  cmake --build --preset android-arm64-v8a-release --parallel 8
 cmake --install cmake-build-android-arm64-v8a-release --prefix dist/a11-cpp-android-arm64-v8a
 
-cmake --preset android-x86_64-release
-cmake --build --preset android-x86_64-release --parallel 8
+A11_DEPS_PREFIX="$HOME/.cache/a11-deps/android-x86_64" \
+  cmake --preset android-x86_64-release
+A11_DEPS_PREFIX="$HOME/.cache/a11-deps/android-x86_64" \
+  cmake --build --preset android-x86_64-release --parallel 8
 cmake --install cmake-build-android-x86_64-release --prefix dist/a11-cpp-android-x86_64
+```
+
+### Run mobile simulator and emulator tests
+
+Boot an iOS Simulator device and run native C++ test binaries with
+`xcrun simctl spawn` (and Swift `A11Tests` with `xcodebuild test`):
+
+```sh
+SIM_UDID="$(xcrun simctl list devices available | grep -m1 'iPhone' | sed -E 's/.*\(([0-9A-F-]+)\).*/\1/')"
+xcrun simctl boot "$SIM_UDID" || true
+xcrun simctl bootstatus "$SIM_UDID" -b
+SIMCTL_CHILD_A11_FIBER_WATCHDOG=30 xcrun simctl spawn "$SIM_UDID" \
+  "$PWD/cmake-build-ios-sim-arm64-release/cpp/tests/a11_core_test.app/a11_core_test"
 ```
 
 ### Package Swift and Android AAR
@@ -609,6 +631,7 @@ at the matching target CPython SDK:
 .venv/bin/python scripts/build_wheels.py --platform android --target-python-root /path/to/android-cpython
 ```
 
-See [doc/mobile/validation-report.md](doc/mobile/validation-report.md) for
-tested platform coverage, audio/network permission notes, and unresolved
+See [doc/mobile/README.md](doc/mobile/README.md) and
+[doc/mobile/validation-report.md](doc/mobile/validation-report.md) for
+permissions, capability coverage, simulator/emulator test runs, and unresolved
 third-party Python wheel dependencies (`msgpack`, `ormsgpack`, `pydantic-core`).

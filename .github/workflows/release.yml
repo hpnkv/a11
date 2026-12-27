@@ -405,7 +405,7 @@ jobs:
           if [[ "${{ inputs.include_mobile }}" == "true" ]]; then
             python3 scripts/check_release_artifacts.py \
               --version "$A11_RELEASE_VERSION" --dist dist --sdk release-assets \
-              --mobile mobile-assets
+              --mobile mobile-assets --mobile-native-only
           else
             python3 scripts/check_release_artifacts.py \
               --version "$A11_RELEASE_VERSION" --dist dist --sdk release-assets

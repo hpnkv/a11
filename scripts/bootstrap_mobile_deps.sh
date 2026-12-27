@@ -14,17 +14,27 @@
 # limitations under the License.
 
 # Cross-build static A11 dependencies for iOS and Android slices.
+# Usage:
+#   scripts/bootstrap_mobile_deps.sh <target>
+#   A11_MOBILE_TARGET=<target> A11_DEPS_PREFIX=<prefix> scripts/bootstrap_mobile_deps.sh
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
-prefix=${A11_DEPS_PREFIX:?A11_DEPS_PREFIX must name an installation prefix}
+if [[ $# -ge 1 && -z "${A11_MOBILE_TARGET:-}" ]]; then
+  export A11_MOBILE_TARGET="$1"
+fi
+target=${A11_MOBILE_TARGET:?A11_MOBILE_TARGET must be set (ios-arm64|ios-sim-arm64|android-arm64-v8a|android-x86_64)}
+if [[ -z "${A11_DEPS_PREFIX:-}" ]]; then
+  export A11_DEPS_PREFIX="${HOME}/.cache/a11-deps/${target}"
+fi
+prefix="${A11_DEPS_PREFIX}"
+export A11_MOBILE_TARGET="${target}"
 if [[ "${A11_DEPS_LOCKED:-}" != 1 ]]; then
   exec cmake -DA11_DEPS_PREFIX="${prefix}" \
     -DA11_BOOTSTRAP_SCRIPT="${script_dir}/bootstrap_mobile_deps.sh" \
     -P "${script_dir}/bootstrap_deps.cmake"
 fi
 
-target=${A11_MOBILE_TARGET:?A11_MOBILE_TARGET must be set (ios-arm64|ios-sim-arm64|android-arm64-v8a|android-x86_64)}
 jobs=${A11_DEPS_JOBS:-${CMAKE_BUILD_PARALLEL_LEVEL:-8}}
 archive_cache=${A11_ARCHIVE_CACHE:-"${HOME}/.cache/a11-deps/archives"}
 work=${A11_DEPS_BUILD_DIR:-"${prefix}/.a11-build"}

@@ -18,7 +18,7 @@ import PackageDescription
 let package = Package(
   name: "websocket-echo-swift",
   platforms: [
-    .macOS(.v14),
+    .macOS("14.4"),
   ],
   dependencies: [
     .package(name: "A11", path: "../.."),

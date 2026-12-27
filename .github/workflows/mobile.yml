@@ -24,7 +24,10 @@ on:
       - 'android/**'
       - 'a11/allocator.py'
       - 'a11/gateway/config.py'
+      - 'a11/gateway/conversations.py'
+      - 'a11/gateway/embedded.py'
       - 'a11/net/wire_stream.py'
+      - 'a11/tests/test_mobile_support.py'
       - 'CMakeLists.txt'
       - 'CMakePresets.json'
       - 'scripts/bootstrap_mobile_deps.sh'
@@ -73,21 +76,16 @@ jobs:
           scripts/bootstrap_mobile_deps.sh ios-arm64
       - name: Configure and build iOS arm64 and Simulator SDKs
         run: |
-          cmake --preset ios-sim-arm64-release
-          cmake --build --preset ios-sim-arm64-release --parallel 4
+          A11_DEPS_PREFIX="$HOME/.cache/a11-deps/ios-sim-arm64" \
+            cmake --preset ios-sim-arm64-release
+          A11_DEPS_PREFIX="$HOME/.cache/a11-deps/ios-sim-arm64" \
+            cmake --build --preset ios-sim-arm64-release --parallel 4
           cmake --install cmake-build-ios-sim-arm64-release --prefix "$RUNNER_TEMP/a11-cpp-ios-sim-arm64"
-          cmake --preset ios-arm64-release
-          cmake --build --preset ios-arm64-release --parallel 4
+          A11_DEPS_PREFIX="$HOME/.cache/a11-deps/ios-arm64" \
+            cmake --preset ios-arm64-release
+          A11_DEPS_PREFIX="$HOME/.cache/a11-deps/ios-arm64" \
+            cmake --build --preset ios-arm64-release --parallel 4
           cmake --install cmake-build-ios-arm64-release --prefix "$RUNNER_TEMP/a11-cpp-ios-arm64"
-      - name: Audit iOS Mach-O binaries
-        run: |
-          for lib in "$RUNNER_TEMP/a11-cpp-ios-arm64/lib/liba11_c_api.a" \
-                     "$RUNNER_TEMP/a11-cpp-ios-sim-arm64/lib/liba11_c_api.a"; do
-            if nm -u "$lib" 2>/dev/null | grep -E "_sendmsg_x|_recvmsg_x"; then
-              echo "Forbidden private socket symbol in $lib"
-              exit 1
-            fi
-          done
       - name: Package A11C.xcframework and typecheck Swift 6 overlay
         run: |
           scripts/package_ios_xcframework.sh \
@@ -106,11 +104,77 @@ jobs:
               -Xcc -DA11_C_API_WITH_RUNTIME=1 \
               swift/Sources/A11/*.swift
           done
+      - name: Audit iOS Mach-O binaries
+        run: |
+          for lib in "$RUNNER_TEMP/a11-cpp-ios-arm64/lib/liba11_c_api.a" \
+                     "$RUNNER_TEMP/a11-cpp-ios-arm64/lib/liba11_net.a" \
+                     "$RUNNER_TEMP/a11-cpp-ios-sim-arm64/lib/liba11_c_api.a" \
+                     "$RUNNER_TEMP/a11-cpp-ios-sim-arm64/lib/liba11_net.a" \
+                     "$RUNNER_TEMP/xcframework/A11C.xcframework/ios-arm64/libA11C.a" \
+                     "$RUNNER_TEMP/xcframework/A11C.xcframework/ios-arm64-simulator/libA11C.a"; do
+            if nm -u "$lib" 2>/dev/null | grep -E "_sendmsg_x|_recvmsg_x"; then
+              echo "Forbidden private socket symbol in $lib"
+              exit 1
+            fi
+          done
+      - name: Run iOS Simulator native and Swift tests
+        run: |
+          set -euo pipefail
+          SIM_UDID="$(python3 - <<'PY'
+          import json, subprocess, sys
+          data = json.loads(subprocess.check_output(
+              ["xcrun", "simctl", "list", "devices", "available", "-j"], text=True
+          ))
+          for runtime, devices in sorted(data.get("devices", {}).items(), reverse=True):
+              if "iOS" not in runtime:
+                  continue
+              for dev in devices:
+                  if dev.get("isAvailable") and "iPhone" in dev.get("name", ""):
+                      print(dev["udid"])
+                      sys.exit(0)
+          sys.exit(1)
+          PY
+          )"
+          echo "SIM_UDID=$SIM_UDID" >> "$GITHUB_ENV"
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          BASE="$PWD/cmake-build-ios-sim-arm64-release/cpp"
+          for bin in \
+            thread/thread_test.app/thread_test \
+            thread/fiber_introspect_test.app/fiber_introspect_test \
+            tests/a11_mobile_process_test.app/a11_mobile_process_test \
+            tests/a11_c_api_conformance_test.app/a11_c_api_conformance_test \
+            tests/a11_concurrency_test.app/a11_concurrency_test \
+            tests/a11_sqlite_test.app/a11_sqlite_test \
+            tests/a11_io_search_test.app/a11_io_search_test \
+            tests/a11_flow_test.app/a11_flow_test \
+            tests/a11_flow_runtime_test.app/a11_flow_runtime_test \
+            tests/a11_http_actions_test.app/a11_http_actions_test \
+            tests/a11_audio_test.app/a11_audio_test \
+            tests/a11_core_test.app/a11_core_test; do
+            echo "=== Running $(basename "$bin") on iOS Simulator ==="
+            SIMCTL_CHILD_A11_FIBER_WATCHDOG=60 \
+              xcrun simctl spawn "$SIM_UDID" "$BASE/$bin" --gtest_brief=1
+          done
+          swift_work="$(mktemp -d "${RUNNER_TEMP}/a11-swift-sim.XXXXXX")"
+          mkdir -p "$swift_work/swift/Artifacts" "$swift_work/swift/Sources" "$swift_work/swift/Tests"
+          cp Package.swift "$swift_work/"
+          cp -R swift/Sources/A11 "$swift_work/swift/Sources/"
+          cp -R swift/Tests/A11Tests "$swift_work/swift/Tests/"
+          cp -R testdata "$swift_work/"
+          cp -R "$RUNNER_TEMP/xcframework/A11C.xcframework" "$swift_work/swift/Artifacts/"
+          (
+            cd "$swift_work"
+            xcodebuild test -scheme A11 \
+              -destination "platform=iOS Simulator,id=${SIM_UDID}" \
+              -derivedDataPath "$swift_work/.derivedData"
+          )
       - name: Run relocated CMake consumer smoke test
         run: |
+          set -euo pipefail
           work="$(mktemp -d "${RUNNER_TEMP}/a11 smoke δοκιμή.XXXXXX")"
           cp -R "$RUNNER_TEMP/a11-cpp-ios-sim-arm64" "$work/prefix"
-          mkdir -p "$work/app"
+          mkdir -p "$work/app" "$work/missing"
           cat > "$work/app/CMakeLists.txt" <<'EOF'
           cmake_minimum_required(VERSION 3.28)
           project(a11_ios_smoke LANGUAGES C CXX)
@@ -119,10 +183,14 @@ jobs:
           target_link_libraries(smoke PRIVATE a11::c_api)
           EOF
           cat > "$work/app/main.c" <<'EOF'
+          #include <stdio.h>
           #include "a11/c_api/a11_c_api.h"
           int main(void) {
             a11_abi_info_t info;
             a11_query_abi_info(&info);
+            printf("smoke: ABI %u.%u os=%s arch=%s page=%llu\n",
+                   info.abi_major, info.abi_minor, info.target_os,
+                   info.target_arch, (unsigned long long)info.page_size);
             return info.abi_major == A11_C_ABI_MAJOR ? 0 : 1;
           }
           EOF
@@ -136,8 +204,33 @@ jobs:
               -DCMAKE_OSX_DEPLOYMENT_TARGET=17.4 \
               -DCMAKE_PREFIX_PATH="$work/prefix" \
               -DCMAKE_FIND_ROOT_PATH="$work/prefix" \
-              -DCMAKE_FIND_USE_SYSTEM_ENVIRONMENT_PATH=OFF
+              -DCMAKE_FIND_USE_SYSTEM_ENVIRONMENT_PATH=OFF \
+              -DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF \
+              -DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF
           cmake --build "$work/build" --parallel 4
+          SMOKE_BIN="$(find "$work/build" -name smoke -type f -perm +111 | head -n 1)"
+          xcrun simctl spawn "$SIM_UDID" "$SMOKE_BIN"
+          cat > "$work/missing/CMakeLists.txt" <<'EOF'
+          cmake_minimum_required(VERSION 3.28)
+          project(a11_ios_missing LANGUAGES C CXX)
+          find_package(a11 CONFIG REQUIRED COMPONENTS unavailable)
+          EOF
+          if env -u CMAKE_PREFIX_PATH -u OPENSSL_ROOT_DIR -u PKG_CONFIG_PATH \
+            cmake -S "$work/missing" -B "$work/missing-build" -G Ninja \
+              -DCMAKE_MAKE_PROGRAM="$(which ninja)" \
+              -DCMAKE_C_COMPILER="$(xcrun -f clang)" \
+              -DCMAKE_CXX_COMPILER="$(xcrun -f clang++)" \
+              -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_SYSTEM_PROCESSOR=arm64 \
+              -DCMAKE_OSX_SYSROOT=iphonesimulator -DCMAKE_OSX_ARCHITECTURES=arm64 \
+              -DCMAKE_OSX_DEPLOYMENT_TARGET=17.4 \
+              -DCMAKE_PREFIX_PATH="$work/prefix" \
+              -DCMAKE_FIND_ROOT_PATH="$work/prefix" \
+              -DCMAKE_FIND_USE_SYSTEM_ENVIRONMENT_PATH=OFF \
+              -DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF \
+              -DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF 2>&1; then
+            echo "Expected absent component configure to fail"
+            exit 1
+          fi
       - name: Archive iOS release artifacts
         if: inputs.package
         run: |
@@ -188,8 +281,10 @@ jobs:
       - name: Build Android C++ SDKs and JNI shared libraries
         run: |
           for abi in arm64-v8a x86_64; do
-            cmake --preset "android-${abi}-release"
-            cmake --build --preset "android-${abi}-release" --parallel 4
+            A11_DEPS_PREFIX="$HOME/.cache/a11-deps/android-${abi}" \
+              cmake --preset "android-${abi}-release"
+            A11_DEPS_PREFIX="$HOME/.cache/a11-deps/android-${abi}" \
+              cmake --build --preset "android-${abi}-release" --parallel 4
             cmake --install "cmake-build-android-${abi}-release" \
               --prefix "$RUNNER_TEMP/a11-cpp-android-${abi}"
             mkdir -p "android/build/staged-jniLibs/${abi}"
@@ -207,10 +302,63 @@ jobs:
               exit 1
             fi
           done
+      - name: Run relocated Android CMake consumer smoke test
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d "${RUNNER_TEMP}/a11 smoke δοκιμή.XXXXXX")"
+          cp -R "$RUNNER_TEMP/a11-cpp-android-arm64-v8a" "$work/prefix"
+          mkdir -p "$work/app" "$work/missing"
+          cat > "$work/app/CMakeLists.txt" <<'EOF'
+          cmake_minimum_required(VERSION 3.28)
+          project(a11_android_smoke LANGUAGES C CXX)
+          find_package(a11 CONFIG REQUIRED COMPONENTS core c_api)
+          add_executable(smoke main.c)
+          target_link_libraries(smoke PRIVATE a11::c_api)
+          EOF
+          cat > "$work/app/main.c" <<'EOF'
+          #include "a11/c_api/a11_c_api.h"
+          int main(void) {
+            a11_abi_info_t info;
+            a11_query_abi_info(&info);
+            return info.abi_major == A11_C_ABI_MAJOR ? 0 : 1;
+          }
+          EOF
+          env -u CMAKE_PREFIX_PATH -u OPENSSL_ROOT_DIR -u PKG_CONFIG_PATH \
+            cmake -S "$work/app" -B "$work/build" -G Ninja \
+              -DCMAKE_TOOLCHAIN_FILE="${ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake" \
+              -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 \
+              -DANDROID_STL=c++_static -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON \
+              -DCMAKE_EXE_LINKER_FLAGS="-Wl,-z,max-page-size=16384" \
+              -DCMAKE_PREFIX_PATH="$work/prefix" \
+              -DCMAKE_FIND_ROOT_PATH="$work/prefix" \
+              -DCMAKE_FIND_USE_SYSTEM_ENVIRONMENT_PATH=OFF \
+              -DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF \
+              -DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF
+          cmake --build "$work/build" --parallel 4
+          cat > "$work/missing/CMakeLists.txt" <<'EOF'
+          cmake_minimum_required(VERSION 3.28)
+          project(a11_android_missing LANGUAGES C CXX)
+          find_package(a11 CONFIG REQUIRED COMPONENTS unavailable)
+          EOF
+          if env -u CMAKE_PREFIX_PATH -u OPENSSL_ROOT_DIR -u PKG_CONFIG_PATH \
+            cmake -S "$work/missing" -B "$work/missing-build" -G Ninja \
+              -DCMAKE_TOOLCHAIN_FILE="${ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake" \
+              -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 \
+              -DANDROID_STL=c++_static \
+              -DCMAKE_PREFIX_PATH="$work/prefix" \
+              -DCMAKE_FIND_ROOT_PATH="$work/prefix" \
+              -DCMAKE_FIND_USE_SYSTEM_ENVIRONMENT_PATH=OFF \
+              -DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF \
+              -DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF 2>&1; then
+            echo "Expected absent component configure to fail"
+            exit 1
+          fi
       - name: Assemble Android AAR and verify 16 KiB zipalign
         run: |
           ./gradlew -p android assembleRelease assembleDebugAndroidTest
+          AAR="$(find android/build/outputs/aar -name '*-release.aar' | head -n 1)"
           APK="$(find android/build/outputs/apk/androidTest -name '*.apk' | head -n 1)"
+          "${ANDROID_HOME}/build-tools/36.0.0/zipalign" -c -P 16 -v 4 "$AAR"
           "${ANDROID_HOME}/build-tools/36.0.0/zipalign" -c -P 16 -v 4 "$APK"
       - name: Archive Android release artifacts
         if: inputs.package

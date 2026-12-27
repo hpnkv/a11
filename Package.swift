@@ -80,8 +80,8 @@ targets.append(
 let package = Package(
   name: "A11",
   platforms: [
-    .iOS(.v17),
-    .macOS(.v14),
+    .iOS("17.4"),
+    .macOS("14.4"),
   ],
   products: [
     .library(name: "A11", targets: ["A11"]),

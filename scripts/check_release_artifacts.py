@@ -35,8 +35,10 @@ MOBILE_PYTHON_PLATFORMS = (
 )
 
 
-def validate_mobile_artifacts(version: str, mobile: Path) -> None:
-    """Require the exact mobile C++, Swift, Kotlin AAR, and Python inventory."""
+def validate_mobile_artifacts(
+    version: str, mobile: Path, *, include_python_wheels: bool = True
+) -> None:
+    """Require the exact mobile C++, Swift, Kotlin AAR, and optional Python inventory."""
     actual = {path.name for path in mobile.iterdir() if path.is_file()}
     expected = {
         f"a11-cpp-{version}-{platform}-{arch}.{extension}"
@@ -44,9 +46,12 @@ def validate_mobile_artifacts(version: str, mobile: Path) -> None:
     }
     expected.add(f"A11C-{version}.xcframework.zip")
     expected.add(f"a11-android-{version}.aar")
-    for abi in ("313", "314"):
-        for platform in MOBILE_PYTHON_PLATFORMS:
-            expected.add(f"a11_kit-{version}-cp{abi}-cp{abi}-{platform}.whl")
+    if include_python_wheels:
+        for abi in ("313", "314"):
+            for platform in MOBILE_PYTHON_PLATFORMS:
+                expected.add(
+                    f"a11_kit-{version}-cp{abi}-cp{abi}-{platform}.whl"
+                )
 
     problems = []
     if expected - actual:
@@ -62,7 +67,12 @@ def validate_mobile_artifacts(version: str, mobile: Path) -> None:
 
 
 def validate_artifacts(
-    version: str, dist: Path, sdk: Path, mobile: Path | None = None
+    version: str,
+    dist: Path,
+    sdk: Path,
+    mobile: Path | None = None,
+    *,
+    mobile_include_python: bool = True,
 ) -> None:
     """Reject missing, duplicate, or unexpected release distributions."""
     distributions = {path.name for path in dist.iterdir() if path.is_file()}
@@ -116,7 +126,9 @@ def validate_artifacts(
             "Incomplete release artifacts:\n" + "\n".join(problems)
         )
     if mobile is not None:
-        validate_mobile_artifacts(version, mobile)
+        validate_mobile_artifacts(
+            version, mobile, include_python_wheels=mobile_include_python
+        )
 
 
 def main() -> None:
@@ -125,15 +137,27 @@ def main() -> None:
     parser.add_argument("--dist", type=Path, required=True)
     parser.add_argument("--sdk", type=Path, required=True)
     parser.add_argument("--mobile", type=Path, default=None)
+    parser.add_argument(
+        "--mobile-native-only",
+        action="store_true",
+        help="Validate only the 6 native mobile artifacts (C++ SDKs, XCFramework, AAR).",
+    )
     args = parser.parse_args()
     try:
-        validate_artifacts(args.version, args.dist, args.sdk, args.mobile)
+        validate_artifacts(
+            args.version,
+            args.dist,
+            args.sdk,
+            args.mobile,
+            mobile_include_python=not args.mobile_native_only,
+        )
     except (ValueError, OSError) as error:
         raise SystemExit(str(error)) from error
     if args.mobile is not None:
+        mobile_count = 6 if args.mobile_native_only else 14
         print(
             "Verified 20 desktop wheels, one source distribution, four "
-            "desktop C++ archives, and 14 mobile artifacts"
+            f"desktop C++ archives, and {mobile_count} mobile artifacts"
         )
     else:
         print(

@@ -82,18 +82,31 @@ def _platforms(requested: list[str] | None) -> list[str]:
     return list(dict.fromkeys(requested))
 
 
-# Mobile cross-build slices mapped to CMake presets and PEP 425 tags.
-MOBILE_TARGETS: dict[str, dict[str, tuple[str, str]]] = {
+# Mobile cross-build slices mapped to (CMake preset, PEP 425 tag, deps target).
+MOBILE_TARGETS: dict[str, dict[str, tuple[str, str, str]]] = {
     "ios": {
-        "arm64-iphoneos": ("ios-arm64-release", "ios_17_4_arm64_iphoneos"),
+        "arm64-iphoneos": (
+            "ios-arm64-release",
+            "ios_17_4_arm64_iphoneos",
+            "ios-arm64",
+        ),
         "arm64-iphonesimulator": (
             "ios-sim-arm64-release",
             "ios_17_4_arm64_iphonesimulator",
+            "ios-sim-arm64",
         ),
     },
     "android": {
-        "arm64-v8a": ("android-arm64-v8a-release", "android_28_arm64_v8a"),
-        "x86_64": ("android-x86_64-release", "android_28_x86_64"),
+        "arm64-v8a": (
+            "android-arm64-v8a-release",
+            "android_28_arm64_v8a",
+            "android-arm64-v8a",
+        ),
+        "x86_64": (
+            "android-x86_64-release",
+            "android_28_x86_64",
+            "android-x86_64",
+        ),
     },
 }
 
@@ -207,7 +220,7 @@ def _build_mobile_wheel(
     output: Path,
 ) -> None:
     """Cross-build one mobile wheel against a target CPython 3.13/3.14 SDK."""
-    preset, platform_tag = MOBILE_TARGETS[target][arch]
+    preset, platform_tag, deps_target = MOBILE_TARGETS[target][arch]
     abi = f"cp{python_version.replace('.', '')}"
     sdk_dir = target_python_root / f"{target}-{arch}-py{python_version}"
     if not sdk_dir.is_dir():
@@ -220,6 +233,10 @@ def _build_mobile_wheel(
             f"CPython {python_version} {target}/{arch} SDK (PEP 730/738)."
         )
     build_dir = root / f"cmake-build-{preset}-py{python_version}"
+    env = os.environ.copy()
+    env.setdefault(
+        "A11_DEPS_PREFIX", str(Path.home() / ".cache" / "a11-deps" / deps_target)
+    )
     subprocess.run(
         [
             "cmake",
@@ -234,39 +251,71 @@ def _build_mobile_wheel(
             f"-DPython3_EXECUTABLE={sys.executable}",
         ],
         cwd=root,
+        env=env,
         check=True,
     )
     subprocess.run(
         ["cmake", "--build", str(build_dir), "--target", "a11_python", "-j", "8"],
         cwd=root,
+        env=env,
         check=True,
     )
     stage_dir = build_dir / "python-stage" / "a11"
     version = (root / "VERSION").read_text().strip()
     wheel_path = output / f"a11_kit-{version}-{abi}-{abi}-{platform_tag}.whl"
+    import base64
+    import hashlib
     import zipfile
 
+    records: list[str] = []
+
+    def _write_bytes(zf: zipfile.ZipFile, arcname: str, data: bytes) -> None:
+        zf.writestr(arcname, data)
+        digest = (
+            base64.urlsafe_b64encode(hashlib.sha256(data).digest())
+            .rstrip(b"=")
+            .decode("ascii")
+        )
+        records.append(f"{arcname},sha256={digest},{len(data)}")
+
     with zipfile.ZipFile(wheel_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for src in (root / "a11").rglob("*"):
+        for src in sorted((root / "a11").rglob("*")):
             if src.is_file() and "__pycache__" not in src.parts and "tests" not in src.parts:
                 if src.suffix not in {".so", ".dylib", ".pyd"}:
-                    zf.write(src, src.relative_to(root))
-        for staged in stage_dir.rglob("*"):
-            if staged.is_file():
-                zf.write(staged, Path("a11") / staged.relative_to(stage_dir))
+                    _write_bytes(
+                        zf, src.relative_to(root).as_posix(), src.read_bytes()
+                    )
+        if stage_dir.is_dir():
+            for staged in sorted(stage_dir.rglob("*")):
+                if staged.is_file():
+                    arcname = (
+                        Path("a11") / staged.relative_to(stage_dir)
+                    ).as_posix()
+                    _write_bytes(zf, arcname, staged.read_bytes())
         lexer = root / "editors" / "pygments" / "a11flow_lexer.py"
         if lexer.is_file():
-            zf.write(lexer, lexer.relative_to(root))
+            _write_bytes(
+                zf, lexer.relative_to(root).as_posix(), lexer.read_bytes()
+            )
         dist_info = f"a11_kit-{version}.dist-info"
-        zf.writestr(
+        _write_bytes(
+            zf,
             f"{dist_info}/WHEEL",
-            f"Wheel-Version: 1.0\nGenerator: a11-build-wheels\n"
-            f"Root-Is-Purelib: false\nTag: {abi}-{abi}-{platform_tag}\n",
+            (
+                f"Wheel-Version: 1.0\nGenerator: a11-build-wheels\n"
+                f"Root-Is-Purelib: false\nTag: {abi}-{abi}-{platform_tag}\n"
+            ).encode("utf-8"),
         )
-        zf.writestr(
+        _write_bytes(
+            zf,
             f"{dist_info}/METADATA",
-            f"Metadata-Version: 2.1\nName: a11-kit\nVersion: {version}\n",
+            (
+                f"Metadata-Version: 2.1\nName: a11-kit\nVersion: {version}\n"
+            ).encode("utf-8"),
         )
+        record_path = f"{dist_info}/RECORD"
+        records.append(f"{record_path},,")
+        zf.writestr(record_path, "\n".join(records) + "\n")
     subprocess.run(
         [sys.executable, str(root / "scripts" / "audit_wheel.py"), str(wheel_path)],
         cwd=root,

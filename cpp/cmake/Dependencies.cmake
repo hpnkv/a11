@@ -479,50 +479,7 @@ endforeach()
 if(NOT A11_USE_SYSTEM_OPENSSL)
   set(OPENSSL_ROOT_DIR "${A11_DEPS_PREFIX}")
   set(OPENSSL_INCLUDE_DIR "${A11_DEPS_PREFIX}/include")
-  if(A11_TARGET_MOBILE)
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-      "${CMAKE_CURRENT_LIST_DIR}/../../scripts/bootstrap_mobile_deps.sh"
-      "${CMAKE_CURRENT_LIST_DIR}/../../scripts/relocate_cmake_prefix.cmake"
-      "${CMAKE_CURRENT_LIST_DIR}/../../scripts/patches/boost-fiber-macos-futex.patch")
-    if(A11_TARGET_IOS)
-      if(CMAKE_OSX_SYSROOT MATCHES "Simulator|iphonesimulator")
-        set(_a11_mobile_target "ios-sim-arm64")
-      else()
-        set(_a11_mobile_target "ios-arm64")
-      endif()
-      set(_a11_mobile_min_os "${CMAKE_OSX_DEPLOYMENT_TARGET}")
-      set(_a11_mobile_ndk "")
-      set(_a11_mobile_stl "")
-    else()
-      set(_a11_mobile_target "android-${ANDROID_ABI}")
-      string(REGEX REPLACE "^android-" "" _a11_mobile_min_os "${ANDROID_PLATFORM}")
-      if(NOT _a11_mobile_min_os)
-        set(_a11_mobile_min_os "28")
-      endif()
-      set(_a11_mobile_ndk "${ANDROID_NDK}")
-      if(NOT _a11_mobile_ndk AND DEFINED ENV{ANDROID_NDK_HOME})
-        set(_a11_mobile_ndk "$ENV{ANDROID_NDK_HOME}")
-      endif()
-      set(_a11_mobile_stl "${ANDROID_STL}")
-      if(NOT _a11_mobile_stl)
-        set(_a11_mobile_stl "c++_static")
-      endif()
-    endif()
-    execute_process(
-      COMMAND
-        "${CMAKE_COMMAND}" -E env
-        "A11_DEPS_PREFIX=${A11_DEPS_PREFIX}"
-        "A11_MOBILE_TARGET=${_a11_mobile_target}"
-        "A11_MOBILE_MIN_OS=${_a11_mobile_min_os}"
-        "A11_ANDROID_NDK=${_a11_mobile_ndk}"
-        "A11_ANDROID_STL=${_a11_mobile_stl}"
-        "A11_DEPS_COMPONENTS=${_a11_components}"
-        "A11_DEPS_JOBS=${A11_DEPS_JOBS}"
-        "A11_DEPS_NO_DOWNLOAD=${_a11_no_download}"
-        "A11_FIBER_SPINLOCK=${A11_FIBER_SPINLOCK}"
-        bash "${CMAKE_CURRENT_LIST_DIR}/../../scripts/bootstrap_mobile_deps.sh"
-      COMMAND_ERROR_IS_FATAL ANY)
-  elseif(WIN32)
+  if(WIN32)
     set(OPENSSL_SSL_LIBRARY "${A11_DEPS_PREFIX}/lib/libssl.lib")
     set(OPENSSL_CRYPTO_LIBRARY "${A11_DEPS_PREFIX}/lib/libcrypto.lib")
     # FindOpenSSL's GNU-driver Windows branch uses these legacy inputs.

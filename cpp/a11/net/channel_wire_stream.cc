@@ -127,7 +127,6 @@ struct ChannelWireStream::State {
   bool remote_half_closed ABSL_GUARDED_BY(mu) = false;
   bool remote_aborted ABSL_GUARDED_BY(mu) = false;
   absl::Status status ABSL_GUARDED_BY(mu);
-  std::optional<absl::Status> pending_transport_error ABSL_GUARDED_BY(mu);
   std::optional<data::ByteMap> trailers ABSL_GUARDED_BY(mu);
   stores::internal::CompactFifo<Outbound> outgoing ABSL_GUARDED_BY(mu);
   stores::internal::SmallFifo<std::string, 1> incoming ABSL_GUARDED_BY(mu);
@@ -395,21 +394,7 @@ a11::Task ChannelWireStream::StartEndpoint(bool accept, OnMessage on_message,
       .on_error =
           [weak](absl::Status error) {
             if (std::shared_ptr<State> state = weak.lock(); state != nullptr) {
-              bool defer = false;
-              {
-                thread::MutexLock lock(&state->mu);
-                if (!state->finished && !state->incoming.empty()) {
-                  if (!state->pending_transport_error.has_value()) {
-                    state->pending_transport_error = std::move(error);
-                  }
-                  defer = true;
-                }
-              }
-              if (defer) {
-                state->incoming_cv.SignalAll();
-              } else {
-                ChannelWireStream::Finish(state, std::move(error));
-              }
+              ChannelWireStream::Finish(state, std::move(error));
             }
           },
       .on_closed =
@@ -419,7 +404,6 @@ a11::Task ChannelWireStream::StartEndpoint(bool accept, OnMessage on_message,
               return;
             }
             bool expected = false;
-            bool defer = false;
             {
               thread::MutexLock lock(&state->mu);
               state->channel_closed = true;
@@ -427,17 +411,8 @@ a11::Task ChannelWireStream::StartEndpoint(bool accept, OnMessage on_message,
                          state->local_end_sent == End::kAbort ||
                          (state->local_end_sent == End::kHalfClose &&
                           state->remote_half_closed);
-              if (!expected && !state->incoming.empty()) {
-                if (!state->pending_transport_error.has_value()) {
-                  state->pending_transport_error = absl::UnavailableError(
-                      "Channel closed before A11 termination");
-                }
-                defer = true;
-              }
             }
-            if (defer) {
-              state->incoming_cv.SignalAll();
-            } else if (!expected) {
+            if (!expected) {
               ChannelWireStream::Finish(
                   state, absl::UnavailableError(
                              "Channel closed before A11 termination"));
@@ -899,31 +874,19 @@ void ChannelWireStream::Receiver(const std::shared_ptr<State>& state) {
   absl::InlinedVector<std::string, 8> batch;
   while (true) {
     batch.clear();
-    std::optional<absl::Status> deferred_error;
     {
       thread::MutexLock lock(&state->mu);
-      while (state->incoming.empty() && !state->finished &&
-             !state->pending_transport_error.has_value()) {
+      while (state->incoming.empty() && !state->finished) {
         state->incoming_cv.Wait(&state->mu);
       }
       if (state->finished) {
         return;
       }
-      if (state->incoming.empty() &&
-          state->pending_transport_error.has_value()) {
-        deferred_error = std::move(*state->pending_transport_error);
-        state->pending_transport_error.reset();
-      } else {
-        while (!state->incoming.empty()) {
-          batch.push_back(std::move(state->incoming.front()));
-          state->incoming.pop_front();
-        }
-        state->incoming_bytes = 0;
+      while (!state->incoming.empty()) {
+        batch.push_back(std::move(state->incoming.front()));
+        state->incoming.pop_front();
       }
-    }
-    if (deferred_error.has_value()) {
-      Finish(state, std::move(*deferred_error));
-      return;
+      state->incoming_bytes = 0;
     }
     // Capacity changes must also wake a transport waiting to admit a packet.
     state->room_cv.SignalAll();
@@ -1293,7 +1256,34 @@ void ChannelWireStream::Finish(const std::shared_ptr<State>& state,
     }
     state->finished = true;
     if (terminal_error.has_value() && state->status.ok()) {
-      state->status = *terminal_error;
+      // Preserve a peer abort frame already buffered before transport teardown.
+      std::optional<absl::Status> buffered_abort;
+      if (!state->remote_aborted && !state->framing.compact_envelopes) {
+        while (!state->incoming.empty()) {
+          std::string bytes = std::move(state->incoming.front());
+          state->incoming.pop_front();
+          auto msg = data::WireMessage::FromMsgpack(bytes);
+          if (!msg.ok() || !data::IsHalfCloseMessage(*msg)) continue;
+          auto headers = NormalizeWireHeaders(std::move(msg->headers));
+          if (!headers.ok()) continue;
+          const auto abort = headers->find(kAbortStatusHeader);
+          if (abort != headers->end()) {
+            auto decoded = data::UnpackStatus(abort->second);
+            absl::Status peer_status =
+                decoded.ok() ? *decoded : decoded.status();
+            if (peer_status.ok()) {
+              peer_status =
+                  absl::AbortedError(std::string(peer_status.message()));
+            }
+            buffered_abort = std::move(peer_status);
+            state->remote_aborted = true;
+            state->trailers.reset();
+            break;
+          }
+        }
+      }
+      state->status = buffered_abort.has_value() ? std::move(*buffered_abort)
+                                                 : *terminal_error;
     }
     close_channel = close_channel || !state->status.ok();
     state->incoming.clear();

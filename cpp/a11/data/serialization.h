@@ -69,8 +69,8 @@ template <typename T>
     return A11ApproxBytes(value);
   } else if constexpr (std::is_same_v<T, std::string>) {
     return value.capacity() >
-                   std::numeric_limits<size_t>::max() - sizeof(T) - 64
-               ? std::numeric_limits<size_t>::max()
+                   (std::numeric_limits<size_t>::max)() - sizeof(T) - 64
+               ? (std::numeric_limits<size_t>::max)()
                : sizeof(T) + value.capacity() + 64;
   } else {
     return sizeof(T) + 64;

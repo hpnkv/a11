@@ -506,6 +506,9 @@ if(A11_IO_USE_HIGHWAY)
     target_link_libraries(a11_io_buffer PRIVATE
         $<BUILD_INTERFACE:hwy::hwy> $<INSTALL_INTERFACE:hwy::hwy>)
 endif()
+if(WIN32)
+    target_compile_definitions(a11_io_buffer PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
+endif()
 a11_disallow_exceptions(a11_io_buffer)
 
 add_library(a11_io STATIC ${A11_IO_SOURCES})
@@ -591,6 +594,9 @@ endif()
 add_library(a11_core STATIC ${A11_CORE_SOURCES})
 add_library(a11::core ALIAS a11_core)
 set_target_properties(a11_core PROPERTIES EXPORT_NAME core)
+if(WIN32)
+    target_compile_definitions(a11_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
+endif()
 target_include_directories(
         a11_core PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
@@ -629,6 +635,7 @@ target_include_directories(
 add_library(a11_flow_lang STATIC ${A11_FLOW_LANG_SOURCES})
 if(WIN32)
     target_link_libraries(a11_flow_lang PRIVATE ntdll)
+    target_compile_definitions(a11_flow_lang PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
 endif()
 add_library(a11::flow_lang ALIAS a11_flow_lang)
 target_link_libraries(a11_flow_lang PRIVATE a11::io_bytes a11::io_read a11::search_headers)

@@ -1891,16 +1891,57 @@ void TcpWireStream::State::Finish(const std::shared_ptr<State>& state,
     }
     state->finished = true;
     state->recv_closed.store(true, std::memory_order_release);
-    if (terminal_error.has_value() && state->status.ok()) {
-      state->status = *terminal_error;
-    }
-    graceful_close = !terminal_error.has_value() && state->status.ok();
+    std::deque<std::string> buffered;
+    bool use_compact = true;
     {
       thread::MutexLock in_lock(&state->incoming_mu);
       state->incoming_finished = true;
-      state->incoming.clear();
+      use_compact = state->peer_compact_envelopes;
+      if (terminal_error.has_value() && state->status.ok()) {
+        buffered.swap(state->incoming);
+      } else {
+        state->incoming.clear();
+      }
       state->incoming_bytes = 0;
     }
+    if (terminal_error.has_value() && state->status.ok()) {
+      std::optional<absl::Status> buffered_abort;
+      CompactWireDecoder peek_decoder;
+      for (const std::string& raw : buffered) {
+        absl::StatusOr<data::WireMessage> msg =
+            use_compact ? peek_decoder.Decode(raw)
+                        : data::WireMessage::FromMsgpack(raw);
+        if (!msg.ok() || !data::IsHalfCloseMessage(*msg)) {
+          continue;
+        }
+        absl::StatusOr<data::ByteMap> headers =
+            NormalizeWireHeaders(std::move(msg->headers));
+        if (!headers.ok()) {
+          continue;
+        }
+        const auto abort_it = headers->find(kAbortStatusHeader);
+        if (abort_it != headers->end()) {
+          absl::StatusOr<absl::Status> decoded =
+              data::UnpackStatus(abort_it->second);
+          absl::Status remote = decoded.ok() ? *decoded : decoded.status();
+          if (remote.ok()) {
+            remote = absl::AbortedError(std::string(remote.message()));
+          }
+          buffered_abort = std::move(remote);
+          break;
+        }
+      }
+      if (buffered_abort.has_value()) {
+        state->remote_aborted = true;
+        state->trailers.reset();
+        state->status = std::move(*buffered_abort);
+      } else {
+        state->status = *terminal_error;
+      }
+    }
+    graceful_close =
+        !terminal_error.has_value() &&
+        (state->status.ok() || state->local_end_sent == TcpEnd::kAbort);
     if (!state->done_called && state->on_done) {
       state->done_called = true;
       callback = state->on_done;

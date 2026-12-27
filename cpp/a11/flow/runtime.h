@@ -219,7 +219,7 @@ struct FrameOptions {
   size_t cache_limit_bytes = 256 * 1024;
   /// Maximum frame capacity across an invocation and its program's local calls.
   /// Includes cached blocks and block headers; excludes other runtime memory.
-  size_t max_reserved_bytes = std::numeric_limits<size_t>::max();
+  size_t max_reserved_bytes = (std::numeric_limits<size_t>::max)();
   std::shared_ptr<FrameStats> stats;
 };
 

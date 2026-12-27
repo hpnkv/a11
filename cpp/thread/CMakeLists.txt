@@ -87,6 +87,7 @@ if(WIN32)
   # `synchronization` target.
   target_link_libraries(Thread PUBLIC synchronization.lib)
   target_link_libraries(Thread PRIVATE ntdll)
+  target_compile_definitions(Thread PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
   # Boost's CMake targets supply the libraries, including MSVC-built archives
   # consumed by Clang. Header auto-link directives select a different toolset.
   target_compile_definitions(Thread PRIVATE BOOST_ALL_NO_LIB)

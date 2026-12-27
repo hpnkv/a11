@@ -49,6 +49,13 @@ a11/libexec/a11-web-render-webkit
 **/.gradle/
 **/.gradle-user-home/
 **/.kotlin/
+.build/
+.swiftpm/
+rust/target/
+examples/*/target/
+bench/bindings/
+android/local.properties
+hs_err_pid*.log
 
 # tools/vcpkg was recorded as a gitlink with no .gitmodules entry and nothing in
 # the build referencing it, which made every recursive clone (and any CI

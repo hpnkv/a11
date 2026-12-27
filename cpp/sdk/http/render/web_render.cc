@@ -14,11 +14,25 @@
 
 #include "sdk/http/render/web_render.h"
 
+#include <absl/base/no_destructor.h>
 #include <absl/status/status.h>
 #include <absl/status/status_macros.h>
 #include <absl/status/statusor.h>
 
-#if defined(__APPLE__) || defined(__linux__)
+#include "thread/boost_primitives.h"
+
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
+#if (defined(__APPLE__) && TARGET_OS_OSX) || \
+    (defined(__linux__) && !defined(__ANDROID__))
+#define A11_WEB_RENDER_HAS_HELPER 1
+#else
+#define A11_WEB_RENDER_HAS_HELPER 0
+#endif
+
+#if A11_WEB_RENDER_HAS_HELPER
 
 #include <cerrno>
 #include <cstdlib>
@@ -48,11 +62,51 @@
 
 namespace a11::sdk::http {
 
-#if !defined(__APPLE__) && !defined(__linux__)
+namespace {
 
-absl::StatusOr<WebRenderResult> RenderWebPage(const WebRenderRequest&) {
+struct PlatformRendererSlot {
+  thread::Mutex mu;
+  PlatformWebRenderer renderer ABSL_GUARDED_BY(mu);
+};
+
+PlatformRendererSlot& GlobalPlatformRenderer() {
+  static absl::NoDestructor<PlatformRendererSlot> slot;
+  return *slot;
+}
+
+PlatformWebRenderer CurrentPlatformRenderer() {
+  auto& slot = GlobalPlatformRenderer();
+  thread::MutexLock lock(&slot.mu);
+  return slot.renderer;
+}
+
+}  // namespace
+
+void SetPlatformWebRenderer(PlatformWebRenderer renderer) {
+  auto& slot = GlobalPlatformRenderer();
+  thread::MutexLock lock(&slot.mu);
+  slot.renderer = std::move(renderer);
+}
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+namespace internal {
+absl::StatusOr<WebRenderResult> RenderWebPageIos(
+    const WebRenderRequest& request);
+}  // namespace internal
+#endif
+
+#if !A11_WEB_RENDER_HAS_HELPER
+
+absl::StatusOr<WebRenderResult> RenderWebPage(const WebRenderRequest& request) {
+  if (auto renderer = CurrentPlatformRenderer(); renderer) {
+    return renderer(request);
+  }
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+  return internal::RenderWebPageIos(request);
+#else
   return absl::UnimplementedError(
-      "web-render is not implemented on this platform");
+      "web-render requires a platform WebView adapter on this platform");
+#endif
 }
 
 #else
@@ -407,6 +461,9 @@ absl::StatusOr<WebRenderResult> ExchangeWithHelper(
 }  // namespace
 
 absl::StatusOr<WebRenderResult> RenderWebPage(const WebRenderRequest& request) {
+  if (auto renderer = CurrentPlatformRenderer(); renderer) {
+    return renderer(request);
+  }
   ABSL_ASSIGN_OR_RETURN(const std::filesystem::path helper, HelperPath());
   ABSL_ASSIGN_OR_RETURN(Pipe input, MakePipe());
   ABSL_ASSIGN_OR_RETURN(Pipe output, MakePipe());

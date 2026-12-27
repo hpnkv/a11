@@ -77,6 +77,10 @@ foreach(target IN LISTS A11_INSTALL_TARGETS)
       list(APPEND dependencies Whisper)
     elseif(reference MATCHES "^LibDataChannel::")
       list(APPEND dependencies LibDataChannel)
+    elseif(reference MATCHES "^ZLIB::")
+      list(APPEND dependencies ZLIB)
+    elseif(reference MATCHES "^zstd::" OR reference STREQUAL "a11_zstd")
+      list(APPEND dependencies zstd)
     elseif(reference STREQUAL "Threads::Threads")
       list(APPEND dependencies Threads)
     endif()
@@ -173,6 +177,7 @@ if(A11_BUNDLE_DEPENDENCIES AND _a11_managed_components)
       "portaudio*;libportaudio*;alsa*;asound*;libasound*")
   set(_a11_patterns_WHISPER
       "whisper*;libwhisper*;ggml*;libggml*;parakeet*;libparakeet*")
+  set(_a11_patterns_ZSTD "zstd*;libzstd*")
   foreach(
     pair IN
     ITEMS "BOOST|boost"
@@ -185,7 +190,8 @@ if(A11_BUNDLE_DEPENDENCIES AND _a11_managed_components)
           "NGTCP2|ngtcp2"
           "HIREDIS|hiredis"
           "PORTAUDIO|portaudio"
-          "WHISPER|whisper")
+          "WHISPER|whisper"
+          "ZSTD|zstd")
     string(REPLACE "|" ";" pair "${pair}")
     list(GET pair 0 key)
     list(GET pair 1 component)

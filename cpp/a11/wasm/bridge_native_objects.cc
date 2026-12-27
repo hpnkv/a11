@@ -2157,6 +2157,11 @@ extern "C" a11::wasm::NativeObjects* a11_wasm_native_objects_new() {
       .graph = std::make_shared<a11::wasm::NativeGraph>()};
 }
 
+absl::Status a11::wasm::EnsureGraphInitialized(
+    const std::shared_ptr<NativeGraph>& graph) {
+  return EnsureInitialized(graph);
+}
+
 extern "C" void a11_wasm_native_objects_free(a11::wasm::NativeObjects* state) {
   delete state;
 }

@@ -27,9 +27,12 @@
 #include <windows.h>
 #elif defined(__APPLE__)
 #include <Availability.h>
-#if defined(__MAC_OS_X_VERSION_MIN_REQUIRED) && \
-    defined(MAC_OS_VERSION_14_4) &&             \
-    __MAC_OS_X_VERSION_MIN_REQUIRED >= MAC_OS_VERSION_14_4
+#include <TargetConditionals.h>
+#if (defined(__MAC_OS_X_VERSION_MIN_REQUIRED) && \
+     defined(MAC_OS_VERSION_14_4) &&             \
+     __MAC_OS_X_VERSION_MIN_REQUIRED >= MAC_OS_VERSION_14_4) || \
+    (TARGET_OS_IPHONE && defined(__IPHONE_17_4) &&              \
+     __IPHONE_OS_VERSION_MIN_REQUIRED >= __IPHONE_17_4)
 #define THREAD_INTERNAL_HAS_DARWIN_OS_SYNC 1
 #include <os/os_sync_wait_on_address.h>
 #endif

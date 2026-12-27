@@ -32,6 +32,7 @@
 #include "a11/net/websocket_wire_stream.h"
 #include "a11/net/wire_stream_with_recv.h"
 #include "thread/concurrency.h"
+#include "test_root.h"
 
 namespace a11::net {
 namespace {
@@ -42,8 +43,7 @@ Http2Options Http3Options(bool server) {
   options.http3_connect_timeout = absl::Seconds(5);
   options.deadline = absl::Now() + absl::Seconds(15);
   options.tls.enabled = true;
-  std::filesystem::path path =
-      std::filesystem::path(A11_CPP_SOURCE_ROOT) / "tests/testdata";
+  std::filesystem::path path = a11::tests::CppSourceRoot() / "tests/testdata";
   if (server) {
     options.tls.certificate_pem_file = (path / "localhost-cert.pem").string();
     options.tls.key_pem_file = (path / "localhost-key.pem").string();

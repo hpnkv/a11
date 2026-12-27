@@ -392,7 +392,8 @@ TransferResult CopyFileRange(const File& source, Offset source_offset,
     }
     const size_t request = static_cast<size_t>(
         std::min<Offset>(length - result.bytes_written, options.buffer_bytes));
-#if defined(__linux__) && defined(SYS_copy_file_range)
+#if defined(__linux__) && defined(SYS_copy_file_range) && \
+    (!defined(__ANDROID__) || __ANDROID_API__ >= 34)
     if (native) {
       result.status = CheckRange(source_offset + result.bytes_written, request);
       if (!result.status.ok()) {

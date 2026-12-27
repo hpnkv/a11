@@ -24,6 +24,9 @@
 
 #include <absl/status/status.h>
 #include <absl/status/status_macros.h>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 
 #include "a11/actions/registry.h"
 #include "a11/internal/environment.h"
@@ -150,8 +153,13 @@ CapabilitiesBuilder SystemCapabilities() {
   capabilities->filesystem.unrestricted = true;
   capabilities->filesystem.writable = true;
   capabilities->filesystem.follow_symlinks = true;
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
+  capabilities->process.enabled = false;
+  capabilities->process.any_program = false;
+#else
   capabilities->process.enabled = true;
   capabilities->process.any_program = true;
+#endif
   capabilities->process.inherit_environment = true;
   capabilities->network.enabled = true;
   capabilities->network.may_listen = true;

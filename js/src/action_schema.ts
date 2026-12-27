@@ -16,6 +16,12 @@
 
 import { type ByteSource, toBytes } from './bytes.js';
 import { Chunk, NodeFragment, validateName } from './data.js';
+import {
+  fastValidChunk,
+  isValidAsciiName,
+  makeOwnedChunk,
+  makeOwnedChunkMetadata,
+} from './internal/data_fast.js';
 import {schemaBridge} from './internal/wasm/native_schema.js';
 import {statusCodecBridge} from './internal/wasm/native_status_codec.js';
 import {statusFromBridgeFailure} from './internal/wasm/status_bridge.js';
@@ -244,6 +250,39 @@ export interface ActionSchemaOptions {
   outputToJsonField?: StringCollection;
 }
 
+function isReservedPort(name: string): boolean {
+  return name === ACTION_STATUS_OUTPUT ||
+    name === ACTION_DISPATCH_STATUS_OUTPUT ||
+    name === ACTION_LOG_OUTPUT ||
+    name === ACTION_STREAMS_OUTPUT;
+}
+
+function fastValidActionSchema(schema: ActionSchema): boolean {
+  if (typeof schema.name !== 'string' || !isValidAsciiName(schema.name)) return false;
+  if (typeof schema.description !== 'string') return false;
+  if (!(schema.inputs instanceof Map) || !(schema.outputs instanceof Map) ||
+      !(schema.headers instanceof Map) || !(schema.outputToJsonField instanceof Map)) {
+    return false;
+  }
+  if (schema.headers.size > 0 || schema.outputToJsonField.size > 0) return false;
+  for (const [key, port] of schema.inputs) {
+    if (typeof key !== 'string' || !isValidAsciiName(key) || isReservedPort(key)) return false;
+    if (!(port instanceof ActionPortSchema) || port.name !== key) return false;
+    if (typeof port.type !== 'string' || port.type.length === 0) return false;
+    if (typeof port.description !== 'string' || typeof port.jsonSchema !== 'string') return false;
+    if (port.autofills.length > 0) return false;
+    if (schema.outputs.has(key)) return false;
+  }
+  for (const [key, port] of schema.outputs) {
+    if (typeof key !== 'string' || !isValidAsciiName(key) || isReservedPort(key)) return false;
+    if (!(port instanceof ActionPortSchema) || port.name !== key) return false;
+    if (typeof port.type !== 'string' || port.type.length === 0) return false;
+    if (typeof port.description !== 'string' || typeof port.jsonSchema !== 'string') return false;
+    if (port.autofills.length > 0) return false;
+  }
+  return true;
+}
+
 function collectionEntries<T>(
   value: ReadonlyMap<string, T> | Readonly<Record<string, T>> | undefined,
 ): Iterable<[string, T]> {
@@ -299,7 +338,8 @@ export class ActionSchema {
     try {
       const native = schemaBridge();
       if (native === null) return failedPreconditionError(
-    'Initialize A11 WASM before using A11 protocol codecs.');
+        'Initialize A11 WASM before using A11 protocol codecs.');
+      if (fastValidActionSchema(this)) return okStatus();
       return native.validate(this);
     } catch (error) {
       return invalidArgumentError('Invalid ActionSchema value.', [], error);
@@ -362,10 +402,29 @@ export function statusToChunk(status: Status, closing = false): StatusOr<Chunk> 
   const native = statusCodecBridge();
   if (native === null) return failedPreconditionError(
     'Initialize A11 WASM before using A11 protocol codecs.');
-
-    try { return Chunk.fromMsgpack(native.chunk(statusToJson(status), closing)); }
-  catch (error) { return statusFromBridgeFailure(error,
-      'Native status chunk encoding failed.'); }
+  try {
+    const canPassDirect =
+      typeof status === 'object' &&
+      status !== null &&
+      Number.isInteger(status.code) &&
+      typeof status.message === 'string' &&
+      (status.details === undefined || Array.isArray(status.details));
+    const payload = native.pack(
+      canPassDirect
+        ? (status as unknown as ReturnType<typeof statusToJson>)
+        : statusToJson(status),
+    );
+    const attributes = closing
+      ? new Map<string, Uint8Array>([[CLOSE_STATUS_ATTRIBUTE, new Uint8Array([0x31])]])
+      : null;
+    return makeOwnedChunk(
+      makeOwnedChunkMetadata(ACTION_STATUS_MIMETYPE, null, attributes),
+      '',
+      payload,
+    );
+  } catch (error) {
+    return statusFromBridgeFailure(error, 'Native status chunk encoding failed.');
+  }
 }
 
 /** Decode a status chunk while retaining outer parsing errors separately. */
@@ -374,9 +433,14 @@ export function decodeStatusChunk(chunk: Chunk): StatusOr<DecodedStatus> {
   const native = statusCodecBridge();
   if (native === null) return failedPreconditionError(
     'Initialize A11 WASM before using A11 protocol codecs.');
-  const bytes = chunk.toMsgpack();
-    if (!isOk(bytes)) return bytes;
-    try { return {status: native.fromChunk(bytes)}; }
+  if (!fastValidChunk(chunk)) {
+    const valid = chunk.validate();
+    if (!isOk(valid)) return valid;
+  }
+  if (chunk.mimetype !== ACTION_STATUS_MIMETYPE) {
+    return invalidArgumentError('Chunk does not contain a status');
+  }
+  try { return {status: native.unpack(chunk.data)}; }
   catch (error) { return statusFromBridgeFailure(error,
       'Native status chunk decoding failed.'); }
 }
@@ -394,5 +458,5 @@ export function isStatusChunk(chunk: Chunk): boolean {
 
 /** Whether a chunk is a status chunk reporting that a node's writer closed. */
 export function isCloseStatusChunk(chunk: Chunk): boolean {
-  return isStatusChunk(chunk) && chunk.metadata?.attributes.has(CLOSE_STATUS_ATTRIBUTE) === true;
+  return isStatusChunk(chunk) && chunk.metadata?._attributes?.has(CLOSE_STATUS_ATTRIBUTE) === true;
 }

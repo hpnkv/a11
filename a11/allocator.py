@@ -76,10 +76,12 @@ _LIBRARY_DIRECTORY = "_allocator"
 def preload_variable() -> str | None:
     """Name of the dynamic-loader variable that preloads a library here.
 
-    ``None`` on platforms with no such mechanism (Windows), which is a
-    supported outcome and not an error: A11 simply runs on the system
+    ``None`` on platforms with no such mechanism (Windows, iOS, Android), which
+    is a supported outcome and not an error: A11 simply runs on the system
     allocator there.
     """
+    if sys.platform in ("ios", "android"):
+        return None
     if sys.platform == "darwin":
         return "DYLD_INSERT_LIBRARIES"
     if sys.platform.startswith("linux"):
@@ -96,6 +98,8 @@ def library_path() -> Path | None:
     on macOS also keep the interpreter's allocator: loading a second mimalloc
     instance there corrupts allocator state during interpreter shutdown.
     """
+    if sys.platform in ("ios", "android"):
+        return None
     if (
         sys.implementation.name == "cpython"
         and sys.platform == "darwin"

@@ -24,7 +24,18 @@ import {base64Decode, base64Encode, toBytes, type ByteMap,
   type ByteMapInput,
   type ByteSource} from './bytes.js';
 import {ActionMessage, Chunk, NodeFragment, NodeRef, validateName,
-  WireMessage, wireMessageFromJsonValue, wireMessageToJsonValue} from './data.js';
+  WireMessage, wireMessageToJsonValue} from './data.js';
+import {
+  DATA_FACTORIES,
+  actionFromTrustedJson,
+  chunkFromTrustedJson,
+  chunkToJsonFast,
+  fastValidChunk,
+  fastValidFragment,
+  isNodeRefValue,
+  wireMessageFromTrustedJson,
+  type BinDataFactories,
+} from './internal/data_fast.js';
 import {fromRaw, toRaw} from './internal/wasm/fragment_bridge.js';
 import {fromChunk, getGlobalSerializationRegistry,
   toChunk} from './serialization.js';
@@ -32,10 +43,10 @@ import {parseStreamReference, type StreamReference}
   from './stream_reference.js';
 import {failedPreconditionError, invalidArgumentError, isOk, isStatus,
   okStatus, statusFromUnknown, unimplementedError,
-  type Status, type StatusOr} from './status.js';
+  type NonOkStatus, type Status, type StatusOr} from './status.js';
 import {statusFromBridgeFailure, statusFromBridgeValue} from './internal/wasm/status_bridge.js';
 import {bridgeWireStream} from './internal/wasm/wire_stream_bridge.js';
-import {type ChannelHandle} from './internal/wasm/native_channel.js';
+import {type ChannelBridge, type ChannelHandle} from './internal/wasm/native_channel.js';
 import {type WireStream} from './wire_stream.js';
 
 /** Worker operations used by the typed node convenience. */
@@ -46,12 +57,26 @@ export interface NodeBinding {
     storage?: 'auto' | 'include' | 'omit'}): Promise<Record<string, unknown>>;
   putChunk(chunk: Record<string, unknown>, options?: {sequence?: number;
     final?: boolean; signal?: AbortSignal}): Promise<{sequence: number}>;
+  putChunkBin?(chunk: Chunk, options?: {sequence?: number;
+    final?: boolean; signal?: AbortSignal}): Promise<number> | null;
   putFragment(fragment: Record<string, unknown>, options?: {signal?: AbortSignal}):
     Promise<{sequence: number}>;
+  putFragmentBin?(fragment: NodeFragment, isNodeRef: (v: unknown) => boolean,
+    options?: {signal?: AbortSignal}): Promise<number> | null;
   nextChunk(options?: {timeoutMs?: number; signal?: AbortSignal}):
     Promise<Record<string, unknown> | null>;
+  putChunkFast?(chunk: Chunk, sequence: number | undefined, final: boolean,
+    signal: AbortSignal | undefined): number | Promise<number> | undefined;
+  nextChunkFast?(factories: BinDataFactories, timeoutMs: number | undefined,
+    signal: AbortSignal | undefined): Chunk | null | Promise<Chunk | null> | undefined;
+  nextChunkBin?(factories: BinDataFactories,
+    options?: {timeoutMs?: number; signal?: AbortSignal}): Promise<Chunk | null> | null;
   nextFragment(options?: {timeoutMs?: number; signal?: AbortSignal}):
     Promise<Record<string, unknown> | null>;
+  nextFragmentBin?(factories: BinDataFactories,
+    options?: {timeoutMs?: number; signal?: AbortSignal}): Promise<NodeFragment | null> | null;
+  finalizeChunkBin?(chunk: Chunk, opts: {sequence?: number; close?: boolean;
+    wait?: boolean}): Promise<unknown> | null;
   close(): Promise<unknown>;
   clearData(sequence: number): Promise<unknown>;
   abortWithStatus(status: Status): Promise<unknown>;
@@ -119,6 +144,7 @@ export interface ActionBinding {
 /** Worker operations used by the typed session convenience. */
 export interface SessionBinding {
   readonly id: string;
+  readonly channelBridge?: ChannelBridge;
   ready(): Promise<unknown>;
   state(): Promise<{id: string; closed: boolean; done: boolean;
     deadlineMs: number | null;
@@ -177,11 +203,9 @@ export interface GraphBinding {
   unregisterRegisteredAction(name: string): Promise<void>;
 }
 
-function chunkFromRaw(id: string, value: Record<string, unknown>):
+function chunkFromRaw(_id: string, value: Record<string, unknown>):
     StatusOr<Chunk> {
-  const decoded = wireMessageFromJsonValue({node_fragments: [{id, data: value}]});
-  if (!isOk(decoded)) return decoded;
-  return decoded.nodeFragments[0]!.getChunk();
+  return chunkFromTrustedJson(value);
 }
 
 export interface AsyncNodeOptions {
@@ -266,28 +290,65 @@ export class GraphNode {
     }
   }
 
-  async putChunk(chunk: Chunk | NodeRef, sequence?: number,
-      final = false, options: {signal?: AbortSignal} = {}):
+  putChunk(chunk: Chunk | NodeRef, sequence?: number,
+      final = false, options?: {signal?: AbortSignal}):
       Promise<StatusOr<number>> {
+    const signal = options?.signal;
+    if (chunk instanceof Chunk) {
+      if (sequence !== undefined &&
+          (!Number.isSafeInteger(sequence) || sequence < 0 ||
+            sequence > 0xffff_ffff)) {
+        return Promise.resolve(
+          invalidArgumentError('NodeFragment.seq must be a uint32.'));
+      }
+      if (this.binding.putChunkFast !== undefined && fastValidChunk(chunk)) {
+        try {
+          const fast = this.binding.putChunkFast(chunk, sequence, final, signal);
+          if (fast !== undefined) {
+            if (typeof fast === 'number') return Promise.resolve(fast);
+            return fast.then(undefined, onNodeWriteError);
+          }
+        } catch (error) {
+          return Promise.resolve(
+            statusFromBridgeFailure(error, 'Node write failed.'));
+        }
+      }
+      if (this.binding.putChunkBin !== undefined && fastValidChunk(chunk)) {
+        try {
+          const fast = this.binding.putChunkBin(chunk,
+            {sequence, final, signal});
+          if (fast !== null) return fast.then(undefined, onNodeWriteError);
+        } catch (error) {
+          return Promise.resolve(
+            statusFromBridgeFailure(error, 'Node write failed.'));
+        }
+      }
+      const valid = chunk.validate();
+      if (!isOk(valid)) return Promise.resolve(valid);
+      return this.binding.putChunk(chunkToJsonFast(chunk),
+        {sequence, final, signal})
+        .then(written => written.sequence, onNodeWriteError);
+    }
     const fragment = new NodeFragment({id: this.binding.id, data: chunk,
       seq: sequence ?? null, continued: !final});
     const raw = toRaw(fragment);
-    if (!isOk(raw)) return raw;
-    try {
-      const written = chunk instanceof NodeRef
-        ? await this.binding.putFragment(raw, options)
-        : await this.binding.putChunk(raw.data as Record<string, unknown>,
-          {sequence, final, signal: options.signal});
-      return written.sequence;
-    } catch (error) {
-      return statusFromBridgeFailure(error, 'Node write failed.');
-    }
+    if (!isOk(raw)) return Promise.resolve(raw);
+    return this.binding.putFragment(raw, options ?? {})
+      .then(written => written.sequence, onNodeWriteError);
   }
 
   async putFragment(fragment: NodeFragment,
       options: {signal?: AbortSignal} = {}): Promise<StatusOr<number>> {
     if (fragment.id !== this.binding.id) {
       return invalidArgumentError('Fragment belongs to another node.');
+    }
+    if (this.binding.putFragmentBin !== undefined && fastValidFragment(fragment)) {
+      try {
+        const fast = this.binding.putFragmentBin(fragment, isNodeRefValue, options);
+        if (fast !== null) return await fast;
+      } catch (error) {
+        return statusFromBridgeFailure(error, 'Node write failed.');
+      }
     }
     const raw = toRaw(fragment);
     if (!isOk(raw)) return raw;
@@ -317,6 +378,12 @@ export class GraphNode {
   async nextFragment(timeoutMs?: number, signal?: AbortSignal):
       Promise<StatusOr<NodeFragment | null>> {
     try {
+      if (this.binding.nextFragmentBin !== undefined &&
+          (timeoutMs === undefined ||
+            (Number.isSafeInteger(timeoutMs) && timeoutMs >= 0 && timeoutMs <= 86400000))) {
+        const fast = this.binding.nextFragmentBin(DATA_FACTORIES, {timeoutMs, signal});
+        if (fast !== null) return await fast;
+      }
       const raw = await this.binding.nextFragment({timeoutMs, signal});
       return raw === null ? null : fromRaw(raw);
     } catch (error) {
@@ -324,14 +391,38 @@ export class GraphNode {
     }
   }
 
-  async nextChunk(timeoutMs?: number, signal?: AbortSignal):
+  nextChunk(timeoutMs?: number, signal?: AbortSignal):
       Promise<StatusOr<Chunk | null>> {
-    try {
-      const raw = await this.binding.nextChunk({timeoutMs, signal});
-      return raw === null ? null : chunkFromRaw(this.binding.id, raw);
-    } catch (error) {
-      return statusFromBridgeFailure(error, 'Node read failed.');
+    if (timeoutMs === undefined ||
+        (Number.isSafeInteger(timeoutMs) && timeoutMs >= 0 && timeoutMs <= 86400000)) {
+      if (this.binding.nextChunkFast !== undefined) {
+        try {
+          const fast = this.binding.nextChunkFast(DATA_FACTORIES, timeoutMs, signal);
+          if (fast !== undefined) {
+            if (fast === null || !(fast instanceof Promise)) {
+              return Promise.resolve(fast);
+            }
+            return fast.then(undefined, onNodeReadError);
+          }
+        } catch (error) {
+          return Promise.resolve(
+            statusFromBridgeFailure(error, 'Node read failed.'));
+        }
+      }
+      if (this.binding.nextChunkBin !== undefined) {
+        try {
+          const fast = this.binding.nextChunkBin(DATA_FACTORIES, {timeoutMs, signal});
+          if (fast !== null) return fast.then(undefined, onNodeReadError);
+        } catch (error) {
+          return Promise.resolve(
+            statusFromBridgeFailure(error, 'Node read failed.'));
+        }
+      }
     }
+    return this.binding.nextChunk({timeoutMs, signal}).then(
+      raw => (raw === null ? null : chunkFromRaw(this.binding.id, raw)),
+      onNodeReadError,
+    );
   }
 
   async next<T = unknown>(timeoutOrOptions?: number | {timeoutMs?: number;
@@ -401,6 +492,25 @@ export class GraphNode {
       }
       if (value instanceof NodeFragment && value.id !== this.binding.id) {
         return invalidArgumentError('Fragment belongs to another node.');
+      }
+      if (encoded instanceof Chunk && this.binding.finalizeChunkBin !== undefined &&
+          fastValidChunk(encoded)) {
+        const seq = value instanceof NodeFragment ? value.seq ?? undefined : options.seq;
+        if (seq === undefined || (Number.isSafeInteger(seq) && seq >= 0 && seq <= 0xffff_ffff)) {
+          try {
+            const fast = this.binding.finalizeChunkBin(encoded, {
+              sequence: seq,
+              close: options.close,
+              wait: options.wait,
+            });
+            if (fast !== null) {
+              await fast;
+              return okStatus();
+            }
+          } catch (error) {
+            return statusFromBridgeFailure(error, 'Node finalize failed.');
+          }
+        }
       }
       const raw = toRaw(new NodeFragment({id: this.binding.id, data: encoded,
         seq: value instanceof NodeFragment ? value.seq : options.seq ?? null,
@@ -508,6 +618,14 @@ export class GraphNode {
     const current = await this.state();
     return isOk(current) ? current.writerAbortStatus : current;
   }
+}
+
+function onNodeWriteError(error: unknown): NonOkStatus {
+  return statusFromBridgeFailure(error, 'Node write failed.');
+}
+
+function onNodeReadError(error: unknown): NonOkStatus {
+  return statusFromBridgeFailure(error, 'Node read failed.');
 }
 
 /** One C++ Action with familiar input, output, wait, and cancellation methods. */
@@ -779,8 +897,12 @@ export class GraphAction {
   }
   async wait(timeoutMs?: number): Promise<StatusOr<GraphAction>> {
     try {
-      await this.binding.wait({timeoutMs});
-      const status = statusFromBridgeValue((await this.binding.state()).status,
+      const waited = await this.binding.wait({timeoutMs}) as
+        {status?: unknown} | undefined;
+      const rawStatus = waited && typeof waited === 'object' && 'status' in waited
+        ? waited.status
+        : (await this.binding.state()).status;
+      const status = statusFromBridgeValue(rawStatus,
         'Action status is malformed.');
       return isOk(status) ? this : status;
     } catch (error) {
@@ -850,7 +972,9 @@ export class GraphSession {
     try {
       const channel = 'nativeHandle' in stream &&
         typeof stream.nativeHandle === 'function'
-        ? await stream.nativeHandle() : bridgeWireStream(stream);
+        ? await (stream.nativeHandle as (b?: ChannelBridge) => Promise<ChannelHandle>)(
+            this.binding.channelBridge)
+        : bridgeWireStream(stream);
       if ('__a11NativeChannelStream' in channel) {
         channel.host = stream;
         channel.fallback = bridgeWireStream(stream);
@@ -970,7 +1094,7 @@ export class GraphSessionWithRecv extends GraphSession {
     try {
       const value = await this.receiver.receiveWithStreamId({timeoutMs, signal});
       if (value === null) return null;
-      const message = wireMessageFromJsonValue(value.message);
+      const message = wireMessageFromTrustedJson(value.message);
       return isOk(message) ? {message, streamId: value.streamId} : message;
     } catch (error) {
       return statusFromBridgeFailure(error, 'Session receive failed.');
@@ -1099,7 +1223,7 @@ export class RuntimeGraph {
       const wrapped = callbacks?.onStreamMessage || callbacks?.onStreamDone ? {
         onMessage: callbacks.onStreamMessage ? async (
             raw: Record<string, unknown> | null, stream: WireStream) => {
-          const message = raw === null ? null : wireMessageFromJsonValue(raw);
+          const message = raw === null ? null : wireMessageFromTrustedJson(raw);
           if (message !== null && !isOk(message)) return message;
           return callbacks.onStreamMessage!(message, stream, session);
         } : undefined,
@@ -1204,8 +1328,7 @@ export class RuntimeGraph {
       actionId?: string): Promise<StatusOr<ActionMessage>> {
     try {
       const raw = await this.binding.actionRegistryMessage(name, actionId);
-      const decoded = wireMessageFromJsonValue({actions: [raw]});
-      return isOk(decoded) ? decoded.actions[0]! : decoded;
+      return actionFromTrustedJson(raw);
     } catch (error) {
       return statusFromBridgeFailure(error, 'Action message failed.');
     }

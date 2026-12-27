@@ -59,9 +59,10 @@ absl::Status HostWireEvent(const std::string& id, const char* kind,
         });
       }
       stringToUTF8(value, $3, $4);
-      globalThis.__a11WasmCompletion($6);
+      (Module.__a11WasmCompletion ?? globalThis.__a11WasmCompletion)($6);
     };
-    Promise.resolve().then(() => globalThis.__a11WasmWireEvent(
+    Promise.resolve().then(() => (Module.__a11WasmWireEvent ??
+      globalThis.__a11WasmWireEvent)(
       UTF8ToString($0), UTF8ToString($1),
       JSON.parse(UTF8ToString($2)))).then(complete,
       error => complete({code: $5, message: String(error?.message ?? error)}));

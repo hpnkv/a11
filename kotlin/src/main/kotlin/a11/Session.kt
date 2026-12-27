@@ -16,499 +16,680 @@
 
 package a11
 
-import a11.net.ABORT_STATUS_HEADER
-import a11.net.WireStream
+import a11.internal.NativeApi
+import a11.internal.NativeCleaner
+import a11.internal.NativeDispatcher
+import kotlinx.coroutines.CoroutineScope
 
-/** Terminal trailer/header carrying a session's structured completion status. */
-const val SESSION_STATUS_HEADER = "x-a11-session-status"
-
-/** Which endpoint role a session asks an attached stream to drive. */
-enum class StreamMode {
-    START,
-    ACCEPT,
+/** Wire compression algorithm selection for [WireStream.wrapCompressing]. */
+enum class CompressionAlgorithm(val rawValue: Int) {
+    NONE(0),
+    AUTO(1),
+    ZSTD(2),
+    GZIP(3),
 }
 
-/** Consumes one inbound message with its owning stream; `null` = half-close. */
-typealias OnSessionStreamMessage = suspend (WireMessage?, WireStream, Session) -> Status
+/** Bidirectional A11 transport backed by `a11_wire_stream_t`. */
+class WireStream internal constructor(raw: Long) : AutoCloseable {
+    private val owned = NativeCleaner.own(this, raw) { NativeApi.wireStreamRelease(it) }
 
-/** Runs after an attached stream has completely terminated. */
-typealias OnSessionStreamDone = suspend (WireStream, Session) -> Status
+    internal val rawHandle: Long
+        get() = owned.require()
 
-private class StreamState(val stream: WireStream, val id: String) {
-    var remoteHalfClosed = false
-    var done = false
+    val id: String
+        get() = NativeApi.wireStreamId(owned.require())
+
+    fun wrapCompressing(
+        algorithm: CompressionAlgorithm = CompressionAlgorithm.AUTO,
+        streamingMode: Boolean = true,
+    ): WireStream =
+        WireStream(
+            NativeApi.wireStreamWrapCompressing(owned.require(), algorithm.rawValue, streamingMode)
+        )
+
+    fun send(message: WireMessage) = NativeApi.wireStreamSend(owned.require(), message.rawHandle)
+
+    suspend fun start(
+        onMessage: (suspend (WireMessage?) -> Unit)? = null,
+        onDone: (suspend () -> Unit)? = null,
+        scope: CoroutineScope = NativeDispatcher.defaultCallbackScope,
+    ) {
+        val msgToken = NativeDispatcher.registerWireMessageCallback(scope, onMessage)
+        val doneToken = NativeDispatcher.registerDoneCallback(scope, onDone)
+        val att = if (msgToken != 0L || doneToken != 0L) NativeDispatcher.rawHandle else 0L
+        val out = NativeDispatcher.scratchOut()
+        try {
+            NativeApi.wireStreamStartStart(owned.require(), att, msgToken, doneToken, out)
+        } catch (t: Throwable) {
+            NativeDispatcher.removeCallbackToken(msgToken)
+            NativeDispatcher.removeCallbackToken(doneToken)
+            throw t
+        }
+        val state = out[0]
+        val opHandle = out[1]
+        if (state == NativeApi.START_PENDING) {
+            NativeDispatcher.awaitVoidOp(opHandle)
+        }
+    }
+
+    suspend fun accept(
+        onMessage: (suspend (WireMessage?) -> Unit)? = null,
+        onDone: (suspend () -> Unit)? = null,
+        scope: CoroutineScope = NativeDispatcher.defaultCallbackScope,
+    ) {
+        val msgToken = NativeDispatcher.registerWireMessageCallback(scope, onMessage)
+        val doneToken = NativeDispatcher.registerDoneCallback(scope, onDone)
+        val att = if (msgToken != 0L || doneToken != 0L) NativeDispatcher.rawHandle else 0L
+        val out = NativeDispatcher.scratchOut()
+        try {
+            NativeApi.wireStreamAcceptStart(owned.require(), att, msgToken, doneToken, out)
+        } catch (t: Throwable) {
+            NativeDispatcher.removeCallbackToken(msgToken)
+            NativeDispatcher.removeCallbackToken(doneToken)
+            throw t
+        }
+        val state = out[0]
+        val opHandle = out[1]
+        if (state == NativeApi.START_PENDING) {
+            NativeDispatcher.awaitVoidOp(opHandle)
+        }
+    }
+
+    /** Awaits draining of all queued outgoing messages; requires [halfClose] first. */
+    suspend fun drainOutgoing() {
+        val out = NativeDispatcher.scratchOut()
+        NativeApi.wireStreamDrainOutgoingStart(owned.require(), out)
+        val state = out[0]
+        val opHandle = out[1]
+        if (state == NativeApi.START_PENDING) {
+            NativeDispatcher.awaitVoidOp(opHandle)
+        }
+    }
+
+    fun halfClose() = NativeApi.wireStreamHalfClose(owned.require())
+
+    fun abort(status: Status) =
+        NativeApi.wireStreamAbort(owned.require(), status.code.rawValue, status.message)
+
+    override fun close() = owned.close()
+
+    companion object {
+        fun inProcessPair(): Pair<WireStream, WireStream> {
+            NativeApi.ensureLoaded()
+            val pair = NativeApi.wireStreamCreateInProcessPair()
+            return WireStream(pair[0]) to WireStream(pair[1])
+        }
+
+        fun connectWebSocket(
+            url: String,
+            caPemFile: String = "",
+            verifyPeer: Boolean = true,
+        ): WireStream {
+            NativeApi.ensureLoaded()
+            return WireStream(NativeApi.wireStreamCreateWebsocket(url, caPemFile, verifyPeer))
+        }
+
+        fun connectTcp(host: String, port: Int, compactEnvelopes: Boolean = true): WireStream {
+            NativeApi.ensureLoaded()
+            return WireStream(NativeApi.wireStreamCreateTcp(host, port, compactEnvelopes))
+        }
+
+        fun connectUdp(
+            host: String,
+            port: Int,
+            reliable: Boolean = true,
+            compactEnvelopes: Boolean = true,
+        ): WireStream {
+            NativeApi.ensureLoaded()
+            return WireStream(NativeApi.wireStreamCreateUdp(host, port, reliable, compactEnvelopes))
+        }
+
+        fun connectHttpSse(
+            url: String,
+            caPemFile: String = "",
+            verifyPeer: Boolean = true,
+            streamed: Boolean = true,
+        ): WireStream {
+            NativeApi.ensureLoaded()
+            return WireStream(
+                NativeApi.wireStreamCreateHttpSse(url, caPemFile, verifyPeer, streamed)
+            )
+        }
+
+        fun connectWebRtc(
+            identity: String,
+            peerIdentity: String,
+            signalling: SignallingService,
+        ): WireStream {
+            NativeApi.ensureLoaded()
+            return WireStream(
+                NativeApi.wireStreamCreateWebRtcLocal(identity, peerIdentity, signalling.rawHandle)
+            )
+        }
+
+        fun compressing(
+            inner: WireStream,
+            algorithm: CompressionAlgorithm = CompressionAlgorithm.AUTO,
+            streamingMode: Boolean = true,
+        ): WireStream = inner.wrapCompressing(algorithm, streamingMode)
+    }
 }
 
-/**
- * Connection-scoped runtime that turns wire traffic into agent work.
- *
- * A session owns a shared [NodeMap], an optional [ActionRegistry], and one or more [WireStream]s.
- * Incoming `WireMessage`s are split into action calls and node fragments and dispatched; outgoing
- * messages round-robin across streams. Ported from `js/src/session.ts` (auto-dispatch path); the
- * reserved `__status__`/`__dispatch_status__` node protocol and the session-status trailer are
- * preserved so it interoperates with the Python/JS peers.
- */
-class Session(
-    private val nodeMap: NodeMap = NodeMap(),
-    private var actionRegistry: ActionRegistry? = null,
-    private val id: String = randomId("session-"),
-    private val headers: ByteMap = ByteMap(),
-    onStreamMessage: OnSessionStreamMessage? = null,
-    onStreamDone: OnSessionStreamDone? = null,
-) {
+/** Connection-scoped A11 session multiplexing streams, nodes, and dispatched actions. */
+class Session internal constructor(raw: Long) : AutoCloseable {
+    private val owned = NativeCleaner.own(this, raw) { NativeApi.sessionRelease(it) }
 
-    private val streams = mutableListOf<StreamState>()
-    private val streamsById = HashMap<String, StreamState>()
-    private var roundRobin = 0
-    private val activeActions = HashMap<String, Action>()
-    private var phase = Phase.OPEN
-    private var sessionStatus: Status = Status.ok()
-    private var remoteClosed = false
-    private val doneDeferred = Deferred<Status>()
+    internal val rawHandle: Long
+        get() = owned.require()
 
-    private val onMessage: OnSessionStreamMessage =
-        onStreamMessage
-            ?: { message, stream, _ ->
-                if (message == null) Status.ok() else dispatchWireMessage(message, stream)
-            }
-    private val onDone: OnSessionStreamDone = onStreamDone ?: { _, _ -> Status.ok() }
+    val id: String
+        get() = NativeApi.sessionId(owned.require())
 
-    private enum class Phase {
-        OPEN,
-        CLOSING,
-        ABORTED,
+    fun halfClose() = NativeApi.sessionHalfClose(owned.require())
+
+    suspend fun dispatchWireMessage(stream: WireStream?, message: WireMessage) {
+        val out = NativeDispatcher.scratchOut()
+        NativeApi.sessionDispatchWireMessageStart(
+            owned.require(),
+            message.rawHandle,
+            stream?.rawHandle ?: 0L,
+            out,
+        )
+        val state = out[0]
+        val opHandle = out[1]
+        if (state == NativeApi.START_PENDING) {
+            NativeDispatcher.awaitVoidOp(opHandle)
+        }
     }
 
-    fun getNodeMap(): NodeMap = nodeMap
+    suspend fun dispatchWireMessage(message: WireMessage, stream: WireStream? = null) =
+        dispatchWireMessage(stream, message)
 
-    fun getActionRegistry(): ActionRegistry? = actionRegistry
-
-    fun getId(): String = id
-
-    fun getStatus(): Status = sessionStatus
-
-    fun isClosed(): Boolean = remoteClosed || phase != Phase.OPEN
-
-    fun done(): Deferred<Status> = doneDeferred
-
-    fun setActionRegistry(registry: ActionRegistry?): Status {
-        actionRegistry = registry
-        return Status.ok()
+    suspend fun addStream(stream: WireStream, accept: Boolean = false) {
+        val out = NativeDispatcher.scratchOut()
+        NativeApi.sessionAddStreamStart(owned.require(), stream.rawHandle, accept, out)
+        val state = out[0]
+        val opHandle = out[1]
+        if (state == NativeApi.START_PENDING) {
+            NativeDispatcher.awaitVoidOp(opHandle)
+        }
     }
 
-    fun getAction(actionId: String): StatusOr<Action> =
-        activeActions[actionId]?.let { value -> Ok(value) }
-            ?: notFound("Action '$actionId' is not active in the Session.")
-
-    fun trackAction(action: Action): Status {
-        if (phase != Phase.OPEN || remoteClosed)
-            return failedPrecondition("Session is no longer accepting Actions.")
-        val existing = activeActions[action.id]
-        if (existing != null && existing !== action)
-            return alreadyExists("Action '${action.id}' already exists.")
-        activeActions[action.id] = action
-        return Status.ok()
+    suspend fun closeSession() {
+        val out = NativeDispatcher.scratchOut()
+        NativeApi.sessionCloseStart(owned.require(), out)
+        val state = out[0]
+        val opHandle = out[1]
+        if (state == NativeApi.START_PENDING) {
+            NativeDispatcher.awaitVoidOp(opHandle)
+        }
     }
 
-    fun untrackAction(action: Action) {
-        if (activeActions[action.id] === action) activeActions.remove(action.id)
-    }
+    override fun close() = owned.close()
 
-    suspend fun acquireActionSlot(nested: Boolean): Status = Status.ok()
-
-    fun releaseActionSlot(nested: Boolean) {}
-
-    fun send(message: WireMessage, streamId: String = ""): Status {
-        if (phase != Phase.OPEN)
-            return failedPrecondition("Messages cannot be sent after the Session ends.")
-        val target =
-            if (streamId.isNotEmpty()) {
-                streamsById[streamId]?.stream ?: return notFound("Session stream was not found.")
+    companion object {
+        fun create(
+            nodeMap: NodeMap? = null,
+            registry: ActionRegistry? = null,
+            headers: Map<String, ByteArray> = emptyMap(),
+        ): Session {
+            NativeApi.ensureLoaded()
+            val keys: Array<String>?
+            val vals: Array<ByteArray>?
+            if (headers.isEmpty()) {
+                keys = null
+                vals = null
             } else {
-                val available = streams.filter { item -> !item.done }
-                if (available.isEmpty()) return notFound("Session has no attached streams.")
-                val index = roundRobin % available.size
-                roundRobin = (index + 1) % available.size
-                available[index].stream
+                val entries = headers.entries.toList()
+                keys = Array(entries.size) { entries[it].key }
+                vals = Array(entries.size) { entries[it].value }
             }
-        return target.send(message)
-    }
-
-    // --- stream attachment ---------------------------------------------------
-
-    suspend fun addStream(stream: WireStream, mode: StreamMode = StreamMode.START): Status {
-        val streamId = stream.getId()
-        validateName(streamId).orElse { status ->
-            return status
+            return Session(
+                NativeApi.sessionCreate(
+                    nodeMap?.rawHandle ?: 0L,
+                    registry?.rawHandle ?: 0L,
+                    keys,
+                    vals,
+                )
+            )
         }
-        if (phase != Phase.OPEN || remoteClosed)
-            return failedPrecondition("No streams can be attached after the Session ends.")
-        if (streamsById.containsKey(streamId))
-            return alreadyExists("Stream is already attached to the Session.")
-        val state = StreamState(stream, streamId)
-        streams.add(state)
-        streamsById[streamId] = state
 
-        val onMsg: a11.net.OnWireMessage = { message -> handleStreamMessage(state, message) }
-        val onDn: a11.net.OnWireDone = { handleStreamDone(state) }
-        val startup =
-            if (mode == StreamMode.START) stream.start(onMsg, onDn) else stream.accept(onMsg, onDn)
-        startup.orElse { status ->
-            removeStream(state)
-            return status
-        }
-        return startup
-    }
-
-    private suspend fun handleStreamMessage(state: StreamState, message: WireMessage?): Status {
-        if (message == null) {
-            state.remoteHalfClosed = true
-            state.stream.getTrailers()?.get(SESSION_STATUS_HEADER)?.let { encoded ->
-                val decoded =
-                    decodeStatus(encoded).orElse { status ->
-                        return status
-                    }
-                if (!decoded.status.ok())
-                    return failedPrecondition(
-                        "A peer must abort, not half-close, a failed Session."
+        fun createWithCallbacks(
+            nodeMap: NodeMap? = null,
+            registry: ActionRegistry? = null,
+            headers: Map<String, ByteArray> = emptyMap(),
+            onStreamMessage: (suspend (Session, WireStream, WireMessage?) -> Unit)? = null,
+            onStreamDone: (suspend (Session, WireStream) -> Unit)? = null,
+            scope: CoroutineScope = NativeDispatcher.defaultCallbackScope,
+        ): Session {
+            NativeApi.ensureLoaded()
+            val keys: Array<String>?
+            val vals: Array<ByteArray>?
+            if (headers.isEmpty()) {
+                keys = null
+                vals = null
+            } else {
+                val entries = headers.entries.toList()
+                keys = Array(entries.size) { entries[it].key }
+                vals = Array(entries.size) { entries[it].value }
+            }
+            val msgToken =
+                NativeDispatcher.registerSessionStreamMessageCallback(scope, onStreamMessage)
+            val doneToken = NativeDispatcher.registerSessionStreamDoneCallback(scope, onStreamDone)
+            val att = if (msgToken != 0L || doneToken != 0L) NativeDispatcher.rawHandle else 0L
+            return try {
+                Session(
+                    NativeApi.sessionCreateWithCallbacks(
+                        nodeMap?.rawHandle ?: 0L,
+                        registry?.rawHandle ?: 0L,
+                        keys,
+                        vals,
+                        att,
+                        msgToken,
+                        doneToken,
                     )
-                remoteClosed = true
-            }
-            return onMessage(null, state.stream, this)
-        }
-        if (state.remoteHalfClosed)
-            return failedPrecondition("WireStream delivered data after its remote half-close.")
-        return onMessage(message, state.stream, this)
-    }
-
-    private suspend fun handleStreamDone(state: StreamState): Status {
-        val streamStatus = state.stream.getStatus()
-        if (!streamStatus.ok() && phase != Phase.ABORTED) {
-            phase = Phase.ABORTED
-            sessionStatus = sessionStatusFromTrailers(state.stream) ?: streamStatus
-            cancelAllActions()
-        }
-        val status = onDone(state.stream, this)
-        removeStream(state)
-        return status
-    }
-
-    private fun removeStream(state: StreamState) {
-        if (state.done) return
-        state.done = true
-        streams.remove(state)
-        if (streamsById[state.id] === state) streamsById.remove(state.id)
-        if (streams.isEmpty()) finishIfPossible()
-    }
-
-    // --- dispatch ------------------------------------------------------------
-
-    suspend fun dispatchWireMessage(
-        message: WireMessage,
-        originStream: WireStream? = null,
-    ): Status {
-        message.validate().orElse { status ->
-            return status
-        }
-        var first: Status = Status.ok()
-        for (action in message.actions) {
-            val status = dispatchActionMessage(action, originStream)
-            first = first.updated(status)
-        }
-        for (fragment in message.nodeFragments) {
-            val status = dispatchNodeFragment(fragment)
-            if (status is Err) {
-                val separator = fragment.id.indexOf('#')
-                if (separator >= 0)
-                    getAction(fragment.id.substring(0, separator)).let { element ->
-                        if (element is Ok) element.value.cancel()
-                    }
-                first = first.updated(status.status)
+                )
+            } catch (t: Throwable) {
+                NativeDispatcher.removeCallbackToken(msgToken)
+                NativeDispatcher.removeCallbackToken(doneToken)
+                throw t
             }
         }
-        return first
+    }
+}
+
+/** Inbound WebSocket listener serving an [ActionRegistry]. */
+class WebSocketServer internal constructor(raw: Long, val port: Int) : AutoCloseable {
+    private val owned = NativeCleaner.own(this, raw) { NativeApi.wsServerRelease(it) }
+
+    fun stop() = NativeApi.wsServerStop(owned.require())
+
+    override fun close() {
+        val h = owned.getOrZero()
+        if (h != 0L) {
+            try {
+                NativeApi.wsServerStop(h)
+            } catch (_: Throwable) {
+                // Best effort stop during close.
+            }
+        }
+        owned.close()
     }
 
-    /** Resolve, acknowledge, and start one inbound registered action call. */
-    suspend fun dispatchActionMessage(message: ActionMessage, originStream: WireStream?): Status {
-        message.validate().orElse { status ->
-            return status
-        }
-        if (message.name == CANCEL_ACTION_NAME) {
-            val encodedId =
-                message.headers.entries
-                    .firstOrNull { item -> item.key.lowercase() == CANCEL_ACTION_HEADER }
-                    ?.value ?: return invalidArgument("Cancel Action requires the __action header.")
-            val actionId =
-                utf8Decode(encodedId).orElse { status ->
-                    return status
-                }
-            return when (val action = getAction(actionId)) {
-                is Ok -> action.value.cancel()
-                is Err ->
-                    if (action.status.code == StatusCode.NOT_FOUND) Status.ok() else action.status
-            }
-        }
-
-        var dispatchStatus: Status = Status.ok()
-        var action: Action? = null
-        val registry = actionRegistry
-        when {
-            phase != Phase.OPEN || remoteClosed ->
-                dispatchStatus = failedPrecondition("Session is no longer accepting Actions.")
-            activeActions.containsKey(message.id) ->
-                dispatchStatus = alreadyExists("Action already exists in the Session.")
-            registry == null ->
-                dispatchStatus = failedPrecondition("Session has no ActionRegistry.")
-            else ->
-                when (
-                    val created =
-                        registry.makeAction(
-                            message.name,
-                            MakeActionOptions(
-                                id = message.id,
-                                nodeMap = nodeMap,
-                                stream = originStream,
-                                session = this,
-                            ),
-                        )
-                ) {
-                    is Ok -> action = created.value
-                    is Err -> dispatchStatus = created.status
-                }
-        }
-        val act = action
-        if (dispatchStatus.ok() && act != null) {
-            dispatchStatus = act.mapPortsFromMessage(message)
-            if (dispatchStatus.ok())
-                for ((name, value) in message.headers) {
-                    dispatchStatus = act.setHeader(name, value)
-                    if (!dispatchStatus.ok()) break
-                }
-            if (dispatchStatus.ok()) dispatchStatus = act.applyInputAutofills()
-            if (dispatchStatus.ok())
-                dispatchStatus =
-                    when (val r = act.run()) {
-                        is Ok -> Status.ok()
-                        is Err -> r.status
-                    }
+    companion object {
+        fun start(
+            host: String = "127.0.0.1",
+            port: Int = 0,
+            registry: ActionRegistry,
+            nodeMap: NodeMap? = null,
+            certPemFile: String = "",
+            keyPemFile: String = "",
+        ): WebSocketServer {
+            NativeApi.ensureLoaded()
+            val res =
+                NativeApi.wsServerStart(
+                    host,
+                    port,
+                    registry.rawHandle,
+                    nodeMap?.rawHandle ?: 0L,
+                    certPemFile,
+                    keyPemFile,
+                )
+            return WebSocketServer(res[0], res[1].toInt())
         }
 
-        if (originStream != null) {
-            val chunk =
-                statusToChunk(dispatchStatus).orElse { status ->
-                    return status
-                }
-            val dispatchId =
-                Action.makeNodeId(message.id, ACTION_DISPATCH_STATUS_OUTPUT).orElse { status ->
-                    return status
-                }
-            val fragments = mutableListOf(NodeFragment(dispatchId, chunk, 0u, false))
-            if (!dispatchStatus.ok()) {
-                val statusId =
-                    Action.makeNodeId(message.id, ACTION_STATUS_OUTPUT).orElse { status ->
-                        return status
-                    }
-                fragments.add(NodeFragment(statusId, chunk, 0u, false))
+        fun createWithHandler(
+            host: String = "127.0.0.1",
+            port: Int = 0,
+            certPemFile: String = "",
+            keyPemFile: String = "",
+            scope: CoroutineScope = NativeDispatcher.defaultCallbackScope,
+            onStream: suspend (WireStream) -> Unit,
+        ): WebSocketServer {
+            NativeApi.ensureLoaded()
+            val token = NativeDispatcher.registerStreamCallback(scope, onStream)
+            return try {
+                val res =
+                    NativeApi.wsServerStartWithHandler(
+                        host,
+                        port,
+                        certPemFile,
+                        keyPemFile,
+                        NativeDispatcher.rawHandle,
+                        token,
+                    )
+                WebSocketServer(res[0], res[1].toInt())
+            } catch (t: Throwable) {
+                NativeDispatcher.removeCallbackToken(token)
+                throw t
             }
-            return originStream.send(WireMessage(nodeFragments = fragments))
         }
-        return dispatchStatus
+    }
+}
+
+typealias WebSocketWireServer = WebSocketServer
+
+/** Action service handling incoming [WireStream] connections and schema discovery. */
+class Service private constructor(raw: Long) : AutoCloseable {
+    private val owned = NativeCleaner.own(this, raw) { NativeApi.serviceRelease(it) }
+
+    internal val rawHandle: Long
+        get() = owned.require()
+
+    val sessionCount: Long
+        get() = NativeApi.serviceSessionCount(owned.require())
+
+    fun describe(actionName: String = "", query: String = ""): String =
+        NativeApi.serviceDescribe(owned.require(), actionName, query)
+
+    suspend fun serve(stream: WireStream, accept: Boolean = true) {
+        val out = NativeDispatcher.scratchOut()
+        NativeApi.serviceServeStart(owned.require(), stream.rawHandle, accept, out)
+        val state = out[0]
+        val opHandle = out[1]
+        if (state == NativeApi.START_PENDING) {
+            NativeDispatcher.awaitVoidOp(opHandle)
+        }
     }
 
-    /** Apply a received fragment, including reserved action-status nodes. */
-    suspend fun dispatchNodeFragment(fragment: NodeFragment): StatusOr<Long> {
-        fragment.validate().orElse { status ->
-            return status
-        }
-        val special = specialActionNode(fragment.id)
-        val chunk = fragment.getChunk()
-        var protocolStatus: Status? = null
-        var action: Action? = null
+    fun stopAccepting() = NativeApi.serviceStopAccepting(owned.require())
 
-        val referenceSuffix = "#" + ACTION_STREAMS_OUTPUT
-        if (
-            fragment.id.endsWith(referenceSuffix) &&
-                chunk is Ok &&
-                chunk.value.metadata?.attributes?.containsKey("a11-stream-reference") == true
-        ) {
-            val owner =
-                getAction(fragment.id.removeSuffix(referenceSuffix)).orElse {
-                    return it
-                }
-            if (chunk.value.data.size > 16384)
-                return resourceExhausted("Stream reference exceeds 16384 bytes.")
-            val text =
-                utf8Decode(chunk.value.data).orElse {
-                    return it
-                }
-            val reference =
-                A11Json.parse(text).orElse {
-                    return it
-                }
-            owner.receiveStreamReference(reference).orElse {
-                return it
-            }
-            return Ok(fragment.seq?.toLong() ?: 0L)
-        }
+    fun abort(status: Status) =
+        NativeApi.serviceAbort(owned.require(), status.code.rawValue, status.message)
 
-        // A closure marker reports that the peer drained the node and closed
-        // its
-        // write half; it carries no value, so it is applied to the local mirror
-        // rather than stored. Checked before the reserved status nodes so that
-        // closing an Action's status node is not read as a second status value.
-        if (chunk is Ok && isCloseStatusChunk(chunk.value)) {
-            val closed =
-                decodeStatusChunk(chunk.value)
-                    .orElse { status ->
-                        return status
-                    }
-                    .status
-            val seq = Ok(fragment.seq?.toLong() ?: 0L)
-            // Dropping a marker for a released node loses nothing, whereas
-            // creating one would resurrect it.
-            val mirror =
-                nodeMap.getIfExists(fragment.id).orElse { status ->
-                    return status
-                } ?: return seq
-            if (
-                !mirror.isWritable().orElse { status ->
-                    return status
-                }
+    override fun close() = owned.close()
+
+    companion object {
+        fun create(
+            registry: ActionRegistry,
+            sharedNodeMap: NodeMap? = null,
+            autoHalfCloseOnPeerClose: Boolean = true,
+        ): Service {
+            NativeApi.ensureLoaded()
+            return Service(
+                NativeApi.serviceCreate(
+                    registry.rawHandle,
+                    sharedNodeMap?.rawHandle ?: 0L,
+                    autoHalfCloseOnPeerClose,
+                )
             )
-                return seq
-            val applied = if (closed.ok()) mirror.close() else mirror.abortWithStatus(closed)
-            applied.orElse { status ->
-                return status
-            }
-            return seq
         }
 
-        if (special != null) {
-            if (chunk !is Ok || !isStatusChunk(chunk.value))
-                return invalidArgument("An Action status node requires a status Chunk.")
-            protocolStatus =
-                decodeStatusChunk(chunk.value)
-                    .orElse { status ->
-                        return status
-                    }
-                    .status
-            action =
-                getAction(special.first).orElse {
-                    return notFound("Received status for an unknown Action.")
+        fun createWithCallbacks(
+            registry: ActionRegistry,
+            sharedNodeMap: NodeMap? = null,
+            autoHalfCloseOnPeerClose: Boolean = true,
+            onConnection: (suspend (Session, WireStream) -> Unit)? = null,
+            onStreamMessage: (suspend (Session, WireStream, WireMessage?) -> Unit)? = null,
+            onStreamDone: (suspend (Session, WireStream) -> Unit)? = null,
+            scope: CoroutineScope = NativeDispatcher.defaultCallbackScope,
+        ): Service {
+            NativeApi.ensureLoaded()
+            val connToken = NativeDispatcher.registerServiceConnectionCallback(scope, onConnection)
+            val msgToken =
+                NativeDispatcher.registerSessionStreamMessageCallback(scope, onStreamMessage)
+            val doneToken = NativeDispatcher.registerSessionStreamDoneCallback(scope, onStreamDone)
+            val att =
+                if (connToken != 0L || msgToken != 0L || doneToken != 0L) {
+                    NativeDispatcher.rawHandle
+                } else {
+                    0L
                 }
+            return try {
+                Service(
+                    NativeApi.serviceCreateWithCallbacks(
+                        registry.rawHandle,
+                        sharedNodeMap?.rawHandle ?: 0L,
+                        autoHalfCloseOnPeerClose,
+                        att,
+                        connToken,
+                        msgToken,
+                        doneToken,
+                    )
+                )
+            } catch (t: Throwable) {
+                NativeDispatcher.removeCallbackToken(connToken)
+                NativeDispatcher.removeCallbackToken(msgToken)
+                NativeDispatcher.removeCallbackToken(doneToken)
+                throw t
+            }
+        }
+    }
+}
+
+/** Inbound TCP wire server serving an [ActionRegistry]. */
+class TcpServer internal constructor(raw: Long, val port: Int) : AutoCloseable {
+    private val owned = NativeCleaner.own(this, raw) { NativeApi.tcpServerRelease(it) }
+
+    fun stop() = NativeApi.tcpServerStop(owned.require())
+
+    override fun close() {
+        val h = owned.getOrZero()
+        if (h != 0L) {
+            runCatching { NativeApi.tcpServerStop(h) }
+        }
+        owned.close()
+    }
+
+    companion object {
+        fun start(
+            host: String = "127.0.0.1",
+            port: Int = 0,
+            registry: ActionRegistry,
+            nodeMap: NodeMap? = null,
+            compactEnvelopes: Boolean = true,
+        ): TcpServer {
+            NativeApi.ensureLoaded()
+            val res =
+                NativeApi.tcpServerStart(
+                    host,
+                    port,
+                    registry.rawHandle,
+                    nodeMap?.rawHandle ?: 0L,
+                    compactEnvelopes,
+                )
+            return TcpServer(res[0], res[1].toInt())
         }
 
-        val node =
-            nodeMap.get(fragment.id).orElse { status ->
-                return status
+        fun createWithHandler(
+            host: String = "127.0.0.1",
+            port: Int = 0,
+            compactEnvelopes: Boolean = true,
+            scope: CoroutineScope = NativeDispatcher.defaultCallbackScope,
+            onStream: suspend (WireStream) -> Unit,
+        ): TcpServer {
+            NativeApi.ensureLoaded()
+            val token = NativeDispatcher.registerStreamCallback(scope, onStream)
+            return try {
+                val res =
+                    NativeApi.tcpServerStartWithHandler(
+                        host,
+                        port,
+                        compactEnvelopes,
+                        NativeDispatcher.rawHandle,
+                        token,
+                    )
+                TcpServer(res[0], res[1].toInt())
+            } catch (t: Throwable) {
+                NativeDispatcher.removeCallbackToken(token)
+                throw t
             }
-        if (chunk is Ok && isStatusChunk(chunk.value) && special == null) {
-            val decoded =
-                decodeStatusChunk(chunk.value).orElse { status ->
-                    return status
-                }
-            if (decoded.status.ok())
-                return invalidArgument("An ordinary node cannot be aborted with an OK status.")
+        }
+    }
+}
 
-            if (
-                node.isWritable().orElse { status ->
-                    return status
-                }
+typealias TcpWireServer = TcpServer
+
+/** Inbound UDP wire server serving an [ActionRegistry]. */
+class UdpServer internal constructor(raw: Long, val port: Int) : AutoCloseable {
+    private val owned = NativeCleaner.own(this, raw) { NativeApi.udpServerRelease(it) }
+
+    fun stop() = NativeApi.udpServerStop(owned.require())
+
+    override fun close() {
+        val h = owned.getOrZero()
+        if (h != 0L) {
+            runCatching { NativeApi.udpServerStop(h) }
+        }
+        owned.close()
+    }
+
+    companion object {
+        fun start(
+            host: String = "127.0.0.1",
+            port: Int = 0,
+            registry: ActionRegistry,
+            nodeMap: NodeMap? = null,
+            reliable: Boolean = true,
+            compactEnvelopes: Boolean = true,
+        ): UdpServer {
+            NativeApi.ensureLoaded()
+            val res =
+                NativeApi.udpServerStart(
+                    host,
+                    port,
+                    registry.rawHandle,
+                    nodeMap?.rawHandle ?: 0L,
+                    reliable,
+                    compactEnvelopes,
+                )
+            return UdpServer(res[0], res[1].toInt())
+        }
+
+        fun createWithHandler(
+            host: String = "127.0.0.1",
+            port: Int = 0,
+            reliable: Boolean = true,
+            compactEnvelopes: Boolean = true,
+            scope: CoroutineScope = NativeDispatcher.defaultCallbackScope,
+            onStream: suspend (WireStream) -> Unit,
+        ): UdpServer {
+            NativeApi.ensureLoaded()
+            val token = NativeDispatcher.registerStreamCallback(scope, onStream)
+            return try {
+                val res =
+                    NativeApi.udpServerStartWithHandler(
+                        host,
+                        port,
+                        reliable,
+                        compactEnvelopes,
+                        NativeDispatcher.rawHandle,
+                        token,
+                    )
+                UdpServer(res[0], res[1].toInt())
+            } catch (t: Throwable) {
+                NativeDispatcher.removeCallbackToken(token)
+                throw t
+            }
+        }
+    }
+}
+
+typealias UdpWireServer = UdpServer
+
+/** HTTP protocol preference for [Http2Client.connect]. */
+enum class HttpProtocolPreference(val rawValue: Int) {
+    AUTO(0),
+    HTTP11(1),
+    HTTP2(2),
+    HTTP3(3),
+}
+
+/** Response returned by [Http2Client.request]. */
+data class HttpResponse(val statusCode: Int, val body: ByteArray, val protocol: String) {
+    fun bodyUtf8(): String = body.decodeToString()
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is HttpResponse) return false
+        return statusCode == other.statusCode &&
+            body.contentEquals(other.body) &&
+            protocol == other.protocol
+    }
+
+    override fun hashCode(): Int {
+        var result = statusCode
+        result = 31 * result + body.contentHashCode()
+        result = 31 * result + protocol.hashCode()
+        return result
+    }
+}
+
+/** HTTP/1.1, HTTP/2, and HTTP/3 client backed by `a11_http2_client_t`. */
+class Http2Client internal constructor(raw: Long) : AutoCloseable {
+    private val owned = NativeCleaner.own(this, raw) { NativeApi.http2ClientRelease(it) }
+
+    val protocol: String
+        get() = NativeApi.http2ClientProtocol(owned.require())
+
+    fun request(
+        method: String = "GET",
+        path: String = "/",
+        headers: Map<String, String> = emptyMap(),
+        body: ByteArray = ByteArray(0),
+        timeoutNanos: Long = 10_000_000_000L,
+    ): HttpResponse {
+        val entries = headers.entries.toList()
+        val keys = Array(entries.size) { entries[it].key }
+        val values = Array(entries.size) { entries[it].value }
+        val outStatus = IntArray(1)
+        val outProtocol = arrayOfNulls<String>(1)
+        val respBody =
+            NativeApi.http2ClientRequest(
+                owned.require(),
+                method,
+                path,
+                keys,
+                values,
+                body,
+                timeoutNanos,
+                outStatus,
+                outProtocol,
             )
-                node.abortWithStatus(decoded.status)
-            return Ok(fragment.seq?.toLong() ?: 0L)
-        }
-        if (node.getWriterAbortStatus() != null) return Ok(fragment.seq?.toLong() ?: 0L)
-        val stored = node.putFragment(fragment)
-        if (stored is Err) return stored
-        if (special != null && action != null && protocolStatus != null) {
-            val applied =
-                if (special.second == ACTION_DISPATCH_STATUS_OUTPUT)
-                    action.setDispatchStatus(protocolStatus)
-                else action.setCompletionStatus(protocolStatus)
-            applied.orElse { status ->
-                return status
-            }
-        }
-        return stored
+        return HttpResponse(
+            statusCode = outStatus[0],
+            body = respBody,
+            protocol = outProtocol[0] ?: "",
+        )
     }
 
-    // --- lifecycle -----------------------------------------------------------
-
-    fun halfClose(): Status {
-        if (phase != Phase.OPEN) return Status.ok()
-        val packed =
-            packStatus(Status.ok()).orElse { status ->
-                return status
-            }
-        val trailers = copyByteMap(headers).apply { put(SESSION_STATUS_HEADER, packed) }
-        phase = Phase.CLOSING
-        var first: Status = Status.ok()
-        for (state in streams.toList()) if (!state.done)
-            first = first.updated(state.stream.halfClose(trailers))
-        finishIfPossible()
-        return first
+    override fun close() {
+        val h = owned.getOrZero()
+        if (h != 0L) {
+            runCatching { NativeApi.http2ClientClose(h) }
+        }
+        owned.close()
     }
 
-    fun abort(status: Status): Status {
-        if (status.ok()) return invalidArgument("An aborted Session needs a non-OK status.")
-        if (phase != Phase.OPEN) return Status.ok()
-        val sessionPacked =
-            packStatus(status).orElse { status ->
-                return status
-            }
-        val streamAbort = aborted("Session has aborted its streams")
-        val streamAbortPacked =
-            packStatus(streamAbort).orElse { status ->
-                return status
-            }
-        val terminalHeaders =
-            copyByteMap(headers).apply {
-                put(SESSION_STATUS_HEADER, sessionPacked)
-                put(ABORT_STATUS_HEADER, streamAbortPacked)
-            }
-        phase = Phase.ABORTED
-        sessionStatus = status
-        cancelAllActions()
-        var first: Status = Status.ok()
-        for (state in streams.toList()) {
-            if (state.done) continue
-            val sent = state.stream.send(WireMessage(headers = terminalHeaders))
-            sent.orElse { status ->
-                first = first.updated(status)
-                state.stream.abort(streamAbort)
-                continue
+    companion object {
+        suspend fun connect(
+            url: String,
+            protocolPreference: HttpProtocolPreference = HttpProtocolPreference.AUTO,
+            caPemFile: String = "",
+            verifyPeer: Boolean = true,
+        ): Http2Client {
+            NativeApi.ensureLoaded()
+            val out = NativeDispatcher.scratchOut()
+            NativeApi.http2ClientConnectStart(
+                url,
+                protocolPreference.rawValue,
+                caPemFile,
+                verifyPeer,
+                out,
+            )
+            val state = out[0]
+            val opHandle = out[1]
+            val clientHandle = out[2]
+            return when (state) {
+                NativeApi.START_READY_OK -> Http2Client(clientHandle)
+                NativeApi.START_PENDING ->
+                    NativeDispatcher.awaitOp(
+                        opHandle = opHandle,
+                        decode = { ev -> Http2Client(ev.handle) },
+                        releaseDecoded = { client -> client.close() },
+                    )
+                else -> throw A11Exception(StatusCode.INTERNAL.rawValue, "unexpected start state")
             }
         }
-        finishIfPossible()
-        return first
-    }
-
-    private fun cancelAllActions() {
-        for (action in activeActions.values.toList()) action.cancel()
-    }
-
-    private fun finishIfPossible() {
-        if ((phase == Phase.OPEN && !remoteClosed) || streams.isNotEmpty()) return
-        doneDeferred.resolve(sessionStatus)
-    }
-
-    private fun sessionStatusFromTrailers(stream: WireStream): Status? {
-        val encoded = stream.getTrailers()?.get(SESSION_STATUS_HEADER) ?: return null
-        return when (val decoded = decodeStatus(encoded)) {
-            is Ok -> decoded.value.status
-            is Err -> decoded.status
-        }
-    }
-
-    private fun specialActionNode(nodeId: String): Pair<String, String>? {
-        for (name in listOf(ACTION_DISPATCH_STATUS_OUTPUT, ACTION_STATUS_OUTPUT)) {
-            val suffix = "#$name"
-            if (nodeId.length > suffix.length && nodeId.endsWith(suffix)) {
-                return nodeId.substring(0, nodeId.length - suffix.length) to name
-            }
-        }
-        return null
     }
 }

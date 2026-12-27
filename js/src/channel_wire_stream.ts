@@ -15,9 +15,10 @@
  */
 
 import {type ByteMap, type ByteMapInput} from './bytes.js';
-import {WireMessage, makeHalfCloseMessage, wireMessageFromJsonValue,
-  wireMessageToJsonValue, validateName} from './data.js';
-import {channelBridge, type ChannelHandle} from './internal/wasm/native_channel.js';
+import {WireMessage, makeHalfCloseMessage, wireMessageToJsonValue,
+  validateName} from './data.js';
+import {wireMessageFromTrustedJson} from './internal/data_fast.js';
+import {channelBridge, type ChannelBridge, type ChannelHandle} from './internal/wasm/native_channel.js';
 import {statusFromBridgeFailure} from './internal/wasm/status_bridge.js';
 import {invalidArgumentError, isOk, isStatus, okStatus, statusFromUnknown,
   unavailableError, unimplementedError, type NonOkStatus,
@@ -83,14 +84,15 @@ export function normalizeChannelFramingOptions(
 export class ChannelWireStream implements WireStream {
   readonly options: Readonly<WireStreamOptions>;
   readonly framing: Readonly<ChannelFramingOptions>;
-  private readonly handle: Promise<ChannelHandle>;
+  private handle: Promise<ChannelHandle> | null = null;
+  private resolvedHandle: ChannelHandle | null = null;
   private finalStatus: Status = okStatus();
   private earlyError: NonOkStatus | null = null;
   private finished: Promise<Status>;
   private finish: (status: Status) => void = () => {};
 
   private constructor(private readonly channel: BinaryChannel,
-    private readonly id: string, role: ChannelEndpointRole,
+    private readonly id: string, private readonly role: ChannelEndpointRole,
     options: WireStreamOptions, framing: ChannelFramingOptions) {
     this.options = Object.freeze({...options});
     this.framing = Object.freeze({...framing});
@@ -104,9 +106,22 @@ export class ChannelWireStream implements WireStream {
       },
       onBufferedAmountLow: () => {},
     });
-    this.handle = channelBridge()!.createChannelStream(
-      channel, id, role, options, framing);
-    void this.handle.catch(() => {});
+  }
+
+  private ensureHandle(bridge?: ChannelBridge): Promise<ChannelHandle> {
+    if (this.handle === null) {
+      const target = bridge ?? channelBridge();
+      if (target === null) {
+        return Promise.reject(new Error('Initialize A11 WASM before creating a channel stream.'));
+      }
+      this.handle = target.createChannelStream(
+        this.channel, this.id, this.role, this.options, this.framing);
+      void this.handle.then(
+        resolved => { this.resolvedHandle = resolved; },
+        () => {},
+      );
+    }
+    return this.handle;
   }
 
   static create(channel: BinaryChannel, id: string,
@@ -132,7 +147,8 @@ export class ChannelWireStream implements WireStream {
   private async invoke(operation: (handle: ChannelHandle) => Promise<unknown>,
     context: string): Promise<Status> {
     try {
-      await operation(await this.handle);
+      const handle = this.resolvedHandle ?? await this.ensureHandle();
+      await operation(handle);
       return okStatus();
     } catch (error) {
       return statusFromBridgeFailure(error, context);
@@ -169,7 +185,7 @@ export class ChannelWireStream implements WireStream {
       return this.earlyError;
     }
     const started = await this.invoke(handle => handle.start(async value => {
-      const message = value === null ? null : wireMessageFromJsonValue(value);
+      const message = value === null ? null : wireMessageFromTrustedJson(value);
       if (message !== null && !isOk(message)) return message;
       try {
         const status = await onMessage?.(message);
@@ -228,7 +244,7 @@ export class ChannelWireStream implements WireStream {
 
   async getDeadline(): Promise<number | null> {
     try {
-      const value = await (await this.handle).status();
+      const value = await (await this.ensureHandle()).status();
       return typeof value.deadlineMs === 'number' ? value.deadlineMs : null;
     } catch { return null; }
   }
@@ -236,7 +252,7 @@ export class ChannelWireStream implements WireStream {
   async getStatus(): Promise<Status> {
     if (!isOk(this.finalStatus)) return this.finalStatus;
     try {
-      const value = await (await this.handle).status();
+      const value = await (await this.ensureHandle()).status();
       return isStatus(value.status) ? value.status : this.finalStatus;
     } catch (error) {
       return statusFromBridgeFailure(error, 'Native channel status failed.');
@@ -245,9 +261,10 @@ export class ChannelWireStream implements WireStream {
 
   async getTrailers(): Promise<ByteMap | null> {
     try {
-      const value = await (await this.handle).status();
+      const handle = this.resolvedHandle ?? await this.ensureHandle();
+      const value = await handle.status();
       if (value.trailers === undefined) return null;
-      const message = wireMessageFromJsonValue(
+      const message = wireMessageFromTrustedJson(
         value.trailers as Record<string, unknown>);
       return isOk(message) ? message.headers : null;
     } catch { return null; }
@@ -256,14 +273,18 @@ export class ChannelWireStream implements WireStream {
   getId(): string { return this.id; }
   getImpl(): unknown | null { return this.channel.getImpl(); }
   wait(): Promise<Status> { return this.finished; }
-  async release(): Promise<void> { await (await this.handle).release(); }
+  async release(): Promise<void> {
+    if (this.handle !== null) await (await this.handle).release();
+  }
 
-  async nativeHandle(): Promise<ChannelHandle> { return this.handle; }
+  async nativeHandle(bridge?: ChannelBridge): Promise<ChannelHandle> {
+    return this.resolvedHandle ?? await this.ensureHandle(bridge);
+  }
 
   async nativeReceiveStart(mode: 'start' | 'accept',
     onMessage?: OnWireMessage, onDone?: OnWireDone): Promise<Status> {
     const started = await this.invoke(handle => handle.receiveStart(mode, async value => {
-      const message = value === null ? null : wireMessageFromJsonValue(value);
+      const message = value === null ? null : wireMessageFromTrustedJson(value);
       if (message !== null && !isOk(message)) return message;
       try {
         const result = await onMessage?.(message);

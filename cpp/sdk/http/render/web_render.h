@@ -17,6 +17,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -68,7 +69,14 @@ struct WebRenderResult {
   int image_tile_count = 0;
 };
 
-/** Renders one page with the platform helper. */
+/** Host-provided renderer adapter for app-hosted WebViews. */
+using PlatformWebRenderer =
+    std::function<absl::StatusOr<WebRenderResult>(const WebRenderRequest&)>;
+
+/** Installs or clears the process-wide host WebView renderer adapter. */
+void SetPlatformWebRenderer(PlatformWebRenderer renderer);
+
+/** Renders one page with the platform helper or host adapter. */
 absl::StatusOr<WebRenderResult> RenderWebPage(const WebRenderRequest& request);
 
 }  // namespace a11::sdk::http

@@ -223,6 +223,217 @@
         "A11_BUILD_IO_SHM": "ON",
         "A11_WITH_OTLP_HTTP": "ON"
       }
+    },
+    {
+      "name": "mobile-base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/cmake-build-${presetName}",
+      "installDir": "${sourceDir}/install/${presetName}",
+      "cacheVariables": {
+        "A11_ALLOCATOR": "system",
+        "A11_FRAME_POINTERS": "ON",
+        "A11_REQUIRE_STATIC_DEPS": "ON",
+        "A11_FETCH_MISSING_DEPS": "ON",
+        "A11_IO_URING": "OFF",
+        "A11_BUILD_IO_SHM": "OFF",
+        "A11_BUILD_SHM_WIRE_STREAM": "OFF",
+        "A11_BUILD_FLOW_TOOL": "OFF",
+        "A11_BUILD_FLOW_INTERPRETER": "OFF",
+        "A11_BUILD_SEARCH_EXAMPLE": "OFF",
+        "A11_BUILD_BENCH": "OFF",
+        "A11_BUILD_PYTHON": "OFF",
+        "A11_BUILD_C_API": "ON",
+        "A11_USE_SYSTEM_GTEST": "OFF",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "A11_DEPS_PREFIX": "$env{A11_DEPS_PREFIX}"
+      }
+    },
+    {
+      "name": "ios-sim-arm64-foundations",
+      "inherits": "mobile-base",
+      "displayName": "iOS Simulator arm64 foundations",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_SYSTEM_NAME": "iOS",
+        "CMAKE_SYSTEM_PROCESSOR": "arm64",
+        "CMAKE_OSX_SYSROOT": "iphonesimulator",
+        "CMAKE_OSX_ARCHITECTURES": "arm64",
+        "CMAKE_OSX_DEPLOYMENT_TARGET": "17.4",
+        "A11_BUILD_RUNTIME": "OFF",
+        "A11_BUILD_SEARCH": "ON",
+        "A11_SEARCH_GIT": "OFF",
+        "BUILD_TESTING": "ON",
+        "A11_BUILD_TESTING": "ON"
+      }
+    },
+    {
+      "name": "ios-sim-arm64-debug",
+      "inherits": "ios-sim-arm64-foundations",
+      "displayName": "iOS Simulator arm64 full Debug",
+      "cacheVariables": {
+        "A11_BUILD_RUNTIME": "ON",
+        "A11_SEARCH_GIT": "ON",
+        "A11_BUILD_FLOW_ACTIONS": "ON",
+        "A11_BUILD_SEARCH_ACTIONS": "ON",
+        "A11_BUILD_HTTP": "ON",
+        "A11_BUILD_WEBRTC": "ON",
+        "A11_BUILD_REDIS": "ON",
+        "A11_BUILD_SQLITE": "ON",
+        "A11_BUILD_AUDIO": "ON",
+        "A11_WITH_OTLP_HTTP": "ON"
+      }
+    },
+    {
+      "name": "ios-sim-arm64-release",
+      "inherits": "ios-sim-arm64-debug",
+      "displayName": "iOS Simulator arm64 full Release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo"
+      }
+    },
+    {
+      "name": "ios-arm64-foundations",
+      "inherits": "mobile-base",
+      "displayName": "iOS Device arm64 foundations",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_SYSTEM_NAME": "iOS",
+        "CMAKE_SYSTEM_PROCESSOR": "arm64",
+        "CMAKE_OSX_SYSROOT": "iphoneos",
+        "CMAKE_OSX_ARCHITECTURES": "arm64",
+        "CMAKE_OSX_DEPLOYMENT_TARGET": "17.4",
+        "A11_BUILD_RUNTIME": "OFF",
+        "A11_BUILD_SEARCH": "ON",
+        "A11_SEARCH_GIT": "OFF",
+        "BUILD_TESTING": "ON",
+        "A11_BUILD_TESTING": "ON"
+      }
+    },
+    {
+      "name": "ios-arm64-debug",
+      "inherits": "ios-arm64-foundations",
+      "displayName": "iOS Device arm64 full Debug",
+      "cacheVariables": {
+        "A11_BUILD_RUNTIME": "ON",
+        "A11_SEARCH_GIT": "ON",
+        "A11_BUILD_FLOW_ACTIONS": "ON",
+        "A11_BUILD_SEARCH_ACTIONS": "ON",
+        "A11_BUILD_HTTP": "ON",
+        "A11_BUILD_WEBRTC": "ON",
+        "A11_BUILD_REDIS": "ON",
+        "A11_BUILD_SQLITE": "ON",
+        "A11_BUILD_AUDIO": "ON",
+        "A11_WITH_OTLP_HTTP": "ON"
+      }
+    },
+    {
+      "name": "ios-arm64-release",
+      "inherits": "ios-arm64-debug",
+      "displayName": "iOS Device arm64 full Release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo"
+      }
+    },
+    {
+      "name": "android-arm64-v8a-foundations",
+      "inherits": "mobile-base",
+      "displayName": "Android arm64-v8a foundations",
+      "toolchainFile": "$env{ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "ANDROID_ABI": "arm64-v8a",
+        "ANDROID_PLATFORM": "android-28",
+        "ANDROID_STL": "c++_static",
+        "ANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES": "ON",
+        "CMAKE_SHARED_LINKER_FLAGS": "-Wl,-z,max-page-size=16384",
+        "CMAKE_EXE_LINKER_FLAGS": "-Wl,-z,max-page-size=16384",
+        "A11_BUILD_RUNTIME": "OFF",
+        "A11_BUILD_SEARCH": "ON",
+        "A11_SEARCH_GIT": "OFF",
+        "BUILD_TESTING": "ON",
+        "A11_BUILD_TESTING": "ON"
+      }
+    },
+    {
+      "name": "android-arm64-v8a-debug",
+      "inherits": "android-arm64-v8a-foundations",
+      "displayName": "Android arm64-v8a full Debug",
+      "cacheVariables": {
+        "A11_BUILD_RUNTIME": "ON",
+        "A11_SEARCH_GIT": "ON",
+        "A11_BUILD_FLOW_ACTIONS": "ON",
+        "A11_BUILD_SEARCH_ACTIONS": "ON",
+        "A11_BUILD_HTTP": "ON",
+        "A11_BUILD_WEBRTC": "ON",
+        "A11_BUILD_REDIS": "ON",
+        "A11_BUILD_SQLITE": "ON",
+        "A11_BUILD_AUDIO": "ON",
+        "A11_WITH_OTLP_HTTP": "ON"
+      }
+    },
+    {
+      "name": "android-arm64-v8a-release",
+      "inherits": "android-arm64-v8a-debug",
+      "displayName": "Android arm64-v8a full Release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo"
+      }
+    },
+    {
+      "name": "android-x86_64-foundations",
+      "inherits": "mobile-base",
+      "displayName": "Android x86_64 foundations",
+      "toolchainFile": "$env{ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "ANDROID_ABI": "x86_64",
+        "ANDROID_PLATFORM": "android-28",
+        "ANDROID_STL": "c++_static",
+        "ANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES": "ON",
+        "CMAKE_SHARED_LINKER_FLAGS": "-Wl,-z,max-page-size=16384",
+        "CMAKE_EXE_LINKER_FLAGS": "-Wl,-z,max-page-size=16384",
+        "A11_BUILD_RUNTIME": "OFF",
+        "A11_BUILD_SEARCH": "ON",
+        "A11_SEARCH_GIT": "OFF",
+        "BUILD_TESTING": "ON",
+        "A11_BUILD_TESTING": "ON"
+      }
+    },
+    {
+      "name": "android-x86_64-debug",
+      "inherits": "android-x86_64-foundations",
+      "displayName": "Android x86_64 full Debug",
+      "cacheVariables": {
+        "A11_BUILD_RUNTIME": "ON",
+        "A11_SEARCH_GIT": "ON",
+        "A11_BUILD_FLOW_ACTIONS": "ON",
+        "A11_BUILD_SEARCH_ACTIONS": "ON",
+        "A11_BUILD_HTTP": "ON",
+        "A11_BUILD_WEBRTC": "ON",
+        "A11_BUILD_REDIS": "ON",
+        "A11_BUILD_SQLITE": "ON",
+        "A11_BUILD_AUDIO": "ON",
+        "A11_WITH_OTLP_HTTP": "ON"
+      }
+    },
+    {
+      "name": "android-x86_64-release",
+      "inherits": "android-x86_64-debug",
+      "displayName": "Android x86_64 full Release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo"
+      }
     }
   ],
   "buildPresets": [
@@ -283,6 +494,54 @@
       "name": "windows-x64-release",
       "configurePreset": "windows-x64-release",
       "jobs": 2
+    },
+    {
+      "name": "ios-sim-arm64-foundations",
+      "configurePreset": "ios-sim-arm64-foundations"
+    },
+    {
+      "name": "ios-sim-arm64-debug",
+      "configurePreset": "ios-sim-arm64-debug"
+    },
+    {
+      "name": "ios-sim-arm64-release",
+      "configurePreset": "ios-sim-arm64-release"
+    },
+    {
+      "name": "ios-arm64-foundations",
+      "configurePreset": "ios-arm64-foundations"
+    },
+    {
+      "name": "ios-arm64-debug",
+      "configurePreset": "ios-arm64-debug"
+    },
+    {
+      "name": "ios-arm64-release",
+      "configurePreset": "ios-arm64-release"
+    },
+    {
+      "name": "android-arm64-v8a-foundations",
+      "configurePreset": "android-arm64-v8a-foundations"
+    },
+    {
+      "name": "android-arm64-v8a-debug",
+      "configurePreset": "android-arm64-v8a-debug"
+    },
+    {
+      "name": "android-arm64-v8a-release",
+      "configurePreset": "android-arm64-v8a-release"
+    },
+    {
+      "name": "android-x86_64-foundations",
+      "configurePreset": "android-x86_64-foundations"
+    },
+    {
+      "name": "android-x86_64-debug",
+      "configurePreset": "android-x86_64-debug"
+    },
+    {
+      "name": "android-x86_64-release",
+      "configurePreset": "android-x86_64-release"
     }
   ],
   "testPresets": [

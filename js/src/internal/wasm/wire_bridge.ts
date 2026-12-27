@@ -14,8 +14,8 @@
  * limitations under the License.
  */
 
-import {WireMessage, wireMessageFromJsonValue,
-  wireMessageToJsonValue} from '../../data.js';
+import {WireMessage, wireMessageToJsonValue} from '../../data.js';
+import {wireMessageFromTrustedJson} from '../data_fast.js';
 import {isOk, type StatusOr} from '../../status.js';
 import {statusFromBridgeFailure} from './status_bridge.js';
 
@@ -35,6 +35,6 @@ export function encodeWireBridge(codec: WireCodecBridge,
 
 export function decodeWireBridge(codec: WireCodecBridge,
     bytes: Uint8Array): StatusOr<WireMessage> {
-  try { return wireMessageFromJsonValue(codec.decode(bytes)); }
+  try { return wireMessageFromTrustedJson(codec.decode(bytes)); }
   catch (error) { return statusFromBridgeFailure(error, 'WASM wire decode failed.'); }
 }

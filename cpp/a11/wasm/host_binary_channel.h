@@ -15,6 +15,7 @@
 #ifndef A11_WASM_HOST_BINARY_CHANNEL_H_
 #define A11_WASM_HOST_BINARY_CHANNEL_H_
 
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <string>
@@ -48,15 +49,19 @@ class HostBinaryChannel final : public net::internal::BinaryChannel {
   void* absl_nullable GetImpl() const override { return nullptr; }
 
   absl::Status Emit(std::string_view kind, const nlohmann::json& payload);
+  void EmitBinaryMessage(std::string packet);
+  void EmitError(absl::Status status);
 
  private:
   absl::StatusOr<nlohmann::json> Call(std::string_view kind,
                                       const nlohmann::json& payload) const;
 
   std::string id_;
+  std::atomic<bool> fast_send_failed_{false};
   mutable thread::Mutex mu_;
   net::internal::BinaryChannelCallbacks callbacks_ ABSL_GUARDED_BY(mu_);
   std::optional<absl::Status> pending_error_ ABSL_GUARDED_BY(mu_);
+  std::optional<absl::Status> send_error_ ABSL_GUARDED_BY(mu_);
 };
 
 class HostChannelWireStream final : public net::ChannelWireStream,
@@ -75,6 +80,8 @@ class HostChannelWireStream final : public net::ChannelWireStream,
   explicit HostChannelWireStream(std::shared_ptr<State> state)
       : net::ChannelWireStream(std::move(state)) {}
 };
+
+void NotifyMainDrain();
 
 }  // namespace a11::wasm
 

@@ -30,14 +30,13 @@
 
 #include "a11/concurrency/executor.h"
 #include "a11/concurrency/future.h"
+#include "test_root.h"
 
 namespace a11::net {
 namespace {
 
 std::string TestDataPath(std::string_view name) {
-  return (std::filesystem::path(A11_CPP_SOURCE_ROOT) / "tests" / "testdata" /
-          name)
-      .string();
+  return (a11::tests::CppSourceRoot() / "tests" / "testdata" / name).string();
 }
 
 TEST(Http2Test, MultiplexesBufferedAndStreamingResponses) {

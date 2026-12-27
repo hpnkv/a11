@@ -151,7 +151,14 @@ from .net.websocket_wire_stream import (
     WebSocketWireServer,
     WebSocketWireStream,
 )
-from .net.wire_stream import WireStream, WireStreamOptions, WireStreamWithRecv
+from .net.wire_stream import (
+    WireStream,
+    WireStreamOptions,
+    WireStreamWithRecv,
+    create_tcp_wire_stream,
+    create_udp_wire_stream,
+    wrap_compressing_wire_stream,
+)
 from .nodes.async_node import AsyncNode, NodeMap
 from .observability import (
     configure_langfuse_from_env,

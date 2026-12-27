@@ -31,39 +31,65 @@ try {
   const createModule = (await import(moduleUrl)).default;
   const module = await createModule({ locateFile: name =>
     name.endsWith(".wasm") ? wasmUrl : name });
-  const { input, result, encoder, decoder } = createBridge(module);
-  globalThis.__a11WasmCompletion = pointer =>
+  const { scratchString, jsonInput, textResult } = createBridge(module);
+  module.__a11WasmCompletion = globalThis.__a11WasmCompletion = pointer =>
     module._a11_wasm_completion_notify(pointer);
   const running = new Map();
   const readyWaiters = new Map();
-  globalThis.__a11WasmTaskReady = id => readyWaiters.get(id)?.();
+  module.__a11WasmTaskReady = globalThis.__a11WasmTaskReady = id => {
+    const finish = readyWaiters.get(id);
+    if (finish !== undefined) finish();
+  };
   const hostCalls = new Map();
   const wireCalls = new Map();
   const binaryCalls = new Map();
   let hostCallId = 0;
-  globalThis.__a11WasmInvokeAction = (actionId, name, flowId) =>
+  module.__a11WasmInvokeAction = globalThis.__a11WasmInvokeAction = (actionId, name, flowId) =>
     new Promise(resolve => {
       const id = ++hostCallId;
       hostCalls.set(id, resolve);
       send({invokeAction: {id, actionId, name, flowId}});
     });
-  globalThis.__a11WasmInvokeSession = (sessionId, eventJson) =>
+  module.__a11WasmInvokeActionAsync = (pendingPtr, actionId, name, flowId) => {
+    const complete = status => {
+      const code = Number.isInteger(status?.code) ? status.code : 13;
+      if (code === 0) {
+        module._a11_wasm_host_action_complete(pendingPtr, 0, 0, 0, 0, 0);
+        return;
+      }
+      const msg = typeof status?.message === "string" ? status.message : "";
+      const details = Array.isArray(status?.details) && status.details.length > 0
+        ? JSON.stringify(status.details)
+        : "";
+      if (details.length === 0) {
+        scratchString(msg, (mp, ml) =>
+          module._a11_wasm_host_action_complete(pendingPtr, code, mp, ml, 0, 0));
+      } else {
+        scratchString(msg, (mp, ml) =>
+          scratchString(details, (dp, dl) =>
+            module._a11_wasm_host_action_complete(pendingPtr, code, mp, ml, dp, dl)));
+      }
+    };
+    Promise.resolve().then(() => module.__a11WasmInvokeAction(actionId, name, flowId))
+      .then(complete, err => complete({ code: 13, message: String(err?.message ?? err), details: [] }));
+  };
+  module.__a11WasmInvokeSession = globalThis.__a11WasmInvokeSession = (sessionId, eventJson) =>
     new Promise(resolve => {
       const id = ++hostCallId;
       hostCalls.set(id, resolve);
       send({invokeSession: {id, sessionId, event: JSON.parse(eventJson)}});
     });
-  globalThis.__a11WasmFlowOutput = (id, port, chunk) =>
+  module.__a11WasmFlowOutput = globalThis.__a11WasmFlowOutput = (id, port, chunk) =>
     send({flowOutput: {id, port, chunk}});
-  globalThis.__a11WasmActionCancelled = id =>
+  module.__a11WasmActionCancelled = globalThis.__a11WasmActionCancelled = id =>
     send({actionCancelled: id});
-  globalThis.__a11WasmWireEvent = (streamId, kind, payload) =>
+  module.__a11WasmWireEvent = globalThis.__a11WasmWireEvent = (streamId, kind, payload) =>
     new Promise(resolve => {
       const id = ++hostCallId;
       wireCalls.set(id, resolve);
       send({wireEvent: {id, streamId, kind, payload}});
     });
-  globalThis.__a11WasmBinaryEvent = (streamId, kind, payload) =>
+  module.__a11WasmBinaryEvent = globalThis.__a11WasmBinaryEvent = (streamId, kind, payload) =>
     new Promise(resolve => {
       const id = ++hostCallId;
       binaryCalls.set(id, resolve);
@@ -71,67 +97,88 @@ try {
     });
   const objects = await module._a11_wasm_native_objects_new();
   if (!objects) throw new Error("native object state allocation failed");
-  listen(async ({ id, request, command, cancel, callbackResult,
-      wireResult, binaryResult }) => {
-    if (callbackResult) {
-      const resolve = hostCalls.get(callbackResult.id);
-      if (resolve) {
-        hostCalls.delete(callbackResult.id);
-        resolve(callbackResult.status);
+  listen(message => {
+    if (message.binaryResult !== undefined) {
+      const res = message.binaryResult;
+      const resolve = binaryCalls.get(res.id);
+      if (resolve !== undefined) {
+        binaryCalls.delete(res.id);
+        resolve(res.answer);
       }
       return;
     }
-    if (wireResult) {
-      const resolve = wireCalls.get(wireResult.id);
-      if (resolve) {
-        wireCalls.delete(wireResult.id);
-        resolve(wireResult.status);
+    if (message.callbackResult !== undefined) {
+      const res = message.callbackResult;
+      const resolve = hostCalls.get(res.id);
+      if (resolve !== undefined) {
+        hostCalls.delete(res.id);
+        resolve(res.status);
       }
       return;
     }
-    if (binaryResult) {
-      const resolve = binaryCalls.get(binaryResult.id);
-      if (resolve) {
-        binaryCalls.delete(binaryResult.id);
-        resolve(binaryResult.answer);
+    if (message.wireResult !== undefined) {
+      const res = message.wireResult;
+      const resolve = wireCalls.get(res.id);
+      if (resolve !== undefined) {
+        wireCalls.delete(res.id);
+        resolve(res.status);
       }
       return;
     }
-    if (cancel) {
+    const id = message.id;
+    if (message.cancel) {
       const handle = running.get(id);
       if (handle) module._a11_wasm_task_cancel(handle);
       return;
     }
     let handle = 0;
     let key = 0;
+    let finished = false;
+    const cleanup = () => {
+      if (key) readyWaiters.delete(key);
+      running.delete(id);
+      if (handle) {
+        const h = handle;
+        handle = 0;
+        module._a11_wasm_task_free(h);
+      }
+    };
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      try {
+        const outputJson = textResult(module._a11_wasm_task_take(handle));
+        send({ id, outputJson });
+      } catch (error) {
+        send({ id, error: statusFromThrown(error) });
+      } finally {
+        cleanup();
+      }
+    };
     try {
-      handle = command === undefined
-        ? input(encoder.encode(JSON.stringify({ ...request, host })), (pointer, size) =>
-          module._a11_wasm_native_flow_start(objects, pointer, size))
-        : input(encoder.encode(JSON.stringify(command)), (pointer, size) =>
+      const commandJson = message.commandJson;
+      if (commandJson !== undefined) {
+        handle = scratchString(commandJson, (pointer, size) =>
           module._a11_wasm_native_command_start(objects, pointer, size));
+      } else if (message.command !== undefined) {
+        handle = jsonInput(message.command, (pointer, size) =>
+          module._a11_wasm_native_command_start(objects, pointer, size));
+      } else {
+        handle = jsonInput({ ...message.request, host }, (pointer, size) =>
+          module._a11_wasm_native_flow_start(objects, pointer, size));
+      }
       if (!handle) throw new Error("WASM task allocation failed");
       key = module._a11_wasm_task_key(handle);
       if (!key) throw new Error("WASM task has no notification key");
       running.set(id, handle);
-      let resolveReady;
-      let rejectReady;
-      const ready = new Promise((resolve, reject) => {
-        resolveReady = resolve;
-        rejectReady = reject;
-      });
-      readyWaiters.set(key, resolveReady);
-      try { module._a11_wasm_task_launch(handle); }
-      catch (error) { rejectReady(error); }
-      await ready;
-      const encoded = result(module._a11_wasm_task_take(handle));
-      send({ id, output: JSON.parse(decoder.decode(encoded)) });
+      readyWaiters.set(key, finish);
+      module._a11_wasm_task_launch(handle);
     } catch (error) {
-      send({id, error: statusFromThrown(error)});
-    } finally {
-      readyWaiters.delete(key);
-      running.delete(id);
-      if (handle) module._a11_wasm_task_free(handle);
+      if (!finished) {
+        finished = true;
+        send({ id, error: statusFromThrown(error) });
+        cleanup();
+      }
     }
   });
   send({ ready: true });

@@ -123,92 +123,113 @@ export type StatusOr<Type> = NonOkStatus | Type;
 // Opaque native attachments share the structured details contract.
 const payloadEncoder = new TextEncoder();
 const payloadDecoder = new TextDecoder('utf-8', {fatal: true});
+const PAYLOAD_B64_TABLE = new Int8Array(128).fill(-1);
+{
+  const alphabet =
+    'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  for (let i = 0; i < alphabet.length; i += 1) {
+    PAYLOAD_B64_TABLE[alphabet.charCodeAt(i)] = i;
+  }
+}
+
 function validStatusDetails(value: unknown, code: number): boolean {
   if (value === undefined) return true;
   if (!Array.isArray(value)) return false;
-  const urls = new Set<string>();
+  let urls: Set<string> | null = null;
   let bytes = 0;
-  for (const detail of value) {
+  for (let index = 0; index < value.length; index += 1) {
+    const detail = value[index];
     if (!detail || typeof detail !== 'object' || Array.isArray(detail)) return false;
-    const fields = Object.getOwnPropertyDescriptors(detail);
-    const type = fields.type;
-    if (type && !('value' in type)) return false;
+    const type = Object.getOwnPropertyDescriptor(detail, 'type');
+    if (type !== undefined && !('value' in type)) return false;
     if (type?.value !== 'a11.status.payload') continue;
     const prototype = Object.getPrototypeOf(detail);
     if ((prototype !== Object.prototype && prototype !== null) ||
         Object.getOwnPropertySymbols(detail).length ||
-        Object.keys(fields).length !== 3 || code === StatusCode.OK) return false;
-    for (const name of ['type', 'type_url', 'value']) {
-      const field = fields[name];
-      if (!field || !('value' in field) || !field.enumerable ||
-          typeof field.value !== 'string') return false;
-    }
-    const key = fields.type_url.value;
-    const encoded = fields.value.value;
+        code === StatusCode.OK) return false;
+    const fields = Object.getOwnPropertyDescriptors(detail);
+    if (Object.keys(fields).length !== 3) return false;
+    const typeField = fields.type;
+    const urlField = fields.type_url;
+    const valueField = fields.value;
+    if (!typeField || !('value' in typeField) || !typeField.enumerable ||
+        typeof typeField.value !== 'string' ||
+        !urlField || !('value' in urlField) || !urlField.enumerable ||
+        typeof urlField.value !== 'string' ||
+        !valueField || !('value' in valueField) || !valueField.enumerable ||
+        typeof valueField.value !== 'string') return false;
+    const key = urlField.value;
+    const encoded = valueField.value;
+    if (urls === null) urls = new Set<string>();
     if (!key || key.length > 1024 || urls.size >= 64 || urls.has(key)) return false;
     urls.add(key);
     const keyBytes = payloadEncoder.encode(key);
     if (keyBytes.length > 1024 || payloadDecoder.decode(keyBytes) !== key) return false;
-    if (encoded.length > 1048576 || encoded.length % 4) return false;
-    const padding = encoded.endsWith('==') ? 2 : encoded.endsWith('=') ? 1 : 0;
-    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-    if (!/^[A-Za-z0-9+/]*$/.test(encoded.slice(0, encoded.length - padding)) ||
-        (padding && (alphabet.indexOf(encoded[encoded.length - padding - 1]) &
-          (padding === 2 ? 15 : 3)))) return false;
-    bytes += encoded.length / 4 * 3 - padding;
+    const encodedLen = encoded.length;
+    if (encodedLen > 1048576 || (encodedLen & 3) !== 0) return false;
+    let padding = 0;
+    if (encodedLen > 0 && encoded.charCodeAt(encodedLen - 1) === 61) {
+      padding = encoded.charCodeAt(encodedLen - 2) === 61 ? 2 : 1;
+    }
+    const bodyEnd = encodedLen - padding;
+    for (let i = 0; i < bodyEnd; i += 1) {
+      const ch = encoded.charCodeAt(i);
+      if (ch > 127 || PAYLOAD_B64_TABLE[ch]! < 0) return false;
+    }
+    if (padding > 0) {
+      if (bodyEnd === 0) return false;
+      const lastDigit = PAYLOAD_B64_TABLE[encoded.charCodeAt(bodyEnd - 1)]!;
+      if ((lastDigit & (padding === 2 ? 15 : 3)) !== 0) return false;
+    }
+    bytes += (encodedLen >>> 2) * 3 - padding;
     if (bytes > 1048576) return false;
   }
   return true;
 }
 
-const isStatusAndIsOk = (val: unknown): [boolean, boolean] => {
-  try {
-    if (typeof val !== "object" || val === null) {
-      return [false, true];
-    }
-    if (!("code" in val) || !("message" in val)) {
-      return [false, true];
-    }
+const hasOwn = Object.prototype.hasOwnProperty;
 
+// 0 = not a Status, 1 = OK Status, 2 = non-OK Status.
+function classifyStatus(val: unknown): 0 | 1 | 2 {
+  if (typeof val !== "object" || val === null) return 0;
+  try {
+    if (!("code" in val) || !("message" in val)) return 0;
     const candidate = val as Record<string, unknown>;
-    const keys = Object.keys(candidate);
+    const code = candidate.code;
     if (
-      keys.some(
-        (key) =>
-          key !== "code" &&
-          key !== "message" &&
-          key !== "details" &&
-          key !== "cause",
-      ) ||
-      !Number.isInteger(candidate.code) ||
-      (candidate.code as number) < StatusCode.OK ||
-      (candidate.code as number) > StatusCode.UNAUTHENTICATED ||
+      typeof code !== "number" ||
+      !Number.isInteger(code) ||
+      code < StatusCode.OK ||
+      code > StatusCode.UNAUTHENTICATED ||
       typeof candidate.message !== "string"
     ) {
-      return [false, true];
+      return 0;
     }
-    if (
-      candidate.details !== undefined &&
-      (!Array.isArray(candidate.details) ||
-        candidate.details.some(
-          (detail) => typeof detail !== "object" || detail === null,
-        ))
-    ) {
-      return [false, true];
+    for (const key in candidate) {
+      if (
+        hasOwn.call(candidate, key) &&
+        key !== "code" &&
+        key !== "message" &&
+        key !== "details" &&
+        key !== "cause"
+      ) {
+        return 0;
+      }
     }
-    if (candidate.payloads !== undefined ||
-        !validStatusDetails(candidate.details, candidate.code as number)) {
-      return [false, true];
+    if (candidate.payloads !== undefined) return 0;
+    const details = candidate.details;
+    if (details !== undefined && !validStatusDetails(details, code)) {
+      return 0;
     }
-    return [true, candidate.code === StatusCode.OK];
+    return code === StatusCode.OK ? 1 : 2;
   } catch {
-    return [false, true];
+    return 0;
   }
-};
+}
 
 /** Return whether an unknown value has A11's Status shape. */
 export const isStatus = (val: unknown): val is Status => {
-  return isStatusAndIsOk(val)[0];
+  return classifyStatus(val) !== 0;
 };
 
 /** Narrow a Status to OK, or a StatusOr to its successful value. */
@@ -217,19 +238,12 @@ export function isOk(val: Status): val is OkStatus;
 export function isOk<T>(val: StatusOr<T>): val is T;
 
 export function isOk(val: unknown) {
-  return isStatusAndIsOk(val)[1];
+  return classifyStatus(val) !== 2;
 }
 
 /** Return the failure from a StatusOr, or `null` when it contains a value. */
 export function getError<T>(val: StatusOr<T>): NonOkStatus | null {
-  const [valIsStatus, valIsOk] = isStatusAndIsOk(val);
-  if (!valIsStatus) {
-    return null;
-  }
-  if (valIsOk) {
-    return null;
-  }
-  return val as NonOkStatus;
+  return classifyStatus(val) === 2 ? (val as NonOkStatus) : null;
 }
 
 /**
@@ -1086,18 +1100,19 @@ export function getStatusAndValue<T>(val: StatusOr<T>): [Status, T | unknown] {
  * ```
  */
 export function valueOrThrow<T>(val: StatusOr<T>): T {
-  const [valIsStatus] = isStatusAndIsOk(val);
-  if (!valIsStatus) {
+  const kind = classifyStatus(val);
+  if (kind === 0) {
     return val as T;
   }
-  throwForError(val as Status);
+  if (kind === 2) {
+    throwForError(val as Status);
+  }
   return val as T;
 }
 
 /** Return the successful value or terminate the process on failure. */
 export function valueOrTerminate<T>(val: StatusOr<T>): T {
-  const [valIsStatus, valIsOk] = isStatusAndIsOk(val);
-  if (valIsStatus && !valIsOk) {
+  if (classifyStatus(val) === 2) {
     terminate(val as Status);
   }
   return val as T;

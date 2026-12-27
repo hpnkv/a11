@@ -13,17 +13,21 @@
 # limitations under the License.
 
 # This optional native capability is independent of Flow, actions and services.
-add_library(a11_process STATIC process.h terminal.h internal/pipe.cc internal/pipe.h)
-if(WIN32)
-    target_sources(a11_process PRIVATE process_windows.cc terminal_windows.cc)
+add_library(a11_process STATIC process.h terminal.h)
+if(A11_TARGET_MOBILE)
+    target_sources(a11_process PRIVATE process_mobile.cc terminal_mobile.cc)
+elseif(WIN32)
+    target_sources(a11_process PRIVATE internal/pipe.cc internal/pipe.h
+        process_windows.cc terminal_windows.cc)
 else()
-    target_sources(a11_process PRIVATE process.cc terminal.cc internal/launch.cc
+    target_sources(a11_process PRIVATE internal/pipe.cc internal/pipe.h
+        process.cc terminal.cc internal/launch.cc
         internal/launch.h internal/working_directory.h)
-endif()
-if(APPLE)
-    target_sources(a11_process PRIVATE internal/launch_macos.cc)
-elseif(NOT WIN32)
-    target_sources(a11_process PRIVATE internal/launch_posix.cc)
+    if(A11_TARGET_MACOS)
+        target_sources(a11_process PRIVATE internal/launch_macos.cc)
+    else()
+        target_sources(a11_process PRIVATE internal/launch_posix.cc)
+    endif()
 endif()
 add_library(a11::process ALIAS a11_process)
 set_target_properties(a11_process PROPERTIES EXPORT_NAME process)

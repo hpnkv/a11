@@ -54,6 +54,7 @@ class MemoryBinaryChannel implements BinaryChannel {
   private closed = false;
   private flushScheduled = false;
   private readonly incoming: PendingPacket[] = [];
+  private incomingHead = 0;
   private outgoingBytes = 0;
   private readonly drainWaiters: Array<Deferred<Status>> = [];
 
@@ -142,9 +143,12 @@ class MemoryBinaryChannel implements BinaryChannel {
     if (this.closed) return;
     this.closed = true;
     this.opened = false;
-    for (const packet of this.incoming.splice(0)) {
+    for (let i = this.incomingHead; i < this.incoming.length; i += 1) {
+      const packet = this.incoming[i]!;
       packet.source.packetDelivered(packet.bytes.byteLength);
     }
+    this.incoming.length = 0;
+    this.incomingHead = 0;
     queueMicrotask(() => {
       try {
         this.callbacks?.onClosed();
@@ -160,7 +164,7 @@ class MemoryBinaryChannel implements BinaryChannel {
       !this.opened ||
       this.closed ||
       this.callbacks === null ||
-      this.incoming.length === 0
+      this.incomingHead >= this.incoming.length
     ) {
       return;
     }
@@ -171,8 +175,14 @@ class MemoryBinaryChannel implements BinaryChannel {
   private flush(): void {
     this.flushScheduled = false;
     if (!this.opened || this.closed || this.callbacks === null) return;
-    const packet = this.incoming.shift();
-    if (packet === undefined) return;
+    if (this.incomingHead >= this.incoming.length) return;
+    const packet = this.incoming[this.incomingHead]!;
+    this.incoming[this.incomingHead] = undefined as unknown as PendingPacket;
+    this.incomingHead += 1;
+    if (this.incomingHead >= this.incoming.length) {
+      this.incoming.length = 0;
+      this.incomingHead = 0;
+    }
     try {
       this.callbacks.onMessage(packet.bytes);
     } catch (error) {
@@ -188,7 +198,7 @@ class MemoryBinaryChannel implements BinaryChannel {
     } finally {
       packet.source.packetDelivered(packet.bytes.byteLength);
     }
-    if (this.incoming.length > 0) this.scheduleFlush();
+    if (this.incomingHead < this.incoming.length) this.scheduleFlush();
   }
 
   private packetDelivered(size: number): void {
@@ -258,6 +268,8 @@ export class InProcessWireStream implements WireStream {
       framing,
     );
     if (!isOk(second)) return second;
+    void first.nativeHandle().catch(() => {});
+    void second.nativeHandle().catch(() => {});
     return [new InProcessWireStream(first), new InProcessWireStream(second)];
   }
 
@@ -277,6 +289,8 @@ export class InProcessWireStream implements WireStream {
   getTrailers(): Promise<ByteMap | null> { return this.stream.getTrailers(); }
   getId(): string { return this.stream.getId(); }
   getImpl(): unknown | null { return this.stream.getImpl(); }
-  nativeHandle() { return this.stream.nativeHandle(); }
+  nativeHandle(bridge?: Parameters<ChannelWireStream['nativeHandle']>[0]) {
+    return this.stream.nativeHandle(bridge);
+  }
   wait(): Promise<Status> { return this.stream.wait(); }
 }

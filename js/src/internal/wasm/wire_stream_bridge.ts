@@ -14,8 +14,8 @@
  * limitations under the License.
  */
 
-import {WireMessage, wireMessageFromJsonValue,
-  wireMessageToJsonValue} from '../../data.js';
+import {WireMessage, wireMessageToJsonValue} from '../../data.js';
+import {wireMessageFromTrustedJson} from '../data_fast.js';
 import {isOk, type Status} from '../../status.js';
 import {type WireStream} from '../../wire_stream.js';
 
@@ -52,11 +52,11 @@ export function bridgeWireStream(stream: WireStream): WireStreamBridge {
     id: `${stream.getId()}-${globalThis.crypto.randomUUID()}`,
     host: stream,
     async send(value) {
-      const decoded = wireMessageFromJsonValue(value);
+      const decoded = wireMessageFromTrustedJson(value);
       return isOk(decoded) ? await stream.send(decoded) : decoded;
     },
     async halfClose(value) {
-      const decoded = wireMessageFromJsonValue(value);
+      const decoded = wireMessageFromTrustedJson(value);
       return isOk(decoded) ? await stream.halfClose(decoded.headers) : decoded;
     },
     abort: async status => stream.abort(status),

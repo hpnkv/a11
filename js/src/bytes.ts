@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+import { BASE64_DECODE_TABLE } from './internal/bytes_view.js';
 import {
   invalidArgumentError,
   statusFromUnknown,
@@ -103,48 +104,122 @@ export function concatBytes(parts: readonly Uint8Array[]): Uint8Array {
 
 const base64Alphabet =
   'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const HAS_NODE_BUFFER =
+  typeof Buffer === 'function' && typeof Buffer.from === 'function';
+const HAS_BTOA = typeof btoa === 'function';
+const BTOA_CHUNK_SIZE = 0x8000;
+
+const HEX_BYTES: readonly string[] = Array.from(
+  { length: 256 },
+  (_, value) => value.toString(16).padStart(2, '0'),
+);
 
 /** Encode binary A11 values for JSON-only metadata channels. */
 export function base64Encode(bytes: Uint8Array): string {
-  let result = '';
-  for (let index = 0; index < bytes.length; index += 3) {
+  const length = bytes.byteLength;
+  if (length === 0) return '';
+  if (HAS_NODE_BUFFER) {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, length).toString('base64');
+  }
+  if (HAS_BTOA) {
+    if (length <= BTOA_CHUNK_SIZE) {
+      return btoa(String.fromCharCode.apply(null, bytes as unknown as number[]));
+    }
+    let binary = '';
+    for (let offset = 0; offset < length; offset += BTOA_CHUNK_SIZE) {
+      const end = Math.min(offset + BTOA_CHUNK_SIZE, length);
+      binary += String.fromCharCode.apply(
+        null,
+        bytes.subarray(offset, end) as unknown as number[],
+      );
+    }
+    return btoa(binary);
+  }
+  const out = new Array<string>(Math.ceil(length / 3) * 4);
+  let outIndex = 0;
+  for (let index = 0; index < length; index += 3) {
     const first = bytes[index] ?? 0;
     const second = bytes[index + 1] ?? 0;
     const third = bytes[index + 2] ?? 0;
     const value = (first << 16) | (second << 8) | third;
-    result += base64Alphabet[(value >>> 18) & 0x3f];
-    result += base64Alphabet[(value >>> 12) & 0x3f];
-    result += index + 1 < bytes.length
-      ? base64Alphabet[(value >>> 6) & 0x3f]
+    out[outIndex++] = base64Alphabet[(value >>> 18) & 0x3f]!;
+    out[outIndex++] = base64Alphabet[(value >>> 12) & 0x3f]!;
+    out[outIndex++] = index + 1 < length
+      ? base64Alphabet[(value >>> 6) & 0x3f]!
       : '=';
-    result += index + 2 < bytes.length ? base64Alphabet[value & 0x3f] : '=';
+    out[outIndex++] = index + 2 < length ? base64Alphabet[value & 0x3f]! : '=';
   }
-  return result;
+  return out.join('');
 }
 
 /** Decode canonical base64 and reject malformed input. */
 export function base64Decode(value: string): StatusOr<Uint8Array> {
-  if (
-    typeof value !== 'string' ||
-    value.length % 4 !== 0 ||
-    !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(
-      value,
-    )
-  ) {
+  if (typeof value !== 'string') {
     return invalidArgumentError('Value is not valid base64.');
   }
-  const padding = value.endsWith('==') ? 2 : value.endsWith('=') ? 1 : 0;
-  const output = new Uint8Array((value.length / 4) * 3 - padding);
-  let outputIndex = 0;
-  for (let index = 0; index < value.length; index += 4) {
-    const a = base64Alphabet.indexOf(value[index] ?? 'A');
-    const b = base64Alphabet.indexOf(value[index + 1] ?? 'A');
-    const c = value[index + 2] === '=' ? 0 : base64Alphabet.indexOf(value[index + 2] ?? 'A');
-    const d = value[index + 3] === '=' ? 0 : base64Alphabet.indexOf(value[index + 3] ?? 'A');
+  const len = value.length;
+  if (len === 0) return new Uint8Array(0);
+  if ((len & 3) !== 0) {
+    return invalidArgumentError('Value is not valid base64.');
+  }
+  const last = value.charCodeAt(len - 1);
+  const prev = value.charCodeAt(len - 2);
+  let padding = 0;
+  if (last === 61 /* '=' */) {
+    padding = prev === 61 /* '=' */ ? 2 : 1;
+  }
+  const fullLimit = padding === 0 ? len : len - 4;
+  const output = new Uint8Array((len >>> 2) * 3 - padding);
+  let outIndex = 0;
+  const table = BASE64_DECODE_TABLE;
+  for (let i = 0; i < fullLimit; i += 4) {
+    const c0 = value.charCodeAt(i);
+    const c1 = value.charCodeAt(i + 1);
+    const c2 = value.charCodeAt(i + 2);
+    const c3 = value.charCodeAt(i + 3);
+    if ((c0 | c1 | c2 | c3) > 127) {
+      return invalidArgumentError('Value is not valid base64.');
+    }
+    const a = table[c0]!;
+    const b = table[c1]!;
+    const c = table[c2]!;
+    const d = table[c3]!;
+    if ((a | b | c | d) < 0) {
+      return invalidArgumentError('Value is not valid base64.');
+    }
     const bits = (a << 18) | (b << 12) | (c << 6) | d;
-    if (outputIndex < output.length) output[outputIndex++] = bits >>> 16;
-    if (outputIndex < output.length) output[outputIndex++] = bits >>> 8;
-    if (outputIndex < output.length) output[outputIndex++] = bits;
+    output[outIndex++] = bits >>> 16;
+    output[outIndex++] = (bits >>> 8) & 0xff;
+    output[outIndex++] = bits & 0xff;
+  }
+  if (padding === 1) {
+    const c0 = value.charCodeAt(fullLimit);
+    const c1 = value.charCodeAt(fullLimit + 1);
+    const c2 = value.charCodeAt(fullLimit + 2);
+    if ((c0 | c1 | c2) > 127) {
+      return invalidArgumentError('Value is not valid base64.');
+    }
+    const a = table[c0]!;
+    const b = table[c1]!;
+    const c = table[c2]!;
+    if ((a | b | c) < 0) {
+      return invalidArgumentError('Value is not valid base64.');
+    }
+    const bits = (a << 18) | (b << 12) | (c << 6);
+    output[outIndex++] = bits >>> 16;
+    output[outIndex++] = (bits >>> 8) & 0xff;
+  } else if (padding === 2) {
+    const c0 = value.charCodeAt(fullLimit);
+    const c1 = value.charCodeAt(fullLimit + 1);
+    if ((c0 | c1) > 127) {
+      return invalidArgumentError('Value is not valid base64.');
+    }
+    const a = table[c0]!;
+    const b = table[c1]!;
+    if ((a | b) < 0) {
+      return invalidArgumentError('Value is not valid base64.');
+    }
+    output[outIndex++] = (a << 2) | (b >>> 4);
   }
   return output;
 }
@@ -178,9 +253,12 @@ export function normalizeByteMap(
 
 /** Deep-copy a byte map so caller mutation cannot change retained headers. */
 export function copyByteMap(values: ReadonlyMap<string, Uint8Array>): ByteMap {
-  return new Map(
-    [...values].map(([key, value]) => [key, new Uint8Array(value)]),
-  );
+  const result: ByteMap = new Map();
+  if (values.size === 0) return result;
+  for (const [key, value] of values) {
+    result.set(key, new Uint8Array(value));
+  }
+  return result;
 }
 
 /** Whether two byte maps carry the same keys with byte-identical values. */
@@ -214,7 +292,15 @@ export function randomId(prefix: string): string {
   try {
     if (globalThis.crypto?.getRandomValues !== undefined) {
       const bytes = globalThis.crypto.getRandomValues(new Uint8Array(ID_HEX_DIGITS / 2));
-      return prefix + [...bytes].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+      return (
+        prefix +
+        HEX_BYTES[bytes[0]!] +
+        HEX_BYTES[bytes[1]!] +
+        HEX_BYTES[bytes[2]!] +
+        HEX_BYTES[bytes[3]!] +
+        HEX_BYTES[bytes[4]!] +
+        HEX_BYTES[bytes[5]!]
+      );
     }
   } catch {
     // The deterministic fallback below still produces a valid A11 name.

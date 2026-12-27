@@ -74,6 +74,8 @@ set(A11_IO_PUBLIC_HEADERS
     a11/io/read_all.h
     a11/io/read_buffer.h
     a11/io/record_buffer.h
-    a11/io/source.h
-    a11/io/shm/manager.h
-    PARENT_SCOPE)
+    a11/io/source.h)
+if(A11_BUILD_IO_SHM OR NOT A11_TARGET_MOBILE)
+  list(APPEND A11_IO_PUBLIC_HEADERS a11/io/shm/manager.h)
+endif()
+set(A11_IO_PUBLIC_HEADERS ${A11_IO_PUBLIC_HEADERS} PARENT_SCOPE)

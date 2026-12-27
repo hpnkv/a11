@@ -56,7 +56,7 @@ if (native) {
   await writeFile(new URL(native.module.file, output), native.js);
   await writeFile(new URL(native.wasm.file, output), native.binary);
 }
-for (const file of ["index.mjs", "bridge.mjs", "status.mjs", "index.d.ts",
+for (const file of ["index.mjs", "bridge.mjs", "bin_codec.mjs", "status.mjs", "index.d.ts",
                     "persistence-node.mjs", "persistence-node.d.mts",
                     "persistence-browser.mjs", "persistence-browser.d.mts",
                     "package.json"]) {
@@ -65,6 +65,7 @@ for (const file of ["index.mjs", "bridge.mjs", "status.mjs", "index.d.ts",
 }
 if (native) {
   for (const file of ["native-index.mjs", "native-index.d.mts",
+                      "native-direct.mjs",
                       "native-node.mjs", "native-store.mjs",
                       "native-action.mjs", "native-session.mjs",
                       "snapshot-host.mjs",
@@ -101,6 +102,7 @@ await writeFile(new URL("_headers", output),
   `/index.mjs\n  Cache-Control: no-cache\n` +
   `/runtime.mjs\n  Cache-Control: no-cache\n` +
   `/bridge.mjs\n  Cache-Control: no-cache\n` +
+  `/bin_codec.mjs\n  Cache-Control: no-cache\n` +
   (native ? `/${native.module.file}\n  Cache-Control: public, max-age=31536000, immutable\n` +
     `/${native.wasm.file}\n  Cache-Control: public, max-age=31536000, immutable\n` +
     `/native.mjs\n  Cache-Control: no-cache\n` +

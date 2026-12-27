@@ -722,7 +722,17 @@ bool AffinitySpecIsAll(absl::string_view spec) {
 
 // Pins a worker to `cpu` from its own thread.
 bool SetThisThreadCpu(int cpu) {
-#if defined(__linux__)
+#if defined(__ANDROID__)
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  CPU_SET(cpu, &set);
+  if (sched_setaffinity(0, sizeof(set), &set) != 0) {
+    LOG(WARNING) << "Worker pool could not pin a thread to CPU " << cpu << ": "
+                 << std::strerror(errno) << ". Continuing unpinned.";
+    return false;
+  }
+  return true;
+#elif defined(__linux__)
   cpu_set_t set;
   CPU_ZERO(&set);
   CPU_SET(cpu, &set);

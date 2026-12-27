@@ -218,9 +218,11 @@ class WebSocketBinaryChannel implements BinaryChannel {
   private socket: WebSocketLike | null = null;
   private opening: Deferred<Status> | null = null;
   private messageChain: Promise<void> = Promise.resolve();
+  private pendingAsyncMessages = 0;
   private closed = false;
   private readonly lowWaiters: Array<Deferred<Status>> = [];
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
+  private waitZeroNotify = false;
 
   constructor(
     private readonly url: string,
@@ -325,9 +327,14 @@ class WebSocketBinaryChannel implements BinaryChannel {
     if (socket === null) return failedPreconditionError('WebSocket is not created.');
     try {
       const amount = socket.bufferedAmount;
-      return Number.isFinite(amount) && amount >= 0
-        ? amount
-        : unavailableError('WebSocket reported an invalid bufferedAmount.');
+      if (!Number.isFinite(amount) || amount < 0) {
+        return unavailableError('WebSocket reported an invalid bufferedAmount.');
+      }
+      if (amount > 0 && this.callbacks !== null) {
+        this.waitZeroNotify = true;
+        this.scheduleLowPoll();
+      }
+      return amount;
     } catch (error) {
       return statusFromUnknown(
         error,
@@ -434,6 +441,27 @@ class WebSocketBinaryChannel implements BinaryChannel {
   }
 
   private handleMessage(data: unknown): void {
+    // Fast path for ArrayBuffer/ArrayBufferView frames when no async Blob
+    // reads are pending: avoids allocating 3 Promises per WebSocket packet.
+    if (this.pendingAsyncMessages === 0) {
+      if (data instanceof ArrayBuffer) {
+        this.deliverMessageBytes(new Uint8Array(data));
+        return;
+      }
+      if (ArrayBuffer.isView(data)) {
+        const bytes = data instanceof Uint8Array
+          ? new Uint8Array(data)
+          : new Uint8Array(
+              data.buffer.slice(
+                data.byteOffset,
+                data.byteOffset + data.byteLength,
+              ),
+            );
+        this.deliverMessageBytes(bytes);
+        return;
+      }
+    }
+    this.pendingAsyncMessages += 1;
     this.messageChain = this.messageChain.then(async () => {
       const source = this.asByteSource(data);
       if (!isOk(source)) {
@@ -445,17 +473,23 @@ class WebSocketBinaryChannel implements BinaryChannel {
         this.callbacks?.onError(bytes);
         return;
       }
-      try {
-        this.callbacks?.onMessage(bytes);
-      } catch (error) {
-        this.signalCallbackError(
-          error,
-          'WebSocket message callback raised an exception.',
-        );
-      }
+      this.deliverMessageBytes(bytes);
     }).catch((error: unknown) => {
       this.signalCallbackError(error, 'WebSocket message processing failed.');
+    }).finally(() => {
+      this.pendingAsyncMessages -= 1;
     });
+  }
+
+  private deliverMessageBytes(bytes: Uint8Array): void {
+    try {
+      this.callbacks?.onMessage(bytes);
+    } catch (error) {
+      this.signalCallbackError(
+        error,
+        'WebSocket message callback raised an exception.',
+      );
+    }
   }
 
   private asByteSource(data: unknown): StatusOr<AsyncByteSource> {
@@ -511,16 +545,30 @@ class WebSocketBinaryChannel implements BinaryChannel {
   }
 
   private scheduleLowPoll(): void {
-    if (this.pollTimer !== null || this.lowWaiters.length === 0) return;
+    if (this.pollTimer !== null ||
+        (this.lowWaiters.length === 0 && !this.waitZeroNotify)) return;
     this.pollTimer = setTimeout(() => {
       this.pollTimer = null;
       const amount = this.bufferedAmount();
       if (!isOk(amount)) {
+        this.waitZeroNotify = false;
         for (const waiter of this.lowWaiters.splice(0)) waiter.resolve(amount);
         return;
       }
-      if (amount <= this.options.bufferedAmountLowThreshold) {
+      if (amount <= this.options.bufferedAmountLowThreshold &&
+          this.lowWaiters.length > 0) {
         for (const waiter of this.lowWaiters.splice(0)) waiter.resolve(okStatus());
+        if (!this.waitZeroNotify) {
+          try {
+            this.callbacks?.onBufferedAmountLow();
+          } catch {
+            // The sender can still directly observe bufferedAmount.
+          }
+          return;
+        }
+      }
+      if (this.waitZeroNotify && amount === 0) {
+        this.waitZeroNotify = false;
         try {
           this.callbacks?.onBufferedAmountLow();
         } catch {
@@ -528,8 +576,10 @@ class WebSocketBinaryChannel implements BinaryChannel {
         }
         return;
       }
-      this.scheduleLowPoll();
-    }, 4);
+      if (this.lowWaiters.length > 0 || this.waitZeroNotify) {
+        this.scheduleLowPoll();
+      }
+    }, 1);
   }
 }
 
@@ -603,6 +653,8 @@ export class WebSocketWireStream implements WireStream {
   getTrailers(): Promise<ByteMap | null> { return this.stream.getTrailers(); }
   getId(): string { return this.stream.getId(); }
   getImpl(): unknown | null { return this.stream.getImpl(); }
-  nativeHandle() { return this.stream.nativeHandle(); }
+  nativeHandle(bridge?: Parameters<ChannelWireStream['nativeHandle']>[0]) {
+    return this.stream.nativeHandle(bridge);
+  }
   wait(): Promise<Status> { return this.stream.wait(); }
 }

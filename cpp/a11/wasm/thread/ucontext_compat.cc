@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstdarg>
 #include <cstddef>
@@ -21,6 +22,7 @@
 #include <new>
 
 #include <emscripten/fiber.h>
+#include <emscripten/threading.h>
 #include <ucontext.h>
 
 namespace {
@@ -46,7 +48,9 @@ struct WorkerDefaults {
   WorkerDefaults() {
     // Emscripten fiber continuations cannot move between pthread workers.
     setenv("A11_POOL_THREADS", "1", 1);
-    setenv("A11_POOL_SPINNERS", "0", 1);
+    // Allow brief active spinning (bounded by SpinBudget) so streaming bursts
+    // do not park in kMaxPark between consecutive frames.
+    setenv("A11_POOL_SPINNERS", "1", 1);
   }
 };
 
@@ -56,7 +60,9 @@ ContextState* State(ucontext_t* context) {
   return std::launder(reinterpret_cast<ContextState*>(&context->uc_mcontext));
 }
 
-void Entry(void* opaque) {
+}  // namespace
+
+extern "C" void a11_wasm_fiber_entry(void* opaque) {
   auto* context = static_cast<ucontext_t*>(opaque);
   State(context)->entry(State(context)->argument);
   if (context->uc_link != nullptr) {
@@ -65,7 +71,37 @@ void Entry(void* opaque) {
   std::abort();
 }
 
-}  // namespace
+extern "C" int sched_yield(void) {
+  return 0;
+}
+
+#ifdef A11_WASM_WRAP_MAIN_MUTEX_LOCK_SLOW
+extern "C" void __real__ZN6thread5Mutex8LockSlowEmm(
+    void* self, std::uintptr_t observed, std::uintptr_t self_bits) noexcept;
+extern "C" void __wrap__ZN6thread5Mutex8LockSlowEmm(
+    void* self, std::uintptr_t observed, std::uintptr_t self_bits) noexcept {
+  if (!emscripten_is_main_runtime_thread()) {
+    __real__ZN6thread5Mutex8LockSlowEmm(self, observed, self_bits);
+    return;
+  }
+  // On the Emscripten main JS thread, never park via Boost.Fiber/Asyncify
+  // swapcontext inside synchronous JS->WASM exports; spin briefly until the
+  // worker pthread releases the lock.
+  auto* state = reinterpret_cast<std::atomic<std::uintptr_t>*>(
+      static_cast<std::byte*>(self) + 64);
+  while (true) {
+    std::uintptr_t cur = state->load(std::memory_order_relaxed);
+    while ((cur & std::uintptr_t{1}) == 0) {
+      const std::uintptr_t desired =
+          self_bits | std::uintptr_t{1} | (cur & std::uintptr_t{2});
+      if (state->compare_exchange_weak(cur, desired, std::memory_order_acquire,
+                                       std::memory_order_relaxed)) {
+        return;
+      }
+    }
+  }
+}
+#endif
 
 extern "C" int getcontext(ucontext_t* context) {
   if (context == nullptr) {
@@ -105,8 +141,8 @@ extern "C" void makecontext(ucontext_t* context, void (*function)(), int argc,
   const size_t usable_size = (context->uc_stack.ss_size - skip) & ~size_t{15};
   const size_t asyncify_size = (usable_size / 4) & ~size_t{15};
   const size_t c_size = usable_size - asyncify_size;
-  emscripten_fiber_init(&state->fiber, Entry, context, base + asyncify_size,
-                        c_size, base, asyncify_size);
+  emscripten_fiber_init(&state->fiber, a11_wasm_fiber_entry, context,
+                        base + asyncify_size, c_size, base, asyncify_size);
 }
 
 extern "C" int swapcontext(ucontext_t* old_context,

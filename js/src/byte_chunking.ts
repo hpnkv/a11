@@ -14,7 +14,8 @@
  * limitations under the License.
  */
 
-import {toBytes, type ByteSource} from './bytes.js';
+import {type ByteSource} from './bytes.js';
+import {toBytesView} from './internal/bytes_view.js';
 import {framingBridge, type ReassemblerBridge} from './internal/wasm/native_framing.js';
 import {statusFromBridgeFailure} from './internal/wasm/status_bridge.js';
 import {
@@ -94,10 +95,17 @@ export function normalizeByteChunkingOptions(
       maxPendingMessages: options.maxPendingMessages ?? 64,
       maxPendingBytes: options.maxPendingBytes ?? 64 * 1024 * 1024,
     };
-    for (const [name, value] of Object.entries(result)) {
-      if (!Number.isSafeInteger(value) || value < 0) {
-        return invalidArgumentError(`${name} must be a nonnegative safe integer.`);
-      }
+    if (!Number.isSafeInteger(result.packetSize) || result.packetSize < 0) {
+      return invalidArgumentError('packetSize must be a nonnegative safe integer.');
+    }
+    if (!Number.isSafeInteger(result.maxMessageSize) || result.maxMessageSize < 0) {
+      return invalidArgumentError('maxMessageSize must be a nonnegative safe integer.');
+    }
+    if (!Number.isSafeInteger(result.maxPendingMessages) || result.maxPendingMessages < 0) {
+      return invalidArgumentError('maxPendingMessages must be a nonnegative safe integer.');
+    }
+    if (!Number.isSafeInteger(result.maxPendingBytes) || result.maxPendingBytes < 0) {
+      return invalidArgumentError('maxPendingBytes must be a nonnegative safe integer.');
     }
     const native = framingBridge();
     if (native === null) return failedPreconditionError(
@@ -131,7 +139,7 @@ export function splitBytesIntoPackets(
   transientId: bigint | number,
   packetSize = 64 * 1024,
 ): StatusOr<Uint8Array[]> {
-  const bytes = toBytes(source);
+  const bytes = toBytesView(source);
   if (!isOk(bytes)) return bytes;
   const id = normalizeTransientId(transientId);
   if (!isOk(id)) return id;
@@ -152,7 +160,7 @@ export function splitBytesIntoPackets(
 
 /** Parse one Action Engine byte packet without retaining its input buffer. */
 export function parseBytePacket(source: ByteSource): StatusOr<BytePacket> {
-  const packet = toBytes(source);
+  const packet = toBytesView(source);
   if (!isOk(packet)) return packet;
   const native = framingBridge();
   if (native === null) return failedPreconditionError(
@@ -195,7 +203,7 @@ export class ByteReassembler {
   dispose(): void { this.native.dispose(); }
 
   feed(source: ByteSource): StatusOr<Uint8Array | null> {
-    const serialized = toBytes(source);
+    const serialized = toBytesView(source);
     if (!isOk(serialized)) return serialized;
     try { return this.native.feed(serialized); }
   catch (error) { return statusFromBridgeFailure(error,

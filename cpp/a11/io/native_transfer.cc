@@ -137,7 +137,8 @@ absl::Status CopyNewFile(std::string_view source, std::string_view destination,
       return options.control.Check();
     }
     if (errno != EXDEV && errno != EOPNOTSUPP && errno != EINVAL &&
-        errno != ENOTTY && errno != ENOSYS) {
+        errno != ENOTTY && errno != ENOSYS && errno != EACCES &&
+        errno != EPERM) {
       return absl::ErrnoToStatus(errno, "FICLONE");
     }
   }
@@ -193,7 +194,8 @@ TransferResult SendFileToSocket(const File& file, Offset offset,
         if (error == EINTR) {
           continue;
         }
-        if (error == EINVAL || error == ENOSYS || error == EOPNOTSUPP) {
+        if (error == EINVAL || error == ENOSYS || error == EOPNOTSUPP ||
+            error == EACCES || error == EPERM) {
           native = false;
           continue;
         }

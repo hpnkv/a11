@@ -14,145 +14,69 @@
  * limitations under the License.
  */
 
-import a11.Chunk
-import a11.ChunkMetadata
-import a11.NodeFragment
-import a11.SessionWithRecv
-import a11.Status
-import a11.StreamMode
-import a11.WireMessage
-import a11.cancelled
-import a11.internal
-import a11.net.WebSocketWireServer
-import a11.net.WebSocketWireStream
-import a11.orElse
-import a11.utf8Decode
-import a11.utf8Encode
-import java.io.IOException
-import kotlin.system.exitProcess
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.isActive
+import a11.ActionRegistry
+import a11.ActionSchema
+import a11.NodeMap
+import a11.Session
+import a11.WebSocketServer
+import a11.WireStream
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.runInterruptible
 
-private suspend fun echo(stream: WebSocketWireStream): Status {
-    val session =
-        SessionWithRecv.create().orElse { status ->
-            return status
-        }
-    session.addStream(stream, StreamMode.ACCEPT).orElse { status ->
-        return status
-    }
-    try {
-        while (true) {
-            val message =
-                session.receive().orElse { status ->
-                    session.abort(status)
-                    return status
-                } ?: break
-            session.sendMoved(message).orElse { status ->
-                session.abort(status)
-                return status
-            }
-        }
-        session.halfClose().orElse { status ->
-            return status
-        }
-        return session.awaitCompletion()
-    } finally {
-        if (!currentCoroutineContext().isActive) session.abort(cancelled("Echo handler cancelled"))
-    }
-}
-
-private fun textMessage(text: String): WireMessage {
-    val chunk = Chunk(ChunkMetadata("text/plain"), data = utf8Encode(text))
-    return WireMessage(nodeFragments = mutableListOf(NodeFragment("test", chunk)))
-}
-
-private suspend fun exchange(session: SessionWithRecv): Status {
-    while (true) {
-        print("> ")
-        System.out.flush()
-        val text =
-            try {
-                runInterruptible(Dispatchers.IO) { readlnOrNull() }
-            } catch (error: IOException) {
-                return internal("Cannot read stdin: ${error.message}")
-            } ?: break
-        if (text.equals("exit", ignoreCase = true)) break
-        session.send(textMessage(text)).orElse { status ->
-            return status
-        }
-        val message =
-            session.receive().orElse { status ->
-                return status
-            } ?: break
-        for (fragment in message.nodeFragments) {
-            val chunk = fragment.data as? Chunk ?: continue
-            val echoed =
-                utf8Decode(chunk.data).orElse { status ->
-                    return status
+fun main(args: Array<String>) = runBlocking {
+    val port = args.firstOrNull()?.toIntOrNull() ?: 0
+    ActionRegistry().use { registry ->
+        ActionSchema.Builder("echo", "Echoes lines back to the caller")
+            .input("message", "text")
+            .output("reply", "text")
+            .build()
+            .use { schema ->
+                registry.register(schema, this) { action ->
+                    action.input("message").use { input ->
+                        action.output("reply").use { output ->
+                            input.chunks().collect { chunk ->
+                                chunk.use { c -> output.putText("Echo: ${c.utf8Text()}") }
+                            }
+                            output.finalizeStream(wait = true, closeWriter = true)
+                        }
+                    }
                 }
-            println("Echo: $echoed")
-        }
-    }
-    session.halfClose().orElse { status ->
-        return status
-    }
-    return session.awaitCompletion()
-}
 
-private suspend fun runClient(port: Int): Status {
-    val session =
-        SessionWithRecv.create().orElse { status ->
-            return status
-        }
-    val connection =
-        WebSocketWireStream.connect("ws://127.0.0.1:$port/ws", mapOf("hello" to "world"))
-    val stream =
-        connection.orElse { status ->
-            return status
-        }
-    session.addStream(stream).orElse { status ->
-        return status
-    }
-    try {
-        val result = exchange(session)
-        result.orElse { status ->
-            session.abort(status)
-            return status
-        }
-        return result
-    } finally {
-        if (!currentCoroutineContext().isActive) session.abort(cancelled("Echo client cancelled"))
-    }
-}
-
-private suspend fun runEcho(): Status {
-    val listener = WebSocketWireServer.create(path = "/ws", onStream = ::echo)
-    val server =
-        listener.orElse { status ->
-            return status
-        }
-    var result = Status.ok()
-    try {
-        val port =
-            server.port.orElse { status ->
-                return status
+                WebSocketServer.start(port = port, registry = registry).use { server ->
+                    WireStream.connectWebSocket("ws://127.0.0.1:${server.port}/a11").use { stream ->
+                        NodeMap().use { nodeMap ->
+                            Session.create(nodeMap, null).use { session ->
+                                session.addStream(stream, accept = false)
+                                registry
+                                    .makeAction(
+                                        "echo",
+                                        nodeMap = nodeMap,
+                                        stream = stream,
+                                        session = session,
+                                    )
+                                    .use { action ->
+                                        action.input("message").use { input ->
+                                            input.putText("hello from Kotlin", finalChunk = false)
+                                            input.finalizeStream()
+                                        }
+                                        action.call()
+                                        action.waitForDispatch()
+                                        action.output("reply").use { output ->
+                                            val replies = output.chunks().toList()
+                                            try {
+                                                replies.forEach { println(it.utf8Text()) }
+                                            } finally {
+                                                replies.forEach { it.close() }
+                                            }
+                                        }
+                                        action.waitForCompletion()
+                                        action.waitForCleanup()
+                                    }
+                                session.closeSession()
+                            }
+                        }
+                    }
+                }
             }
-        result = runClient(port)
-    } finally {
-        val stopped = server.stop()
-        result = result.updated(stopped)
     }
-    return result
-}
-
-fun main() {
-    runBlocking { runEcho() }
-        .orElse { status ->
-            System.err.println(status)
-            exitProcess(1)
-        }
 }

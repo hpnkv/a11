@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-set(A11_INSTALL_TARGETS a11_warnings a11_exception_guard a11_blocking a11_io_bytes a11_io_read a11_search_headers a11_io Thread)
+set(A11_INSTALL_TARGETS a11_warnings a11_exception_guard a11_blocking a11_io_bytes a11_io_read a11_io_buffer a11_search_headers a11_io Thread)
 if(A11_BUILD_SEARCH)
     list(APPEND A11_INSTALL_TARGETS a11_regex a11_search)
 endif()
@@ -21,6 +21,9 @@ if(TARGET a11_search_git)
 endif()
 if(A11_BUILD_IO_SHM)
     list(APPEND A11_INSTALL_TARGETS a11_io_shm)
+endif()
+if(TARGET a11_c_api)
+    list(APPEND A11_INSTALL_TARGETS a11_c_api)
 endif()
 include(${CMAKE_CURRENT_LIST_DIR}/Package.cmake)
 install(DIRECTORY a11/io a11/search

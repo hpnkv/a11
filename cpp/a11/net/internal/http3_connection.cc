@@ -111,6 +111,15 @@ socklen_t AddressSize(const sockaddr* address) {
 }
 
 #if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+#if defined(__APPLE__) && TARGET_OS_OSX
+#define A11_HTTP3_APPLE_BATCH 1
+#else
+#define A11_HTTP3_APPLE_BATCH 0
+#endif
+
+#if A11_HTTP3_APPLE_BATCH
 // XNU's private msghdr_x ABI. The optional path resolves sendmsg_x at runtime.
 struct AppleDatagram {
   void* name = nullptr;
@@ -313,7 +322,7 @@ struct DatagramSocket : std::enable_shared_from_this<DatagramSocket> {
   }
 
   void DrainBatch() {
-#if defined(__APPLE__)
+#if A11_HTTP3_APPLE_BATCH
     if (!apple_batch || closing || received_in_batch >= 64) {
       return;
     }
@@ -362,7 +371,7 @@ struct DatagramSocket : std::enable_shared_from_this<DatagramSocket> {
                          const std::array<size_t, kPacketBatch>& sizes,
                          std::array<sockaddr_storage, kPacketBatch>& peers) {
     size_t sent = 0;
-#if defined(__APPLE__) || defined(__linux__)
+#if A11_HTTP3_APPLE_BATCH || defined(__linux__)
     uv_os_fd_t descriptor;
     if (count > 1 &&
         uv_fileno(reinterpret_cast<uv_handle_t*>(&handle), &descriptor) == 0) {
@@ -370,7 +379,7 @@ struct DatagramSocket : std::enable_shared_from_this<DatagramSocket> {
       for (size_t i = 0; i < count; ++i) {
         vectors[i] = {buffers[i], sizes[i]};
       }
-#if defined(__APPLE__)
+#if A11_HTTP3_APPLE_BATCH
       if (apple_batch) {
         using SendMessages =
             int (*)(int, const AppleDatagram*, unsigned int, int);

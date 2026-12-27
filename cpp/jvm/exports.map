@@ -1,4 +1,8 @@
 {
-    global: Java_a11_*;
-    local: *;
+  global:
+    Java_a11_*;
+    JNI_OnLoad;
+    JNI_OnUnload;
+  local:
+    *;
 };

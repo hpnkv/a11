@@ -13,6 +13,25 @@
 // limitations under the License.
 
 import { A11WasmError, createBridge } from "./bridge.mjs";
+import {
+  BinReader,
+  BinWriter,
+  DATA_KIND_ID,
+  readActionMessage,
+  readChunk,
+  readChunkMetadata,
+  readNodeFragment,
+  readNodeRef,
+  readPort,
+  readWireMessage,
+  writeActionMessage,
+  writeChunk,
+  writeChunkMetadata,
+  writeNodeFragment,
+  writeNodeRef,
+  writePort,
+  writeWireMessage,
+} from "./bin_codec.mjs";
 import {StatusCode} from "./status.mjs";
 
 export { A11WasmError } from "./bridge.mjs";
@@ -28,11 +47,34 @@ export async function createA11Wasm(options = {}) {
     (await import(new URL("./build/a11.mjs", import.meta.url))).default;
   const module = await factory(options.locateFile ? { locateFile: options.locateFile } : {});
 
-  const { input, string, result, jsonResult, encoder, decoder } = createBridge(module);
+  const {
+    scratchInput: input,
+    scratchString: string,
+    jsonInput,
+    result,
+    textResult,
+    jsonResult,
+    fastBytes,
+    fastView,
+    writeScratch,
+    decoder,
+  } = createBridge(module);
+
+  const hasFastOut = typeof module._a11_wasm_out_header === "function";
+  const hasBinCodec = hasFastOut &&
+    typeof module._a11_wasm_data_encode_bin === "function" &&
+    typeof module._a11_wasm_data_decode_bin === "function";
+  const hasFastStatus = hasFastOut &&
+    typeof module._a11_wasm_status_pack_fast === "function" &&
+    typeof module._a11_wasm_status_unpack_fast === "function";
+  const hasFastFraming = hasFastOut &&
+    typeof module._a11_wasm_frame_parse_fast === "function" &&
+    typeof module._a11_wasm_frame_split_fast === "function" &&
+    typeof module._a11_wasm_reassembler_feed_fast === "function";
 
   const wire = {
     encode(value) {
-      return input(encoder.encode(JSON.stringify(value)), (p, n) =>
+      return jsonInput(value, (p, n) =>
         result(module._a11_wasm_wire_encode(p, n)));
     },
     decode(bytes) {
@@ -45,15 +87,72 @@ export async function createA11Wasm(options = {}) {
 
   const status = {
     pack(value) {
-      return input(encoder.encode(JSON.stringify(value)), (p, n) =>
+      if (hasFastStatus && value && typeof value === "object" &&
+          Number.isInteger(value.code) && typeof value.message === "string" &&
+          value.payloads === undefined) {
+        const details = value.details;
+        if (details === undefined || (Array.isArray(details) && details.length === 0)) {
+          return string(value.message, (mp, ml) =>
+            fastBytes(module._a11_wasm_status_pack_fast(value.code, mp, ml, 0, 0, 0)));
+        }
+        if (Array.isArray(details)) {
+          let trusted = value.code !== 0 ? 1 : 0;
+          if (trusted) {
+            for (let i = 0; i < details.length; i++) {
+              const d = details[i];
+              if (!d || typeof d !== "object" || Array.isArray(d) ||
+                  d.type === "a11.status.payload") {
+                trusted = 0;
+                break;
+              }
+            }
+          }
+          const detailsJson = JSON.stringify(details);
+          return string(value.message, (mp, ml) =>
+            string(detailsJson, (dp, dl) =>
+              fastBytes(module._a11_wasm_status_pack_fast(
+                value.code, mp, ml, dp, dl, trusted))));
+        }
+      }
+      return jsonInput(value, (p, n) =>
         result(module._a11_wasm_status_pack(p, n)));
     },
     unpack(bytes) {
+      if (hasFastStatus) {
+        return input(bytes, (p, n) =>
+          fastView(module._a11_wasm_status_unpack_fast(p, n),
+            (heap, addr, len, nodeBuf) => {
+              const code = (heap[addr] | (heap[addr + 1] << 8) |
+                (heap[addr + 2] << 16) | (heap[addr + 3] << 24)) | 0;
+              const msgLen = (heap[addr + 4] | (heap[addr + 5] << 8) |
+                (heap[addr + 6] << 16) | (heap[addr + 7] << 24)) >>> 0;
+              const msgStart = addr + 8;
+              const message = msgLen === 0 ? ""
+                : nodeBuf !== null ? nodeBuf.toString("utf8", msgStart, msgStart + msgLen)
+                : heap.buffer instanceof ArrayBuffer
+                  ? decoder.decode(heap.subarray(msgStart, msgStart + msgLen))
+                  : decoder.decode(heap.slice(msgStart, msgStart + msgLen));
+              const detOff = msgStart + msgLen;
+              const detLen = (heap[detOff] | (heap[detOff + 1] << 8) |
+                (heap[detOff + 2] << 16) | (heap[detOff + 3] << 24)) >>> 0;
+              let details = [];
+              if (detLen > 0) {
+                const detStart = detOff + 4;
+                const detailsJson = nodeBuf !== null
+                  ? nodeBuf.toString("utf8", detStart, detStart + detLen)
+                  : heap.buffer instanceof ArrayBuffer
+                    ? decoder.decode(heap.subarray(detStart, detStart + detLen))
+                    : decoder.decode(heap.slice(detStart, detStart + detLen));
+                details = JSON.parse(detailsJson);
+              }
+              return { code, message, details };
+            }));
+      }
       return input(bytes, (p, n) =>
         jsonResult(module._a11_wasm_status_unpack(p, n)));
     },
     chunk(value, closing = false) {
-      return input(encoder.encode(JSON.stringify(value)), (p, n) =>
+      return jsonInput(value, (p, n) =>
         result(module._a11_wasm_status_chunk(p, n, closing ? 1 : 0)));
     },
     fromChunk(bytes) {
@@ -69,7 +168,7 @@ export async function createA11Wasm(options = {}) {
     },
     encode(kind, value) {
       return string(kind, (kp, kn) =>
-        input(encoder.encode(JSON.stringify(value)), (p, n) =>
+        jsonInput(value, (p, n) =>
           result(module._a11_wasm_data_encode(kp, kn, p, n))));
     },
     decode(kind, bytes) {
@@ -77,31 +176,63 @@ export async function createA11Wasm(options = {}) {
         input(bytes, (p, n) =>
           jsonResult(module._a11_wasm_data_decode(kp, kn, p, n))));
     },
+    encodeNative: hasBinCodec ? (kind, value, isNodeRef) => {
+      const kindId = DATA_KIND_ID[kind];
+      if (kindId === undefined) throw new RangeError(`Unknown kind: ${kind}`);
+      return writeScratch(
+        w => {
+          if (kindId === 0) writeChunkMetadata(w, value);
+          else if (kindId === 1) writeChunk(w, value);
+          else if (kindId === 2) writeNodeRef(w, value);
+          else if (kindId === 3) writeNodeFragment(w, value, isNodeRef);
+          else if (kindId === 4) writePort(w, value);
+          else if (kindId === 5) writeActionMessage(w, value);
+          else writeWireMessage(w, value, isNodeRef);
+        },
+        (p, n) => fastBytes(module._a11_wasm_data_encode_bin(kindId, p, n)),
+      );
+    } : undefined,
+    decodeNative: hasBinCodec ? (kind, bytes, factories) => {
+      const kindId = DATA_KIND_ID[kind];
+      if (kindId === undefined) throw new RangeError(`Unknown kind: ${kind}`);
+      return input(bytes, (p, n) =>
+        fastView(module._a11_wasm_data_decode_bin(kindId, p, n),
+          (heap, addr, len, nodeBuf) => {
+            const r = new BinReader(heap, addr, len, nodeBuf);
+            if (kindId === 0) return readChunkMetadata(r, factories);
+            if (kindId === 1) return readChunk(r, factories);
+            if (kindId === 2) return readNodeRef(r, factories);
+            if (kindId === 3) return readNodeFragment(r, factories);
+            if (kindId === 4) return readPort(r, factories);
+            if (kindId === 5) return readActionMessage(r, factories);
+            return readWireMessage(r, factories);
+          }));
+    } : undefined,
   };
 
   const schema = {
     validate(value) {
-      return input(encoder.encode(JSON.stringify(value)), (p, n) =>
+      return jsonInput(value, (p, n) =>
         result(module._a11_wasm_schema_validate(p, n)));
     },
     describe(value, runnable, allPorts) {
-      return input(encoder.encode(JSON.stringify(value)), (p, n) =>
+      return jsonInput(value, (p, n) =>
         jsonResult(module._a11_wasm_schema_describe(
           p, n, runnable ? 1 : 0, allPorts ? 1 : 0)));
     },
     parse(value) {
-      return input(encoder.encode(JSON.stringify(value)), (p, n) =>
+      return jsonInput(value, (p, n) =>
         jsonResult(module._a11_wasm_schema_parse(p, n)));
     },
     entries(value) {
-      return input(encoder.encode(JSON.stringify(value)), (p, n) =>
+      return jsonInput(value, (p, n) =>
         jsonResult(module._a11_wasm_schema_entries(p, n)));
     },
   };
 
   const streamReference = {
     toChunk(value) {
-      return input(encoder.encode(JSON.stringify(value)), (p, n) =>
+      return jsonInput(value, (p, n) =>
         result(module._a11_wasm_stream_reference_to_chunk(p, n)));
     },
     fromChunk(bytes) {
@@ -112,7 +243,7 @@ export async function createA11Wasm(options = {}) {
 
   const authorization = {
     encode(value) {
-      return input(encoder.encode(JSON.stringify(value)), (p, n) =>
+      return jsonInput(value, (p, n) =>
         result(module._a11_wasm_authorization_encode(p, n)));
     },
     decode(bytes) {
@@ -120,8 +251,8 @@ export async function createA11Wasm(options = {}) {
         jsonResult(module._a11_wasm_authorization_decode(p, n)));
     },
     toText(value) {
-      return input(encoder.encode(JSON.stringify(value)), (p, n) =>
-        decoder.decode(result(module._a11_wasm_authorization_to_text(p, n))));
+      return jsonInput(value, (p, n) =>
+        textResult(module._a11_wasm_authorization_to_text(p, n)));
     },
     fromText(value) {
       return string(value, (p, n) =>
@@ -132,12 +263,12 @@ export async function createA11Wasm(options = {}) {
   const serialization = {
     jsonToChunk(value, mimetype = '') {
       return string(mimetype, (mp, mn) =>
-        input(encoder.encode(JSON.stringify(value)), (p, n) =>
+        jsonInput(value, (p, n) =>
           result(module._a11_wasm_json_to_chunk(p, n, mp, mn))));
     },
     jsonFromChunk(bytes, patterns = []) {
       return input(bytes, (p, n) =>
-        input(encoder.encode(JSON.stringify(patterns)), (sp, sn) =>
+        jsonInput(patterns, (sp, sn) =>
           jsonResult(module._a11_wasm_json_from_chunk(p, n, sp, sn))));
     },
     bytesToChunk(bytes, mimetype) {
@@ -158,8 +289,9 @@ export async function createA11Wasm(options = {}) {
         options.maxPendingBytes));
     },
     parse(bytes) {
-      const packed = input(bytes, (p, n) => result(
-        module._a11_wasm_frame_parse(p, n)));
+      const packed = hasFastFraming
+        ? input(bytes, (p, n) => fastBytes(module._a11_wasm_frame_parse_fast(p, n)))
+        : input(bytes, (p, n) => result(module._a11_wasm_frame_parse(p, n)));
       const view = new DataView(packed.buffer, packed.byteOffset,
         packed.byteLength);
       return {
@@ -171,8 +303,12 @@ export async function createA11Wasm(options = {}) {
       };
     },
     split(bytes, transientId, packetSize = 64 * 1024) {
-      const packed = input(bytes, (p, n) => result(
-        module._a11_wasm_frame_split(p, n, BigInt(transientId), packetSize)));
+      const id = typeof transientId === "bigint" ? transientId : BigInt(transientId);
+      const packed = hasFastFraming
+        ? input(bytes, (p, n) => fastBytes(
+            module._a11_wasm_frame_split_fast(p, n, id, packetSize)))
+        : input(bytes, (p, n) => result(
+            module._a11_wasm_frame_split(p, n, id, packetSize)));
       const packets = [];
       const view = new DataView(packed.buffer, packed.byteOffset, packed.byteLength);
       for (let offset = 0; offset < packed.length;) {
@@ -208,7 +344,11 @@ export async function createA11Wasm(options = {}) {
         },
         feed(packet) {
           if (disposed) throw new Error("reassembler is disposed");
-          return input(packet, (p, n) => result(module._a11_wasm_reassembler_feed(handle, p, n)));
+          return hasFastFraming
+            ? input(packet, (p, n) => fastBytes(
+                module._a11_wasm_reassembler_feed_fast(handle, p, n)))
+            : input(packet, (p, n) => result(
+                module._a11_wasm_reassembler_feed(handle, p, n)));
         },
         dispose() {
           if (!disposed) module._a11_wasm_reassembler_free(handle);
@@ -280,7 +420,7 @@ export async function createA11Wasm(options = {}) {
       },
       invoke(action) {
         live();
-        input(encoder.encode(JSON.stringify(action)), (p, n) =>
+        jsonInput(action, (p, n) =>
           result(module._a11_wasm_runtime_invoke(handle, p, n)));
         wakeAll();
       },
@@ -302,20 +442,20 @@ export async function createA11Wasm(options = {}) {
       },
       appendRef(id, ref) {
         live();
-        string(id, (ip, il) => input(encoder.encode(JSON.stringify(ref)), (rp, rl) =>
+        string(id, (ip, il) => jsonInput(ref, (rp, rl) =>
           result(module._a11_wasm_runtime_node_append_ref(handle, ip, il, rp, rl))));
         wake(id);
       },
       putFragment(fragment) {
         live();
-        const seq = Number(input(encoder.encode(JSON.stringify(fragment)), (p, n) =>
-          decoder.decode(result(module._a11_wasm_runtime_node_put_fragment(handle, p, n)))));
+        const seq = Number(jsonInput(fragment, (p, n) =>
+          textResult(module._a11_wasm_runtime_node_put_fragment(handle, p, n))));
         wake(fragment.id);
         return seq;
       },
       putMany(fragments) {
         live();
-        const seqs = input(encoder.encode(JSON.stringify(fragments)), (p, n) =>
+        const seqs = jsonInput(fragments, (p, n) =>
           jsonResult(module._a11_wasm_runtime_node_put_many(handle, p, n)));
         for (const fragment of fragments) wake(fragment.id);
         return seqs;
@@ -352,13 +492,13 @@ export async function createA11Wasm(options = {}) {
       },
       arrivalSeq(id, arrival) {
         live();
-        return Number(string(id, (p, n) => decoder.decode(result(
-          module._a11_wasm_runtime_node_arrival_seq(handle, p, n, arrival)))));
+        return Number(string(id, (p, n) => textResult(
+          module._a11_wasm_runtime_node_arrival_seq(handle, p, n, arrival))));
       },
       finalSeq(id) {
         live();
-        return JSON.parse(string(id, (p, n) => decoder.decode(result(
-          module._a11_wasm_runtime_node_final_seq(handle, p, n)))));
+        return string(id, (p, n) => jsonResult(
+          module._a11_wasm_runtime_node_final_seq(handle, p, n)));
       },
       async waitForFragment(id, index, wait = {}) {
         live();
@@ -391,17 +531,17 @@ export async function createA11Wasm(options = {}) {
       },
       count(id) {
         live();
-        return Number(string(id, (p, n) => decoder.decode(
-          result(module._a11_wasm_runtime_node_count(handle, p, n)))));
+        return Number(string(id, (p, n) => textResult(
+          module._a11_wasm_runtime_node_count(handle, p, n))));
       },
       closed(id) {
         live();
-        return string(id, (p, n) => decoder.decode(
-          result(module._a11_wasm_runtime_node_closed(handle, p, n)))) === "true";
+        return string(id, (p, n) => textResult(
+          module._a11_wasm_runtime_node_closed(handle, p, n))) === "true";
       },
       resolve(ref, limits = {}) {
         live();
-        const bytes = input(encoder.encode(JSON.stringify(ref)), (p, n) =>
+        const bytes = jsonInput(ref, (p, n) =>
           result(module._a11_wasm_runtime_resolve(handle, p, n,
             limits.maxDepth ?? 8, limits.maxChunks ?? 1024)));
         return wire.decode(bytes).node_fragments ?? [];
@@ -454,7 +594,7 @@ export async function createA11Wasm(options = {}) {
 
   return {
     flow(request) {
-      return input(encoder.encode(JSON.stringify(request)), (p, n) =>
+      return jsonInput(request, (p, n) =>
         jsonResult(module._a11_wasm_flow_request(p, n)));
     },
     wire,

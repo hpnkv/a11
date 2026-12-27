@@ -29,14 +29,13 @@
 #include <absl/strings/str_cat.h>
 #include <absl/time/time.h>
 #include <cmath>
-#include <portaudio.h>
 
 #include "a11/concurrency/executor.h"
 #include "a11/concurrency/future.h"
 #include "a11/time.h"
 #include "sdk/audio/audio_buffer.h"
 #include "sdk/audio/device.h"
-#include "sdk/audio/internal/portaudio_session.h"
+#include "sdk/audio/internal/capture_backend.h"
 #include "sdk/audio/internal/sample_ring.h"
 #include "thread/concurrency.h"
 
@@ -93,21 +92,6 @@ using internal::SampleRing;
 using internal::SubscriptionState;
 
 constexpr size_t kSubscriptionQueueDepth = 8;
-
-// Realtime PortAudio callback. Runs on PortAudio's own thread, so it must never
-// allocate, lock a fiber primitive, or block: it only copies the interleaved
-// input into the lock-free ring passed as user data.
-int PaCallback(const void* input, void* /*output*/,
-               unsigned long frame_count,  // NOLINT(runtime/int) PortAudio ABI
-               const PaStreamCallbackTimeInfo* /*time_info*/,
-               PaStreamCallbackFlags /*flags*/, void* user_data) {
-  auto* ring = static_cast<SampleRing*>(user_data);
-  if (input != nullptr && frame_count > 0) {
-    ring->Push(static_cast<const float*>(input),
-               static_cast<size_t>(frame_count), a11::Now());
-  }
-  return paContinue;
-}
 
 // Split one interleaved capture block into each subscription's planar
 // accumulator, emitting a buffer whenever a subscription reaches its size.
@@ -245,7 +229,7 @@ absl::StatusOr<std::shared_ptr<AudioInput>> AudioInput::Open(
 absl::Status AudioInput::Initialize() {
   ABSL_RETURN_IF_ERROR(options_.Validate());
 
-  ABSL_ASSIGN_OR_RETURN(session_, internal::PortAudioSession::Acquire());
+  ABSL_ASSIGN_OR_RETURN(session_, internal::AcquireCaptureSession());
 
   int index = options_.device_index;
   if (!options_.device_name.empty()) {
@@ -358,37 +342,19 @@ absl::Status AudioInput::StartCaptureLocked() {
     ring = context_->ring.get();
   }
 
-  PaStreamParameters input_parameters = {};
-  input_parameters.device = device_.index;
-  input_parameters.channelCount = channels_;
-  input_parameters.sampleFormat = paFloat32;  // interleaved 32-bit float
-  input_parameters.suggestedLatency =
-      absl::ToDoubleSeconds(device_.default_low_input_latency);
-  input_parameters.hostApiSpecificStreamInfo = nullptr;
-
-  PaStream* stream = nullptr;
-  PaError error = Pa_OpenStream(
-      &stream, &input_parameters, /*outputParameters=*/nullptr, sample_rate_,
-      options_.block_frames, paNoFlag, &PaCallback, ring);
-  if (error != paNoError) {
+  auto opened = internal::OpenAndStartCaptureStream(
+      device_, channels_, sample_rate_, options_.block_frames, ring);
+  if (!opened.ok()) {
     thread::MutexLock context_lock(&context_->mu);
     context_->ring.reset();
-    return internal::PaErrorToStatus("Pa_OpenStream", error);
+    return opened.status();
   }
 
-  error = Pa_StartStream(stream);
-  if (error != paNoError) {
-    Pa_CloseStream(stream);
-    thread::MutexLock context_lock(&context_->mu);
-    context_->ring.reset();
-    return internal::PaErrorToStatus("Pa_StartStream", error);
-  }
-
-  stream_ = stream;
+  stream_ = *opened;
   std::shared_ptr<internal::CaptureContext> context = context_;
   pump_ = a11::SubmitTask([context = std::move(context),
                            ring]() mutable { return PumpBody(context, ring); },
-                          {.stack_size = 16384});
+                          {.stack_size = 32768});
   capturing_ = true;
   return absl::OkStatus();
 }
@@ -399,26 +365,22 @@ void AudioInput::StopCapture() {
 }
 
 void AudioInput::StopCaptureLocked() {
-  // Keep the lifecycle mutex through teardown. A concurrent Subscribe() must
-  // not replace context_->ring while the old PortAudio callback still holds a
-  // raw pointer to it.
+  // Keep the lifecycle mutex through teardown so a concurrent Subscribe()
+  // cannot replace context_->ring while the callback holds a raw pointer.
   if (!capturing_) {
     return;
   }
   capturing_ = false;
   const a11::Task pump = pump_;
   pump_ = a11::Task();
-  const auto stream = static_cast<PaStream*>(stream_);
+  void* const stream = stream_;
   stream_ = nullptr;
 
   if (pump.valid()) {
     (void)pump.Cancel();
     (void)pump.Await();
   }
-  if (stream != nullptr) {
-    Pa_StopStream(stream);
-    Pa_CloseStream(stream);
-  }
+  internal::StopAndCloseCaptureStream(stream);
   {
     thread::MutexLock context_lock(&context_->mu);
     context_->ring.reset();
@@ -481,6 +443,8 @@ a11::Future<AudioBuffer> AudioSubscription::Read() {
   // Windows permits context stacks below the needs of user completion
   // callbacks. Reserve room for the native-to-Python completion boundary.
   constexpr size_t kReadStackSize = 256 * 1024;
+#elif defined(__ANDROID__) || defined(__APPLE__)
+  constexpr size_t kReadStackSize = 32768;
 #else
   constexpr size_t kReadStackSize = 512;
 #endif

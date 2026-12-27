@@ -1089,6 +1089,8 @@ TEST(TickerTest, RefusesAnIntervalTooShortToBeAClock) {
 
 // --- spawn_process -----------------------------------------------------------
 
+#ifdef A11_TEST_PROCESS_CHILD
+
 CapabilitiesPtr CanRun(std::vector<std::string> programs) {
   CapabilitiesBuilder capabilities = SystemCapabilities();
   capabilities->process.any_program = programs.empty();
@@ -1626,6 +1628,8 @@ TEST(SandboxTest, ConfinementDoesNotStopTheProgramDoingItsJob) {
   ASSERT_TRUE(inside->Wait(kPatience).Await().ok());
   EXPECT_EQ(Concat(ReadAll(inside, "stdout")), "readable");
 }
+
+#endif  // A11_TEST_PROCESS_CHILD
 
 // --- encodings ---------------------------------------------------------------
 

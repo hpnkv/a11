@@ -1,0 +1,4 @@
+module A11C {
+  header "A11C.h"
+  export *
+}

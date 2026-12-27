@@ -30,6 +30,16 @@ import tempfile
 import zipfile
 from pathlib import Path
 
+_ANDROID_SYSTEM_LIBRARIES = re.compile(
+    r"^(lib(c|m|dl|log|z|android|aaudio|OpenSLES|EGL|GLESv\d+)"
+    r"|libpython3\.\d+[a-z]*)\.so$"
+)
+
+_MOBILE_WHEEL_RE = re.compile(
+    r"-cp(\d+)-cp\d+-(ios_(\d+)_(\d+)_arm64_(iphoneos|iphonesimulator)"
+    r"|android_(\d+)_(arm64_v8a|x86_64))\.whl$"
+)
+
 _LINUX_SYSTEM_LIBRARIES = re.compile(
     r"^(lib(c|m|pthread|rt|dl|util|resolv|stdc\+\+|gcc_s|z)\.so(?:\..*)?"
     r"|ld-linux[^/]*\.so(?:\..*)?)$"
@@ -139,6 +149,95 @@ def _macho_install_name(binary: Path) -> str | None:
         return None
     lines = _output("otool", "-D", str(binary)).splitlines()
     return lines[1].strip() if len(lines) > 1 else None
+
+
+def _find_readelf() -> str:
+    for candidate in ("readelf", "llvm-readelf"):
+        found = shutil.which(candidate)
+        if found:
+            return found
+    ndk = os.environ.get("ANDROID_NDK_HOME") or os.environ.get(
+        "ANDROID_NDK_ROOT"
+    )
+    if ndk:
+        matches = list(Path(ndk).glob("toolchains/llvm/prebuilt/*/bin/llvm-readelf"))
+        if matches:
+            return str(matches[0])
+    raise RuntimeError("ELF inspection requires readelf or llvm-readelf")
+
+
+def _audit_ios(binary: Path, expected_sdk: str) -> None:
+    install_name = _macho_install_name(binary)
+    dependencies = _output("otool", "-L", str(binary)).splitlines()[1:]
+    for line in dependencies:
+        dependency = line.strip().split(" (", 1)[0]
+        if dependency.startswith(
+            ("/usr/lib/", "/System/Library/", "@rpath/")
+        ):
+            continue
+        if install_name is not None and dependency == install_name:
+            continue
+        raise RuntimeError(f"non-system iOS Mach-O dependency: {dependency}")
+
+    load_commands = _output("otool", "-l", str(binary)).splitlines()
+    found_platform = None
+    found_minos = None
+    for index, line in enumerate(load_commands):
+        stripped = line.strip()
+        if stripped == "cmd LC_RPATH":
+            path = load_commands[index + 2].strip().split(" ", 1)[1]
+            if not path.startswith(("@loader_path", "@executable_path")):
+                raise RuntimeError(f"non-relocatable iOS LC_RPATH: {path}")
+        if stripped == "cmd LC_BUILD_VERSION":
+            block = "\n".join(load_commands[index : index + 10])
+            plat = re.search(r"platform\s+(\S+)", block)
+            minos = re.search(r"minos\s+(\d+\.\d+)", block)
+            if plat:
+                found_platform = plat.group(1)
+            if minos:
+                found_minos = minos.group(1)
+    expected_platforms = (
+        {"2", "IOS"} if expected_sdk == "iphoneos" else {"7", "IOSSIMULATOR"}
+    )
+    if found_platform is not None and found_platform.upper() not in expected_platforms:
+        raise RuntimeError(
+            f"wrong iOS Mach-O platform for {expected_sdk}: {found_platform}"
+        )
+    if found_minos is not None:
+        parts = tuple(int(p) for p in found_minos.split("."))
+        if parts < (17, 4):
+            raise RuntimeError(f"iOS minos below 17.4: {found_minos}")
+
+    undef = _output("nm", "-u", str(binary))
+    for forbidden in ("_sendmsg_x", "_recvmsg_x"):
+        if re.search(rf"\b{forbidden}\b", undef):
+            raise RuntimeError(f"forbidden iOS private symbol: {forbidden}")
+
+
+def _audit_android(binary: Path) -> None:
+    readelf = _find_readelf()
+    dynamic = _output(readelf, "-d", str(binary))
+    for dependency in re.findall(r"\(NEEDED\).*?\[(.*?)\]", dynamic):
+        if not _ANDROID_SYSTEM_LIBRARIES.match(dependency):
+            raise RuntimeError(
+                f"non-system Android ELF dependency: {dependency}"
+            )
+    for value in re.findall(r"\((?:RPATH|RUNPATH)\).*?\[(.*?)\]", dynamic):
+        for path in value.split(":"):
+            if path and not path.startswith("$ORIGIN"):
+                raise RuntimeError(
+                    f"non-relocatable Android ELF loader path: {path}"
+                )
+    phdrs = _output(readelf, "-lW", str(binary))
+    for line in phdrs.splitlines():
+        fields = line.split()
+        if fields and fields[0] == "LOAD":
+            align = int(fields[-1], 0)
+            if align < 0x4000:
+                raise RuntimeError(
+                    f"Android ELF PT_LOAD alignment {hex(align)} < 0x4000 "
+                    f"(16 KiB required): {binary.name}"
+                )
 
 
 def _audit_macos(binary: Path) -> None:
@@ -334,6 +433,8 @@ def main() -> None:
     if "universal2" in wheel.name:
         raise RuntimeError("Boost.Context wheels must be architecture-specific")
 
+    mobile_match = _MOBILE_WHEEL_RE.search(wheel.name)
+
     with tempfile.TemporaryDirectory() as directory:
         with zipfile.ZipFile(wheel) as archive:
             archive.extractall(directory)
@@ -357,7 +458,7 @@ def main() -> None:
         windows_tag = re.search(
             r"-cp(\d+)-cp\d+-(win_amd64|win_arm64)\.whl$", wheel.name
         )
-        if sys.platform == "win32":
+        if mobile_match is None and sys.platform == "win32":
             if windows_tag is None:
                 raise RuntimeError(
                     f"unrecognized Windows wheel tag: {wheel.name}"
@@ -369,14 +470,25 @@ def main() -> None:
                     "wheel is missing the Windows console helper"
                 )
         for binary in binaries:
-            if sys.platform == "darwin":
+            if mobile_match is not None:
+                if mobile_match.group(2).startswith("ios_"):
+                    _audit_ios(binary, mobile_match.group(5))
+                else:
+                    _audit_android(binary)
+            elif sys.platform == "darwin":
                 _audit_macos(binary)
             elif sys.platform.startswith("linux"):
                 _audit_linux(binary)
             elif sys.platform == "win32":
                 assert windows_tag is not None
                 _audit_windows(binary, windows_tag[2], windows_tag[1])
-        _audit_vendored_symbols(native_binaries[0])
+        if mobile_match is None or not mobile_match.group(2).startswith(
+            "android_"
+        ):
+            _audit_vendored_symbols(native_binaries[0])
+
+    if mobile_match is not None:
+        return
 
     importlib.import_module("a11._native")
     importlib.import_module("pybind11_abseil.status")

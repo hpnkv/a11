@@ -14,7 +14,8 @@
  * limitations under the License.
  */
 
-import { type ByteSource, toBytes } from './bytes.js';
+import { type ByteSource } from './bytes.js';
+import { toBytesView } from './internal/bytes_view.js';
 import {statusCodecBridge} from './internal/wasm/native_status_codec.js';
 import {statusFromBridgeFailure} from './internal/wasm/status_bridge.js';
 import {
@@ -23,7 +24,6 @@ import {
   isOk,
   isStatus,
   StatusCode,
-  statusToJson,
   type Status,
   type StatusOr,
 } from './status.js';
@@ -56,13 +56,13 @@ export function packStatus(status: Status): StatusOr<Uint8Array> {
   const native = statusCodecBridge();
   if (native === null) return failedPreconditionError(
     'Initialize A11 WASM before using A11 protocol codecs.');
-  try { return native.pack(statusToJson(status)); }
+  try { return native.pack(status as unknown as Parameters<typeof native.pack>[0]); }
   catch (error) { return statusFromBridgeFailure(error, 'Status encode failed.'); }
 }
 
 /** Decode a Status while preserving an inner non-OK value as data. */
 export function decodeStatus(source: ByteSource): StatusOr<DecodedStatus> {
-  const bytes = toBytes(source);
+  const bytes = toBytesView(source);
   if (!isOk(bytes)) return bytes;
   const native = statusCodecBridge();
   if (native === null) return failedPreconditionError(

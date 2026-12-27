@@ -30,6 +30,7 @@
 #include "a11/json_codec.h"
 #include "a11/net/byte_chunking.h"
 #include "a11/status.h"
+#include "bin_codec.h"
 #include "bridge_core.h"
 #include "runtime.h"
 
@@ -264,6 +265,204 @@ Result* a11_wasm_fragment_decode(const std::uint8_t* data, size_t size) {
     return Failure(encoded.status());
   }
   return new Result{0, std::move(*encoded)};
+}
+
+std::int32_t a11_wasm_data_encode_bin(std::uint32_t kind_id,
+                                      const std::uint8_t* data, size_t size) {
+  a11::wasm::bin::Reader reader(data, size);
+  switch (kind_id) {
+    case 0: {
+      auto parsed = a11::wasm::bin::ReadChunkMetadata(&reader);
+      if (!parsed.ok()) return ReturnFastError(parsed.status());
+      auto bytes = parsed->ToMsgpack();
+      return bytes.ok() ? ReturnFastBytes(std::move(*bytes))
+                        : ReturnFastError(bytes.status());
+    }
+    case 1: {
+      auto parsed = a11::wasm::bin::ReadChunk(&reader);
+      if (!parsed.ok()) return ReturnFastError(parsed.status());
+      auto bytes = parsed->ToMsgpack();
+      return bytes.ok() ? ReturnFastBytes(std::move(*bytes))
+                        : ReturnFastError(bytes.status());
+    }
+    case 2: {
+      auto parsed = a11::wasm::bin::ReadNodeRef(&reader);
+      if (!parsed.ok()) return ReturnFastError(parsed.status());
+      auto bytes = parsed->ToMsgpack();
+      return bytes.ok() ? ReturnFastBytes(std::move(*bytes))
+                        : ReturnFastError(bytes.status());
+    }
+    case 3: {
+      auto parsed = a11::wasm::bin::ReadNodeFragment(&reader);
+      if (!parsed.ok()) return ReturnFastError(parsed.status());
+      auto bytes = parsed->ToMsgpack();
+      return bytes.ok() ? ReturnFastBytes(std::move(*bytes))
+                        : ReturnFastError(bytes.status());
+    }
+    case 4: {
+      auto parsed = a11::wasm::bin::ReadPort(&reader);
+      if (!parsed.ok()) return ReturnFastError(parsed.status());
+      auto bytes = parsed->ToMsgpack();
+      return bytes.ok() ? ReturnFastBytes(std::move(*bytes))
+                        : ReturnFastError(bytes.status());
+    }
+    case 5: {
+      auto parsed = a11::wasm::bin::ReadActionMessage(&reader);
+      if (!parsed.ok()) return ReturnFastError(parsed.status());
+      auto bytes = parsed->ToMsgpack();
+      return bytes.ok() ? ReturnFastBytes(std::move(*bytes))
+                        : ReturnFastError(bytes.status());
+    }
+    case 6: {
+      auto parsed = a11::wasm::bin::ReadWireMessage(&reader);
+      if (!parsed.ok()) return ReturnFastError(parsed.status());
+      auto bytes = parsed->ToMsgpack();
+      return bytes.ok() ? ReturnFastBytes(std::move(*bytes))
+                        : ReturnFastError(bytes.status());
+    }
+    default:
+      return ReturnFastError(
+          absl::InvalidArgumentError("Unknown A11 data kind"));
+  }
+}
+
+std::int32_t a11_wasm_data_decode_bin(std::uint32_t kind_id,
+                                      const std::uint8_t* data, size_t size) {
+  const std::string_view bytes = View(data, size);
+  auto& out = FastOutBuffer();
+  out.clear();
+  a11::wasm::bin::Writer writer(&out);
+  switch (kind_id) {
+    case 0: {
+      auto parsed = a11::data::ChunkMetadata::FromMsgpack(bytes);
+      if (!parsed.ok()) return ReturnFastError(parsed.status());
+      a11::wasm::bin::WriteChunkMetadata(&writer, *parsed);
+      return ReturnFastOk();
+    }
+    case 1: {
+      auto parsed = a11::data::Chunk::FromMsgpack(bytes);
+      if (!parsed.ok()) return ReturnFastError(parsed.status());
+      out.reserve(parsed->data.size() + 64);
+      a11::wasm::bin::WriteChunk(&writer, *parsed);
+      return ReturnFastOk();
+    }
+    case 2: {
+      auto parsed = a11::data::NodeRef::FromMsgpack(bytes);
+      if (!parsed.ok()) return ReturnFastError(parsed.status());
+      a11::wasm::bin::WriteNodeRef(&writer, *parsed);
+      return ReturnFastOk();
+    }
+    case 3: {
+      auto parsed = a11::data::NodeFragment::FromMsgpack(bytes);
+      if (!parsed.ok()) return ReturnFastError(parsed.status());
+      a11::wasm::bin::WriteNodeFragment(&writer, *parsed);
+      return ReturnFastOk();
+    }
+    case 4: {
+      auto parsed = a11::data::Port::FromMsgpack(bytes);
+      if (!parsed.ok()) return ReturnFastError(parsed.status());
+      a11::wasm::bin::WritePort(&writer, *parsed);
+      return ReturnFastOk();
+    }
+    case 5: {
+      auto parsed = a11::data::ActionMessage::FromMsgpack(bytes);
+      if (!parsed.ok()) return ReturnFastError(parsed.status());
+      a11::wasm::bin::WriteActionMessage(&writer, *parsed);
+      return ReturnFastOk();
+    }
+    case 6: {
+      auto parsed = a11::data::WireMessage::FromMsgpack(bytes);
+      if (!parsed.ok()) return ReturnFastError(parsed.status());
+      out.reserve(size + 128);
+      a11::wasm::bin::WriteWireMessage(&writer, *parsed);
+      return ReturnFastOk();
+    }
+    default:
+      return ReturnFastError(
+          absl::InvalidArgumentError("Unknown A11 data kind"));
+  }
+}
+
+std::int32_t a11_wasm_status_pack_fast(std::int32_t code, const char* msg_data,
+                                       size_t msg_size,
+                                       const char* details_data,
+                                       size_t details_size,
+                                       int trusted_structured) {
+  if (code < static_cast<std::int32_t>(absl::StatusCode::kOk) ||
+      code > static_cast<std::int32_t>(absl::StatusCode::kUnauthenticated)) {
+    return ReturnFastError(absl::InvalidArgumentError("Invalid status code"));
+  }
+  const auto status_code = static_cast<absl::StatusCode>(code);
+  const std::string_view message = View(msg_data, msg_size);
+  absl::Status status;
+  if (details_size == 0) {
+    status = absl::Status(status_code, message);
+  } else if (trusted_structured != 0 &&
+             status_code != absl::StatusCode::kOk) {
+    status = absl::Status(status_code, message);
+    status.SetPayload(a11::kStatusDetailsPayloadUrl,
+                      absl::Cord(View(details_data, details_size)));
+  } else {
+    auto details = a11::ParseJson(View(details_data, details_size),
+                                  "Status details JSON");
+    if (!details.ok()) return ReturnFastError(details.status());
+    nlohmann::json obj = {{"code", code},
+                          {"message", std::string(message)},
+                          {"details", std::move(*details)}};
+    auto parsed = a11::StatusFromJson(obj);
+    if (!parsed.ok()) return ReturnFastError(parsed.status());
+    status = std::move(*parsed);
+  }
+  auto bytes = a11::data::PackStatus(status);
+  return bytes.ok() ? ReturnFastBytes(std::move(*bytes))
+                    : ReturnFastError(bytes.status());
+}
+
+std::int32_t a11_wasm_status_unpack_fast(const std::uint8_t* data,
+                                         size_t size) {
+  auto status = a11::data::UnpackStatus(View(data, size));
+  if (!status.ok()) return ReturnFastError(status.status());
+  size_t payload_count = 0;
+  bool only_structured = false;
+  std::string_view single_payload;
+  std::string single_storage;
+  status->ForEachPayload(
+      [&](std::string_view url, const absl::Cord& payload) {
+        ++payload_count;
+        if (payload_count == 1 && url == a11::kStatusDetailsPayloadUrl) {
+          if (auto flat = payload.TryFlat(); flat.has_value()) {
+            single_payload = *flat;
+          } else {
+            single_storage = std::string(payload);
+            single_payload = single_storage;
+          }
+          only_structured = !single_payload.empty() && single_payload[0] == '[';
+        } else {
+          only_structured = false;
+        }
+      });
+  std::string details_json;
+  std::string_view details_view;
+  if (only_structured) {
+    details_view = single_payload;
+  } else if (payload_count > 0) {
+    const auto full = a11::StatusToJsonOrEmptyDetails(*status);
+    const auto found = full.find("details");
+    if (found != full.end() && found->is_array() && !found->empty()) {
+      auto dumped = a11::DumpJson(*found, "Status details JSON");
+      if (!dumped.ok()) return ReturnFastError(dumped.status());
+      details_json = std::move(*dumped);
+      details_view = details_json;
+    }
+  }
+  auto& out = FastOutBuffer();
+  out.clear();
+  out.reserve(12 + status->message().size() + details_view.size());
+  a11::wasm::bin::Writer writer(&out);
+  writer.WriteI32(static_cast<std::int32_t>(status->code()));
+  writer.WriteBytes(status->message());
+  writer.WriteBytes(details_view);
+  return ReturnFastOk();
 }
 
 }  // extern "C"

@@ -17,7 +17,9 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
+#include <string>
 
 #include <absl/status/status_macros.h>
 
@@ -32,7 +34,12 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#if defined(__linux__)
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+#if defined(__ANDROID__)
+#include <android/sharedmem.h>
+#elif defined(__linux__)
 #include <linux/memfd.h>
 #include <sys/syscall.h>
 #endif
@@ -141,6 +148,28 @@ absl::StatusOr<SharedMemory> SharedMemory::Import(SharedMemoryHandle handle) {
   if (handle.get() < 0 || handle.get() > INT_MAX) {
     return absl::InvalidArgumentError("Invalid shared-memory descriptor");
   }
+#if defined(__ANDROID__)
+  const size_t ashmem_size = ASharedMemory_getSize(static_cast<int>(handle.get()));
+  if (ashmem_size > 0) {
+    if (ashmem_size < handle.size()) {
+      return absl::OutOfRangeError(
+          "Shared-memory backing size=" + std::to_string(ashmem_size) +
+          " requested=" + std::to_string(handle.size()));
+    }
+  } else {
+    struct stat info{};
+    if (::fstat(static_cast<int>(handle.get()), &info) != 0) {
+      return absl::ErrnoToStatus(errno, "shared-memory fstat");
+    }
+    if (!S_ISREG(info.st_mode) || info.st_size < 0 ||
+        static_cast<Offset>(info.st_size) < handle.size()) {
+      return absl::OutOfRangeError(
+          "Shared-memory backing size=" + std::to_string(info.st_size) +
+          " mode=" + std::to_string(info.st_mode) +
+          " requested=" + std::to_string(handle.size()));
+    }
+  }
+#else
   struct stat info{};
   if (::fstat(static_cast<int>(handle.get()), &info) != 0) {
     return absl::ErrnoToStatus(errno, "shared-memory fstat");
@@ -157,6 +186,7 @@ absl::StatusOr<SharedMemory> SharedMemory::Import(SharedMemoryHandle handle) {
         " mode=" + std::to_string(info.st_mode) +
         " requested=" + std::to_string(handle.size()));
   }
+#endif
   void* data = ::mmap(nullptr, handle.size(), PROT_READ | PROT_WRITE,
                       MAP_SHARED, static_cast<int>(handle.get()), 0);
   if (data == MAP_FAILED) {
@@ -193,6 +223,46 @@ absl::StatusOr<SharedMemory> SharedMemory::Create(size_t length) {
   return Import(SharedMemoryHandle::Adopt(
       reinterpret_cast<std::intptr_t>(section), length,
       SharedMemoryHandle::Extent::kGuaranteedStable));
+#else
+#if defined(__ANDROID__)
+  const int fd = ASharedMemory_create("a11-region", length);
+  if (fd < 0) {
+    return absl::ErrnoToStatus(errno, "ASharedMemory_create");
+  }
+  (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+  return Import(SharedMemoryHandle::Adopt(
+      fd, length, SharedMemoryHandle::Extent::kGuaranteedStable));
+#elif defined(__APPLE__) && TARGET_OS_IPHONE
+  const char* tmpdir = std::getenv("TMPDIR");
+  std::string base = (tmpdir != nullptr && *tmpdir != '\0') ? tmpdir : "/tmp";
+  while (base.size() > 1 && base.back() == '/') {
+    base.pop_back();
+  }
+  static std::atomic<unsigned> sequence{0};
+  int fd = -1;
+  for (unsigned attempt = 0; attempt < 128; ++attempt) {
+    char suffix[40]{};
+    std::snprintf(suffix, sizeof(suffix), "/a11-shm-%08x-%08x",
+                  static_cast<unsigned>(::getpid()), sequence.fetch_add(1));
+    const std::string path = base + suffix;
+    fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+      ::unlink(path.c_str());
+      break;
+    }
+    if (errno != EEXIST) {
+      return absl::ErrnoToStatus(errno, "create shared memory");
+    }
+  }
+  if (fd < 0) {
+    return absl::ResourceExhaustedError("Shared-memory name collisions");
+  }
+  auto handle = SharedMemoryHandle::Adopt(
+      fd, length, SharedMemoryHandle::Extent::kGuaranteedStable);
+  if (::ftruncate(fd, static_cast<off_t>(length)) != 0) {
+    return absl::ErrnoToStatus(errno, "size shared memory");
+  }
+  return Import(std::move(handle));
 #else
   int fd = -1;
   bool seal = false;
@@ -237,6 +307,7 @@ absl::StatusOr<SharedMemory> SharedMemory::Create(size_t length) {
   (void)seal;
 #endif
   return Import(std::move(handle));
+#endif
 #endif
 }
 }  // namespace a11::io

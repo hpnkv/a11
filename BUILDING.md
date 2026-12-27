@@ -524,3 +524,91 @@ matrix on that architecture to audit those.
 | Fiber crashes/corruption only in a hand-rolled build | The Boost.Fiber spinlock macro differs between the deps prefix and the A11 compile. Use the same `A11_FIBER_SPINLOCK` (adaptive TTAS futex on macOS, plain TTAS on Linux) for both, and rebuild the prefix if you change it. |
 | Linux build stops immediately citing Docker | Start Docker (or Colima) and retry, or build Linux wheels on a Linux host. |
 | A macOS CPython version is skipped with a notice | Its python.org framework is not installed; install that version from python.org. |
+
+## Mobile builds (iOS and Android)
+
+A11 builds static C++20 SDKs, the shared C11 boundary (`a11::c_api`), a Swift 6
+package (`Package.swift`, `swift/`), a coroutine Kotlin JVM/Android library
+(`kotlin/`, `android/`), and cross-built embedded Python 3.13/3.14 wheels for
+four mobile targets:
+
+- `ios-arm64` (iOS 17.4+, `iphoneos`)
+- `ios-sim-arm64` (iOS 17.4+, `iphonesimulator`)
+- `android-arm64-v8a` (API 28+, NDK r28+, 16 KiB page-aligned)
+- `android-x86_64` (API 28+, NDK r28+, 16 KiB page-aligned)
+
+### Bootstrap mobile dependencies
+
+Build each target's static dependency prefix (Boost.Context/Fiber, OpenSSL,
+zstd, libcurl, nlohmann-json, nghttp2, nghttp3, ngtcp2, hiredis, uvw/libuv,
+and whisper.cpp/ggml-cpu) into `~/.cache/a11-deps/<target>`:
+
+```sh
+scripts/bootstrap_mobile_deps.sh ios-sim-arm64
+scripts/bootstrap_mobile_deps.sh ios-arm64
+scripts/bootstrap_mobile_deps.sh android-arm64-v8a
+scripts/bootstrap_mobile_deps.sh android-x86_64
+```
+
+On iOS 17.4+, `scripts/bootstrap_mobile_deps.sh` applies the Apple futex patch
+so Boost.Fiber waits with `os_sync_wait_on_address`. On Android, set
+`ANDROID_NDK_HOME` to NDK r28c or later (`$ANDROID_HOME/ndk/28.2.13676358`).
+
+### Configure, build, and install mobile C++ SDKs
+
+Use the mobile presets in `CMakePresets.json`:
+
+```sh
+cmake --preset ios-sim-arm64-release
+cmake --build --preset ios-sim-arm64-release --parallel 8
+cmake --install cmake-build-ios-sim-arm64-release --prefix dist/a11-cpp-ios-sim-arm64
+
+cmake --preset ios-arm64-release
+cmake --build --preset ios-arm64-release --parallel 8
+cmake --install cmake-build-ios-arm64-release --prefix dist/a11-cpp-ios-arm64
+
+cmake --preset android-arm64-v8a-release
+cmake --build --preset android-arm64-v8a-release --parallel 8
+cmake --install cmake-build-android-arm64-v8a-release --prefix dist/a11-cpp-android-arm64-v8a
+
+cmake --preset android-x86_64-release
+cmake --build --preset android-x86_64-release --parallel 8
+cmake --install cmake-build-android-x86_64-release --prefix dist/a11-cpp-android-x86_64
+```
+
+### Package Swift and Android AAR
+
+Bundle `A11C.xcframework` from the installed iOS device and simulator builds:
+
+```sh
+scripts/package_ios_xcframework.sh \
+  --sim-prefix dist/a11-cpp-ios-sim-arm64 \
+  --dev-prefix dist/a11-cpp-ios-arm64 \
+  --output dist/xcframework/A11C.xcframework
+```
+
+Stage both Android JNI shared libraries and assemble the Android AAR:
+
+```sh
+mkdir -p android/build/staged-jniLibs/arm64-v8a android/build/staged-jniLibs/x86_64
+cp cmake-build-android-arm64-v8a-release/cpp/liba11_jvm.so android/build/staged-jniLibs/arm64-v8a/
+cp cmake-build-android-x86_64-release/cpp/liba11_jvm.so android/build/staged-jniLibs/x86_64/
+./gradlew -p android assembleRelease connectedDebugAndroidTest
+zipalign -c -P 16 -v 4 android/build/outputs/apk/androidTest/debug/a11-android-debug-androidTest.apk
+```
+
+### Cross-build embedded Python mobile wheels
+
+Mobile wheels target GIL-enabled CPython 3.13 and 3.14 as build inputs for
+applications embedding their own Python runtime (PEP 730 / PEP 738). Point
+`--target-python-root` (or `A11_IOS_PYTHON_ROOT` / `A11_ANDROID_PYTHON_ROOT`)
+at the matching target CPython SDK:
+
+```sh
+.venv/bin/python scripts/build_wheels.py --platform ios --target-python-root /path/to/ios-cpython
+.venv/bin/python scripts/build_wheels.py --platform android --target-python-root /path/to/android-cpython
+```
+
+See [doc/mobile/validation-report.md](doc/mobile/validation-report.md) for
+tested platform coverage, audio/network permission notes, and unresolved
+third-party Python wheel dependencies (`msgpack`, `ormsgpack`, `pydantic-core`).

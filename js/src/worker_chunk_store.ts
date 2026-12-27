@@ -17,8 +17,14 @@
 import type {ChunkStore, Deadline} from './runtime_options.js';
 import {type A11Runtime} from './runtime_backend.js';
 import {NodeFragment, validateName} from './data.js';
+import {
+  DATA_FACTORIES,
+  fastValidFragment,
+  isNodeRefValue,
+  type BinDataFactories,
+} from './internal/data_fast.js';
 import {invalidArgumentError, isOk, isStatus, statusFromUnknown,
-  type Status, type StatusOr} from './status.js';
+  type NonOkStatus, type Status, type StatusOr} from './status.js';
 import {checkedDeadline, failure, fromRaw, toRaw} from './internal/wasm/fragment_bridge.js';
 import {statusFromBridgeValue} from './internal/wasm/status_bridge.js';
 
@@ -30,6 +36,16 @@ export interface WorkerStoreHandle {
   next(limit?: number, options?: {deadlineMs?: number}):
     Promise<Array<Record<string, unknown> | null>>;
   putMany(fragments: Array<Record<string, unknown>>): Promise<number[]>;
+  putManyBin?(fragments: readonly NodeFragment[],
+    isNodeRef: (v: unknown) => boolean,
+    options?: {deadlineMs?: number}): Promise<number[]> | null;
+  putManyBinSync?(fragments: readonly NodeFragment[],
+    isNodeRef: (v: unknown) => boolean): number[] | Promise<number[]> | undefined;
+  nextBin?(limit: number, factories: BinDataFactories,
+    options?: {deadlineMs?: number}): Promise<Array<NodeFragment | null>> | null;
+  nextBinSync?(limit: number, factories: BinDataFactories,
+    options?: {deadlineMs?: number}):
+    Array<NodeFragment | null> | Promise<Array<NodeFragment | null>> | undefined;
   clearData(sequence: number): Promise<Record<string, unknown>>;
   arrivalSequence(order: number): Promise<number>;
   finalSequence(): Promise<number | null>;
@@ -38,11 +54,22 @@ export interface WorkerStoreHandle {
     {returnExisting?: boolean}): Promise<{code: number; message: string}>;
 }
 
+const EMPTY_DEADLINE_OPTIONS: {deadlineMs?: number} = Object.freeze({});
+
+function onStoreCursorError(error: unknown): NonOkStatus {
+  return failure(error, 'Native store cursor failed.');
+}
+
+function onStoreWriteError(error: unknown): NonOkStatus {
+  return failure(error, 'Native store write failed.');
+}
+
 function deadlineOptions(value: Deadline | undefined):
     StatusOr<{deadlineMs?: number}> {
+  if (value === undefined) return EMPTY_DEADLINE_OPTIONS;
   const checked = checkedDeadline(value);
   if (!isOk(checked)) return checked;
-  if (checked === null) return {};
+  if (checked === null) return EMPTY_DEADLINE_OPTIONS;
   const epoch = checked instanceof Date ? checked.getTime() : checked;
   if (!Number.isSafeInteger(Math.ceil(epoch))) {
     return invalidArgumentError('Deadline is outside the supported epoch range.');
@@ -91,25 +118,46 @@ export class WorkerChunkStore implements ChunkStore {
     catch (error) { return failure(error, 'Native arrival read failed.'); }
   }
 
-  async next(deadline?: Deadline, limit = 1):
+  next(deadline?: Deadline, limit = 1):
       Promise<StatusOr<Array<NodeFragment | null>>> {
     const options = deadlineOptions(deadline);
-    if (!isOk(options)) return options;
-    try {
-      const raw = await this.native.next(limit, options);
-      const result: Array<NodeFragment | null> = [];
-      for (const item of raw) {
-        if (item === null) result.push(null);
-        else {
+    if (!isOk(options)) return Promise.resolve(options);
+    if (Number.isSafeInteger(limit) && limit > 0 && limit <= 0xffff_ffff) {
+      if (this.native.nextBinSync !== undefined) {
+        try {
+          const fast = this.native.nextBinSync(limit, DATA_FACTORIES, options);
+          if (fast !== undefined) {
+            if (!(fast instanceof Promise)) return Promise.resolve(fast);
+            return fast.then(undefined, onStoreCursorError);
+          }
+        } catch (error) {
+          return Promise.resolve(failure(error, 'Native store cursor failed.'));
+        }
+      }
+      if (this.native.nextBin !== undefined) {
+        try {
+          const fast = this.native.nextBin(limit, DATA_FACTORIES, options);
+          if (fast !== null) return fast.then(undefined, onStoreCursorError);
+        } catch (error) {
+          return Promise.resolve(failure(error, 'Native store cursor failed.'));
+        }
+      }
+    }
+    return this.native.next(limit, options).then(raw => {
+      const count = raw.length;
+      const result = new Array<NodeFragment | null>(count);
+      for (let i = 0; i < count; i += 1) {
+        const item = raw[i];
+        if (item === null || item === undefined) {
+          result[i] = null;
+        } else {
           const fragment = fromRaw(item);
           if (!isOk(fragment)) return fragment;
-          result.push(fragment);
+          result[i] = fragment;
         }
       }
       return result;
-    } catch (error) {
-      return failure(error, 'Native store cursor failed.');
-    }
+    }, onStoreCursorError);
   }
 
   async put(fragment: NodeFragment): Promise<StatusOr<number>> {
@@ -117,19 +165,54 @@ export class WorkerChunkStore implements ChunkStore {
     return isOk(values) ? values[0]! : values;
   }
 
-  async putMany(fragments: readonly NodeFragment[]):
+  putMany(fragments: readonly NodeFragment[]):
       Promise<StatusOr<number[]>> {
-    const raw: Array<Record<string, unknown>> = [];
-    for (const fragment of fragments) {
-      const value = toRaw(fragment);
-      if (!isOk(value)) return value;
-      if (value.id !== this.getId()) {
-        return invalidArgumentError('Fragment belongs to another node.');
+    const count = fragments.length;
+    const storeId = this.id;
+    const hasSync = this.native.putManyBinSync !== undefined;
+    if (hasSync || this.native.putManyBin !== undefined) {
+      let allFastValid = true;
+      for (let i = 0; i < count; i += 1) {
+        const fragment = fragments[i]!;
+        if (!(fragment instanceof NodeFragment) || !fastValidFragment(fragment)) {
+          allFastValid = false;
+          break;
+        }
+        if (fragment.id !== storeId) {
+          return Promise.resolve(
+            invalidArgumentError('Fragment belongs to another node.'));
+        }
       }
-      raw.push(value);
+      if (allFastValid) {
+        try {
+          if (hasSync) {
+            const fast = this.native.putManyBinSync!(fragments, isNodeRefValue);
+            if (fast !== undefined) {
+              if (!(fast instanceof Promise)) return Promise.resolve(fast);
+              return fast.then(undefined, onStoreWriteError);
+            }
+          }
+          if (this.native.putManyBin !== undefined) {
+            const fast = this.native.putManyBin(fragments, isNodeRefValue);
+            if (fast !== null) return fast.then(undefined, onStoreWriteError);
+          }
+        } catch (error) {
+          return Promise.resolve(failure(error, 'Native store write failed.'));
+        }
+      }
     }
-    try { return await this.native.putMany(raw); }
-    catch (error) { return failure(error, 'Native store write failed.'); }
+    const raw = new Array<Record<string, unknown>>(count);
+    for (let i = 0; i < count; i += 1) {
+      const fragment = fragments[i]!;
+      const value = toRaw(fragment);
+      if (!isOk(value)) return Promise.resolve(value);
+      if (value.id !== storeId) {
+        return Promise.resolve(
+          invalidArgumentError('Fragment belongs to another node.'));
+      }
+      raw[i] = value;
+    }
+    return this.native.putMany(raw).then(undefined, onStoreWriteError);
   }
 
   async clearData(sequence: number): Promise<StatusOr<NodeFragment>> {

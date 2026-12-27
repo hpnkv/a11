@@ -19,12 +19,7 @@ plugins { base }
 val kotlinLibrary = gradle.includedBuild("a11-kotlin")
 val kotlinEcho = gradle.includedBuild("a11-websocket-echo-kotlin")
 
-tasks.assemble {
-    dependsOn(
-        kotlinLibrary.task(":assemble"),
-        kotlinEcho.task(":installDist"),
-    )
-}
+tasks.assemble { dependsOn(kotlinLibrary.task(":assemble"), kotlinEcho.task(":installDist")) }
 
 tasks.check { dependsOn(kotlinLibrary.task(":check")) }
 

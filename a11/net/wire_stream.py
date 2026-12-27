@@ -70,8 +70,13 @@ install_native_options(
         "deadline": (timing.Time | None, timing.infinite_future()),
     },
 )
-from a11._native import WireStream
-from a11._native import WireStreamWithRecv
+from a11._native import (
+    WireStream,
+    WireStreamWithRecv,
+    create_tcp_wire_stream,
+    create_udp_wire_stream,
+    wrap_compressing_wire_stream,
+)
 
 
 class _WireStreamProtocol:
@@ -105,4 +110,7 @@ __all__ = [
     "WireStream",
     "WireStreamOptions",
     "WireStreamWithRecv",
+    "create_tcp_wire_stream",
+    "create_udp_wire_stream",
+    "wrap_compressing_wire_stream",
 ]

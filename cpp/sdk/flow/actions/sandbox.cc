@@ -37,7 +37,11 @@
 #include <unistd.h>
 #endif
 
-#if defined(__linux__)
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
+#if defined(__linux__) && !defined(__ANDROID__)
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #endif
@@ -45,7 +49,7 @@
 namespace a11::sdk::flow {
 namespace {
 
-#if defined(__linux__)
+#if defined(__linux__) && !defined(__ANDROID__)
 
 // Declare the versioned Landlock ABI locally and probe it at runtime.
 
@@ -186,7 +190,7 @@ int ProbeAbiVersion() {
 
 #endif
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) && TARGET_OS_OSX
 
 /// Quotes a path for a Seatbelt profile literal.
 ///
@@ -203,7 +207,7 @@ std::string QuoteForProfile(std::string_view path) {
 const SandboxAvailability& Availability() {
   static const SandboxAvailability probed = []() {
     SandboxAvailability found;
-#if defined(__linux__)
+#if defined(__linux__) && !defined(__ANDROID__)
     found.abi_version = ProbeAbiVersion();
     if (found.abi_version <= 0) {
       found.why_not =
@@ -215,7 +219,7 @@ const SandboxAvailability& Availability() {
     found.confines_writes = true;
     // Network confinement requires ABI 4 or later.
     found.confines_network = found.abi_version >= 4;
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) && TARGET_OS_OSX
     if (::access("/usr/bin/sandbox-exec", X_OK) != 0) {
       found.why_not = "/usr/bin/sandbox-exec is not there";
       return found;
@@ -240,7 +244,7 @@ Sandbox::Sandbox(const Capabilities& capabilities, std::string_view program)
           PendingPrepare{.capabilities = &capabilities, .program = program}) {}
 
 Sandbox::~Sandbox() {
-#if defined(__linux__)
+#if defined(__linux__) && !defined(__ANDROID__)
   if (ruleset_fd_ >= 0) {
     ::close(ruleset_fd_);
     ruleset_fd_ = -1;
@@ -302,7 +306,7 @@ absl::Status Sandbox::Initialize() {
       ", ",
       capabilities.network.enabled ? "network allowed" : "network refused");
   return absl::OkStatus();
-#elif defined(__linux__)
+#elif defined(__linux__) && !defined(__ANDROID__)
   const int abi = available.abi_version;
   LandlockRulesetAttr attributes{};
   attributes.handled_access_fs = HandledFilesystemRights(abi);
@@ -389,7 +393,7 @@ absl::Status Sandbox::Initialize() {
                        : ", network not confined");
   return absl::OkStatus();
 
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) && TARGET_OS_OSX
   // Built before the fork, and passed as argv: sandbox_init() allocates, and
   // the child of a fork in a threaded process must not.
   std::vector<std::string> lines;
@@ -500,7 +504,7 @@ absl::Status Sandbox::Initialize() {
 }
 
 int Sandbox::Apply() const {
-#if defined(__linux__)
+#if defined(__linux__) && !defined(__ANDROID__)
   if (kind_ != SandboxKind::kLandlock || ruleset_fd_ < 0) {
     return 0;
   }

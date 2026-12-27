@@ -38,8 +38,11 @@
 #include "a11/concurrency/future.h"
 #include "a11/data/types.h"
 #include "a11/net/channel_wire_stream.h"
+#include "a11/net/compressing_wire_stream.h"
 #include "a11/net/describe_endpoint.h"
 #include "a11/net/in_process_wire_stream.h"
+#include "a11/net/tcp_wire_stream.h"
+#include "a11/net/udp_wire_stream.h"
 #include "a11/net/websocket_wire_stream.h"
 #include "a11/net/wire_stream.h"
 #include "a11/net/wire_stream_with_recv.h"
@@ -1096,6 +1099,74 @@ Examples:
           },
           "Return an opaque native handle to the underlying implementation, or "
           "None. Intended for advanced interop.");
+
+  module.def(
+      "create_tcp_wire_stream",
+      [](const std::string& host, std::uint16_t port,
+         bool compact_envelopes,
+         net::WireStreamOptions options) -> std::shared_ptr<net::WireStream> {
+        net::TcpWireOptions tcp_opts;
+        tcp_opts.compact_envelopes = compact_envelopes;
+        return ValueWithoutGil([&] {
+          return net::TcpWireStream::CreateClient(host, port,
+                                                  std::move(options), tcp_opts);
+        });
+      },
+      "Create a framed direct TCP WireStream targeting host and port.",
+      py::arg("host"), py::arg("port"), py::arg("compact_envelopes") = true,
+      py::arg("options") = net::WireStreamOptions{});
+
+  module.def(
+      "create_udp_wire_stream",
+      [](const std::string& host, std::uint16_t port, bool reliable,
+         bool compact_envelopes,
+         net::WireStreamOptions options) -> std::shared_ptr<net::WireStream> {
+        net::UdpWireOptions udp_opts;
+        udp_opts.reliable = reliable;
+        udp_opts.compact_envelopes = compact_envelopes;
+        return ValueWithoutGil([&] {
+          return net::UdpWireStream::CreateClient(host, port,
+                                                  std::move(options), udp_opts);
+        });
+      },
+      "Create a direct UDP WireStream targeting host and port.",
+      py::arg("host"), py::arg("port"), py::arg("reliable") = true,
+      py::arg("compact_envelopes") = true,
+      py::arg("options") = net::WireStreamOptions{});
+
+  module.def(
+      "wrap_compressing_wire_stream",
+      [](std::shared_ptr<net::WireStream> inner, const std::string& algorithm,
+         bool streaming) -> std::shared_ptr<net::WireStream> {
+        net::CompressingWireStreamOptions opts;
+        if (algorithm == "zstd") {
+          opts.preferred = net::CompressionAlgorithm::kZstd;
+          opts.activation_headers[std::string(net::kCompressionHeader)] =
+              "zstd";
+        } else if (algorithm == "gzip") {
+          opts.preferred = net::CompressionAlgorithm::kGzip;
+          opts.activation_headers[std::string(net::kCompressionHeader)] =
+              "gzip";
+        } else if (algorithm == "auto") {
+          opts.preferred = net::CompressionAlgorithm::kAuto;
+          opts.activation_headers[std::string(net::kCompressionHeader)] =
+              "zstd, gzip";
+        } else if (algorithm == "none") {
+          opts.preferred = net::CompressionAlgorithm::kNone;
+        } else {
+          ThrowStatus(absl::InvalidArgumentError(
+              "algorithm must be one of 'auto', 'zstd', 'gzip', or 'none'"));
+        }
+        opts.mode = streaming ? net::CompressionMode::kStreaming
+                              : net::CompressionMode::kPerMessage;
+        return ValueWithoutGil([&] {
+          return net::CompressingWireStream::CreateShared(std::move(inner),
+                                                          std::move(opts));
+        });
+      },
+      "Wrap an existing WireStream with transparent zstd or gzip compression.",
+      py::arg("inner"), py::arg("algorithm") = "auto",
+      py::arg("streaming") = true);
 }
 
 }  // namespace a11::python

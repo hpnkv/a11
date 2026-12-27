@@ -1367,6 +1367,8 @@ export class WebRtcWireStream implements WireStream {
   getTrailers(): Promise<ByteMap | null> { return this.stream.getTrailers(); }
   getId(): string { return this.stream.getId(); }
   getImpl(): unknown | null { return this.stream.getImpl(); }
-  nativeHandle() { return this.stream.nativeHandle(); }
+  nativeHandle(bridge?: Parameters<ChannelWireStream['nativeHandle']>[0]) {
+    return this.stream.nativeHandle(bridge);
+  }
   wait(): Promise<Status> { return this.stream.wait(); }
 }

@@ -15,6 +15,7 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -134,6 +135,70 @@ Result* a11_wasm_reassembler_feed(a11::net::ByteReassembler* reassembler,
     return new Result{0, {}, false};
   }
   return new Result{0, std::move(**result)};
+}
+
+std::int32_t a11_wasm_frame_parse_fast(const std::uint8_t* data, size_t size) {
+  auto packet = a11::net::ParseBytePacket(View(data, size));
+  if (!packet.ok()) return ReturnFastError(packet.status());
+  auto& encoded = FastOutBuffer();
+  if (packet->payload.size() > encoded.max_size() - kPacketHeaderSize) {
+    return ReturnFastError(
+        absl::OutOfRangeError("WASM byte packet is too large"));
+  }
+  encoded.resize(kPacketHeaderSize + packet->payload.size());
+  char* dst = encoded.data();
+  dst[0] = static_cast<char>(packet->type);
+  std::memcpy(dst + 1, &packet->transient_id, sizeof(std::uint64_t));
+  std::memcpy(dst + 9, &packet->sequence, sizeof(std::uint32_t));
+  std::memcpy(dst + 13, &packet->packet_count, sizeof(std::uint32_t));
+  if (!packet->payload.empty()) {
+    std::memcpy(dst + 17, packet->payload.data(), packet->payload.size());
+  }
+  return ReturnFastOk();
+}
+
+std::int32_t a11_wasm_frame_split_fast(const std::uint8_t* data, size_t size,
+                                       std::uint64_t transient_id,
+                                       size_t packet_size) {
+  auto packets = a11::net::SplitBytesIntoPackets(View(data, size), transient_id,
+                                                 packet_size);
+  if (!packets.ok()) {
+    return ReturnFastError(packets.status());
+  }
+  size_t total = 0;
+  for (const auto& packet : *packets) {
+    if (packet.size() > std::numeric_limits<std::uint32_t>::max()) {
+      return ReturnFastError(
+          absl::OutOfRangeError("WASM byte packet is too large"));
+    }
+    total += sizeof(std::uint32_t) + packet.size();
+  }
+  auto& encoded = FastOutBuffer();
+  encoded.resize(total);
+  char* dst = encoded.data();
+  for (const auto& packet : *packets) {
+    const auto length = static_cast<std::uint32_t>(packet.size());
+    std::memcpy(dst, &length, sizeof(length));
+    dst += sizeof(length);
+    if (!packet.empty()) {
+      std::memcpy(dst, packet.data(), packet.size());
+      dst += packet.size();
+    }
+  }
+  return ReturnFastOk();
+}
+
+std::int32_t a11_wasm_reassembler_feed_fast(
+    a11::net::ByteReassembler* reassembler, const std::uint8_t* data,
+    size_t size) {
+  auto result = reassembler->Feed(std::string(View(data, size)));
+  if (!result.ok()) {
+    return ReturnFastError(result.status());
+  }
+  if (!result->has_value()) {
+    return ReturnFastNotReady();
+  }
+  return ReturnFastBytes(std::move(**result));
 }
 
 }  // extern "C"

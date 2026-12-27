@@ -45,7 +45,7 @@ void AsyncTask::Publish(std::unique_ptr<Result> result) {
                                       std::memory_order_relaxed)) {
     result.release();
     MAIN_THREAD_EM_ASM({
-      globalThis.__a11WasmTaskReady?.($0);
+      (Module.__a11WasmTaskReady ?? globalThis.__a11WasmTaskReady)?.($0);
     }, reinterpret_cast<std::uintptr_t>(this));
   }
 }

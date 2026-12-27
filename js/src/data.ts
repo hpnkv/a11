@@ -15,13 +15,39 @@
  */
 
 import {
-  base64Decode,
-  base64Encode,
   copyByteMap,
   normalizeByteMap,
+  utf8Encode,
   type ByteMap,
   type ByteMapInput,
 } from './bytes.js';
+import {
+  DATA_FACTORIES,
+  actionFromTrustedJson,
+  actionToJsonFast,
+  chunkFromTrustedJson,
+  chunkToJsonFast,
+  fastValidActionMessage,
+  fastValidChunk,
+  fastValidFragment,
+  fastValidMetadata,
+  fastValidNodeRef,
+  fastValidPort,
+  fastValidWireMessage,
+  fragmentFromTrustedJson,
+  fragmentToJsonFast,
+  isNodeRefValue,
+  isValidAsciiName,
+  metadataFromTrustedJson,
+  metadataToJsonFast,
+  nodeRefFromTrustedJson,
+  nodeRefToJsonFast,
+  portFromTrustedJson,
+  portToJsonFast,
+  registerDataPrototypes,
+  wireMessageFromTrustedJson,
+  wireMessageToJsonFast,
+} from './internal/data_fast.js';
 import {dataCodecBridge} from './internal/wasm/native_data_codec.js';
 import {statusFromBridgeFailure} from './internal/wasm/status_bridge.js';
 import {
@@ -30,14 +56,10 @@ import {
   isOk,
   notFoundError,
   okStatus,
-  outOfRangeError,
   statusFromUnknown,
   type Status,
   type StatusOr,
 } from './status.js';
-
-const UINT32_MAX = 0xffff_ffff;
-const UINT32_RANGE = 0x1_0000_0000;
 
 function encodeNativeData(kind: string, value: Record<string, unknown>):
     StatusOr<Uint8Array> {
@@ -46,6 +68,24 @@ function encodeNativeData(kind: string, value: Record<string, unknown>):
     'Initialize A11 WASM before encoding A11 values.');
   try { return bridge.encode(kind, value); }
   catch (error) { return statusFromBridgeFailure(error, `${kind} encode failed.`); }
+}
+
+function encodeBinData(kind: string, value: unknown): StatusOr<Uint8Array> | null {
+  const bridge = dataCodecBridge();
+  if (bridge === null) return failedPreconditionError(
+    'Initialize A11 WASM before encoding A11 values.');
+  if (bridge.encodeNative === undefined) return null;
+  try { return bridge.encodeNative(kind, value, isNodeRefValue); }
+  catch (error) { return statusFromBridgeFailure(error, `${kind} encode failed.`); }
+}
+
+function decodeBinData<T>(kind: string, bytes: Uint8Array): StatusOr<T> | null {
+  const bridge = dataCodecBridge();
+  if (bridge === null) return failedPreconditionError(
+    'Initialize A11 WASM before decoding A11 values.');
+  if (bridge.decodeNative === undefined) return null;
+  try { return bridge.decodeNative<T>(kind, bytes, DATA_FACTORIES); }
+  catch (error) { return statusFromBridgeFailure(error, `${kind} decode failed.`); }
 }
 
 function decodeNativeData(kind: string, bytes: Uint8Array):
@@ -64,67 +104,15 @@ export function validateName(name: string): Status {
   const native = dataCodecBridge();
   if (native === null) return failedPreconditionError(
     'Initialize A11 WASM before validating A11 names.');
+  if (isValidAsciiName(name)) return okStatus();
   try { native.validateName(name); return okStatus(); }
   catch (error) { return statusFromBridgeFailure(error, 'Invalid A11 name.'); }
-}
-
-function asRecord(value: unknown, context: string): StatusOr<Record<string, unknown>> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    return invalidArgumentError(`${context} must be an object.`);
-  }
-  return value as Record<string, unknown>;
 }
 
 function asString(value: unknown, field: string): StatusOr<string> {
   return typeof value === 'string'
     ? value
     : invalidArgumentError(`${field} must be a string.`);
-}
-
-function asUnsigned(
-  value: unknown,
-  field: string,
-  maximum: number,
-): StatusOr<number> {
-  let numberValue: number;
-  if (typeof value === 'bigint') {
-    if (value < 0n || value > BigInt(maximum)) {
-      return outOfRangeError(`${field} exceeds its supported range.`);
-    }
-    numberValue = Number(value);
-  } else if (typeof value === 'number' && Number.isSafeInteger(value)) {
-    numberValue = value;
-  } else {
-    return invalidArgumentError(`${field} must be a non-negative integer.`);
-  }
-  if (numberValue < 0 || numberValue > maximum) {
-    return outOfRangeError(`${field} exceeds its supported range.`);
-  }
-  return numberValue;
-}
-
-function byteMapFromJson(value: unknown, field: string): StatusOr<ByteMap> {
-  if (value === undefined) return new Map();
-  const object = asRecord(value, field);
-  if (!isOk(object)) return object;
-  const result: ByteMap = new Map();
-  for (const [key, raw] of Object.entries(object)) {
-    const valid = validateName(key);
-    if (!isOk(valid)) return valid;
-    if (typeof raw !== 'string') {
-      return invalidArgumentError(`${field}.${key} must be a base64 string.`);
-    }
-    const decoded = base64Decode(raw);
-    if (!isOk(decoded)) return decoded;
-    result.set(key, decoded);
-  }
-  return result;
-}
-
-function byteMapToJson(values: ReadonlyMap<string, Uint8Array>): Record<string, string> {
-  return Object.fromEntries(
-    [...values].map(([key, value]) => [key, base64Encode(value)]),
-  );
 }
 
 function isValidDate(value: Date): boolean {
@@ -156,16 +144,30 @@ export class ChunkMetadata {
   /** Source timestamp with millisecond precision in JavaScript. */
   timestamp: Date | null;
   /** Owned binary attributes keyed by valid A11 names. */
-  attributes: ByteMap;
+  _attributes: ByteMap | null;
+
+  get attributes(): ByteMap {
+    let value = this._attributes;
+    if (value === null) {
+      value = new Map();
+      this._attributes = value;
+    }
+    return value;
+  }
+
+  set attributes(value: ByteMap) {
+    this._attributes = value;
+  }
 
   constructor(options: ChunkMetadataOptions = {}) {
     this.mimetype = options.mimetype ?? '';
     this.timestamp = options.timestamp === undefined || options.timestamp === null
       ? null
       : new Date(options.timestamp.getTime());
-    this.attributes = options.attributes === undefined
-      ? new Map()
-      : copyByteMap(options.attributes);
+    this._attributes =
+      options.attributes === undefined || options.attributes.size === 0
+        ? null
+        : copyByteMap(options.attributes);
   }
 
   /** Construct and validate metadata while normalizing byte-like attributes. */
@@ -196,16 +198,24 @@ export class ChunkMetadata {
   /** Approximate encoded field size. */
   get approxBytes(): number {
     let result = this.mimetype.length + 9;
-    for (const [key, value] of this.attributes) result += key.length + value.byteLength;
+    const attrs = this._attributes;
+    if (attrs !== null) {
+      for (const [key, value] of attrs) result += key.length + value.byteLength;
+    }
     return result;
   }
 
   /** Validate MIME, timestamp, and attribute fields. */
   validate(): Status {
     try {
-      const native = encodeNativeData('chunk_metadata', metadataToJson(this));
+      if (dataCodecBridge() === null) {
+        return failedPreconditionError(
+          'Initialize A11 WASM before encoding A11 values.');
+      }
+      if (fastValidMetadata(this)) return okStatus();
+      const native = encodeNativeData('chunk_metadata', metadataToJsonFast(this));
       return isOk(native) ? okStatus() : native;
-} catch (error) {
+    } catch (error) {
       return invalidArgumentError('Invalid ChunkMetadata value.', [], error);
     }
   }
@@ -215,7 +225,7 @@ export class ChunkMetadata {
     try {
       const valid = validateName(key);
       if (!isOk(valid)) return valid;
-      const value = this.attributes.get(key);
+      const value = this._attributes?.get(key);
       return value === undefined
         ? notFoundError(`Attribute not found: ${key}`)
         : new Uint8Array(value);
@@ -238,15 +248,20 @@ export class ChunkMetadata {
 
   /** Encode the concatenated MessagePack metadata record. */
   toMsgpack(): StatusOr<Uint8Array> {
-    const native = encodeNativeData('chunk_metadata', metadataToJson(this));
-    return native;
-}
+    if (fastValidMetadata(this)) {
+      const bin = encodeBinData('chunk_metadata', this);
+      if (bin !== null) return bin;
+    }
+    return encodeNativeData('chunk_metadata', metadataToJsonFast(this));
+  }
 
   /** Decode a concatenated MessagePack metadata record. */
   static fromMsgpack(bytes: Uint8Array): StatusOr<ChunkMetadata> {
+    const bin = decodeBinData<ChunkMetadata>('chunk_metadata', bytes);
+    if (bin !== null) return bin;
     const native = decodeNativeData('chunk_metadata', bytes);
-    return isOk(native) ? metadataFromJson(native) : native;
-}
+    return isOk(native) ? metadataFromTrustedJson(native) : native;
+  }
 }
 
 /** Inline payload, reference, and metadata accepted by {@link Chunk}. */
@@ -324,24 +339,34 @@ export class Chunk {
   /** Validate payload ownership and metadata. */
   validate(): Status {
     try {
-      const native = encodeNativeData('chunk', chunkToJson(this));
+      if (dataCodecBridge() === null) {
+        return failedPreconditionError(
+          'Initialize A11 WASM before encoding A11 values.');
+      }
+      if (fastValidChunk(this)) return okStatus();
+      const native = encodeNativeData('chunk', chunkToJsonFast(this));
       return isOk(native) ? okStatus() : native;
-} catch (error) {
+    } catch (error) {
       return invalidArgumentError('Invalid Chunk value.', [], error);
     }
   }
 
   /** Encode the concatenated MessagePack chunk record. */
   toMsgpack(): StatusOr<Uint8Array> {
-    const native = encodeNativeData('chunk', chunkToJson(this));
-    return native;
-}
+    if (fastValidChunk(this)) {
+      const bin = encodeBinData('chunk', this);
+      if (bin !== null) return bin;
+    }
+    return encodeNativeData('chunk', chunkToJsonFast(this));
+  }
 
   /** Decode a concatenated MessagePack chunk record. */
   static fromMsgpack(bytes: Uint8Array): StatusOr<Chunk> {
+    const bin = decodeBinData<Chunk>('chunk', bytes);
+    if (bin !== null) return bin;
     const native = decodeNativeData('chunk', bytes);
-    return isOk(native) ? chunkFromJson(native) : native;
-}
+    return isOk(native) ? chunkFromTrustedJson(native) : native;
+  }
 }
 
 /** Scheme-labelled string fields interpreted by a host storage resolver. */
@@ -454,15 +479,20 @@ export class NodeRef {
   /** Approximate encoded field size. */
   get approxBytes(): number {
     return this.id.length + 5 + (this.length === null ? 0 : 8) +
-      (this.storage ? new TextEncoder().encode(JSON.stringify(this.storage)).byteLength : 0);
+      (this.storage ? utf8Encode(JSON.stringify(this.storage)).byteLength : 0);
   }
 
   /** Validate the id and uint32 window. */
   validate(): Status {
     try {
-      const native = encodeNativeData('node_ref', nodeRefToJson(this));
+      if (dataCodecBridge() === null) {
+        return failedPreconditionError(
+          'Initialize A11 WASM before encoding A11 values.');
+      }
+      if (fastValidNodeRef(this)) return okStatus();
+      const native = encodeNativeData('node_ref', nodeRefToJsonFast(this));
       return isOk(native) ? okStatus() : native;
-} catch (error) {
+    } catch (error) {
       return invalidArgumentError('Invalid NodeRef value.', [], error);
     }
   }
@@ -488,15 +518,20 @@ export class NodeRef {
 
   /** Encode the concatenated MessagePack node-reference record. */
   toMsgpack(): StatusOr<Uint8Array> {
-    const native = encodeNativeData('node_ref', nodeRefToJson(this));
-    return native;
-}
+    if (fastValidNodeRef(this)) {
+      const bin = encodeBinData('node_ref', this);
+      if (bin !== null) return bin;
+    }
+    return encodeNativeData('node_ref', nodeRefToJsonFast(this));
+  }
 
   /** Decode a concatenated MessagePack node-reference record. */
   static fromMsgpack(bytes: Uint8Array): StatusOr<NodeRef> {
+    const bin = decodeBinData<NodeRef>('node_ref', bytes);
+    if (bin !== null) return bin;
     const native = decodeNativeData('node_ref', bytes);
-    return isOk(native) ? nodeRefFromJson(native) : native;
-}
+    return isOk(native) ? nodeRefFromTrustedJson(native) : native;
+  }
 }
 
 /** Stream identity, payload, sequence, and continuation fields. */
@@ -554,9 +589,14 @@ export class NodeFragment {
   /** Validate identity, sequence, continuation, and payload. */
   validate(): Status {
     try {
-      const native = encodeNativeData('node_fragment', fragmentToJson(this));
+      if (dataCodecBridge() === null) {
+        return failedPreconditionError(
+          'Initialize A11 WASM before encoding A11 values.');
+      }
+      if (fastValidFragment(this)) return okStatus();
+      const native = encodeNativeData('node_fragment', fragmentToJsonFast(this));
       return isOk(native) ? okStatus() : native;
-} catch (error) {
+    } catch (error) {
       return invalidArgumentError('Invalid NodeFragment value.', [], error);
     }
   }
@@ -577,15 +617,20 @@ export class NodeFragment {
 
   /** Encode the concatenated MessagePack fragment record. */
   toMsgpack(): StatusOr<Uint8Array> {
-    const native = encodeNativeData('node_fragment', fragmentToJson(this));
-    return native;
-}
+    if (fastValidFragment(this)) {
+      const bin = encodeBinData('node_fragment', this);
+      if (bin !== null) return bin;
+    }
+    return encodeNativeData('node_fragment', fragmentToJsonFast(this));
+  }
 
   /** Decode a concatenated MessagePack fragment record. */
   static fromMsgpack(bytes: Uint8Array): StatusOr<NodeFragment> {
+    const bin = decodeBinData<NodeFragment>('node_fragment', bytes);
+    if (bin !== null) return bin;
     const native = decodeNativeData('node_fragment', bytes);
-    return isOk(native) ? fragmentFromJson(native) : native;
-}
+    return isOk(native) ? fragmentFromTrustedJson(native) : native;
+  }
 }
 
 /** Maps one schema port name onto the concrete node id for an action instance. */
@@ -614,24 +659,34 @@ export class Port {
   /** Validate the optional port and node names. */
   validate(): Status {
     try {
-      const native = encodeNativeData('port', portToJson(this));
+      if (dataCodecBridge() === null) {
+        return failedPreconditionError(
+          'Initialize A11 WASM before encoding A11 values.');
+      }
+      if (fastValidPort(this)) return okStatus();
+      const native = encodeNativeData('port', portToJsonFast(this));
       return isOk(native) ? okStatus() : native;
-} catch (error) {
+    } catch (error) {
       return invalidArgumentError('Invalid Port value.', [], error);
     }
   }
 
   /** Encode the concatenated MessagePack port record. */
   toMsgpack(): StatusOr<Uint8Array> {
-    const native = encodeNativeData('port', portToJson(this));
-    return native;
-}
+    if (fastValidPort(this)) {
+      const bin = encodeBinData('port', this);
+      if (bin !== null) return bin;
+    }
+    return encodeNativeData('port', portToJsonFast(this));
+  }
 
   /** Decode a concatenated MessagePack port record. */
   static fromMsgpack(bytes: Uint8Array): StatusOr<Port> {
+    const bin = decodeBinData<Port>('port', bytes);
+    if (bin !== null) return bin;
     const native = decodeNativeData('port', bytes);
-    return isOk(native) ? portFromJson(native) : native;
-}
+    return isOk(native) ? portFromTrustedJson(native) : native;
+  }
 }
 
 /** Action call identity, port mappings, and headers accepted on the wire. */
@@ -689,7 +744,8 @@ export class ActionMessage {
   /** Approximate encoded field and payload size. */
   get approxBytes(): number {
     let result = this.id.length + this.name.length + 8;
-    for (const port of [...this.inputs, ...this.outputs]) result += port.approxBytes;
+    for (let i = 0; i < this.inputs.length; i += 1) result += this.inputs[i]!.approxBytes;
+    for (let i = 0; i < this.outputs.length; i += 1) result += this.outputs[i]!.approxBytes;
     for (const [key, value] of this.headers) result += key.length + value.byteLength;
     return result;
   }
@@ -697,24 +753,34 @@ export class ActionMessage {
   /** Validate identity, port mappings, and headers. */
   validate(): Status {
     try {
-      const native = encodeNativeData('action_message', actionToJson(this));
+      if (dataCodecBridge() === null) {
+        return failedPreconditionError(
+          'Initialize A11 WASM before encoding A11 values.');
+      }
+      if (fastValidActionMessage(this)) return okStatus();
+      const native = encodeNativeData('action_message', actionToJsonFast(this));
       return isOk(native) ? okStatus() : native;
-} catch (error) {
+    } catch (error) {
       return invalidArgumentError('Invalid ActionMessage value.', [], error);
     }
   }
 
   /** Encode the concatenated MessagePack action record. */
   toMsgpack(): StatusOr<Uint8Array> {
-    const native = encodeNativeData('action_message', actionToJson(this));
-    return native;
-}
+    if (fastValidActionMessage(this)) {
+      const bin = encodeBinData('action_message', this);
+      if (bin !== null) return bin;
+    }
+    return encodeNativeData('action_message', actionToJsonFast(this));
+  }
 
   /** Decode a concatenated MessagePack action record. */
   static fromMsgpack(bytes: Uint8Array): StatusOr<ActionMessage> {
+    const bin = decodeBinData<ActionMessage>('action_message', bytes);
+    if (bin !== null) return bin;
     const native = decodeNativeData('action_message', bytes);
-    return isOk(native) ? actionFromJson(native) : native;
-}
+    return isOk(native) ? actionFromTrustedJson(native) : native;
+  }
 }
 
 /** Fragments, calls, and connection metadata batched into a WireMessage. */
@@ -774,9 +840,14 @@ export class WireMessage {
   /** Validate all fragments, calls, and headers. */
   validate(): Status {
     try {
-      const native = encodeNativeData('wire_message', wireMessageJsonUnchecked(this));
+      if (dataCodecBridge() === null) {
+        return failedPreconditionError(
+          'Initialize A11 WASM before encoding A11 values.');
+      }
+      if (fastValidWireMessage(this)) return okStatus();
+      const native = encodeNativeData('wire_message', wireMessageToJsonFast(this));
       return isOk(native) ? okStatus() : native;
-} catch (error) {
+    } catch (error) {
       return invalidArgumentError('Invalid WireMessage value.', [], error);
     }
   }
@@ -788,16 +859,20 @@ export class WireMessage {
 
   /** Encode the current concatenated MessagePack wire record. */
   toMsgpack(): StatusOr<Uint8Array> {
-    const native = encodeNativeData('wire_message', wireMessageJsonUnchecked(this));
-    return native;
-}
+    if (fastValidWireMessage(this)) {
+      const bin = encodeBinData('wire_message', this);
+      if (bin !== null) return bin;
+    }
+    return encodeNativeData('wire_message', wireMessageToJsonFast(this));
+  }
 
   /** Decode a concatenated MessagePack wire record. */
   static fromMsgpack(bytes: Uint8Array): StatusOr<WireMessage> {
+    const bin = decodeBinData<WireMessage>('wire_message', bytes);
+    if (bin !== null) return bin;
     const native = decodeNativeData('wire_message', bytes);
-    return isOk(native) ?
-      wireMessageFromJsonValueUnchecked(native) : native;
-}
+    return isOk(native) ? wireMessageFromTrustedJson(native) : native;
+  }
 
   /** Convert the message to its language-neutral JSON field map. */
   toJsonValue(): StatusOr<Record<string, unknown>> {
@@ -840,55 +915,6 @@ export function makeNullChunk(): Chunk {
   return new Chunk({ metadata: new ChunkMetadata({ mimetype: 'application/octet-stream' }) });
 }
 
-function metadataToJson(metadata: ChunkMetadata): Record<string, unknown> {
-  const result: Record<string, unknown> = { mimetype: metadata.mimetype };
-  if (metadata.timestamp !== null) result.timestamp = metadata.timestamp.toISOString();
-  if (metadata.attributes.size > 0) result.attributes = byteMapToJson(metadata.attributes);
-  return result;
-}
-
-function chunkToJson(chunk: Chunk): Record<string, unknown> {
-  const result: Record<string, unknown> = {};
-  if (chunk.metadata !== null) result.metadata = metadataToJson(chunk.metadata);
-  if (chunk.ref !== '') result.ref = chunk.ref;
-  result.data = base64Encode(chunk.data);
-  return result;
-}
-
-function nodeRefToJson(ref: NodeRef): Record<string, unknown> {
-  return {id: ref.id, ...(ref.offset === 0 ? {} : {offset: ref.offset}),
-    ...(ref.length === null ? {} : {length: ref.length}),
-    ...(ref.storage === null ? {} : {storage: ref.storage})};
-}
-
-function fragmentToJson(fragment: NodeFragment): Record<string, unknown> {
-  const result: Record<string, unknown> = {};
-  if (fragment.id !== '') result.id = fragment.id;
-  result.data = fragment.data instanceof Chunk
-    ? chunkToJson(fragment.data)
-    : nodeRefToJson(fragment.data);
-  if (fragment.seq !== null) result.seq = fragment.seq;
-  if (fragment.continued) result.continued = true;
-  return result;
-}
-
-function portToJson(port: Port): Record<string, unknown> {
-  return {
-    ...(port.name === '' ? {} : { name: port.name }),
-    ...(port.id === '' ? {} : { id: port.id }),
-  };
-}
-
-function actionToJson(action: ActionMessage): Record<string, unknown> {
-  return {
-    id: action.id,
-    name: action.name,
-    ...(action.inputs.length === 0 ? {} : { inputs: action.inputs.map(portToJson) }),
-    ...(action.outputs.length === 0 ? {} : { outputs: action.outputs.map(portToJson) }),
-    ...(action.headers.size === 0 ? {} : { headers: byteMapToJson(action.headers) }),
-  };
-}
-
 /** Convert a WireMessage into the interoperable JSON object representation. */
 export function wireMessageToJsonValue(
   message: WireMessage,
@@ -899,161 +925,38 @@ export function wireMessageToJsonValue(
     }
     const validation = message.validate();
     if (!isOk(validation)) return validation;
-    return wireMessageJsonUnchecked(message);
+    return wireMessageToJsonFast(message);
   } catch (error) {
     return statusFromUnknown(error, 'Serializing WireMessage JSON value raised.');
   }
 }
 
-function wireMessageJsonUnchecked(message: WireMessage): Record<string, unknown> {
-  return {
-    ...(message.nodeFragments.length === 0 ? {} : { node_fragments: message.nodeFragments.map(fragmentToJson) }),
-    ...(message.actions.length === 0 ? {} : { actions: message.actions.map(actionToJson) }),
-    ...(message.headers.size === 0 ? {} : { headers: byteMapToJson(message.headers) }),
-  };
-}
-
-function metadataFromJson(value: unknown): StatusOr<ChunkMetadata> {
-  const object = asRecord(value, 'ChunkMetadata');
-  if (!isOk(object)) return object;
-  const mimetype = object.mimetype === undefined ? '' : asString(object.mimetype, 'ChunkMetadata.mimetype');
-  if (!isOk(mimetype)) return mimetype;
-  let timestamp: Date | null = null;
-  if (object.timestamp !== undefined && object.timestamp !== null) {
-    if (typeof object.timestamp !== 'string') return invalidArgumentError('ChunkMetadata.timestamp must be an RFC 3339 string or null.');
-    timestamp = new Date(object.timestamp);
-    if (!isValidDate(timestamp)) return invalidArgumentError('Invalid ChunkMetadata.timestamp.');
-  }
-  const attributes = byteMapFromJson(object.attributes, 'ChunkMetadata.attributes');
-  if (!isOk(attributes)) return attributes;
-  return ChunkMetadata.create({ mimetype, timestamp, attributes });
-}
-
-function chunkFromJson(value: unknown): StatusOr<Chunk> {
-  const object = asRecord(value, 'Chunk');
-  if (!isOk(object)) return object;
-  let metadata: ChunkMetadata | null = null;
-  if (object.metadata !== undefined && object.metadata !== null) {
-    const decoded = metadataFromJson(object.metadata);
-    if (!isOk(decoded)) return decoded;
-    metadata = decoded;
-  }
-  const ref = object.ref === undefined ? '' : asString(object.ref, 'Chunk.ref');
-  if (!isOk(ref)) return ref;
-  let data: Uint8Array = new Uint8Array();
-  if (object.data !== undefined) {
-    if (typeof object.data !== 'string') return invalidArgumentError('Chunk.data must be a base64 string.');
-    const decoded = base64Decode(object.data);
-    if (!isOk(decoded)) return decoded;
-    data = decoded;
-  }
-  return Chunk.create({ metadata, ref, data });
-}
-
-function nodeRefFromJson(value: Record<string, unknown>): StatusOr<NodeRef> {
-  const id = value.id === undefined ? '' : asString(value.id, 'NodeRef.id');
-  if (!isOk(id)) return id;
-  const offset = value.offset === undefined ? 0 : asUnsigned(value.offset, 'NodeRef.offset', UINT32_MAX);
-  if (!isOk(offset)) return offset;
-  let length: number | null = null;
-  if (value.length !== undefined && value.length !== null) {
-    const decoded = asUnsigned(value.length, 'NodeRef.length', UINT32_RANGE);
-    if (!isOk(decoded)) return decoded;
-    length = decoded;
-  }
-  const storage = value.storage === undefined || value.storage === null
-    ? null : storageIdentityFromValue(value.storage);
-  if (!isOk(storage)) return storage;
-  return NodeRef.create({ id, offset, length, storage });
-}
-
-function fragmentFromJson(value: unknown): StatusOr<NodeFragment> {
-  const object = asRecord(value, 'NodeFragment');
-  if (!isOk(object)) return object;
-  const id = object.id === undefined ? '' : asString(object.id, 'NodeFragment.id');
-  if (!isOk(id)) return id;
-  const dataObject = asRecord(object.data, 'NodeFragment.data');
-  if (!isOk(dataObject)) return dataObject;
-  const isNodeRef = dataObject.id !== undefined && dataObject.data === undefined && dataObject.ref === undefined && dataObject.metadata === undefined;
-  const data = isNodeRef ? nodeRefFromJson(dataObject) : chunkFromJson(dataObject);
-  if (!isOk(data)) return data;
-  let seq: number | null = null;
-  if (object.seq !== undefined && object.seq !== null) {
-    const decoded = asUnsigned(object.seq, 'NodeFragment.seq', UINT32_MAX);
-    if (!isOk(decoded)) return decoded;
-    seq = decoded;
-  }
-  if (object.continued !== undefined && typeof object.continued !== 'boolean') {
-    return invalidArgumentError('NodeFragment.continued must be a boolean.');
-  }
-  return NodeFragment.create({ id, data, seq, continued: object.continued as boolean | undefined });
-}
-
-function portFromJson(value: unknown): StatusOr<Port> {
-  const object = asRecord(value, 'Port');
-  if (!isOk(object)) return object;
-  const name = object.name === undefined ? '' : asString(object.name, 'Port.name');
-  if (!isOk(name)) return name;
-  const id = object.id === undefined ? '' : asString(object.id, 'Port.id');
-  return isOk(id) ? Port.create(name, id) : id;
-}
-
-function actionFromJson(value: unknown): StatusOr<ActionMessage> {
-  const object = asRecord(value, 'ActionMessage');
-  if (!isOk(object)) return object;
-  const id = object.id === undefined ? '' : asString(object.id, 'ActionMessage.id');
-  if (!isOk(id)) return id;
-  const name = object.name === undefined ? '' : asString(object.name, 'ActionMessage.name');
-  if (!isOk(name)) return name;
-  const ports: [Port[], Port[]] = [[], []];
-  for (const [index, field] of [[0, 'inputs'], [1, 'outputs']] as const) {
-    const raw = object[field];
-    if (raw === undefined) continue;
-    if (!Array.isArray(raw)) return invalidArgumentError(`ActionMessage.${field} must be an array.`);
-    for (const item of raw) {
-      const port = portFromJson(item);
-      if (!isOk(port)) return port;
-      ports[index].push(port);
-    }
-  }
-  const headers = byteMapFromJson(object.headers, 'ActionMessage.headers');
-  if (!isOk(headers)) return headers;
-  return ActionMessage.create({ id, name, inputs: ports[0], outputs: ports[1], headers });
-}
-
 /** Validate and build a WireMessage from its decoded JSON representation. */
 export function wireMessageFromJsonValue(value: unknown): StatusOr<WireMessage> {
   try {
-    return wireMessageFromJsonValueUnchecked(value);
+    const decoded = wireMessageFromTrustedJson(value, false);
+    if (!isOk(decoded)) return decoded;
+    const status = decoded.validate();
+    return isOk(status) ? decoded : status;
   } catch (error) {
     return invalidArgumentError('Invalid WireMessage JSON value.', [], error);
   }
 }
 
-function wireMessageFromJsonValueUnchecked(
-  value: unknown,
-): StatusOr<WireMessage> {
-  const object = asRecord(value, 'WireMessage');
-  if (!isOk(object)) return object;
-  const fragments: NodeFragment[] = [];
-  const actions: ActionMessage[] = [];
-  if (object.node_fragments !== undefined) {
-    if (!Array.isArray(object.node_fragments)) return invalidArgumentError('WireMessage.node_fragments must be an array.');
-    for (const item of object.node_fragments) {
-      const fragment = fragmentFromJson(item);
-      if (!isOk(fragment)) return fragment;
-      fragments.push(fragment);
-    }
-  }
-  if (object.actions !== undefined) {
-    if (!Array.isArray(object.actions)) return invalidArgumentError('WireMessage.actions must be an array.');
-    for (const item of object.actions) {
-      const action = actionFromJson(item);
-      if (!isOk(action)) return action;
-      actions.push(action);
-    }
-  }
-  const headers = byteMapFromJson(object.headers, 'WireMessage.headers');
-  if (!isOk(headers)) return headers;
-  return WireMessage.create({ nodeFragments: fragments, actions, headers });
-}
+registerDataPrototypes({
+  ChunkMetadataProto: ChunkMetadata.prototype,
+  ChunkProto: Chunk.prototype,
+  NodeRefProto: NodeRef.prototype,
+  NodeFragmentProto: NodeFragment.prototype,
+  PortProto: Port.prototype,
+  ActionMessageProto: ActionMessage.prototype,
+  WireMessageProto: WireMessage.prototype,
+  ChunkMetadataCtor: ChunkMetadata,
+  ChunkCtor: Chunk,
+  NodeRefCtor: NodeRef,
+  NodeFragmentCtor: NodeFragment,
+  PortCtor: Port,
+  ActionMessageCtor: ActionMessage,
+  WireMessageCtor: WireMessage,
+  storageIdentityFromValue,
+});

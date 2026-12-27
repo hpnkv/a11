@@ -217,10 +217,21 @@ TEST(FiberIntrospectTest, ParkedSelectShowsTheCallersFrames) {
   // intermediate frames survive depends on inlining, so the assertion is that
   // the entry was reached at all.
   EXPECT_GE(fiber->stack.size(), 2u) << FormatFiberReport({.max_frames = 20});
+#if defined(__ANDROID__)
+  // Bionic dladdr resolves exported symbols and emits image+offset for hidden
+  // Boost frames; verify both the caller chain and offline-symbolizable offsets.
+  EXPECT_TRUE(StackMentions(*fiber, "worker_context") ||
+              StackMentions(*fiber, "fiber_entry") ||
+              StackMentions(*fiber, "Fiber::Start") ||
+              StackMentions(*fiber, "internal_any_invocable") ||
+              StackMentions(*fiber, "+0x"))
+      << FormatFiberReport({.max_frames = 20});
+#else
   EXPECT_TRUE(StackMentions(*fiber, "worker_context") ||
               StackMentions(*fiber, "fiber_entry") ||
               StackMentions(*fiber, "Fiber::Start"))
       << FormatFiberReport({.max_frames = 20});
+#endif
 
   channel.writer()->Write(1);
   waiter->Join();

@@ -26,6 +26,9 @@ if(NOT A11_DEPS_PREFIX)
   set(A11_DEPS_PREFIX "${CMAKE_CURRENT_BINARY_DIR}/_deps/a11-prefix")
 endif()
 get_filename_component(A11_DEPS_PREFIX "${A11_DEPS_PREFIX}" ABSOLUTE)
+if(A11_TARGET_MOBILE)
+  list(PREPEND CMAKE_FIND_ROOT_PATH "${A11_DEPS_PREFIX}")
+endif()
 option(A11_BUNDLE_DEPENDENCIES "Install the managed static dependency prefix"
        ${A11_IS_TOP_LEVEL})
 set(A11_DEPS_JOBS
@@ -49,6 +52,7 @@ foreach(
         WHISPER
         LIBDATACHANNEL
         MIMALLOC
+        ZSTD
         PYBIND11
         GTEST)
   option(A11_USE_SYSTEM_${dependency}
@@ -81,10 +85,15 @@ macro(a11_find_package key package)
       endif()
     endif()
     set(_a11_saved_prefix_path "${CMAKE_PREFIX_PATH}")
+    set(_a11_saved_root_path "${CMAKE_FIND_ROOT_PATH}")
     list(PREPEND CMAKE_PREFIX_PATH "${A11_DEPS_PREFIX}")
-    find_package(${package} ${ARGN} NO_DEFAULT_PATH PATHS "${A11_DEPS_PREFIX}")
+    list(PREPEND CMAKE_FIND_ROOT_PATH "${A11_DEPS_PREFIX}")
+    find_package(${package} ${ARGN} NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH
+                 PATHS "${A11_DEPS_PREFIX}")
     set(CMAKE_PREFIX_PATH "${_a11_saved_prefix_path}")
+    set(CMAKE_FIND_ROOT_PATH "${_a11_saved_root_path}")
     unset(_a11_saved_prefix_path)
+    unset(_a11_saved_root_path)
   endif()
   set(_A11_LAST_SYSTEM_${key}
       "${A11_USE_SYSTEM_${key}}"
@@ -129,7 +138,7 @@ endfunction()
 if(NOT A11_FIBER_SPINLOCK)
   if(DEFINED ENV{A11_FIBER_SPINLOCK})
     set(A11_FIBER_SPINLOCK "$ENV{A11_FIBER_SPINLOCK}")
-  elseif(APPLE AND NOT A11_USE_SYSTEM_BOOST)
+  elseif((A11_TARGET_MACOS OR A11_TARGET_IOS) AND NOT A11_USE_SYSTEM_BOOST)
     set(A11_FIBER_SPINLOCK BOOST_FIBERS_SPINLOCK_TTAS_ADAPTIVE_FUTEX)
   else()
     set(A11_FIBER_SPINLOCK BOOST_FIBERS_SPINLOCK_TTAS)
@@ -198,14 +207,18 @@ if(A11_BUILD_REDIS AND NOT A11_USE_SYSTEM_HIREDIS)
   list(APPEND _a11_managed_components hiredis)
 endif()
 if(A11_BUILD_AUDIO)
-  if(NOT A11_USE_SYSTEM_PORTAUDIO)
+  if(NOT A11_TARGET_MOBILE AND NOT A11_USE_SYSTEM_PORTAUDIO)
     list(APPEND _a11_managed_components alsa portaudio)
   endif()
   if(NOT A11_USE_SYSTEM_WHISPER)
     list(APPEND _a11_managed_components whisper)
   endif()
 endif()
+if(A11_TARGET_MOBILE AND NOT A11_USE_SYSTEM_ZSTD)
+  list(APPEND _a11_managed_components zstd)
+endif()
 if(NOT A11_SANITIZE
+   AND NOT A11_TARGET_MOBILE
    AND A11_ALLOCATOR MATCHES "^(auto|mimalloc)$"
    AND NOT A11_USE_SYSTEM_MIMALLOC)
   list(APPEND _a11_managed_components mimalloc)
@@ -227,7 +240,50 @@ if(_a11_managed_components)
   if(NOT A11_FETCH_MISSING_DEPS)
     set(_a11_no_download ON)
   endif()
-  if(WIN32)
+  if(A11_TARGET_MOBILE)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+      "${CMAKE_CURRENT_LIST_DIR}/../../scripts/bootstrap_mobile_deps.sh"
+      "${CMAKE_CURRENT_LIST_DIR}/../../scripts/relocate_cmake_prefix.cmake"
+      "${CMAKE_CURRENT_LIST_DIR}/../../scripts/patches/boost-fiber-macos-futex.patch")
+    if(A11_TARGET_IOS)
+      if(CMAKE_OSX_SYSROOT MATCHES "Simulator|iphonesimulator")
+        set(_a11_mobile_target "ios-sim-arm64")
+      else()
+        set(_a11_mobile_target "ios-arm64")
+      endif()
+      set(_a11_mobile_min_os "${CMAKE_OSX_DEPLOYMENT_TARGET}")
+      set(_a11_mobile_ndk "")
+      set(_a11_mobile_stl "")
+    else()
+      set(_a11_mobile_target "android-${ANDROID_ABI}")
+      string(REGEX REPLACE "^android-" "" _a11_mobile_min_os "${ANDROID_PLATFORM}")
+      if(NOT _a11_mobile_min_os)
+        set(_a11_mobile_min_os "28")
+      endif()
+      set(_a11_mobile_ndk "${ANDROID_NDK}")
+      if(NOT _a11_mobile_ndk AND DEFINED ENV{ANDROID_NDK_HOME})
+        set(_a11_mobile_ndk "$ENV{ANDROID_NDK_HOME}")
+      endif()
+      set(_a11_mobile_stl "${ANDROID_STL}")
+      if(NOT _a11_mobile_stl)
+        set(_a11_mobile_stl "c++_static")
+      endif()
+    endif()
+    execute_process(
+      COMMAND
+        "${CMAKE_COMMAND}" -E env
+        "A11_DEPS_PREFIX=${A11_DEPS_PREFIX}"
+        "A11_MOBILE_TARGET=${_a11_mobile_target}"
+        "A11_MOBILE_MIN_OS=${_a11_mobile_min_os}"
+        "A11_ANDROID_NDK=${_a11_mobile_ndk}"
+        "A11_ANDROID_STL=${_a11_mobile_stl}"
+        "A11_DEPS_COMPONENTS=${_a11_components}"
+        "A11_DEPS_JOBS=${A11_DEPS_JOBS}"
+        "A11_DEPS_NO_DOWNLOAD=${_a11_no_download}"
+        "A11_FIBER_SPINLOCK=${A11_FIBER_SPINLOCK}"
+        bash "${CMAKE_CURRENT_LIST_DIR}/../../scripts/bootstrap_mobile_deps.sh"
+      COMMAND_ERROR_IS_FATAL ANY)
+  elseif(WIN32)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
       "${CMAKE_CURRENT_LIST_DIR}/../../scripts/bootstrap_windows_deps.ps1"
       "${CMAKE_CURRENT_LIST_DIR}/../../scripts/relocate_cmake_prefix.cmake"
@@ -423,7 +479,50 @@ endforeach()
 if(NOT A11_USE_SYSTEM_OPENSSL)
   set(OPENSSL_ROOT_DIR "${A11_DEPS_PREFIX}")
   set(OPENSSL_INCLUDE_DIR "${A11_DEPS_PREFIX}/include")
-  if(WIN32)
+  if(A11_TARGET_MOBILE)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+      "${CMAKE_CURRENT_LIST_DIR}/../../scripts/bootstrap_mobile_deps.sh"
+      "${CMAKE_CURRENT_LIST_DIR}/../../scripts/relocate_cmake_prefix.cmake"
+      "${CMAKE_CURRENT_LIST_DIR}/../../scripts/patches/boost-fiber-macos-futex.patch")
+    if(A11_TARGET_IOS)
+      if(CMAKE_OSX_SYSROOT MATCHES "Simulator|iphonesimulator")
+        set(_a11_mobile_target "ios-sim-arm64")
+      else()
+        set(_a11_mobile_target "ios-arm64")
+      endif()
+      set(_a11_mobile_min_os "${CMAKE_OSX_DEPLOYMENT_TARGET}")
+      set(_a11_mobile_ndk "")
+      set(_a11_mobile_stl "")
+    else()
+      set(_a11_mobile_target "android-${ANDROID_ABI}")
+      string(REGEX REPLACE "^android-" "" _a11_mobile_min_os "${ANDROID_PLATFORM}")
+      if(NOT _a11_mobile_min_os)
+        set(_a11_mobile_min_os "28")
+      endif()
+      set(_a11_mobile_ndk "${ANDROID_NDK}")
+      if(NOT _a11_mobile_ndk AND DEFINED ENV{ANDROID_NDK_HOME})
+        set(_a11_mobile_ndk "$ENV{ANDROID_NDK_HOME}")
+      endif()
+      set(_a11_mobile_stl "${ANDROID_STL}")
+      if(NOT _a11_mobile_stl)
+        set(_a11_mobile_stl "c++_static")
+      endif()
+    endif()
+    execute_process(
+      COMMAND
+        "${CMAKE_COMMAND}" -E env
+        "A11_DEPS_PREFIX=${A11_DEPS_PREFIX}"
+        "A11_MOBILE_TARGET=${_a11_mobile_target}"
+        "A11_MOBILE_MIN_OS=${_a11_mobile_min_os}"
+        "A11_ANDROID_NDK=${_a11_mobile_ndk}"
+        "A11_ANDROID_STL=${_a11_mobile_stl}"
+        "A11_DEPS_COMPONENTS=${_a11_components}"
+        "A11_DEPS_JOBS=${A11_DEPS_JOBS}"
+        "A11_DEPS_NO_DOWNLOAD=${_a11_no_download}"
+        "A11_FIBER_SPINLOCK=${A11_FIBER_SPINLOCK}"
+        bash "${CMAKE_CURRENT_LIST_DIR}/../../scripts/bootstrap_mobile_deps.sh"
+      COMMAND_ERROR_IS_FATAL ANY)
+  elseif(WIN32)
     set(OPENSSL_SSL_LIBRARY "${A11_DEPS_PREFIX}/lib/libssl.lib")
     set(OPENSSL_CRYPTO_LIBRARY "${A11_DEPS_PREFIX}/lib/libcrypto.lib")
     # FindOpenSSL's GNU-driver Windows branch uses these legacy inputs.
@@ -471,19 +570,21 @@ if(A11_BUILD_REDIS)
   a11_require_managed_targets(HIREDIS hiredis::hiredis)
 endif()
 if(A11_BUILD_AUDIO)
-  a11_find_package(PORTAUDIO portaudio CONFIG REQUIRED)
-  if(TARGET PortAudio::portaudio)
-    set(A11_PORTAUDIO_TARGET PortAudio::portaudio)
-  elseif(TARGET portaudio_static)
-    set(A11_PORTAUDIO_TARGET portaudio_static)
-  elseif(TARGET portaudio)
-    set(A11_PORTAUDIO_TARGET portaudio)
-  else()
-    message(FATAL_ERROR "PortAudio package has no supported target")
+  if(NOT A11_TARGET_MOBILE)
+    a11_find_package(PORTAUDIO portaudio CONFIG REQUIRED)
+    if(TARGET PortAudio::portaudio)
+      set(A11_PORTAUDIO_TARGET PortAudio::portaudio)
+    elseif(TARGET portaudio_static)
+      set(A11_PORTAUDIO_TARGET portaudio_static)
+    elseif(TARGET portaudio)
+      set(A11_PORTAUDIO_TARGET portaudio)
+    else()
+      message(FATAL_ERROR "PortAudio package has no supported target")
+    endif()
+    set(A11_PORTAUDIO_INSTALL_TARGET "${A11_PORTAUDIO_TARGET}")
+    a11_require_static_target(${A11_PORTAUDIO_TARGET})
+    a11_require_managed_targets(PORTAUDIO ${A11_PORTAUDIO_TARGET})
   endif()
-  set(A11_PORTAUDIO_INSTALL_TARGET "${A11_PORTAUDIO_TARGET}")
-  a11_require_static_target(${A11_PORTAUDIO_TARGET})
-  a11_require_managed_targets(PORTAUDIO ${A11_PORTAUDIO_TARGET})
   a11_find_package(WHISPER whisper CONFIG REQUIRED)
   a11_require_static_target(whisper)
   a11_require_managed_targets(WHISPER whisper)

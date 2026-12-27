@@ -15,6 +15,9 @@
 #ifndef A11_WASM_NATIVE_OBJECTS_H_
 #define A11_WASM_NATIVE_OBJECTS_H_
 
+#include <atomic>
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -68,11 +71,22 @@ struct NativeGraph {
   absl::flat_hash_map<std::string,
                       std::shared_ptr<net::WireStreamWithRecv>>
       channel_receivers ABSL_GUARDED_BY(mu);
+  std::atomic<std::uint32_t> next_bin_op_key{1};
+  absl::flat_hash_map<std::uint32_t, std::function<void()>>
+      pending_bin_ops ABSL_GUARDED_BY(mu);
+  // 1-indexed fast handle table for AsyncNode/ChunkStore hot operations.
+  std::vector<std::shared_ptr<nodes::AsyncNode>> node_handles
+      ABSL_GUARDED_BY(mu);
+  std::vector<std::uint32_t> free_node_handles ABSL_GUARDED_BY(mu);
+  absl::flat_hash_map<std::string, std::vector<std::uint32_t>>
+      action_node_handles ABSL_GUARDED_BY(mu);
 };
 
 struct NativeObjects {
   std::shared_ptr<NativeGraph> graph;
 };
+
+absl::Status EnsureGraphInitialized(const std::shared_ptr<NativeGraph>& graph);
 
 absl::Status RegisterHostAction(actions::ActionRegistry& registry,
                                 actions::ActionSchema schema,

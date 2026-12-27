@@ -32,6 +32,7 @@
  */
 
 #include "a11/actions/action.h"
+#include "a11/c_api/a11_c_api.h"
 #include "a11/actions/authorization.h"
 #include "a11/actions/dispatch.h"
 #include "a11/actions/log.h"

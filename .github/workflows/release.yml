@@ -40,6 +40,10 @@ on:
       reuse_macos_release:
         description: Optional release tag supplying audited macOS wheels and SDK
         type: string
+      include_mobile:
+        description: Also build, validate, and attach mobile SDK/XCFramework/AAR artifacts
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -245,14 +249,24 @@ jobs:
       release_ref: ${{ needs.validate.outputs.source_sha }}
       package: true
 
+  mobile:
+    needs: validate
+    if: ${{ inputs.include_mobile }}
+    uses: ./.github/workflows/mobile.yml
+    with:
+      release_ref: ${{ needs.validate.outputs.source_sha }}
+      package: true
+
   publish:
-    needs: [validate, wheels, sdist, cpp-archive, windows]
+    needs: [validate, wheels, sdist, cpp-archive, windows, mobile]
     if: >-
       ${{ always() && needs.validate.result == 'success' &&
           needs.wheels.result == 'success' &&
           needs.cpp-archive.result == 'success' &&
           (needs.windows.result == 'success' ||
            (inputs.reuse_windows_run && needs.windows.result == 'skipped')) &&
+          (needs.mobile.result == 'success' ||
+           (!inputs.include_mobile && needs.mobile.result == 'skipped')) &&
           (needs.sdist.result == 'success' ||
            (inputs.reuse_linux_run && needs.sdist.result == 'skipped')) }}
     runs-on: ubuntu-latest
@@ -377,12 +391,25 @@ jobs:
           gh release download "$A11_REUSE_MACOS_RELEASE" \
             --pattern "a11-cpp-${A11_RELEASE_VERSION}-macos-arm64.tar.gz" \
             --dir release-assets
+      - name: Download mobile release assets
+        if: inputs.include_mobile
+        uses: actions/download-artifact@v4
+        with:
+          pattern: mobile-*
+          path: mobile-assets
+          merge-multiple: true
       - name: Require complete release artifacts
         env:
           A11_RELEASE_VERSION: ${{ needs.validate.outputs.version }}
         run: |
-          python3 scripts/check_release_artifacts.py \
-            --version "$A11_RELEASE_VERSION" --dist dist --sdk release-assets
+          if [[ "${{ inputs.include_mobile }}" == "true" ]]; then
+            python3 scripts/check_release_artifacts.py \
+              --version "$A11_RELEASE_VERSION" --dist dist --sdk release-assets \
+              --mobile mobile-assets
+          else
+            python3 scripts/check_release_artifacts.py \
+              --version "$A11_RELEASE_VERSION" --dist dist --sdk release-assets
+          fi
       - name: Bind release tag to the validated source
         env:
           GH_TOKEN: ${{ github.token }}
@@ -405,9 +432,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          extra_assets=()
+          if [[ -d mobile-assets ]]; then
+            extra_assets=(mobile-assets/*)
+          fi
           if gh release view "$A11_RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$A11_RELEASE_TAG" dist/* release-assets/* --clobber
+            gh release upload "$A11_RELEASE_TAG" dist/* release-assets/* "${extra_assets[@]}" --clobber
             gh release edit "$A11_RELEASE_TAG" --draft=false --latest
           else
-            gh release create "$A11_RELEASE_TAG" dist/* release-assets/* --generate-notes --verify-tag
+            gh release create "$A11_RELEASE_TAG" dist/* release-assets/* "${extra_assets[@]}" --generate-notes --verify-tag
           fi

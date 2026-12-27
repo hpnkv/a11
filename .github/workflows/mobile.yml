@@ -1,0 +1,231 @@
+# Copyright 2026 The A11 Authors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Mobile
+
+on:
+  pull_request:
+    paths:
+      - 'Package.swift'
+      - 'cpp/**'
+      - 'swift/**'
+      - 'kotlin/**'
+      - 'android/**'
+      - 'a11/allocator.py'
+      - 'a11/gateway/config.py'
+      - 'a11/net/wire_stream.py'
+      - 'CMakeLists.txt'
+      - 'CMakePresets.json'
+      - 'scripts/bootstrap_mobile_deps.sh'
+      - 'scripts/package_ios_xcframework.sh'
+      - 'scripts/audit_wheel.py'
+      - 'scripts/build_wheels.py'
+      - 'scripts/check_release_artifacts.py'
+      - '.github/workflows/mobile.yml'
+      - '.github/workflows/release.yml'
+  workflow_dispatch:
+    inputs:
+      package:
+        description: Package mobile C++ SDKs, XCFramework, and Android AAR
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      release_ref:
+        type: string
+        required: true
+      package:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  ios:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_ref || github.ref }}
+      - name: Cache iOS dependency prefixes
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/a11-deps/ios-arm64
+            ~/.cache/a11-deps/ios-sim-arm64
+          key: ios-deps-${{ hashFiles('scripts/bootstrap_mobile_deps.sh', 'scripts/patches/**') }}
+      - name: Build iOS dependency prefixes
+        run: |
+          scripts/bootstrap_mobile_deps.sh ios-sim-arm64
+          scripts/bootstrap_mobile_deps.sh ios-arm64
+      - name: Configure and build iOS arm64 and Simulator SDKs
+        run: |
+          cmake --preset ios-sim-arm64-release
+          cmake --build --preset ios-sim-arm64-release --parallel 4
+          cmake --install cmake-build-ios-sim-arm64-release --prefix "$RUNNER_TEMP/a11-cpp-ios-sim-arm64"
+          cmake --preset ios-arm64-release
+          cmake --build --preset ios-arm64-release --parallel 4
+          cmake --install cmake-build-ios-arm64-release --prefix "$RUNNER_TEMP/a11-cpp-ios-arm64"
+      - name: Audit iOS Mach-O binaries
+        run: |
+          for lib in "$RUNNER_TEMP/a11-cpp-ios-arm64/lib/liba11_c_api.a" \
+                     "$RUNNER_TEMP/a11-cpp-ios-sim-arm64/lib/liba11_c_api.a"; do
+            if nm -u "$lib" 2>/dev/null | grep -E "_sendmsg_x|_recvmsg_x"; then
+              echo "Forbidden private socket symbol in $lib"
+              exit 1
+            fi
+          done
+      - name: Package A11C.xcframework and typecheck Swift 6 overlay
+        run: |
+          scripts/package_ios_xcframework.sh \
+            --sim-prefix "$RUNNER_TEMP/a11-cpp-ios-sim-arm64" \
+            --dev-prefix "$RUNNER_TEMP/a11-cpp-ios-arm64" \
+            --output "$RUNNER_TEMP/xcframework/A11C.xcframework"
+          for sdk in iphoneos iphonesimulator; do
+            target="arm64-apple-ios17.4"
+            if [[ "$sdk" == "iphonesimulator" ]]; then
+              target="arm64-apple-ios17.4-simulator"
+            fi
+            xcrun --sdk "$sdk" swiftc -typecheck -swift-version 6 \
+              -strict-concurrency=complete -target "$target" \
+              -I "$PWD/swift/Sources/A11C/include" \
+              -I "$PWD/cpp" \
+              -Xcc -DA11_C_API_WITH_RUNTIME=1 \
+              swift/Sources/A11/*.swift
+          done
+      - name: Run relocated CMake consumer smoke test
+        run: |
+          work="$(mktemp -d "${RUNNER_TEMP}/a11 smoke δοκιμή.XXXXXX")"
+          cp -R "$RUNNER_TEMP/a11-cpp-ios-sim-arm64" "$work/prefix"
+          mkdir -p "$work/app"
+          cat > "$work/app/CMakeLists.txt" <<'EOF'
+          cmake_minimum_required(VERSION 3.28)
+          project(a11_ios_smoke LANGUAGES C CXX)
+          find_package(a11 CONFIG REQUIRED COMPONENTS core c_api)
+          add_executable(smoke main.c)
+          target_link_libraries(smoke PRIVATE a11::c_api)
+          EOF
+          cat > "$work/app/main.c" <<'EOF'
+          #include "a11/c_api/a11_c_api.h"
+          int main(void) {
+            a11_abi_info_t info;
+            a11_query_abi_info(&info);
+            return info.abi_major == A11_C_ABI_MAJOR ? 0 : 1;
+          }
+          EOF
+          env -u CMAKE_PREFIX_PATH -u OPENSSL_ROOT_DIR -u PKG_CONFIG_PATH \
+            cmake -S "$work/app" -B "$work/build" -G Ninja \
+              -DCMAKE_MAKE_PROGRAM="$(which ninja)" \
+              -DCMAKE_C_COMPILER="$(xcrun -f clang)" \
+              -DCMAKE_CXX_COMPILER="$(xcrun -f clang++)" \
+              -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_SYSTEM_PROCESSOR=arm64 \
+              -DCMAKE_OSX_SYSROOT=iphonesimulator -DCMAKE_OSX_ARCHITECTURES=arm64 \
+              -DCMAKE_OSX_DEPLOYMENT_TARGET=17.4 \
+              -DCMAKE_PREFIX_PATH="$work/prefix" \
+              -DCMAKE_FIND_ROOT_PATH="$work/prefix" \
+              -DCMAKE_FIND_USE_SYSTEM_ENVIRONMENT_PATH=OFF
+          cmake --build "$work/build" --parallel 4
+      - name: Archive iOS release artifacts
+        if: inputs.package
+        run: |
+          version="$(cat VERSION)"
+          mkdir -p "$RUNNER_TEMP/mobile-out"
+          tar -C "$RUNNER_TEMP/a11-cpp-ios-arm64" -czf \
+            "$RUNNER_TEMP/mobile-out/a11-cpp-${version}-ios-arm64.tar.gz" .
+          tar -C "$RUNNER_TEMP/a11-cpp-ios-sim-arm64" -czf \
+            "$RUNNER_TEMP/mobile-out/a11-cpp-${version}-ios-sim-arm64.tar.gz" .
+          ditto -c -k --sequesterRsrc --keepParent \
+            "$RUNNER_TEMP/xcframework/A11C.xcframework" \
+            "$RUNNER_TEMP/mobile-out/A11C-${version}.xcframework.zip"
+      - uses: actions/upload-artifact@v4
+        if: inputs.package
+        with:
+          name: mobile-ios
+          path: ${{ runner.temp }}/mobile-out/*
+          if-no-files-found: error
+
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_ref || github.ref }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install Android NDK r28c and Ninja
+        run: |
+          sudo apt-get update && sudo apt-get install -y ninja-build cmake
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \
+            "ndk;28.2.13676358" "platforms;android-36" "build-tools;36.0.0"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/28.2.13676358" >> "$GITHUB_ENV"
+      - name: Cache Android dependency prefixes
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/a11-deps/android-arm64-v8a
+            ~/.cache/a11-deps/android-x86_64
+          key: android-deps-${{ hashFiles('scripts/bootstrap_mobile_deps.sh', 'scripts/patches/**') }}
+      - name: Build Android dependency prefixes
+        run: |
+          scripts/bootstrap_mobile_deps.sh android-arm64-v8a
+          scripts/bootstrap_mobile_deps.sh android-x86_64
+      - name: Build Android C++ SDKs and JNI shared libraries
+        run: |
+          for abi in arm64-v8a x86_64; do
+            cmake --preset "android-${abi}-release"
+            cmake --build --preset "android-${abi}-release" --parallel 4
+            cmake --install "cmake-build-android-${abi}-release" \
+              --prefix "$RUNNER_TEMP/a11-cpp-android-${abi}"
+            mkdir -p "android/build/staged-jniLibs/${abi}"
+            cp "cmake-build-android-${abi}-release/cpp/liba11_jvm.so" \
+              "android/build/staged-jniLibs/${abi}/liba11_jvm.so"
+          done
+      - name: Audit Android ELF alignment, DT_NEEDED, and symbol exports
+        run: |
+          READELF="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          for abi in arm64-v8a x86_64; do
+            SO="android/build/staged-jniLibs/${abi}/liba11_jvm.so"
+            "$READELF" -lW "$SO" | awk '$1=="LOAD" { if (strtonum($NF) < 16384) exit 1 }'
+            if "$READELF" -d "$SO" | grep -q "libc++_shared.so"; then
+              echo "Unexpected libc++_shared.so in $SO"
+              exit 1
+            fi
+          done
+      - name: Assemble Android AAR and verify 16 KiB zipalign
+        run: |
+          ./gradlew -p android assembleRelease assembleDebugAndroidTest
+          APK="$(find android/build/outputs/apk/androidTest -name '*.apk' | head -n 1)"
+          "${ANDROID_HOME}/build-tools/36.0.0/zipalign" -c -P 16 -v 4 "$APK"
+      - name: Archive Android release artifacts
+        if: inputs.package
+        run: |
+          version="$(cat VERSION)"
+          mkdir -p "$RUNNER_TEMP/mobile-out"
+          tar -C "$RUNNER_TEMP/a11-cpp-android-arm64-v8a" -czf \
+            "$RUNNER_TEMP/mobile-out/a11-cpp-${version}-android-arm64-v8a.tar.gz" .
+          tar -C "$RUNNER_TEMP/a11-cpp-android-x86_64" -czf \
+            "$RUNNER_TEMP/mobile-out/a11-cpp-${version}-android-x86_64.tar.gz" .
+          AAR="$(find android/build/outputs/aar -name '*-release.aar' | head -n 1)"
+          cp "$AAR" "$RUNNER_TEMP/mobile-out/a11-android-${version}.aar"
+      - uses: actions/upload-artifact@v4
+        if: inputs.package
+        with:
+          name: mobile-android
+          path: ${{ runner.temp }}/mobile-out/*
+          if-no-files-found: error

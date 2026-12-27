@@ -29,31 +29,46 @@ export function actionSchemaToBridge(schema: ActionSchema):
     required: port.required, unary: port.unary,
     json_schema: port.jsonSchema ? parseSchema(port.jsonSchema) : null,
   });
-  const inputs = [...schema.inputs.values()].map(port => ({...portEntry(port),
-    autofills: [] as Array<Record<string, unknown> | null>}));
-  for (const port of inputs) {
-    const original = schema.inputs.get(port.name);
-    if (original === undefined) continue;
-    for (const fragment of original.autofills) {
+  const inputs: Array<Record<string, unknown>> = [];
+  for (const port of schema.inputs.values()) {
+    const autofills: Array<Record<string, unknown> | null> = [];
+    for (let i = 0; i < port.autofills.length; i += 1) {
+      const fragment = port.autofills[i]!;
       if (fragment === null) {
-        port.autofills.push(null);
+        autofills.push(null);
       } else {
         const raw = toRaw(fragment);
         if (!isOk(raw)) return raw;
-        port.autofills.push(raw);
+        autofills.push(raw);
       }
     }
+    inputs.push({...portEntry(port), autofills});
   }
-  const headers = [...schema.headers.values()].map(header => ({
-    name: header.name, description: header.description,
-    ...(schema.headers.get(header.name)?.defaultValue === null ? {} :
-      {default_base64: base64Encode(
-        schema.headers.get(header.name)!.defaultValue!)}),
-  }));
+  const outputs: Array<Record<string, unknown>> = [];
+  for (const port of schema.outputs.values()) {
+    outputs.push(portEntry(port));
+  }
+  const headers: Array<Record<string, unknown>> = [];
+  for (const header of schema.headers.values()) {
+    headers.push(header.defaultValue === null
+      ? {name: header.name, description: header.description}
+      : {
+          name: header.name,
+          description: header.description,
+          default_base64: base64Encode(header.defaultValue),
+        });
+  }
+  const outputToJsonField: Record<string, string> = {};
+  for (const [key, value] of schema.outputToJsonField) {
+    outputToJsonField[key] = value;
+  }
   return {
-    name: schema.name, description: schema.description, inputs,
-    outputs: [...schema.outputs.values()].map(portEntry), headers,
-    output_to_json_field: Object.fromEntries(schema.outputToJsonField),
+    name: schema.name,
+    description: schema.description,
+    inputs,
+    outputs,
+    headers,
+    output_to_json_field: outputToJsonField,
   };
 }
 

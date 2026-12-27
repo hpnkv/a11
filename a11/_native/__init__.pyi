@@ -232,6 +232,8 @@ __all__: list[str] = [
     "audio_model_cache_dir",
     "builtin_action_names",
     "create_in_process_wire_stream_pair",
+    "create_tcp_wire_stream",
+    "create_udp_wire_stream",
     "current_fiber_id",
     "default_audio_input_device",
     "default_redis_client",
@@ -299,6 +301,7 @@ __all__: list[str] = [
     "vad_model_shorthands",
     "validate_http_headers",
     "validate_name_string",
+    "wrap_compressing_wire_stream",
 ]
 
 class Action:
@@ -10715,6 +10718,27 @@ def create_in_process_wire_stream_pair(
     Create a connected pair of in-process wire streams (free-function form of InProcessWireStream.create_pair).
     """
 
+def create_tcp_wire_stream(
+    host: str,
+    port: typing.SupportsInt | typing.SupportsIndex,
+    compact_envelopes: bool = True,
+    options: WireStreamOptions = ...,
+) -> WireStream:
+    """
+    Create a framed direct TCP WireStream targeting host and port.
+    """
+
+def create_udp_wire_stream(
+    host: str,
+    port: typing.SupportsInt | typing.SupportsIndex,
+    reliable: bool = True,
+    compact_envelopes: bool = True,
+    options: WireStreamOptions = ...,
+) -> WireStream:
+    """
+    Create a direct UDP WireStream targeting host and port.
+    """
+
 def current_fiber_id() -> int:
     """
     The calling fiber's id, or 0 when the caller is not on a fiber.
@@ -11125,6 +11149,13 @@ def validate_http_headers(
 def validate_name_string(name: str) -> str:
     """
     Validate a name string and return it, raising if it is invalid.
+    """
+
+def wrap_compressing_wire_stream(
+    inner: WireStream, algorithm: str = "auto", streaming: bool = True
+) -> WireStream:
+    """
+    Wrap an existing WireStream with transparent zstd or gzip compression.
     """
 
 ACCEPT: StreamMode

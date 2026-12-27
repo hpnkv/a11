@@ -20,32 +20,42 @@ export function createNativeSession(command, action, attachStream,
   }
   return Object.freeze({
     id,
-    ready: () => command({operation: 'session_create', id, options,
-      withRecv: options.withRecv ?? false,
-      withCallbacks: options.withCallbacks ?? false,
-      ...(options.withMessageCallback === undefined ? {} :
-        {withMessageCallback: options.withMessageCallback}),
-      ...(options.withDoneCallback === undefined ? {} :
-        {withDoneCallback: options.withDoneCallback}),
-      ...(options.headers === undefined ? {} : {headers: options.headers})}),
-    state: options => command({operation: 'session_state', id}, options),
+    ready: () => {
+      const req = {
+        operation: 'session_create',
+        id,
+        options,
+        withRecv: options.withRecv ?? false,
+        withCallbacks: options.withCallbacks ?? false,
+      };
+      if (options.withMessageCallback !== undefined) {
+        req.withMessageCallback = options.withMessageCallback;
+      }
+      if (options.withDoneCallback !== undefined) {
+        req.withDoneCallback = options.withDoneCallback;
+      }
+      if (options.headers !== undefined) req.headers = options.headers;
+      return command(req);
+    },
+    state: opts => command({operation: 'session_state', id}, opts),
     setDeadline: deadlineMs => command({operation: 'session_set_deadline',
       id, deadlineMs}),
-    receiveWithStreamId: (options = {}) => command({
-      operation: 'session_receive', id,
-      ...(options.timeoutMs === undefined ? {} : {timeoutMs: options.timeoutMs}),
-    }, options),
-    done: (options = {}) => command({operation: 'session_done', id,
-      ...(options.timeoutMs === undefined ? {} : {timeoutMs: options.timeoutMs})},
-    options),
-    halfClose: options => command({operation: 'session_half_close', id},
-      options),
-    cancelActions: options => command({operation: 'session_cancel_actions', id},
-      options),
-    cancelAction: (actionId, options) => command({
-      operation: 'session_cancel_action', id, actionId}, options),
-    expectRetiredActionStatus: (actionId, options) => command({
-      operation: 'session_expect_retired_action_status', id, actionId}, options),
+    receiveWithStreamId: (opts) => {
+      const req = {operation: 'session_receive', id};
+      if (opts?.timeoutMs !== undefined) req.timeoutMs = opts.timeoutMs;
+      return command(req, opts);
+    },
+    done: (opts) => {
+      const req = {operation: 'session_done', id};
+      if (opts?.timeoutMs !== undefined) req.timeoutMs = opts.timeoutMs;
+      return command(req, opts);
+    },
+    halfClose: opts => command({operation: 'session_half_close', id}, opts),
+    cancelActions: opts => command({operation: 'session_cancel_actions', id}, opts),
+    cancelAction: (actionId, opts) => command({
+      operation: 'session_cancel_action', id, actionId}, opts),
+    expectRetiredActionStatus: (actionId, opts) => command({
+      operation: 'session_expect_retired_action_status', id, actionId}, opts),
     actions: async () => (await command({operation: 'session_actions', id}))
       .map(found => ({id: found.id,
         action: existingAction(found.name, found.id)})),
@@ -53,19 +63,26 @@ export function createNativeSession(command, action, attachStream,
       const found = await command({operation: 'session_action', id, actionId});
       return existingAction(found.name, found.id);
     },
-    awaitAllActions: (options = {}) => command({
-      operation: 'session_await_actions', id,
-      ...(options.timeoutMs === undefined ? {} :
-        {timeoutMs: options.timeoutMs})}, options),
-    abort: (status, options) => command({operation: 'session_abort', id,
-      ...(status === undefined ? {} : {status})}, options),
-    send: (message, options = {}) => command({operation: 'session_send', id,
-      message, ...(options.streamId === undefined ? {} :
-        {streamId: options.streamId})}, options),
-    dispatchWireMessage: (message, options = {}) => command({
-      operation: 'session_dispatch_wire_message', id, message,
-      ...(options.streamId === undefined ? {} :
-        {streamId: options.streamId})}, options),
+    awaitAllActions: (opts) => {
+      const req = {operation: 'session_await_actions', id};
+      if (opts?.timeoutMs !== undefined) req.timeoutMs = opts.timeoutMs;
+      return command(req, opts);
+    },
+    abort: (status, opts) => {
+      const req = {operation: 'session_abort', id};
+      if (status !== undefined) req.status = status;
+      return command(req, opts);
+    },
+    send: (message, opts) => {
+      const req = {operation: 'session_send', id, message};
+      if (opts?.streamId !== undefined) req.streamId = opts.streamId;
+      return command(req, opts);
+    },
+    dispatchWireMessage: (message, opts) => {
+      const req = {operation: 'session_dispatch_wire_message', id, message};
+      if (opts?.streamId !== undefined) req.streamId = opts.streamId;
+      return command(req, opts);
+    },
     addStream: (stream, mode = 'start') => attachStream(id, stream, mode),
     action: (name, actionId, streamId, settings, schema) =>
       action(name, actionId, id, streamId, settings, schema),

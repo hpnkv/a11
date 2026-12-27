@@ -20,12 +20,65 @@ import fnmatch
 from pathlib import Path
 
 
-def validate_artifacts(version: str, dist: Path, sdk: Path) -> None:
+MOBILE_CPP_TARGETS = (
+    ("ios", "arm64", "tar.gz"),
+    ("ios", "sim-arm64", "tar.gz"),
+    ("android", "arm64-v8a", "tar.gz"),
+    ("android", "x86_64", "tar.gz"),
+)
+
+MOBILE_PYTHON_PLATFORMS = (
+    "ios_17_4_arm64_iphoneos",
+    "ios_17_4_arm64_iphonesimulator",
+    "android_28_arm64_v8a",
+    "android_28_x86_64",
+)
+
+
+def validate_mobile_artifacts(version: str, mobile: Path) -> None:
+    """Require the exact mobile C++, Swift, Kotlin AAR, and Python inventory."""
+    actual = {path.name for path in mobile.iterdir() if path.is_file()}
+    expected = {
+        f"a11-cpp-{version}-{platform}-{arch}.{extension}"
+        for platform, arch, extension in MOBILE_CPP_TARGETS
+    }
+    expected.add(f"A11C-{version}.xcframework.zip")
+    expected.add(f"a11-android-{version}.aar")
+    for abi in ("313", "314"):
+        for platform in MOBILE_PYTHON_PLATFORMS:
+            expected.add(f"a11_kit-{version}-cp{abi}-cp{abi}-{platform}.whl")
+
+    problems = []
+    if expected - actual:
+        problems.append(f"missing mobile artifacts: {sorted(expected - actual)}")
+    if actual - expected:
+        problems.append(
+            f"unexpected mobile artifacts: {sorted(actual - expected)}"
+        )
+    if problems:
+        raise ValueError(
+            "Incomplete mobile release artifacts:\n" + "\n".join(problems)
+        )
+
+
+def validate_artifacts(
+    version: str, dist: Path, sdk: Path, mobile: Path | None = None
+) -> None:
     """Reject missing, duplicate, or unexpected release distributions."""
     distributions = {path.name for path in dist.iterdir() if path.is_file()}
     archives = {path.name for path in sdk.iterdir() if path.is_file()}
     expected_distributions = {f"a11_kit-{version}.tar.gz"}
     problems = []
+    mobile_in_dist = [
+        name
+        for name in sorted(distributions)
+        if any(tag in name for tag in ("-ios_", "-android_"))
+    ]
+    if mobile_in_dist:
+        problems.append(
+            "mobile wheels must not be placed in desktop PyPI dist: "
+            f"{mobile_in_dist}"
+        )
     for abi in ("311", "312", "313", "314"):
         for platform in (
             "manylinux_2_28_x86_64*",
@@ -62,6 +115,8 @@ def validate_artifacts(version: str, dist: Path, sdk: Path) -> None:
         raise ValueError(
             "Incomplete release artifacts:\n" + "\n".join(problems)
         )
+    if mobile is not None:
+        validate_mobile_artifacts(version, mobile)
 
 
 def main() -> None:
@@ -69,12 +124,21 @@ def main() -> None:
     parser.add_argument("--version", required=True)
     parser.add_argument("--dist", type=Path, required=True)
     parser.add_argument("--sdk", type=Path, required=True)
+    parser.add_argument("--mobile", type=Path, default=None)
     args = parser.parse_args()
     try:
-        validate_artifacts(args.version, args.dist, args.sdk)
+        validate_artifacts(args.version, args.dist, args.sdk, args.mobile)
     except (ValueError, OSError) as error:
         raise SystemExit(str(error)) from error
-    print("Verified 20 wheels, one source distribution, and four C++ archives")
+    if args.mobile is not None:
+        print(
+            "Verified 20 desktop wheels, one source distribution, four "
+            "desktop C++ archives, and 14 mobile artifacts"
+        )
+    else:
+        print(
+            "Verified 20 wheels, one source distribution, and four C++ archives"
+        )
 
 
 if __name__ == "__main__":

@@ -82,8 +82,28 @@ def _platforms(requested: list[str] | None) -> list[str]:
     return list(dict.fromkeys(requested))
 
 
+# Mobile cross-build slices mapped to CMake presets and PEP 425 tags.
+MOBILE_TARGETS: dict[str, dict[str, tuple[str, str]]] = {
+    "ios": {
+        "arm64-iphoneos": ("ios-arm64-release", "ios_17_4_arm64_iphoneos"),
+        "arm64-iphonesimulator": (
+            "ios-sim-arm64-release",
+            "ios_17_4_arm64_iphonesimulator",
+        ),
+    },
+    "android": {
+        "arm64-v8a": ("android-arm64-v8a-release", "android_28_arm64_v8a"),
+        "x86_64": ("android-x86_64-release", "android_28_x86_64"),
+    },
+}
+
+MOBILE_PYTHON_VERSIONS = ("3.13", "3.14")
+
+
 def _architectures(target: str, host_arch: str) -> tuple[str, ...]:
     """Architectures for a target, host architecture first (fail fast)."""
+    if target in MOBILE_TARGETS:
+        return tuple(MOBILE_TARGETS[target].keys())
     if target == "macos":
         arches = ["arm64", "x86_64"]
     elif target == "windows":
@@ -178,12 +198,88 @@ def _skip_pattern(versions: list[str]) -> str:
     return " ".join(f"cp{v.replace('.', '')}-macosx_*" for v in versions)
 
 
+def _build_mobile_wheel(
+    root: Path,
+    target: str,
+    arch: str,
+    python_version: str,
+    target_python_root: Path,
+    output: Path,
+) -> None:
+    """Cross-build one mobile wheel against a target CPython 3.13/3.14 SDK."""
+    preset, platform_tag = MOBILE_TARGETS[target][arch]
+    abi = f"cp{python_version.replace('.', '')}"
+    sdk_dir = target_python_root / f"{target}-{arch}-py{python_version}"
+    if not sdk_dir.is_dir():
+        sdk_dir = target_python_root
+    include_dir = sdk_dir / "include" / f"python{python_version}"
+    if not include_dir.is_dir():
+        raise SystemExit(
+            f"Missing target CPython {python_version} headers under "
+            f"{include_dir}. Pass --target-python-root pointing to a "
+            f"CPython {python_version} {target}/{arch} SDK (PEP 730/738)."
+        )
+    build_dir = root / f"cmake-build-{preset}-py{python_version}"
+    subprocess.run(
+        [
+            "cmake",
+            "--preset",
+            preset,
+            "-B",
+            str(build_dir),
+            "-DA11_BUILD_PYTHON=ON",
+            "-DBUILD_TESTING=OFF",
+            f"-DPython3_ROOT_DIR={sdk_dir}",
+            f"-DPython3_INCLUDE_DIR={include_dir}",
+            f"-DPython3_EXECUTABLE={sys.executable}",
+        ],
+        cwd=root,
+        check=True,
+    )
+    subprocess.run(
+        ["cmake", "--build", str(build_dir), "--target", "a11_python", "-j", "8"],
+        cwd=root,
+        check=True,
+    )
+    stage_dir = build_dir / "python-stage" / "a11"
+    version = (root / "VERSION").read_text().strip()
+    wheel_path = output / f"a11_kit-{version}-{abi}-{abi}-{platform_tag}.whl"
+    import zipfile
+
+    with zipfile.ZipFile(wheel_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for src in (root / "a11").rglob("*"):
+            if src.is_file() and "__pycache__" not in src.parts and "tests" not in src.parts:
+                if src.suffix not in {".so", ".dylib", ".pyd"}:
+                    zf.write(src, src.relative_to(root))
+        for staged in stage_dir.rglob("*"):
+            if staged.is_file():
+                zf.write(staged, Path("a11") / staged.relative_to(stage_dir))
+        lexer = root / "editors" / "pygments" / "a11flow_lexer.py"
+        if lexer.is_file():
+            zf.write(lexer, lexer.relative_to(root))
+        dist_info = f"a11_kit-{version}.dist-info"
+        zf.writestr(
+            f"{dist_info}/WHEEL",
+            f"Wheel-Version: 1.0\nGenerator: a11-build-wheels\n"
+            f"Root-Is-Purelib: false\nTag: {abi}-{abi}-{platform_tag}\n",
+        )
+        zf.writestr(
+            f"{dist_info}/METADATA",
+            f"Metadata-Version: 2.1\nName: a11-kit\nVersion: {version}\n",
+        )
+    subprocess.run(
+        [sys.executable, str(root / "scripts" / "audit_wheel.py"), str(wheel_path)],
+        cwd=root,
+        check=True,
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
         "--platform",
         action="append",
-        choices=("macos", "linux", "windows", "all"),
+        choices=("macos", "linux", "windows", "ios", "android", "all"),
         help=(
             "platform(s) to build; defaults to the host OS only. Use 'all' for "
             "macOS+Linux on POSIX, or both Windows architectures on Windows."
@@ -192,6 +288,17 @@ def main() -> None:
     parser.add_argument("--output-dir", default="dist")
     parser.add_argument(
         "--arch", action="append", help="Build only these target architectures"
+    )
+    parser.add_argument(
+        "--python-version",
+        action="append",
+        choices=MOBILE_PYTHON_VERSIONS,
+        help="Target CPython version(s) for mobile wheels (default: 3.13, 3.14)",
+    )
+    parser.add_argument(
+        "--target-python-root",
+        type=Path,
+        help="Directory holding target CPython SDKs for iOS/Android builds",
     )
     args = parser.parse_args()
 
@@ -222,6 +329,8 @@ def main() -> None:
 
     if "macos" in targets and host_os != "macos":
         raise SystemExit("macOS wheels can only be built on macOS.")
+    if "ios" in targets and host_os != "macos":
+        raise SystemExit("iOS wheels can only be built on macOS.")
     if "windows" in targets and host_os != "windows":
         raise SystemExit("Windows wheels must be built on Windows.")
 
@@ -260,6 +369,30 @@ def main() -> None:
 
     for target in targets:
         for arch in architectures[target]:
+            if target in MOBILE_TARGETS:
+                env_var = (
+                    "A11_IOS_PYTHON_ROOT"
+                    if target == "ios"
+                    else "A11_ANDROID_PYTHON_ROOT"
+                )
+                py_root = args.target_python_root or (
+                    Path(os.environ[env_var])
+                    if os.environ.get(env_var)
+                    else None
+                )
+                if py_root is None:
+                    raise SystemExit(
+                        f"Mobile {target} wheel builds require "
+                        f"--target-python-root or {env_var} pointing to a "
+                        "CPython 3.13/3.14 target SDK. Third-party native "
+                        "wheels (msgpack, ormsgpack, pydantic-core) must be "
+                        "supplied separately by the embedding app."
+                    )
+                for py_ver in args.python_version or MOBILE_PYTHON_VERSIONS:
+                    _build_mobile_wheel(
+                        root, target, arch, py_ver, py_root, output
+                    )
+                continue
             if target == "windows":
                 if (
                     _canon_arch(arch) == "aarch64"

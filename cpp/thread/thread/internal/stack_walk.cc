@@ -20,6 +20,7 @@
 #include <string>
 
 #include <absl/base/call_once.h>
+#include <absl/debugging/internal/demangle.h>
 #include <absl/debugging/symbolize.h>
 #include <absl/strings/str_format.h>
 
@@ -28,10 +29,17 @@
 #endif
 
 #if defined(__APPLE__)
+#include <dlfcn.h>
 #include <mach-o/dyld.h>
+#if defined(__has_feature)
+#if __has_feature(ptrauth_returns)
+#include <ptrauth.h>
+#endif
+#endif
 #endif
 
 #if defined(__linux__)
+#include <dlfcn.h>
 #include <unistd.h>
 #endif
 
@@ -197,6 +205,12 @@ size_t WalkFramePointers(void* absl_nullable frame_pointer,
     if (return_address == nullptr) {
       break;
     }
+#if defined(__APPLE__) && defined(__has_feature)
+#if __has_feature(ptrauth_returns)
+    return_address =
+        ptrauth_strip(return_address, ptrauth_key_return_address);
+#endif
+#endif
     out_pcs[written++] = return_address;
 
     previous = frame;
@@ -301,6 +315,25 @@ std::string DescribeProgramCounter(const void* absl_nullable pc) {
   if (absl::Symbolize(pc, symbol, sizeof(symbol))) {
     return absl::StrFormat("%s (%p)", symbol, pc);
   }
+#if defined(__APPLE__) || defined(__ANDROID__) || defined(__linux__)
+  Dl_info info{};
+  if (::dladdr(pc, &info) != 0 && info.dli_fname != nullptr) {
+    const auto pc_addr = reinterpret_cast<std::uintptr_t>(pc);
+    const auto base_addr = reinterpret_cast<std::uintptr_t>(info.dli_fbase);
+    const std::uintptr_t offset =
+        pc_addr >= base_addr ? pc_addr - base_addr : 0;
+    if (info.dli_sname != nullptr) {
+      char demangled[1024];
+      const char* name = absl::debugging_internal::Demangle(
+                             info.dli_sname, demangled, sizeof(demangled))
+                             ? demangled
+                             : info.dli_sname;
+      return absl::StrFormat("%s (%s+0x%zx, %p)", name, info.dli_fname, offset,
+                             pc);
+    }
+    return absl::StrFormat("%s+0x%zx (%p)", info.dli_fname, offset, pc);
+  }
+#endif
   return absl::StrFormat("(unsymbolized) (%p)", pc);
 }
 

@@ -21,9 +21,12 @@ file(
 if(NOT result STREQUAL "0")
   message(FATAL_ERROR "Cannot lock A11 dependency prefix: ${result}")
 endif()
+if(NOT A11_BOOTSTRAP_SCRIPT)
+  set(A11_BOOTSTRAP_SCRIPT "${CMAKE_CURRENT_LIST_DIR}/bootstrap_wheel_deps.sh")
+endif()
 execute_process(
   COMMAND
     "${CMAKE_COMMAND}" -E env "A11_DEPS_LOCKED=1"
     "A11_DEPS_PREFIX=${A11_DEPS_PREFIX}" bash
-    "${CMAKE_CURRENT_LIST_DIR}/bootstrap_wheel_deps.sh" COMMAND_ERROR_IS_FATAL
+    "${A11_BOOTSTRAP_SCRIPT}" COMMAND_ERROR_IS_FATAL
     ANY)

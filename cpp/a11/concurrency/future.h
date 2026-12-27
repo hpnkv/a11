@@ -305,7 +305,7 @@ class Future {
   }
 
   /// Whether the producer has published either a value or an error.
-  [[nodiscard]] bool IsReady() const {
+  [[nodiscard]] bool IsReady() const noexcept {
     if (state_.index() == kReady) {
       return true;
     }
@@ -313,8 +313,7 @@ class Future {
     if (state == nullptr || *state == nullptr) {
       return false;
     }
-    thread::MutexLock lock(&(*state)->mu);
-    return (*state)->result.has_value();
+    return (*state)->ready.load(std::memory_order_acquire);
   }
 
   /// Borrow a level-triggered Thread selection case for completion. This Future
@@ -385,11 +384,9 @@ class Future {
       return failed(absl::FailedPreconditionError("Future is not valid"));
     }
     internal::FutureState<T>& shared = **state;
-    {
-      thread::MutexLock lock(&shared.mu);
-      if (shared.result.has_value()) {
-        return *shared.result;
-      }
+    if (const auto* published = shared.TryGetPublished();
+        published != nullptr) {
+      return *published;
     }
 
     // A dynamic A11 fiber must yield its worker instead of blocking it. Plain
@@ -538,11 +535,8 @@ class Future {
       return false;
     }
     internal::FutureState<T>& shared = **state;
-    {
-      thread::MutexLock lock(&shared.mu);
-      if (shared.result.has_value()) {
-        return true;
-      }
+    if (shared.ready.load(std::memory_order_acquire)) {
+      return true;
     }
 
     if (thread::GetPerThreadFiberPtr() != nullptr) {
@@ -588,6 +582,11 @@ class Future {
       invalid.AssignStatus(
           absl::FailedPreconditionError("Future is not valid"));
       internal::InvokeFutureCallback<T>(std::move(callback), invalid);
+      return;
+    }
+    if (const auto* published = (*state)->TryGetPublished();
+        published != nullptr) {
+      internal::InvokeFutureCallback<T>(std::move(callback), *published);
       return;
     }
     const absl::StatusOr<T>* absl_nullable ready_result = nullptr;

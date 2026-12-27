@@ -18,8 +18,14 @@
 set(A11_HTTP_ACTIONS_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/actions/http_actions.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/render/web_render.cc)
-if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if(A11_TARGET_MACOS OR A11_TARGET_LINUX)
   list(APPEND A11_HTTP_ACTIONS_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/render/protocol.cc)
+elseif(A11_TARGET_IOS)
+  list(APPEND A11_HTTP_ACTIONS_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/render/web_render_ios.mm)
+  set_source_files_properties(
+    ${CMAKE_CURRENT_SOURCE_DIR}/render/web_render_ios.mm
+    PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 endif()
 set(A11_HTTP_ACTIONS_SOURCES ${A11_HTTP_ACTIONS_SOURCES} PARENT_SCOPE)

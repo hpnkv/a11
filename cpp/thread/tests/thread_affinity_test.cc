@@ -157,6 +157,16 @@ TEST(PoolAffinityTest, PoolWorkersRunOnTheOneCpuTheyWerePinnedTo) {
       const bool holds_reported =
           readable && reported >= 0 && reported / 64 == affinity.Group &&
           (affinity.Mask & (static_cast<KAFFINITY>(1) << (reported % 64))) != 0;
+#elif defined(__ANDROID__)
+      cpu_set_t set;
+      CPU_ZERO(&set);
+      const bool readable = sched_getaffinity(0, sizeof(set), &set) == 0;
+      int width = 0;
+      bool holds_reported = false;
+      if (readable) {
+        width = CPU_COUNT(&set);
+        holds_reported = reported >= 0 && CPU_ISSET(reported, &set);
+      }
 #else
       cpu_set_t set;
       CPU_ZERO(&set);

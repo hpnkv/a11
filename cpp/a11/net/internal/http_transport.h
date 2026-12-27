@@ -72,6 +72,13 @@
 #include "a11/net/internal/http_session.h"
 #if defined(_WIN32)
 #include "a11/net/internal/tls_windows.h"
+#elif defined(__APPLE__)
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#include "a11/net/internal/tls_apple.h"
+#endif
+#elif defined(__ANDROID__)
+#include "a11/net/internal/tls_android.h"
 #endif
 #include "a11/uv/loop.h"
 #include "thread/boost_primitives.h"
@@ -310,6 +317,28 @@ inline absl::StatusOr<SslContext> CreateTlsContext(
       const std::string bundle = DiscoverCaBundle();
       if (bundle.empty()) {
         ConfigureWindowsSystemTrust(context.get());
+        trusted = 1;
+      } else {
+        trusted = SSL_CTX_load_verify_locations(context.get(), bundle.c_str(),
+                                                nullptr);
+      }
+#elif defined(__APPLE__) && TARGET_OS_IPHONE
+      const std::string bundle = DiscoverCaBundle();
+      if (bundle.empty()) {
+        ConfigureAppleSystemTrust(context.get());
+        trusted = 1;
+      } else {
+        trusted = SSL_CTX_load_verify_locations(context.get(), bundle.c_str(),
+                                                nullptr);
+      }
+#elif defined(__ANDROID__)
+      const std::string bundle = DiscoverCaBundle();
+      if (bundle.empty()) {
+        const absl::Status trust_status =
+            ConfigureAndroidSystemTrust(context.get());
+        if (!trust_status.ok()) {
+          return trust_status;
+        }
         trusted = 1;
       } else {
         trusted = SSL_CTX_load_verify_locations(context.get(), bundle.c_str(),
@@ -852,6 +881,28 @@ class HttpTransport : public HttpSession,
 #if defined(_WIN32)
     std::weak_ptr<HttpTransport> weak = shared_from_this();
     ABSL_RETURN_IF_ERROR(ConfigureWindowsTrustRetry(ssl_, [weak] {
+      auto self = weak.lock();
+      if (self != nullptr && !self->closed_) {
+        const auto status = self->ReceiveTlsData("", 0);
+        if (!status.ok()) {
+          self->CloseOnLoop(status);
+        }
+      }
+    }));
+#elif defined(__APPLE__) && TARGET_OS_IPHONE
+    std::weak_ptr<HttpTransport> weak = shared_from_this();
+    ABSL_RETURN_IF_ERROR(ConfigureAppleTrustRetry(ssl_, [weak] {
+      auto self = weak.lock();
+      if (self != nullptr && !self->closed_) {
+        const auto status = self->ReceiveTlsData("", 0);
+        if (!status.ok()) {
+          self->CloseOnLoop(status);
+        }
+      }
+    }));
+#elif defined(__ANDROID__)
+    std::weak_ptr<HttpTransport> weak = shared_from_this();
+    ABSL_RETURN_IF_ERROR(ConfigureAndroidTrustRetry(ssl_, [weak] {
       auto self = weak.lock();
       if (self != nullptr && !self->closed_) {
         const auto status = self->ReceiveTlsData("", 0);

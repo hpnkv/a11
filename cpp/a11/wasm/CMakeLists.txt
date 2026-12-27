@@ -27,6 +27,7 @@ if(A11_WASM_BUILD_BOOST_PROBE)
   add_compile_options(-pthread)
 endif()
 option(A11_WASM_OPTIMIZE_SIZE "Optimize release modules for download size" ON)
+option(A11_WASM_SIMD "Enable WebAssembly SIMD128 instructions" ON)
 set(A11_WASM_MAXIMUM_MEMORY_MB 512 CACHE STRING
   "Maximum WebAssembly linear memory in MiB for the public module")
 if(A11_WASM_MAXIMUM_MEMORY_MB LESS 64 OR
@@ -35,9 +36,18 @@ if(A11_WASM_MAXIMUM_MEMORY_MB LESS 64 OR
 endif()
 math(EXPR A11_WASM_MAXIMUM_MEMORY_BYTES
   "${A11_WASM_MAXIMUM_MEMORY_MB} * 1024 * 1024")
-if(A11_WASM_OPTIMIZE_SIZE AND CMAKE_BUILD_TYPE STREQUAL "Release")
-  add_compile_options(-Oz)
-  add_link_options(-Oz)
+if(CMAKE_BUILD_TYPE STREQUAL "Release")
+  if(A11_WASM_OPTIMIZE_SIZE)
+    add_compile_options(-Oz)
+    add_link_options(-Oz)
+  else()
+    add_compile_options(-O3)
+    add_link_options(-O3)
+  endif()
+  if(A11_WASM_SIMD)
+    add_compile_options(-msimd128)
+    add_link_options(-msimd128)
+  endif()
 endif()
 include(FetchContent)
 
@@ -124,7 +134,7 @@ target_link_options(a11_wasm PRIVATE
   -sALLOW_MEMORY_GROWTH=1
   -sMAXIMUM_MEMORY=${A11_WASM_MAXIMUM_MEMORY_BYTES}
   -sFILESYSTEM=0
-  -sEXPORTED_FUNCTIONS=_malloc,_free,_a11_wasm_flow_request,_a11_wasm_name_validate,_a11_wasm_data_encode,_a11_wasm_data_decode,_a11_wasm_json_to_chunk,_a11_wasm_json_from_chunk,_a11_wasm_bytes_to_chunk,_a11_wasm_bytes_from_chunk,_a11_wasm_schema_validate,_a11_wasm_schema_describe,_a11_wasm_schema_parse,_a11_wasm_schema_entries,_a11_wasm_authorization_encode,_a11_wasm_authorization_decode,_a11_wasm_authorization_to_text,_a11_wasm_authorization_from_text,_a11_wasm_stream_reference_to_chunk,_a11_wasm_stream_reference_from_chunk,_a11_wasm_status_pack,_a11_wasm_status_unpack,_a11_wasm_status_chunk,_a11_wasm_status_from_chunk,_a11_wasm_wire_encode,_a11_wasm_wire_decode,_a11_wasm_fragment_decode,_a11_wasm_frame_options_validate,_a11_wasm_frame_parse,_a11_wasm_frame_split,_a11_wasm_reassembler_new,_a11_wasm_reassembler_free,_a11_wasm_reassembler_clear,_a11_wasm_reassembler_pending_messages,_a11_wasm_reassembler_pending_bytes,_a11_wasm_reassembler_feed,_a11_wasm_runtime_new,_a11_wasm_runtime_free,_a11_wasm_runtime_register,_a11_wasm_runtime_invoke,_a11_wasm_runtime_next_action,_a11_wasm_runtime_finish_action,_a11_wasm_runtime_node_append,_a11_wasm_runtime_node_append_ref,_a11_wasm_runtime_node_put_fragment,_a11_wasm_runtime_node_put_many,_a11_wasm_runtime_node_close,_a11_wasm_runtime_node_read,_a11_wasm_runtime_node_read_arrival,_a11_wasm_runtime_node_read_data,_a11_wasm_runtime_node_clear_data,_a11_wasm_runtime_node_arrival_seq,_a11_wasm_runtime_node_final_seq,_a11_wasm_runtime_node_count,_a11_wasm_runtime_node_closed,_a11_wasm_runtime_resolve,_a11_wasm_runtime_export_snapshot,_a11_wasm_runtime_import_snapshot,_a11_wasm_result_data,_a11_wasm_result_size,_a11_wasm_result_code,_a11_wasm_result_ready,_a11_wasm_result_free
+  -sEXPORTED_FUNCTIONS=_malloc,_free,_a11_wasm_out_header,_a11_wasm_data_encode_bin,_a11_wasm_data_decode_bin,_a11_wasm_status_pack_fast,_a11_wasm_status_unpack_fast,_a11_wasm_frame_parse_fast,_a11_wasm_frame_split_fast,_a11_wasm_reassembler_feed_fast,_a11_wasm_flow_request,_a11_wasm_name_validate,_a11_wasm_data_encode,_a11_wasm_data_decode,_a11_wasm_json_to_chunk,_a11_wasm_json_from_chunk,_a11_wasm_bytes_to_chunk,_a11_wasm_bytes_from_chunk,_a11_wasm_schema_validate,_a11_wasm_schema_describe,_a11_wasm_schema_parse,_a11_wasm_schema_entries,_a11_wasm_authorization_encode,_a11_wasm_authorization_decode,_a11_wasm_authorization_to_text,_a11_wasm_authorization_from_text,_a11_wasm_stream_reference_to_chunk,_a11_wasm_stream_reference_from_chunk,_a11_wasm_status_pack,_a11_wasm_status_unpack,_a11_wasm_status_chunk,_a11_wasm_status_from_chunk,_a11_wasm_wire_encode,_a11_wasm_wire_decode,_a11_wasm_fragment_decode,_a11_wasm_frame_options_validate,_a11_wasm_frame_parse,_a11_wasm_frame_split,_a11_wasm_reassembler_new,_a11_wasm_reassembler_free,_a11_wasm_reassembler_clear,_a11_wasm_reassembler_pending_messages,_a11_wasm_reassembler_pending_bytes,_a11_wasm_reassembler_feed,_a11_wasm_runtime_new,_a11_wasm_runtime_free,_a11_wasm_runtime_register,_a11_wasm_runtime_invoke,_a11_wasm_runtime_next_action,_a11_wasm_runtime_finish_action,_a11_wasm_runtime_node_append,_a11_wasm_runtime_node_append_ref,_a11_wasm_runtime_node_put_fragment,_a11_wasm_runtime_node_put_many,_a11_wasm_runtime_node_close,_a11_wasm_runtime_node_read,_a11_wasm_runtime_node_read_arrival,_a11_wasm_runtime_node_read_data,_a11_wasm_runtime_node_clear_data,_a11_wasm_runtime_node_arrival_seq,_a11_wasm_runtime_node_final_seq,_a11_wasm_runtime_node_count,_a11_wasm_runtime_node_closed,_a11_wasm_runtime_resolve,_a11_wasm_runtime_export_snapshot,_a11_wasm_runtime_import_snapshot,_a11_wasm_result_data,_a11_wasm_result_size,_a11_wasm_result_code,_a11_wasm_result_ready,_a11_wasm_result_free
   -sEXPORTED_RUNTIME_METHODS=HEAPU8,wasmMemory)
 
 add_executable(a11_wasm_ucontext_probe
@@ -359,6 +369,7 @@ if(A11_WASM_BUILD_BOOST_PROBE)
 
     add_executable(a11_wasm_native
       bridge_core.cc bridge_native.cc bridge_native_objects.cc
+      bridge_native_fast.cc
       completion_signal.cc host_stream.cc host_binary_channel.cc host_settings.cc
       graph_snapshot.cc runtime.cc async_task.cc
       thread/ucontext_compat.cc thread/native_module_main.cc)
@@ -366,14 +377,17 @@ if(A11_WASM_BUILD_BOOST_PROBE)
       OUTPUT_NAME a11-native SUFFIX ".mjs")
     target_link_libraries(a11_wasm_native PRIVATE
       a11_wasm_native_runtime)
+    target_compile_definitions(a11_wasm_native PRIVATE
+      A11_WASM_WRAP_MAIN_MUTEX_LOCK_SLOW=1)
     target_compile_options(a11_wasm_native PRIVATE -pthread)
     target_link_options(a11_wasm_native PRIVATE
       -pthread -sASYNCIFY=1 -fwasm-exceptions -sEXIT_RUNTIME=0
+      -Wl,--wrap=_ZN6thread5Mutex8LockSlowEmm
       -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=web,worker,node
-      -sPTHREAD_POOL_SIZE=1 -sALLOW_MEMORY_GROWTH=1
+      -sPTHREAD_POOL_SIZE=1 -sALLOW_MEMORY_GROWTH=1 -sGROWABLE_ARRAYBUFFERS=1
       -sMAXIMUM_MEMORY=${A11_WASM_MAXIMUM_MEMORY_BYTES} -sFILESYSTEM=0
-      -sEXPORTED_FUNCTIONS=_malloc,_free,_a11_wasm_native_flow_start,_a11_wasm_native_objects_new,_a11_wasm_native_objects_free,_a11_wasm_native_command_start,_a11_wasm_task_key,_a11_wasm_task_launch,_a11_wasm_task_take,_a11_wasm_task_cancel,_a11_wasm_task_free,_a11_wasm_completion_notify,_a11_wasm_result_data,_a11_wasm_result_size,_a11_wasm_result_code,_a11_wasm_result_ready,_a11_wasm_result_free
-      -sEXPORTED_RUNTIME_METHODS=HEAPU8,wasmMemory)
+      -sEXPORTED_FUNCTIONS=_malloc,_free,_a11_wasm_out_header,_a11_wasm_native_flow_start,_a11_wasm_native_objects_new,_a11_wasm_native_objects_free,_a11_wasm_native_command_start,_a11_wasm_native_bin_exec,_a11_wasm_native_bin_cancel,_a11_wasm_native_drain_bin_done,_a11_wasm_native_drain_all,_a11_wasm_drain_seq_ptr,_a11_wasm_enable_futex_drain,_a11_wasm_node_put_chunk_fast,_a11_wasm_node_next_chunk_fast,_a11_wasm_channel_emit_message,_a11_wasm_channel_emit_error,_a11_wasm_channel_drain_sends,_a11_wasm_enable_fast_binary_channel,_a11_wasm_string_free,_a11_wasm_host_action_args_free,_a11_wasm_host_action_complete,_a11_wasm_task_key,_a11_wasm_task_launch,_a11_wasm_task_take,_a11_wasm_task_cancel,_a11_wasm_task_free,_a11_wasm_completion_notify,_a11_wasm_result_data,_a11_wasm_result_size,_a11_wasm_result_code,_a11_wasm_result_ready,_a11_wasm_result_free
+      -sEXPORTED_RUNTIME_METHODS=HEAPU8,wasmMemory,PThread)
     if(CMAKE_BUILD_TYPE STREQUAL "Debug")
       target_link_options(a11_wasm_native PRIVATE -g -sASSERTIONS=2)
     endif()

@@ -29,8 +29,6 @@ repositories { mavenCentral() }
 
 dependencies {
     api("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.9.0")
-    // Raw MessagePack so A11's concatenated-field framing is byte-controlled.
-    implementation("org.msgpack:msgpack-core:0.9.8")
 
     testImplementation(kotlin("test"))
     testImplementation("org.junit.jupiter:junit-jupiter:5.11.3")
@@ -41,7 +39,6 @@ kotlin {
     jvmToolchain(21)
     compilerOptions {
         jvmTarget.set(JvmTarget.JVM_21)
-        // Java 21 virtual threads back the blocking transport edges.
         freeCompilerArgs.add("-Xjsr305=strict")
     }
 }
@@ -49,8 +46,6 @@ kotlin {
 tasks.test {
     useJUnitPlatform()
     systemProperty("a11.test.version", version.toString())
-    val runtimeClasspath = sourceSets.test.get().runtimeClasspath
-    doFirst { systemProperty("a11.test.classpath", runtimeClasspath.asPath) }
 }
 
 val nativeOs = if (System.getProperty("os.name").startsWith("Mac")) "macos" else "linux"
@@ -61,13 +56,13 @@ val nativeArch =
         else -> "x86_64"
     }
 val nativeLibraryName = System.mapLibraryName("a11_jvm")
-val nativePreset = providers.gradleProperty("a11.nativePreset").orElse("release")
+val nativePreset = providers.gradleProperty("a11.nativePreset").orElse("debug")
 val nativeBuildDirectory = rootDir.resolve("../cmake-build-${nativePreset.get()}")
 val nativeLibrary = nativeBuildDirectory.resolve("cpp/$nativeLibraryName")
 val packagedNativeLibrary =
     layout.buildDirectory.file("native/$nativeOs-$nativeArch/$nativeLibraryName")
 val nativeStrip =
-    providers.gradleProperty("a11.nativeStrip").map { it.toBooleanStrict() }.orElse(true)
+    providers.gradleProperty("a11.nativeStrip").map { it.toBooleanStrict() }.orElse(false)
 val nativePrefix =
     System.getenv("A11_DEPS_PREFIX")
         ?: System.getProperty("user.home") +
@@ -100,7 +95,13 @@ val configureNativeJvm =
         workingDir(rootDir.resolve(".."))
         environment("A11_DEPS_PREFIX", nativePrefix)
         environment("JAVA_HOME", System.getProperty("java.home"))
-        commandLine("cmake", "--preset", nativePreset.get(), "-DA11_BUILD_JVM=ON")
+        commandLine(
+            "cmake",
+            "--preset",
+            nativePreset.get(),
+            "-DA11_BUILD_C_API=ON",
+            "-DA11_BUILD_JVM=ON",
+        )
         environment("PATH", nativeToolPath.get())
         inputs.property("nativePrefix", nativePrefix)
         inputs.property("nativePreset", nativePreset)
@@ -154,7 +155,6 @@ tasks.processResources {
     from(packagedNativeLibrary) { into("a11/native/$nativeOs-$nativeArch") }
 }
 
-// Match the published Google Kotlin guide (four spaces and 100 columns).
 val kotlinFormatter = configurations.create("kotlinFormatter")
 
 dependencies { add(kotlinFormatter.name, "com.facebook:ktfmt:0.54") }

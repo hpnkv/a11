@@ -6,8 +6,10 @@ import type {Status} from '../../status.js';
 export interface ChannelHandle {
   readonly __a11NativeChannelStream: true;
   readonly id: string;
+  readonly ownerRuntime?: unknown;
   host?: import('../../wire_stream.js').WireStream;
   fallback?: import('./wire_stream_bridge.js').WireStreamBridge;
+  rebindToRuntime?(target: ChannelBridge): Promise<ChannelHandle | null>;
   send(message: Record<string, unknown>): Promise<unknown>;
   halfClose(message: Record<string, unknown>): Promise<unknown>;
   abort(status: Status): Promise<unknown>;

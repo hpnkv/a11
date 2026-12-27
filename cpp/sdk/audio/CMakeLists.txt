@@ -17,9 +17,22 @@ set(A11_AUDIO_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/audio_input.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/device.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/speech_recognizer.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/internal/audio_processing.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/internal/portaudio_session.cc
-    PARENT_SCOPE)
+    ${CMAKE_CURRENT_SOURCE_DIR}/internal/audio_processing.cc)
+if(A11_TARGET_IOS)
+  list(APPEND A11_AUDIO_SOURCES
+       ${CMAKE_CURRENT_SOURCE_DIR}/internal/capture_ios.mm)
+  set_source_files_properties(
+      ${CMAKE_CURRENT_SOURCE_DIR}/internal/capture_ios.mm
+      PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+elseif(A11_TARGET_ANDROID)
+  list(APPEND A11_AUDIO_SOURCES
+       ${CMAKE_CURRENT_SOURCE_DIR}/internal/capture_android.cc)
+else()
+  list(APPEND A11_AUDIO_SOURCES
+       ${CMAKE_CURRENT_SOURCE_DIR}/internal/portaudio_session.cc
+       ${CMAKE_CURRENT_SOURCE_DIR}/internal/capture_portaudio.cc)
+endif()
+set(A11_AUDIO_SOURCES ${A11_AUDIO_SOURCES} PARENT_SCOPE)
 
 # The Action-based interface layered on top of the raw capture/recognition
 # primitives. Kept as a separate target so the base audio library does not gain

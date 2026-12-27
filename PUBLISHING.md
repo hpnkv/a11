@@ -86,3 +86,25 @@ builds and the PyPI upload succeed.
 For additional protection, add required reviewers to both GitHub environments
 and create tag rulesets restricting `a11-v*` and `npm-v*` creation/deletion to
 release maintainers.
+
+## Mobile release artifacts
+
+Mobile deliverables are validated separately from the desktop PyPI matrix.
+Passing `-f include_mobile=true` to `release.yml` invokes
+`.github/workflows/mobile.yml` and checks the mobile inventory with
+`scripts/check_release_artifacts.py --mobile mobile-assets`:
+
+- four relocatable C++ SDK archives (`a11-cpp-<version>-ios-arm64.tar.gz`,
+  `a11-cpp-<version>-ios-sim-arm64.tar.gz`,
+  `a11-cpp-<version>-android-arm64-v8a.tar.gz`,
+  `a11-cpp-<version>-android-x86_64.tar.gz`);
+- the Swift XCFramework archive (`A11C-<version>.xcframework.zip`);
+- the Android Maven AAR (`a11-android-<version>.aar`); and
+- eight embedded Python mobile wheels (`cp313` and `cp314` across
+  `ios_17_4_arm64_iphoneos`, `ios_17_4_arm64_iphonesimulator`,
+  `android_28_arm64_v8a`, and `android_28_x86_64`).
+
+Mobile wheels remain out of the desktop PyPI upload directory;
+`check_release_artifacts.py` rejects any `-ios_` or `-android_` wheel placed in
+`dist/`. Mobile artifacts attach to the GitHub release alongside the desktop
+SDK archives.

@@ -84,7 +84,7 @@ struct AudioInputOptions {
 class AudioInput;
 
 namespace internal {
-class PortAudioSession;
+class CaptureSession;
 struct CaptureContext;
 struct SubscriptionState;
 }  // namespace internal
@@ -196,7 +196,7 @@ class AudioInput final : public std::enable_shared_from_this<AudioInput>,
   double sample_rate_ = 0.0;
   int channels_ = 0;
   const AudioInputOptions options_;
-  std::shared_ptr<internal::PortAudioSession> session_;
+  std::shared_ptr<internal::CaptureSession> session_;
   std::shared_ptr<internal::CaptureContext> context_;
 
   // Guards the capture lifecycle (stream_, pump_, capturing_). This uses

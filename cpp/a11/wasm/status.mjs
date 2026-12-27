@@ -23,39 +23,66 @@ export const StatusCode = Object.freeze({
 
 const payloadEncoder = new TextEncoder();
 const payloadDecoder = new TextDecoder('utf-8', {fatal: true});
+const PAYLOAD_B64_TABLE = new Int8Array(128).fill(-1);
+{
+  const alphabet =
+    'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  for (let i = 0; i < alphabet.length; i += 1) {
+    PAYLOAD_B64_TABLE[alphabet.charCodeAt(i)] = i;
+  }
+}
+
 function validStatusDetails(value, code) {
   if (value === undefined) return true;
   if (!Array.isArray(value)) return false;
-  const urls = new Set();
+  if (value.length === 0) return true;
+  let urls = null;
   let bytes = 0;
-  for (const detail of value) {
+  for (let index = 0; index < value.length; index += 1) {
+    const detail = value[index];
     if (!detail || typeof detail !== 'object' || Array.isArray(detail)) return false;
-    const fields = Object.getOwnPropertyDescriptors(detail);
-    const type = fields.type;
-    if (type && !('value' in type)) return false;
+    const type = Object.getOwnPropertyDescriptor(detail, 'type');
+    if (type !== undefined && !('value' in type)) return false;
     if (type?.value !== 'a11.status.payload') continue;
     const prototype = Object.getPrototypeOf(detail);
     if ((prototype !== Object.prototype && prototype !== null) ||
         Object.getOwnPropertySymbols(detail).length ||
-        Object.keys(fields).length !== 3 || code === StatusCode.OK) return false;
-    for (const name of ['type', 'type_url', 'value']) {
-      const field = fields[name];
-      if (!field || !('value' in field) || !field.enumerable ||
-          typeof field.value !== 'string') return false;
-    }
-    const key = fields.type_url.value;
-    const encoded = fields.value.value;
+        code === StatusCode.OK) return false;
+    const fields = Object.getOwnPropertyDescriptors(detail);
+    if (Object.keys(fields).length !== 3) return false;
+    const typeField = fields.type;
+    const urlField = fields.type_url;
+    const valueField = fields.value;
+    if (!typeField || !('value' in typeField) || !typeField.enumerable ||
+        typeof typeField.value !== 'string' ||
+        !urlField || !('value' in urlField) || !urlField.enumerable ||
+        typeof urlField.value !== 'string' ||
+        !valueField || !('value' in valueField) || !valueField.enumerable ||
+        typeof valueField.value !== 'string') return false;
+    const key = urlField.value;
+    const encoded = valueField.value;
+    if (urls === null) urls = new Set();
     if (!key || key.length > 1024 || urls.size >= 64 || urls.has(key)) return false;
     urls.add(key);
     const keyBytes = payloadEncoder.encode(key);
     if (keyBytes.length > 1024 || payloadDecoder.decode(keyBytes) !== key) return false;
-    if (encoded.length > 1048576 || encoded.length % 4) return false;
-    const padding = encoded.endsWith('==') ? 2 : encoded.endsWith('=') ? 1 : 0;
-    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-    if (!/^[A-Za-z0-9+/]*$/.test(encoded.slice(0, encoded.length - padding)) ||
-        (padding && (alphabet.indexOf(encoded[encoded.length - padding - 1]) &
-          (padding === 2 ? 15 : 3)))) return false;
-    bytes += encoded.length / 4 * 3 - padding;
+    const encodedLen = encoded.length;
+    if (encodedLen > 1048576 || (encodedLen & 3) !== 0) return false;
+    let padding = 0;
+    if (encodedLen > 0 && encoded.charCodeAt(encodedLen - 1) === 61) {
+      padding = encoded.charCodeAt(encodedLen - 2) === 61 ? 2 : 1;
+    }
+    const bodyEnd = encodedLen - padding;
+    for (let i = 0; i < bodyEnd; i += 1) {
+      const ch = encoded.charCodeAt(i);
+      if (ch > 127 || PAYLOAD_B64_TABLE[ch] < 0) return false;
+    }
+    if (padding > 0) {
+      if (bodyEnd === 0) return false;
+      const lastDigit = PAYLOAD_B64_TABLE[encoded.charCodeAt(bodyEnd - 1)];
+      if ((lastDigit & (padding === 2 ? 15 : 3)) !== 0) return false;
+    }
+    bytes += (encodedLen >>> 2) * 3 - padding;
     if (bytes > 1048576) return false;
   }
   return true;
@@ -63,16 +90,19 @@ function validStatusDetails(value, code) {
 
 export function normalizeStatus(value, fallback = 'Native operation failed') {
   try {
-    if (value && typeof value === 'object' &&
-        Number.isInteger(value.code) && value.code >= StatusCode.OK &&
-        value.code <= StatusCode.UNAUTHENTICATED &&
+    if (value && typeof value === 'object') {
+      const code = value.code;
+      if (
+        typeof code === 'number' &&
+        Number.isInteger(code) &&
+        code >= StatusCode.OK &&
+        code <= StatusCode.UNAUTHENTICATED &&
         typeof value.message === 'string' &&
-        (value.details === undefined ||
-         (Array.isArray(value.details) && value.details.every(
-           detail => detail !== null && typeof detail === 'object' &&
-             !Array.isArray(detail)))) && value.payloads === undefined && validStatusDetails(value.details, value.code)) {
-      return {code: value.code, message: value.message,
-        details: value.details ?? []};
+        value.payloads === undefined &&
+        validStatusDetails(value.details, code)
+      ) {
+        return {code, message: value.message, details: value.details ?? []};
+      }
     }
   } catch {}
   return {code: StatusCode.INTERNAL, message: fallback, details: []};

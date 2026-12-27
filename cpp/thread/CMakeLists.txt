@@ -73,6 +73,9 @@ target_link_libraries(
         Thread PUBLIC
         Boost::fiber
 )
+if(UNIX AND NOT APPLE)
+  target_link_libraries(Thread PRIVATE ${CMAKE_DL_LIBS})
+endif()
 target_compile_options(
         Thread PRIVATE
         $<$<CXX_COMPILER_ID:AppleClang,Clang>:-Wall;-Wextra;-Wno-nullability-completeness;-Wno-sign-compare;-Wthread-safety;-Werror=thread-safety>
@@ -133,6 +136,9 @@ if(A11_BUILD_TESTING)
   # Its own main, so absl's symbolizer and log are initialized before any
   # report is formatted.
   add_executable(fiber_introspect_test tests/fiber_introspect_test.cc)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Android")
+    set_target_properties(fiber_introspect_test PROPERTIES ENABLE_EXPORTS ON)
+  endif()
   target_link_libraries(fiber_introspect_test PRIVATE Thread GTest::gtest)
   target_compile_options(
     fiber_introspect_test PRIVATE

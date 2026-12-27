@@ -31,7 +31,7 @@ jobs:
           node-version: "24"
       - uses: emscripten-core/setup-emsdk@v15
         with:
-          version: 6.0.13
+          version: 7.0.5
           actions-cache-folder: emsdk-cache
       - name: Verify build tools
         run: |

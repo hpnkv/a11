@@ -32,6 +32,24 @@ project(
         DESCRIPTION "A11 streaming action runtime"
         LANGUAGES C CXX)
 
+set(A11_TARGET_IOS FALSE)
+set(A11_TARGET_ANDROID FALSE)
+set(A11_TARGET_MACOS FALSE)
+set(A11_TARGET_LINUX FALSE)
+set(A11_TARGET_MOBILE FALSE)
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    set(A11_TARGET_IOS TRUE)
+    set(A11_TARGET_MOBILE TRUE)
+    enable_language(OBJCXX)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Android")
+    set(A11_TARGET_ANDROID TRUE)
+    set(A11_TARGET_MOBILE TRUE)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    set(A11_TARGET_MACOS TRUE)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(A11_TARGET_LINUX TRUE)
+endif()
+
 if(WIN32)
     add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
 endif()
@@ -51,11 +69,20 @@ include(CMakePackageConfigHelpers)
 include(FetchContent)
 include(GNUInstallDirs)
 
-option(A11_IO_URING "Use native Linux io_uring when available" ON)
+set(A11_IO_URING_DEFAULT ON)
+if(A11_TARGET_MOBILE)
+    set(A11_IO_URING_DEFAULT OFF)
+endif()
+option(A11_IO_URING "Use native Linux io_uring when available"
+        ${A11_IO_URING_DEFAULT})
 option(A11_IO_HIGHWAY "Use pinned Highway for byte processing" ON)
 set(A11_IO_USE_HIGHWAY ${A11_IO_HIGHWAY})
 if(A11_IO_USE_HIGHWAY)
-    string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" A11_IO_ARCH)
+    set(_a11_io_proc "${CMAKE_SYSTEM_PROCESSOR}")
+    if(A11_TARGET_IOS AND CMAKE_OSX_ARCHITECTURES)
+        list(GET CMAKE_OSX_ARCHITECTURES 0 _a11_io_proc)
+    endif()
+    string(TOLOWER "${_a11_io_proc}" A11_IO_ARCH)
     if(NOT CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin|Windows|Emscripten|Android|FreeBSD|iOS)$" OR
        NOT CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang|MSVC)$" OR
        NOT A11_IO_ARCH MATCHES "^(arm64|aarch64|x86_64|amd64|x86|i.86|armv[78].*|ppc64.*|powerpc64.*|riscv64|wasm32|wasm64|loongarch64)$" OR
@@ -65,20 +92,37 @@ if(A11_IO_USE_HIGHWAY)
         set(A11_IO_USE_HIGHWAY OFF)
         message(STATUS "A11 byte processing: portable backend for this toolchain")
     endif()
+    unset(_a11_io_proc)
 endif()
 option(A11_USE_SYSTEM_HIGHWAY "Discover Highway through standard package paths" OFF)
 option(A11_BUILD_IO_SHM "Build optional named shared memory administration" OFF)
+if(A11_BUILD_IO_SHM AND A11_TARGET_MOBILE)
+    message(FATAL_ERROR
+        "A11_BUILD_IO_SHM is unsupported on mobile platforms (${CMAKE_SYSTEM_NAME})")
+endif()
+set(A11_SHM_WIRE_STREAM_DEFAULT ON)
+if(A11_TARGET_MOBILE)
+    set(A11_SHM_WIRE_STREAM_DEFAULT OFF)
+endif()
+option(A11_BUILD_SHM_WIRE_STREAM "Build shared-memory WireStream"
+        ${A11_SHM_WIRE_STREAM_DEFAULT})
+option(A11_BUILD_C_API "Build the shared C ABI target (a11::c_api)" OFF)
 option(A11_BUILD_SEARCH_ACTIONS "Build optional search and I/O Actions" ON)
 option(A11_BUILD_SEARCH "Build reusable search facilities" ON)
 option(A11_SEARCH_GIT "Build the optional native Git tree adapter" ON)
-option(A11_BUILD_SEARCH_EXAMPLE "Build native search consumption example" ${A11_IS_TOP_LEVEL})
+set(A11_SEARCH_EXAMPLE_DEFAULT ${A11_IS_TOP_LEVEL})
+if(A11_TARGET_MOBILE)
+    set(A11_SEARCH_EXAMPLE_DEFAULT OFF)
+endif()
+option(A11_BUILD_SEARCH_EXAMPLE "Build native search consumption example"
+        ${A11_SEARCH_EXAMPLE_DEFAULT})
 option(A11_BUILD_RUNTIME "Build application runtime and its dependencies" ON)
 option(A11_BUILD_PYTHON "Build the pybind11 extension" OFF)
 option(A11_BUILD_JVM "Build the JNI bindings for JVM languages" OFF)
 # Standalone native builds include the language tools. Embedded and wheel
 # builds select their libraries independently of the executables.
 set(A11_FLOW_TOOL_DEFAULT ${A11_IS_TOP_LEVEL})
-if(DEFINED SKBUILD)
+if(DEFINED SKBUILD OR A11_TARGET_MOBILE)
     set(A11_FLOW_TOOL_DEFAULT OFF)
 endif()
 option(A11_BUILD_FLOW_TOOL "Build the standalone a11-flow language tool"
@@ -108,7 +152,7 @@ option(A11_FETCH_MISSING_DEPS "Fetch required dependencies not installed" ON)
 # anywhere else. Deliberately *not* applied to the Python extension -- see the
 # a11_allocator block below, and a11/allocator.py for what happens instead.
 set(A11_ALLOCATOR_DEFAULT system)
-if(A11_IS_TOP_LEVEL OR A11_BUILD_PYTHON)
+if((A11_IS_TOP_LEVEL OR A11_BUILD_PYTHON) AND NOT A11_TARGET_MOBILE)
     set(A11_ALLOCATOR_DEFAULT auto)
 endif()
 set(A11_ALLOCATOR "${A11_ALLOCATOR_DEFAULT}" CACHE STRING
@@ -220,14 +264,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_BUILD_RPATH_USE_ORIGIN ON)
 set(CMAKE_INSTALL_RPATH_USE_LINK_PATH OFF)
-if (APPLE)
-    # A11's macOS floor is 14.4 -- the minimum for os_sync_wait_on_address, which
-    # the Boost.Fiber futex spinlock (and the deps prefix's Boost) require. Pin it
-    # here, before any target or fetched dependency is configured, so an unset
-    # target does not silently inherit an arbitrary host/SDK default that drops
-    # below 14.4 and fails deep in Boost.Fiber's headers with "futex not supported
-    # on this platform". An explicit lower value is a hard configure error instead.
-    # A higher value (a newer prefix) is fine and passes through untouched.
+if (A11_TARGET_MACOS)
     if (NOT CMAKE_OSX_DEPLOYMENT_TARGET)
         set(CMAKE_OSX_DEPLOYMENT_TARGET 14.4)
     elseif (CMAKE_OSX_DEPLOYMENT_TARGET VERSION_LESS 14.4)
@@ -237,6 +274,15 @@ if (APPLE)
                 "Rebuild the deps prefix at the same target.")
     endif ()
     set(CMAKE_INSTALL_RPATH "@loader_path;@loader_path/.libs;@loader_path/../lib")
+elseif (A11_TARGET_IOS)
+    if (NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+        set(CMAKE_OSX_DEPLOYMENT_TARGET 17.4)
+    elseif (CMAKE_OSX_DEPLOYMENT_TARGET VERSION_LESS 17.4)
+        message(FATAL_ERROR
+                "A11 on iOS needs CMAKE_OSX_DEPLOYMENT_TARGET >= 17.4 "
+                "(got ${CMAKE_OSX_DEPLOYMENT_TARGET}).")
+    endif ()
+    set(CMAKE_INSTALL_RPATH "@loader_path;@loader_path/Frameworks")
 elseif (UNIX)
     set(CMAKE_INSTALL_RPATH "$ORIGIN;$ORIGIN/.libs;$ORIGIN/../lib")
 endif ()
@@ -473,6 +519,8 @@ target_link_libraries(a11_io PUBLIC a11::io_buffer a11::io_bytes a11::io_read Th
     PRIVATE a11::blocking absl::strings absl::flat_hash_map a11::warnings)
 if(WIN32)
     target_link_libraries(a11_io PRIVATE ws2_32 mswsock Advapi32.lib)
+elseif(A11_TARGET_ANDROID)
+    target_link_libraries(a11_io PRIVATE android)
 endif()
 if(A11_IO_USE_URING)
     target_compile_definitions(a11_io PRIVATE A11_IO_URING=1)
@@ -533,6 +581,9 @@ if(A11_BUILD_SEARCH AND A11_BUILD_SEARCH_EXAMPLE)
     a11_disallow_exceptions(a11_index_example)
 endif()
 if(NOT A11_BUILD_RUNTIME)
+    if(A11_BUILD_C_API)
+        add_subdirectory(a11/c_api)
+    endif()
     include(cmake/Foundations.cmake)
     return()
 endif()
@@ -693,23 +744,30 @@ if (A11_BUILD_AUDIO)
             $<BUILD_INTERFACE:absl::statusor> $<INSTALL_INTERFACE:absl::statusor>
             $<BUILD_INTERFACE:absl::time> $<INSTALL_INTERFACE:absl::time>
             PRIVATE
-            $<BUILD_LOCAL_INTERFACE:${A11_PORTAUDIO_TARGET}>
-            $<INSTALL_INTERFACE:${A11_PORTAUDIO_INSTALL_TARGET}>
             $<BUILD_LOCAL_INTERFACE:whisper>
             $<INSTALL_INTERFACE:whisper::whisper>
             $<BUILD_INTERFACE:absl::log> $<INSTALL_INTERFACE:absl::log>
             $<BUILD_INTERFACE:absl::strings> $<INSTALL_INTERFACE:absl::strings>
             a11::warnings)
-    # PortAudio's target carries its host-API link requirements. Keep the macOS
-    # system frameworks explicit for older package exports; on Linux, do not
-    # rediscover ALSA independently because the bootstrapped PortAudio target
-    # deliberately records the pinned static libasound archive.
-    if (APPLE)
+    if (NOT A11_TARGET_MOBILE)
+        target_link_libraries(
+                a11_audio PRIVATE
+                $<BUILD_LOCAL_INTERFACE:${A11_PORTAUDIO_TARGET}>
+                $<INSTALL_INTERFACE:${A11_PORTAUDIO_INSTALL_TARGET}>)
+    endif ()
+    if (A11_TARGET_MACOS)
         target_link_libraries(
                 a11_audio PRIVATE
                 "-framework CoreAudio" "-framework AudioToolbox"
                 "-framework AudioUnit" "-framework CoreFoundation"
                 "-framework CoreServices")
+    elseif (A11_TARGET_IOS)
+        target_link_libraries(
+                a11_audio PRIVATE
+                "-framework AVFoundation" "-framework AudioToolbox"
+                "-framework CoreAudio" "-framework CoreFoundation")
+    elseif (A11_TARGET_ANDROID)
+        target_link_libraries(a11_audio PRIVATE aaudio log)
     elseif (UNIX)
         find_package(Threads REQUIRED)
         # Static ALSA uses dlsym for its plugin loader. On pre-glibc-2.34
@@ -774,10 +832,21 @@ target_link_libraries(
 add_library(a11_net STATIC ${A11_NET_SOURCES})
 if (A11_BUILD_HTTP)
     target_sources(a11_net PRIVATE ${A11_NET_HTTP_SOURCES})
+    if(A11_BUILD_SHM_WIRE_STREAM)
+        target_sources(a11_net PRIVATE ${A11_NET_SHM_SOURCES})
+    endif()
     if(WIN32)
         target_sources(a11_net PRIVATE a11/net/internal/tls_windows.cc
             a11/net/internal/tls_windows.h)
         target_link_libraries(a11_net PRIVATE Crypt32.lib)
+    elseif(A11_TARGET_IOS)
+        target_sources(a11_net PRIVATE a11/net/internal/tls_apple.cc
+            a11/net/internal/tls_apple.h)
+        target_link_libraries(a11_net PRIVATE
+            "-framework Security" "-framework CoreFoundation")
+    elseif(A11_TARGET_ANDROID)
+        target_sources(a11_net PRIVATE a11/net/internal/tls_android.cc
+            a11/net/internal/tls_android.h)
     endif()
 endif ()
 if (A11_BUILD_WEBRTC)
@@ -796,16 +865,24 @@ target_link_libraries(
 find_package(ZLIB REQUIRED)
 target_link_libraries(a11_net PRIVATE ZLIB::ZLIB)
 set(A11_ZSTD_TARGET "")
-find_package(zstd CONFIG QUIET)
+if(A11_TARGET_MOBILE AND NOT A11_USE_SYSTEM_ZSTD)
+    a11_find_package(ZSTD zstd CONFIG QUIET)
+else()
+    find_package(zstd CONFIG QUIET)
+endif()
 if(TARGET zstd::libzstd_static)
     set(A11_ZSTD_TARGET zstd::libzstd_static)
-elseif(TARGET zstd::libzstd_shared)
+elseif(NOT A11_REQUIRE_STATIC_DEPS AND TARGET zstd::libzstd_shared)
     set(A11_ZSTD_TARGET zstd::libzstd_shared)
 elseif(TARGET zstd::libzstd)
     set(A11_ZSTD_TARGET zstd::libzstd)
 else()
     find_path(A11_ZSTD_INCLUDE_DIR NAMES zstd.h)
-    find_library(A11_ZSTD_LIBRARY NAMES libzstd.a zstd)
+    if(A11_REQUIRE_STATIC_DEPS)
+        find_library(A11_ZSTD_LIBRARY NAMES libzstd.a)
+    else()
+        find_library(A11_ZSTD_LIBRARY NAMES libzstd.a zstd)
+    endif()
     if(A11_ZSTD_INCLUDE_DIR AND A11_ZSTD_LIBRARY)
         add_library(a11_zstd UNKNOWN IMPORTED)
         set_target_properties(a11_zstd PROPERTIES
@@ -815,6 +892,7 @@ else()
     endif()
 endif()
 if(A11_ZSTD_TARGET)
+    a11_require_static_target(${A11_ZSTD_TARGET})
     target_compile_definitions(a11_net PUBLIC A11_HAS_ZSTD=1)
     target_link_libraries(a11_net PRIVATE ${A11_ZSTD_TARGET})
 endif()
@@ -953,8 +1031,13 @@ if (A11_BUILD_HTTP)
             $<BUILD_INTERFACE:absl::strings> $<INSTALL_INTERFACE:absl::strings>
             $<BUILD_INTERFACE:absl::time> $<INSTALL_INTERFACE:absl::time>
             nlohmann_json::nlohmann_json ${CMAKE_DL_LIBS} a11::warnings)
+    if (A11_TARGET_IOS)
+        target_link_libraries(
+                a11_http_actions PRIVATE
+                "-framework Foundation" "-framework UIKit" "-framework WebKit")
+    endif ()
 
-    if (APPLE)
+    if (A11_TARGET_MACOS)
         enable_language(OBJCXX)
         add_executable(
                 a11_web_render_helper
@@ -1129,63 +1212,45 @@ if (A11_BUILD_FLOW_ACTIONS)
 endif ()
 
 if (A11_BUILD_JVM)
-    find_package(JNI REQUIRED COMPONENTS JVM)
+    if (NOT A11_BUILD_C_API)
+        message(FATAL_ERROR "A11_BUILD_JVM requires A11_BUILD_C_API=ON")
+    endif ()
+    if (NOT A11_TARGET_ANDROID)
+        find_package(JNI REQUIRED COMPONENTS JVM)
+    endif ()
     add_subdirectory(jvm)
-    add_library(a11_jvm_runtime STATIC ${A11_JVM_SOURCES})
-    set_target_properties(a11_jvm_runtime PROPERTIES
-            CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
-    target_include_directories(a11_jvm_runtime PUBLIC
-            ${CMAKE_CURRENT_SOURCE_DIR})
-    target_link_libraries(a11_jvm_runtime PUBLIC a11::core a11::data
-            a11::concurrency a11::nodes a11::stores a11::net a11::actions
-            a11::service a11::obs a11::flow_lang a11::flow_runtime a11::warnings)
-    target_compile_definitions(a11_jvm_runtime PRIVATE A11_VERSION="${PROJECT_VERSION}")
-    target_compile_options(a11_jvm_runtime PRIVATE
-            $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-fno-exceptions>)
-    if (A11_BUILD_SQLITE)
-        target_compile_definitions(a11_jvm_runtime PRIVATE A11_BUILD_SQLITE=1)
-    endif ()
-    if (A11_BUILD_REDIS)
-        target_compile_definitions(a11_jvm_runtime PRIVATE A11_BUILD_REDIS=1)
-        target_link_libraries(a11_jvm_runtime PUBLIC a11::redis)
-    endif ()
-    if (A11_BUILD_AUDIO)
-        target_compile_definitions(a11_jvm_runtime PRIVATE A11_BUILD_AUDIO=1)
-        target_link_libraries(a11_jvm_runtime PUBLIC a11::audio a11::audio_actions)
-    endif ()
-    if (A11_BUILD_HTTP)
-        target_compile_definitions(a11_jvm_runtime PRIVATE A11_BUILD_HTTP=1)
-        target_link_libraries(a11_jvm_runtime PUBLIC a11::http_actions)
-    endif ()
-    if (A11_BUILD_FLOW_ACTIONS)
-        target_compile_definitions(a11_jvm_runtime PRIVATE A11_BUILD_FLOW_ACTIONS=1)
-        target_link_libraries(a11_jvm_runtime PUBLIC a11::flow_interpreter_lib
-                a11::flow_actions)
-    endif ()
-    if (A11_BUILD_WEBRTC)
-        target_compile_definitions(a11_jvm_runtime PRIVATE A11_BUILD_WEBRTC=1)
-    endif ()
-    add_library(a11_jvm MODULE ${A11_JVM_JNI_SOURCES})
+    add_library(a11_jvm SHARED ${A11_JVM_JNI_SOURCES})
     set_target_properties(a11_jvm PROPERTIES
-            SUFFIX "${CMAKE_SHARED_LIBRARY_SUFFIX}"
-            CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
-    target_include_directories(a11_jvm PRIVATE ${JNI_INCLUDE_DIRS})
-    target_link_libraries(a11_jvm PRIVATE a11_jvm_runtime)
+            CXX_VISIBILITY_PRESET hidden
+            VISIBILITY_INLINES_HIDDEN ON)
+    if (NOT A11_TARGET_ANDROID)
+        target_include_directories(a11_jvm PRIVATE ${JNI_INCLUDE_DIRS})
+    endif ()
+    target_link_libraries(a11_jvm PRIVATE a11::c_api a11::warnings)
+    if (A11_TARGET_ANDROID)
+        target_link_libraries(a11_jvm PRIVATE log)
+    endif ()
     target_compile_options(a11_jvm PRIVATE
             $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-fno-exceptions>)
     # JNI entry points form this module's ABI; dependency symbols stay private.
     if (APPLE)
         target_link_options(a11_jvm PRIVATE
-                "LINKER:-exported_symbol,_Java_a11_*" "LINKER:-dead_strip")
-    elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+                "LINKER:-exported_symbol,_Java_a11_*"
+                "LINKER:-exported_symbol,_JNI_OnLoad"
+                "LINKER:-exported_symbol,_JNI_OnUnload"
+                "LINKER:-dead_strip")
+    elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux" OR A11_TARGET_ANDROID)
         set(A11_JVM_EXPORTS "${CMAKE_CURRENT_SOURCE_DIR}/jvm/exports.map")
         target_link_options(a11_jvm PRIVATE
                 "LINKER:--version-script,${A11_JVM_EXPORTS}"
                 "LINKER:--gc-sections")
+        if (A11_TARGET_ANDROID)
+            target_link_options(a11_jvm PRIVATE
+                    "LINKER:-z,max-page-size=16384")
+        endif ()
         set_property(TARGET a11_jvm APPEND PROPERTY LINK_DEPENDS
                 "${A11_JVM_EXPORTS}")
-        target_compile_options(a11_jvm PRIVATE -ffunction-sections -fdata-sections)
-        target_compile_options(a11_jvm_runtime PRIVATE
+        target_compile_options(a11_jvm PRIVATE
                 -ffunction-sections -fdata-sections)
     endif ()
     install(TARGETS a11_jvm LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR})
@@ -1355,9 +1420,12 @@ if (A11_BUILD_PYTHON)
     # edit/build/test loop. scikit-build keeps every ABI in its isolated build
     # directory and installs it into the wheel, avoiding cross-ABI artifacts in
     # the shared source package during matrix builds.
-    if (NOT SKBUILD)
+    if (NOT SKBUILD AND NOT A11_TARGET_MOBILE)
         set_target_properties(a11_python PROPERTIES
                 LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../a11")
+    elseif (A11_TARGET_MOBILE AND NOT SKBUILD)
+        set_target_properties(a11_python PROPERTIES
+                LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/python-stage/a11")
     endif ()
     target_include_directories(a11_python PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     # Homebrew installs pybind11 and Abseil under the same include prefix. Put
@@ -1567,8 +1635,15 @@ endif()
 if(TARGET a11_search_git)
     list(APPEND A11_INSTALL_TARGETS a11_search_git)
 endif()
+if(A11_BUILD_C_API)
+    add_subdirectory(a11/c_api)
+endif()
+
 if(A11_BUILD_IO_SHM)
     list(APPEND A11_INSTALL_TARGETS a11_io_shm)
+endif()
+if(TARGET a11_c_api)
+    list(APPEND A11_INSTALL_TARGETS a11_c_api)
 endif()
 include(cmake/Package.cmake)
 set(A11_INSTALL_FLOW_TOOLS)
@@ -1596,7 +1671,9 @@ endif ()
 install(
         DIRECTORY a11/
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/a11
-        FILES_MATCHING PATTERN "*.h")
+        FILES_MATCHING PATTERN "*.h"
+        PATTERN "c_api/internal.h" EXCLUDE
+        PATTERN "c_api/future_bridge.h" EXCLUDE)
 install(
         DIRECTORY thread/thread/
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/thread

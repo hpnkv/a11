@@ -39,14 +39,13 @@
 #include "a11/net/server_headers.h"
 #include "a11/net/wire_stream_with_recv.h"
 #include "thread/boost_primitives.h"
+#include "test_root.h"
 
 namespace a11::net {
 namespace {
 
 std::string TestDataPath(std::string_view name) {
-  return (std::filesystem::path(A11_CPP_SOURCE_ROOT) / "tests" / "testdata" /
-          name)
-      .string();
+  return (a11::tests::CppSourceRoot() / "tests" / "testdata" / name).string();
 }
 
 struct SseRecorder {

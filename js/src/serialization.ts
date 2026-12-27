@@ -16,7 +16,7 @@
 
 import { decode, encode } from '@msgpack/msgpack';
 
-import { toBytesAsync, utf8Decode, utf8Encode, type AsyncByteSource } from './bytes.js';
+import { base64Decode, base64Encode, toBytesAsync, utf8Decode, utf8Encode, type AsyncByteSource } from './bytes.js';
 import { Chunk, ChunkMetadata } from './data.js';
 import {serializationBridge} from './internal/wasm/native_serialization.js';
 import {statusFromBridgeFailure} from './internal/wasm/status_bridge.js';
@@ -318,22 +318,12 @@ function toWire(
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
-  let binary = '';
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  if (typeof btoa === 'function') return btoa(binary);
-  return Buffer.from(bytes).toString('base64');
+  return base64Encode(bytes);
 }
 
 function base64ToBytes(value: string): StatusOr<Uint8Array> {
-  try {
-    if (typeof atob === 'function') {
-      const decoded = atob(value);
-      return Uint8Array.from(decoded, (character) => character.charCodeAt(0));
-    }
-    return new Uint8Array(Buffer.from(value, 'base64'));
-  } catch (error) {
-    return invalidArgumentError('Invalid base64 byte data.', [], error);
-  }
+  const decoded = base64Decode(value);
+  return isOk(decoded) ? decoded : invalidArgumentError('Invalid base64 byte data.');
 }
 
 function jsonSerialize(value: unknown): StatusOr<Uint8Array> {
@@ -667,8 +657,10 @@ export class SerializationRegistry {
       const native = serializationBridge();
       if (native === null) return failedPreconditionError(
         'Initialize A11 WASM before serializing values.');
-      const customMatches = this.codecs.slice(this.defaultCodecCount)
-        .some(codec => codec.test(value));
+      let customMatches = false;
+      for (let i = this.defaultCodecCount; i < this.codecs.length; i += 1) {
+        if (this.codecs[i]!.test(value)) { customMatches = true; break; }
+      }
       if (this.nativeDefaults && !customMatches) {
         const byteValue = typeof value === 'string' ? utf8Encode(value)
           : value instanceof Uint8Array ? value : null;
@@ -758,19 +750,26 @@ export class SerializationRegistry {
       const native = serializationBridge();
       if (native === null) return failedPreconditionError(
         'Initialize A11 WASM before deserializing values.');
-      const parsedChunk = parseMimetype(chunk.mimetype);
-      const customMatches = isOk(parsedChunk) &&
-        this.codecs.slice(this.defaultCodecCount).some(codec =>
-          registrationMatches(codec.parsed, parsedChunk));
+      const parsedChunk = chunk.mimetype === '' ? null : parseMimetype(chunk.mimetype);
+      let customMatches = false;
+      if (parsedChunk !== null && isOk(parsedChunk) &&
+          this.codecs.length > this.defaultCodecCount) {
+        for (let i = this.defaultCodecCount; i < this.codecs.length; i += 1) {
+          if (registrationMatches(this.codecs[i]!.parsed, parsedChunk)) {
+            customMatches = true;
+            break;
+          }
+        }
+      }
       if (this.nativeDefaults && !customMatches &&
           expectedTag === undefined) {
-        const bytes = chunk.toMsgpack();
-        if (!isOk(bytes)) return bytes;
         if ((chunk.mimetype === TEXT_MIMETYPE ||
              chunk.mimetype === OCTET_STREAM_MIMETYPE) &&
             (mimetypePatterns === '' ||
              (Array.isArray(mimetypePatterns) &&
               mimetypePatterns.length === 0))) {
+          const bytes = chunk.toMsgpack();
+          if (!isOk(bytes)) return bytes;
           try {
             const value = native.bytesFromChunk(bytes);
             return (chunk.mimetype === TEXT_MIMETYPE
@@ -781,12 +780,14 @@ export class SerializationRegistry {
         // The JSON bridge cannot carry nested binary or full-width integers.
         // MessagePack uses its existing binary decoder below.
         if (chunk.mimetype === JSON_MIMETYPE) {
-        const patterns = typeof mimetypePatterns === 'string'
-          ? (mimetypePatterns === '' ? [] : [mimetypePatterns])
-          : [...mimetypePatterns];
-        try { return native.jsonFromChunk(bytes, patterns) as T; }
-        catch (error) { return statusFromBridgeFailure(error,
-          'Native generic deserialization failed.'); }
+          const bytes = chunk.toMsgpack();
+          if (!isOk(bytes)) return bytes;
+          const patterns = typeof mimetypePatterns === 'string'
+            ? (mimetypePatterns === '' ? [] : [mimetypePatterns])
+            : [...mimetypePatterns];
+          try { return native.jsonFromChunk(bytes, patterns) as T; }
+          catch (error) { return statusFromBridgeFailure(error,
+            'Native generic deserialization failed.'); }
         }
       }
       const validation = chunk.validate();
@@ -794,7 +795,7 @@ export class SerializationRegistry {
       if (chunk.metadata === null || chunk.mimetype === '') {
         return invalidArgumentError('The chunk has no mimetype.');
       }
-      const actual = parseMimetype(chunk.mimetype);
+      const actual = parsedChunk!;
       if (!isOk(actual)) return actual;
       const encodedTagRaw = actual.parameters.get('type');
       let encodedTag: string | undefined;

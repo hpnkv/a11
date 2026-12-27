@@ -28,9 +28,22 @@ struct Result {
   bool ready = true;
 };
 
+struct FastOutHeader {
+  std::uint32_t ptr = 0;
+  std::uint32_t len = 0;
+  std::int32_t code = 0;
+  std::uint32_t ready = 1;
+  std::int32_t rc = 0;
+};
+
 Result* Failure(const absl::Status& status);
 Result* Success();
 Result* FromStatus(const absl::Status& status);
+std::string& FastOutBuffer();
+std::int32_t ReturnFastOk();
+std::int32_t ReturnFastBytes(std::string bytes);
+std::int32_t ReturnFastNotReady();
+std::int32_t ReturnFastError(const absl::Status& status);
 std::string_view View(const std::uint8_t* data, size_t size);
 std::string_view View(const char* data, size_t size);
 

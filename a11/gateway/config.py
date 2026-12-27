@@ -27,9 +27,14 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import pathlib
+import sys
 
 from a11.gateway import conversations
 from a11.sdk.llm_context.config import LlmContextServices
+
+
+def _is_mobile_platform() -> bool:
+    return sys.platform in ("ios", "android")
 
 #: Default address for the gateway and its clients.
 DEFAULT_HOST = "127.0.0.1"
@@ -49,7 +54,9 @@ class GatewayConfig:
         default_factory=conversations.default_root
     )
     #: Serve ``run_command`` for coding gateways, or ``shell_*`` without one.
-    shell_tools: bool = True
+    shell_tools: bool = dataclasses.field(
+        default_factory=lambda: not _is_mobile_platform()
+    )
     #: Serve the sandboxed coding workspace, file, command, and agent actions.
     coding_tools: bool = True
     coding_cwd: str = "."
@@ -63,7 +70,9 @@ class GatewayConfig:
     #: caller compose the gateway's other actions into one step.
     flow_tools: bool = True
     #: Serve ``list_audio_inputs`` and ``capture_audio``.
-    audio_capture: bool = True
+    audio_capture: bool = dataclasses.field(
+        default_factory=lambda: not _is_mobile_platform()
+    )
     #: Serve ``capture_transcription`` and ``transcribe_audio``.
     speech_recognition: bool = True
     #: Default LLM context header and receiving-host dependencies.
@@ -100,6 +109,32 @@ class GatewayConfig:
             speech_recognition=not getattr(
                 args, "no_speech_recognition", False
             ),
+        )
+
+    @classmethod
+    def mobile_defaults(
+        cls,
+        workspace_root: str | pathlib.Path,
+        *,
+        audio_capture: bool = False,
+        speech_recognition: bool = True,
+    ) -> GatewayConfig:
+        """Build a mobile-scoped configuration for embedded iOS/Android hosts.
+
+        Disables local shell registration, scopes coding tools to
+        ``workspace_root``, keeps file speech recognition independent of
+        microphone capture, and stores conversations under app-private storage.
+        """
+        root = pathlib.Path(workspace_root)
+        return cls(
+            conversation_store_root=root / "conversations",
+            shell_tools=False,
+            coding_tools=True,
+            coding_cwd=str(root),
+            coding_sandbox="workspace-write",
+            flow_tools=True,
+            audio_capture=audio_capture,
+            speech_recognition=speech_recognition,
         )
 
 

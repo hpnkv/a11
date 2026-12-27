@@ -12,20 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-set(A11_JVM_SOURCES
-    ${CMAKE_CURRENT_SOURCE_DIR}/bridge.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/time.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/schemas.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/core.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/stores.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/net.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/flow.cc
-    PARENT_SCOPE)
-
 set(A11_JVM_JNI_SOURCES
-    ${CMAKE_CURRENT_SOURCE_DIR}/jni.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/data_jni.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/control_jni.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/time_jni.cc
-    ${CMAKE_CURRENT_SOURCE_DIR}/framing_jni.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/a11_jni.cc
     PARENT_SCOPE)

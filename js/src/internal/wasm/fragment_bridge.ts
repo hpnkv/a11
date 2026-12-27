@@ -15,8 +15,11 @@
  */
 
 import type {Deadline} from '../../runtime_options.js';
-import {NodeFragment, WireMessage, wireMessageFromJsonValue,
-  wireMessageToJsonValue} from '../../data.js';
+import {NodeFragment} from '../../data.js';
+import {
+  fragmentFromTrustedJson,
+  fragmentToJsonFast,
+} from '../data_fast.js';
 import {invalidArgumentError, isOk, type NonOkStatus,
   type StatusOr} from '../../status.js';
 import {statusFromBridgeFailure} from './status_bridge.js';
@@ -33,13 +36,13 @@ export function failure(error: unknown, context: string): NonOkStatus {
 }
 
 export function fromRaw(value: Record<string, unknown>): StatusOr<NodeFragment> {
-  const message = wireMessageFromJsonValue({node_fragments: [value]});
-  return isOk(message) ? message.nodeFragments[0]! : message;
+  return fragmentFromTrustedJson(value);
 }
 
 export function toRaw(fragment: NodeFragment): StatusOr<Record<string, unknown> & {id: string}> {
-  const message = wireMessageToJsonValue(new WireMessage({nodeFragments: [fragment]}));
-  if (!isOk(message)) return message;
-  const raw = (message.node_fragments as Record<string, unknown>[])[0]!;
-  return {...raw, id: fragment.id};
+  const valid = fragment.validate();
+  if (!isOk(valid)) return valid;
+  const raw = fragmentToJsonFast(fragment);
+  raw.id = fragment.id;
+  return raw as Record<string, unknown> & {id: string};
 }

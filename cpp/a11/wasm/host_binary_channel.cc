@@ -15,19 +15,98 @@
 #include "host_binary_channel.h"
 
 #include <array>
+#include <atomic>
+#include <cstdint>
+#include <cstring>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <absl/status/status.h>
 #include <absl/status/status_macros.h>
 #include <absl/strings/escaping.h>
 #include <emscripten.h>
+#include <emscripten/threading.h>
 
 #include "a11/json_codec.h"
 #include "a11/status.h"
+#include "bridge_core.h"
 #include "completion_signal.h"
 
+extern "C" FastOutHeader* a11_wasm_out_header();
+
 namespace a11::wasm {
+namespace {
+
+struct PendingSend {
+  std::string channel_id;
+  std::string bytes;
+};
+
+struct SendSpinGuard {
+  std::atomic_flag* flag;
+  explicit SendSpinGuard(std::atomic_flag* f) : flag(f) {
+    while (flag->test_and_set(std::memory_order_acquire)) {
+    }
+  }
+  ~SendSpinGuard() { flag->clear(std::memory_order_release); }
+};
+
+std::atomic<bool> g_fast_binary_channel{false};
+std::atomic<bool> g_has_pending_sends{false};
+std::atomic_flag g_send_queue_lock = ATOMIC_FLAG_INIT;
+std::vector<PendingSend> g_send_queue;
+std::string g_packed_sends;
+
+std::int32_t TakePendingSendsPacked() {
+  if (!g_has_pending_sends.load(std::memory_order_acquire)) {
+    return ReturnFastNotReady();
+  }
+  std::vector<PendingSend> batch;
+  {
+    SendSpinGuard guard(&g_send_queue_lock);
+    if (g_send_queue.empty()) {
+      g_has_pending_sends.store(false, std::memory_order_release);
+      return ReturnFastNotReady();
+    }
+    batch.swap(g_send_queue);
+    g_has_pending_sends.store(false, std::memory_order_release);
+  }
+  size_t total = 4;
+  for (const auto& item : batch) {
+    total += 8 + item.channel_id.size() + item.bytes.size();
+  }
+  g_packed_sends.resize(total);
+  char* dst = g_packed_sends.data();
+  const auto count = static_cast<std::uint32_t>(batch.size());
+  std::memcpy(dst, &count, 4);
+  dst += 4;
+  for (const auto& item : batch) {
+    const auto id_len = static_cast<std::uint32_t>(item.channel_id.size());
+    const auto data_len = static_cast<std::uint32_t>(item.bytes.size());
+    std::memcpy(dst, &id_len, 4);
+    dst += 4;
+    if (id_len > 0) {
+      std::memcpy(dst, item.channel_id.data(), id_len);
+      dst += id_len;
+    }
+    std::memcpy(dst, &data_len, 4);
+    dst += 4;
+    if (data_len > 0) {
+      std::memcpy(dst, item.bytes.data(), data_len);
+      dst += data_len;
+    }
+  }
+  auto* hdr = a11_wasm_out_header();
+  hdr->ptr = static_cast<std::uint32_t>(
+      reinterpret_cast<std::uintptr_t>(g_packed_sends.data()));
+  hdr->len = static_cast<std::uint32_t>(g_packed_sends.size());
+  hdr->code = 0;
+  hdr->ready = 1;
+  return 0;
+}
+
+}  // namespace
 
 absl::StatusOr<nlohmann::json> HostBinaryChannel::Call(
     std::string_view kind, const nlohmann::json& payload) const {
@@ -61,9 +140,10 @@ absl::StatusOr<nlohmann::json> HostBinaryChannel::Call(
         });
       }
       stringToUTF8(text, $3, $4);
-      globalThis.__a11WasmCompletion($6);
+      (Module.__a11WasmCompletion ?? globalThis.__a11WasmCompletion)($6);
     };
-    Promise.resolve().then(() => globalThis.__a11WasmBinaryEvent(
+    Promise.resolve().then(() => (Module.__a11WasmBinaryEvent ??
+      globalThis.__a11WasmBinaryEvent)(
       UTF8ToString($0), UTF8ToString($1),
       JSON.parse(UTF8ToString($2)))).then(complete,
       error => complete({status: {code: $5,
@@ -115,6 +195,25 @@ absl::Status HostBinaryChannel::Open() {
 }
 
 absl::Status HostBinaryChannel::Send(std::string bytes) {
+  if (fast_send_failed_.load(std::memory_order_acquire)) {
+    thread::MutexLock lock(&mu_);
+    if (send_error_.has_value()) {
+      return *send_error_;
+    }
+  }
+  if (g_fast_binary_channel.load(std::memory_order_acquire)) {
+    const bool on_main = emscripten_is_main_runtime_thread();
+    {
+      SendSpinGuard guard(&g_send_queue_lock);
+      g_send_queue.push_back(PendingSend{id_, std::move(bytes)});
+      g_has_pending_sends.store(true, std::memory_order_release);
+    }
+    NotifyMainDrain();
+    if (!on_main) {
+      thread::SleepFor(absl::ZeroDuration());
+    }
+    return absl::OkStatus();
+  }
   return Call("send", absl::Base64Escape(bytes)).status();
 }
 
@@ -188,6 +287,33 @@ absl::Status HostBinaryChannel::Emit(std::string_view kind,
   return absl::OkStatus();
 }
 
+void HostBinaryChannel::EmitBinaryMessage(std::string packet) {
+  net::internal::BinaryChannelCallbacks callbacks;
+  {
+    thread::MutexLock lock(&mu_);
+    callbacks = callbacks_;
+  }
+  if (callbacks.on_message) {
+    callbacks.on_message(std::move(packet));
+  }
+}
+
+void HostBinaryChannel::EmitError(absl::Status status) {
+  net::internal::BinaryChannelCallbacks callbacks;
+  {
+    thread::MutexLock lock(&mu_);
+    send_error_ = status;
+    fast_send_failed_.store(true, std::memory_order_release);
+    callbacks = callbacks_;
+    if (!callbacks.on_error) {
+      pending_error_ = status;
+    }
+  }
+  if (callbacks.on_error) {
+    callbacks.on_error(std::move(status));
+  }
+}
+
 absl::StatusOr<std::shared_ptr<HostChannelWireStream>>
 HostChannelWireStream::Create(const std::shared_ptr<HostBinaryChannel>& channel,
                               std::string id, net::ChannelEndpointRole role,
@@ -201,3 +327,16 @@ HostChannelWireStream::Create(const std::shared_ptr<HostBinaryChannel>& channel,
 }
 
 }  // namespace a11::wasm
+
+extern "C" std::int32_t a11_wasm_channel_drain_sends() {
+  return a11::wasm::TakePendingSendsPacked();
+}
+
+extern "C" void a11_wasm_enable_fast_binary_channel(int enabled) {
+  a11::wasm::g_fast_binary_channel.store(enabled != 0,
+                                         std::memory_order_release);
+}
+
+extern "C" void a11_wasm_string_free(std::string* value) {
+  delete value;
+}

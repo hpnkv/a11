@@ -15,6 +15,7 @@
 import { A11WasmError } from "./bridge.mjs";
 import { createHttpClient } from "./http-client.mjs";
 import {normalizeStatus, statusFromThrown, StatusCode} from './status.mjs';
+import {createDirectTransport} from './native-direct.mjs';
 import {createNativeNode} from './native-node.mjs';
 import {createNativeStore} from './native-store.mjs';
 import {createNativeAction} from './native-action.mjs';
@@ -62,7 +63,11 @@ export async function createA11WasmRuntime(options = {}) {
   if (typeof storageId !== 'string' || !storageId) {
     throw new TypeError('storageId must be a non-empty string');
   }
+  const useDirect = typeof window === 'undefined' &&
+    typeof process !== 'undefined' && Boolean(process.versions?.node) &&
+    !options.createWorker && options.useWorker !== true;
   let worker;
+  let directTransport = null;
   let ready;
   let disposed = false;
   let terminalError = null;
@@ -96,7 +101,11 @@ export async function createA11WasmRuntime(options = {}) {
   }
 
   function stop(error) {
-    if (worker) {
+    if (directTransport) {
+      const dt = directTransport;
+      directTransport = null;
+      workerTermination = Promise.resolve(dt.terminate(error)).then(() => {});
+    } else if (worker) {
       workerTermination = Promise.resolve(worker.terminate()).then(() => {});
     }
     worker = null;
@@ -132,41 +141,89 @@ export async function createA11WasmRuntime(options = {}) {
       worker = current;
       function message(value) {
         const data = value?.data ?? value;
+        if (data.id !== undefined) {
+          const item = pending.get(data.id);
+          if (!item) return;
+          pending.delete(data.id);
+          if (item.signal !== undefined) {
+            item.signal.removeEventListener("abort", item.abort);
+            if (item.abortTimer) clearTimeout(item.abortTimer);
+            if (item.signal.aborted) {
+              item.reject(new A11WasmError(StatusCode.CANCELLED, "native operation cancelled"));
+              return;
+            }
+          }
+          if (data.error) item.reject(new A11WasmError(data.error));
+          else if (data.outputJson !== undefined) {
+            try {
+              item.resolve(JSON.parse(data.outputJson));
+            } catch (error) {
+              item.reject(new A11WasmError(statusFromThrown(error)));
+            }
+          } else {
+            item.resolve(data.output);
+          }
+          return;
+        }
         if (data.binaryEvent) {
           const event = data.binaryEvent;
+          if (event.kind !== 'open') {
+            let answer;
+            try {
+              const channel = hostChannels.get(event.streamId);
+              if (!channel) {
+                answer = {status: {code: StatusCode.NOT_FOUND,
+                  message: 'Host binary channel is unknown', details: []}};
+              } else {
+                let value;
+                let status;
+                if (event.kind === 'send') {
+                  status = channel.send(decodeSnapshot(event.payload));
+                } else if (event.kind === 'is_open') {
+                  value = channel.isOpen();
+                  if (typeof value !== 'boolean') {
+                    throw new TypeError('BinaryChannel.isOpen() must return boolean');
+                  }
+                } else if (event.kind === 'buffered_amount') {
+                  value = channel.bufferedAmount();
+                  if (value && typeof value === 'object' &&
+                      typeof value.code === 'number') {
+                    status = value;
+                    value = undefined;
+                  } else if (!Number.isSafeInteger(value) || value < 0) {
+                    throw new TypeError('BinaryChannel.bufferedAmount() must be nonnegative');
+                  }
+                } else if (event.kind === 'close') status = channel.close();
+                else if (event.kind === 'abort') status = channel.abort
+                  ? channel.abort(event.payload) : channel.close();
+                else if (event.kind === 'reset') status = channel.resetCallbacks();
+                else {
+                  answer = {status: {code: StatusCode.UNIMPLEMENTED,
+                    message: `Unknown binary event ${event.kind}`, details: []}};
+                }
+                if (answer === undefined) {
+                  answer = {
+                    status: status === undefined
+                      ? {code: StatusCode.OK, message: '', details: []}
+                      : normalizeStatus(status, 'Invalid BinaryChannel status'),
+                    value,
+                  };
+                }
+              }
+            } catch (error) {
+              answer = {status: statusFromThrown(error,
+                'Host binary channel operation failed')};
+            }
+            current.postMessage({binaryResult: {id: event.id, answer}});
+            return;
+          }
           Promise.resolve().then(async () => {
             const channel = hostChannels.get(event.streamId);
             if (!channel) return {status: {code: StatusCode.NOT_FOUND,
               message: 'Host binary channel is unknown', details: []}};
-            let value;
-            let status;
-            if (event.kind === 'open') status = await channel.open();
-            else if (event.kind === 'send') {
-              status = channel.send(decodeSnapshot(event.payload));
-            } else if (event.kind === 'is_open') {
-              value = channel.isOpen();
-            } else if (event.kind === 'buffered_amount') {
-              value = channel.bufferedAmount();
-              if (value && typeof value === 'object' &&
-                  typeof value.code === 'number') {
-                status = value;
-                value = undefined;
-              }
-            } else if (event.kind === 'close') status = channel.close();
-            else if (event.kind === 'abort') status = channel.abort
-              ? channel.abort(event.payload) : channel.close();
-            else if (event.kind === 'reset') status = channel.resetCallbacks();
-            else return {status: {code: StatusCode.UNIMPLEMENTED,
-              message: `Unknown binary event ${event.kind}`, details: []}};
-            if (event.kind === 'is_open' && typeof value !== 'boolean') {
-              throw new TypeError('BinaryChannel.isOpen() must return boolean');
-            }
-            if (event.kind === 'buffered_amount' &&
-                (!Number.isSafeInteger(value) || value < 0)) {
-              throw new TypeError('BinaryChannel.bufferedAmount() must be nonnegative');
-            }
+            const status = await channel.open();
             return {status: normalizeStatus(status ?? {code: StatusCode.OK,
-              message: '', details: []}, 'Invalid BinaryChannel status'), value};
+              message: '', details: []}, 'Invalid BinaryChannel status')};
           }).catch(error => ({status: statusFromThrown(error,
             'Host binary channel operation failed')})).then(answer => {
             current.postMessage({binaryResult: {id: event.id, answer}});
@@ -332,15 +389,6 @@ export async function createA11WasmRuntime(options = {}) {
           else reject(new Error(data.error));
           return;
         }
-        const item = pending.get(data.id);
-        if (!item) return;
-        pending.delete(data.id);
-        item.signal?.removeEventListener("abort", item.abort);
-        if (item.abortTimer) clearTimeout(item.abortTimer);
-        if (item.signal?.aborted) {
-          item.reject(new A11WasmError(StatusCode.CANCELLED, "native operation cancelled"));
-        } else if (data.error) item.reject(new A11WasmError(data.error));
-        else item.resolve(data.output);
       }
       function failure(error) {
         if (worker !== current) return;
@@ -365,21 +413,59 @@ export async function createA11WasmRuntime(options = {}) {
     });
   }
 
-  ready = spawn();
-  await ready;
-  function command(request, {signal} = {}) {
+  let apiRef = null;
+  if (useDirect) {
+    directTransport = await createDirectTransport({
+      moduleUrl,
+      wasmUrl,
+      host,
+      hostActions,
+      sessionCallbacks,
+      activeCallbacks,
+      hostStreams,
+      locallyDetached,
+      hostChannels,
+      channelCallbacks,
+      attachedChannelStreams,
+      releaseHostStream,
+      getApi: () => apiRef,
+    });
+    ready = Promise.resolve();
+  } else {
+    ready = spawn();
+    await ready;
+  }
+  const execBin = directTransport ? directTransport.execBin : null;
+  function command(request, options) {
     if (disposed) return Promise.reject(new Error("native WASM runtime is disposed"));
     if (terminalError) return Promise.reject(terminalError);
-    if (signal?.aborted) return Promise.reject(new A11WasmError(StatusCode.CANCELLED, "native operation cancelled"));
+    if (directTransport) return directTransport.command(request, options);
+    const signal = options?.signal;
+    if (signal !== undefined && signal.aborted) {
+      return Promise.reject(new A11WasmError(StatusCode.CANCELLED, "native operation cancelled"));
+    }
+    let commandJson;
+    try {
+      commandJson = JSON.stringify(request);
+    } catch (error) {
+      return Promise.reject(new A11WasmError(statusFromThrown(error)));
+    }
+    if (signal !== undefined) {
+      return new Promise((resolve, reject) => {
+        const id = ++serial;
+        const abort = () => {
+          if (!pending.has(id)) return;
+          worker.postMessage({id, cancel: true});
+        };
+        pending.set(id, {resolve, reject, signal, abort});
+        signal.addEventListener("abort", abort, {once: true});
+        worker.postMessage({id, commandJson});
+      });
+    }
     return new Promise((resolve, reject) => {
       const id = ++serial;
-      const abort = () => {
-        if (!pending.has(id)) return;
-        worker.postMessage({id, cancel: true});
-      };
-      pending.set(id, {resolve, reject, signal, abort});
-      signal?.addEventListener("abort", abort, {once: true});
-      worker.postMessage({id, command: request});
+      pending.set(id, {resolve, reject});
+      worker.postMessage({id, commandJson});
     });
   }
   const api = {
@@ -473,7 +559,9 @@ export async function createA11WasmRuntime(options = {}) {
         };
         const status = normalizeStatus(channel.setCallbacks({
           onOpen: () => emit('open'),
-          onMessage: packet => emit('message', encodeSnapshot(packet)),
+          onMessage: directTransport
+            ? packet => directTransport.emitChannelMessage(id, packet)
+            : packet => emit('message', encodeSnapshot(packet)),
           onError: error => emit('error', error),
           onClosed: () => emit('closed'),
           onBufferedAmountLow: () => emit('buffered_amount_low'),
@@ -520,6 +608,12 @@ export async function createA11WasmRuntime(options = {}) {
       }
     },
     async attachWireStream(sessionId, stream, mode = 'start') {
+      if (stream?.__a11NativeChannelStream === true &&
+          stream.ownerRuntime !== api &&
+          typeof stream.rebindToRuntime === 'function') {
+        const rebound = await stream.rebindToRuntime(api);
+        if (rebound) stream = rebound;
+      }
       if (stream?.__a11NativeChannelStream === true &&
           stream.ownerRuntime === api) {
         attachedChannelStreams.set(`${sessionId}\0${stream.wireId}`,
@@ -617,26 +711,27 @@ export async function createA11WasmRuntime(options = {}) {
       saveQueue = save.catch(() => {});
       return save;
     },
-    node: (id, scopeId) => createNativeNode(command, id, scopeId),
+    node: (id, scopeId) => createNativeNode(command, id, scopeId, undefined, execBin),
     hasNode: id => command({operation: 'node_exists', id}),
     nodeMapSize: () => command({operation: 'node_map_size', id: ''}),
     nodeMapIds: () => command({operation: 'node_map_ids', id: ''}),
     discardNode: id => command({operation: 'node_map_discard', id}),
     resolveNode: reference => command({operation: 'node_map_resolve',
       id: '', reference}),
-    store: (id, scopeId) => createNativeStore(command, id, scopeId),
+    store: (id, scopeId) => createNativeStore(command, id, scopeId, execBin),
     action: (name, id, sessionId, streamId, settings, schema) =>
       createNativeAction(command,
-      (nodeId, ownerActionId) =>
-        createNativeNode(command, nodeId, undefined, ownerActionId),
+      (nodeId, ownerActionId, handle = 0) =>
+        createNativeNode(command, nodeId, undefined, ownerActionId, execBin, handle),
       name, id, sessionId, streamId,
       actionId => activeCallbacks.get(actionId)?.abort(), false, settings,
-      schema),
+      schema, execBin),
     actionExisting: (name, id) => createNativeAction(command,
-      (nodeId, ownerActionId) =>
-        createNativeNode(command, nodeId, undefined, ownerActionId),
+      (nodeId, ownerActionId, handle = 0) =>
+        createNativeNode(command, nodeId, undefined, ownerActionId, execBin, handle),
       name, id, undefined, undefined,
-      actionId => activeCallbacks.get(actionId)?.abort(), true),
+      actionId => activeCallbacks.get(actionId)?.abort(), true, undefined,
+      undefined, execBin),
     session: (id, options = {}, callbacks) => {
       const sessionId = id ?? globalThis.crypto?.randomUUID?.();
       const session = createNativeSession(command,
@@ -647,7 +742,7 @@ export async function createA11WasmRuntime(options = {}) {
         withMessageCallback: typeof callbacks?.onMessage === "function",
         withDoneCallback: typeof callbacks?.onDone === "function"},
       (name, actionId) => api.actionExisting(name, actionId));
-      return Object.freeze({...session, ready: async () => {
+      return Object.freeze({...session, channelBridge: api, ready: async () => {
         const result = await session.ready();
         if (callbacks) sessionCallbacks.set(sessionId, callbacks);
         return result;
@@ -659,6 +754,7 @@ export async function createA11WasmRuntime(options = {}) {
       if (signal?.aborted) throw new A11WasmError(StatusCode.CANCELLED, "Flow run cancelled");
       await ready;
       if (signal?.aborted) throw new A11WasmError(StatusCode.CANCELLED, "Flow run cancelled");
+      if (directTransport) return directTransport.runFlow(request, { signal, onOutput });
       return new Promise((resolve, reject) => {
         const id = ++serial;
         const abort = () => {
@@ -708,6 +804,7 @@ export async function createA11WasmRuntime(options = {}) {
       return workerTermination;
     },
   };
+  apiRef = api;
   registerHttpActions(hostActions, api, host.actions);
   try {
     await command({operation: 'configure', host, storageId});

@@ -712,8 +712,15 @@ void TcpWireStream::State::FlushWritesOnLoop() {
     bool retry_staged = false;
     {
       thread::MutexLock lock(&mu);
-      if (!finished && started && open && !sending && send_batch_depth == 0 &&
-          !outgoing.empty() && outgoing.front().end == TcpEnd::kNone &&
+      {
+        thread::internal::SpinLockGuard wlock(&write_mu);
+        if (!staged_write_bytes.empty()) {
+          retry_staged = true;
+        }
+      }
+      if (!retry_staged && !finished && started && open && !sending &&
+          send_batch_depth == 0 && !outgoing.empty() &&
+          outgoing.front().end == TcpEnd::kNone &&
           tcp_queued_bytes.load(std::memory_order_acquire) <
               tcp_options.write_high_water_bytes) {
         sending = true;
@@ -787,6 +794,8 @@ void TcpWireStream::State::FlushWritesOnLoop() {
       const size_t frame_bytes = framed.ok() ? framed->size() : 0;
       if (framed.ok()) {
         tcp_queued_bytes.fetch_add(frame_bytes, std::memory_order_acq_rel);
+        MarkActivity(self);
+        WriteBytesOnLoop(std::move(*framed));
       }
       {
         thread::MutexLock lock(&mu);
@@ -803,8 +812,6 @@ void TcpWireStream::State::FlushWritesOnLoop() {
         ScheduleFinishOffLoop(framed.status());
         return;
       }
-      MarkActivity(self);
-      WriteBytesOnLoop(std::move(*framed));
       continue;
     }
     if (wake_sender) {
@@ -1382,16 +1389,35 @@ void TcpWireStream::State::DeliverClaimed(const std::shared_ptr<State>& state,
   if (failure.ok() && !framed_batch.empty()) {
     state->tcp_queued_bytes.fetch_add(framed_batch.size(),
                                       std::memory_order_acq_rel);
+    failure = state->EnqueueWriteBytes(std::move(framed_batch));
+    bool wake_outbound = false;
+    bool wake_flush = false;
     {
       thread::MutexLock lock(&state->mu);
       state->sending = false;
-    }
-    failure = state->EnqueueWriteBytes(std::move(framed_batch));
-    if (!failure.ok()) {
-      {
-        thread::MutexLock lock(&state->mu);
+      if (!failure.ok()) {
         state->write_in_flight = false;
+      } else {
+        thread::internal::SpinLockGuard wlock(&state->write_mu);
+        if (!state->write_flush_scheduled) {
+          state->write_in_flight = false;
+          wake_outbound = !state->finished && !state->outgoing.empty() &&
+                          (state->send_batch_depth == 0 ||
+                           state->outgoing.front().end != TcpEnd::kNone);
+          wake_flush =
+              state->flush_waiters.load(std::memory_order_acquire) > 0 &&
+              state->outgoing.empty() &&
+              state->tcp_queued_bytes.load(std::memory_order_acquire) == 0;
+        }
       }
+    }
+    if (wake_outbound) {
+      state->outbound_cv.SignalAll();
+    }
+    if (wake_flush) {
+      state->flush_cv.SignalAll();
+    }
+    if (!failure.ok()) {
       a11::Schedule([state, failure = std::move(failure)]() mutable {
         Finish(state, std::move(failure));
       });

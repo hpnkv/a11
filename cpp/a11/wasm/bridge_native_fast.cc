@@ -68,6 +68,7 @@ constexpr std::uint32_t kOpNodeOpenHandle = 14;
 constexpr std::uint32_t kOpActionWaitDispatch = 15;
 constexpr std::uint32_t kOpStorePutManyBatch = 16;
 constexpr std::uint32_t kOpStoreNextBatch = 17;
+constexpr std::uint32_t kOpFlowRun = 18;
 
 struct SpinGuard {
   std::atomic_flag* flag;
@@ -88,6 +89,66 @@ struct PendingDone {
 std::atomic_flag g_done_queue_lock = ATOMIC_FLAG_INIT;
 std::vector<PendingDone> g_done_queue;
 std::atomic<bool> g_has_pending_done{false};
+
+struct PendingFlowOutput {
+  std::uint32_t stream_id = 0;
+  std::string port;
+  std::string chunk_bytes;
+};
+
+std::atomic_flag g_flow_output_lock = ATOMIC_FLAG_INIT;
+std::vector<PendingFlowOutput> g_flow_output_queue;
+std::atomic<bool> g_has_pending_flow_outputs{false};
+std::string g_packed_flow_outputs;
+
+std::int32_t TakePendingFlowOutputsPacked() {
+  if (!g_has_pending_flow_outputs.load(std::memory_order_acquire)) {
+    return ReturnFastNotReady();
+  }
+  std::vector<PendingFlowOutput> batch;
+  {
+    SpinGuard guard(&g_flow_output_lock);
+    if (g_flow_output_queue.empty()) {
+      g_has_pending_flow_outputs.store(false, std::memory_order_release);
+      return ReturnFastNotReady();
+    }
+    batch.swap(g_flow_output_queue);
+    g_has_pending_flow_outputs.store(false, std::memory_order_release);
+  }
+  size_t total = 4;
+  for (const auto& item : batch) {
+    total += 12 + item.port.size() + item.chunk_bytes.size();
+  }
+  g_packed_flow_outputs.resize(total);
+  char* dst = g_packed_flow_outputs.data();
+  const auto count = static_cast<std::uint32_t>(batch.size());
+  std::memcpy(dst, &count, 4);
+  dst += 4;
+  for (const auto& item : batch) {
+    const auto port_len = static_cast<std::uint32_t>(item.port.size());
+    const auto data_len = static_cast<std::uint32_t>(item.chunk_bytes.size());
+    std::memcpy(dst, &item.stream_id, 4);
+    std::memcpy(dst + 4, &port_len, 4);
+    dst += 8;
+    if (port_len > 0) {
+      std::memcpy(dst, item.port.data(), port_len);
+      dst += port_len;
+    }
+    std::memcpy(dst, &data_len, 4);
+    dst += 4;
+    if (data_len > 0) {
+      std::memcpy(dst, item.chunk_bytes.data(), data_len);
+      dst += data_len;
+    }
+  }
+  auto* hdr = a11_wasm_out_header();
+  hdr->ptr = static_cast<std::uint32_t>(
+      reinterpret_cast<std::uintptr_t>(g_packed_flow_outputs.data()));
+  hdr->len = static_cast<std::uint32_t>(g_packed_flow_outputs.size());
+  hdr->code = 0;
+  hdr->ready = 1;
+  return 0;
+}
 std::atomic<bool> g_main_drain_scheduled{false};
 alignas(4) std::atomic<std::int32_t> g_drain_seq{0};
 std::atomic<bool> g_use_futex_drain{false};
@@ -1485,6 +1546,89 @@ std::int32_t ExecBinImpl(a11::wasm::NativeObjects* state, std::uint32_t op,
           });
     }
 
+    case kOpFlowRun: {
+      a11::wasm::FlowBinaryRequest req;
+      double timeout_ms = 30000.0;
+      std::uint32_t max_chunks = 4096;
+      std::uint32_t max_bytes = 8 * 1024 * 1024;
+      std::uint32_t stream_id = 0;
+      std::uint32_t input_ports = 0;
+      if (auto s = r.ReadString(&req.source); !s.ok()) return ReturnFastError(s);
+      if (auto s = r.ReadString(&req.flow_name); !s.ok()) return ReturnFastError(s);
+      if (auto s = r.ReadF64(&timeout_ms); !s.ok()) return ReturnFastError(s);
+      if (auto s = r.ReadU32(&max_chunks); !s.ok()) return ReturnFastError(s);
+      if (auto s = r.ReadU32(&max_bytes); !s.ok()) return ReturnFastError(s);
+      if (auto s = r.ReadU32(&stream_id); !s.ok()) return ReturnFastError(s);
+      if (auto s = r.ReadU32(&input_ports); !s.ok()) return ReturnFastError(s);
+      if (!std::isfinite(timeout_ms) || timeout_ms <= 0.0 || timeout_ms > 86400000.0) {
+        return ReturnFastError(absl::InvalidArgumentError("Flow timeoutMs out of range"));
+      }
+      req.timeout_ms = static_cast<std::uint64_t>(timeout_ms);
+      req.max_chunks = max_chunks;
+      req.max_bytes = max_bytes;
+      req.stream_outputs = stream_id != 0;
+      req.inputs.reserve(input_ports);
+      for (std::uint32_t i = 0; i < input_ports; ++i) {
+        std::string port_name;
+        std::uint32_t chunk_count = 0;
+        if (auto s = r.ReadString(&port_name); !s.ok()) return ReturnFastError(s);
+        if (auto s = r.ReadU32(&chunk_count); !s.ok()) return ReturnFastError(s);
+        std::vector<a11::data::Chunk> chunks;
+        chunks.reserve(chunk_count);
+        for (std::uint32_t j = 0; j < chunk_count; ++j) {
+          auto chunk = a11::wasm::bin::ReadChunk(&r);
+          if (!chunk.ok()) return ReturnFastError(chunk.status());
+          chunks.push_back(std::move(*chunk));
+        }
+        req.inputs.emplace_back(std::move(port_name), std::move(chunks));
+      }
+      auto fut = a11::Submit<a11::wasm::FlowBinaryResult>(
+          [graph, req = std::move(req), stream_id]() mutable
+              -> absl::StatusOr<a11::wasm::FlowBinaryResult> {
+            a11::wasm::FlowBinaryOutputCallback on_output;
+            if (stream_id != 0) {
+              on_output = [stream_id](const std::string& port,
+                                      const a11::data::Chunk& chunk) {
+                std::string encoded;
+                encoded.reserve(chunk.data.size() + 64);
+                a11::wasm::bin::Writer w(&encoded);
+                a11::wasm::bin::WriteChunk(&w, chunk);
+                {
+                  SpinGuard guard(&g_flow_output_lock);
+                  g_flow_output_queue.push_back(
+                      PendingFlowOutput{stream_id, port, std::move(encoded)});
+                  g_has_pending_flow_outputs.store(true,
+                                                   std::memory_order_release);
+                }
+                a11::wasm::NotifyMainDrain();
+              };
+            }
+            return a11::wasm::RunFlowBinary(graph, std::move(req),
+                                            std::move(on_output));
+          });
+      auto encode_result = [](const a11::wasm::FlowBinaryResult& res,
+                              std::string* out) {
+        out->clear();
+        a11::wasm::bin::Writer w(out);
+        w.WriteU32(static_cast<std::uint32_t>(res.size()));
+        for (const auto& [port, chunks] : res) {
+          w.WriteBytes(port);
+          w.WriteU32(static_cast<std::uint32_t>(chunks.size()));
+          for (const auto& chunk : chunks) {
+            a11::wasm::bin::WriteChunk(&w, chunk);
+          }
+        }
+        return true;
+      };
+      return ResolveOrAttach(
+          graph, std::move(fut), out_async_key,
+          [encode_result](const a11::wasm::FlowBinaryResult& res) {
+            encode_result(res, &FastOutBuffer());
+            return ReturnFastOk();
+          },
+          encode_result);
+    }
+
     default:
       return -2;
   }
@@ -1505,6 +1649,10 @@ std::int32_t a11_wasm_native_bin_exec(a11::wasm::NativeObjects* state,
 
 std::int32_t a11_wasm_native_drain_bin_done() {
   return TakePendingDonePacked();
+}
+
+std::int32_t a11_wasm_flow_drain_outputs() {
+  return TakePendingFlowOutputsPacked();
 }
 
 void a11_wasm_native_drain_all() {

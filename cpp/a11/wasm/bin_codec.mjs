@@ -159,14 +159,23 @@ export class BinWriter {
       this.pos += byteLen;
       return;
     }
-    const maxBytes = strLen * 3;
-    this.ensure(4 + maxBytes);
-    const { written } = encoder.encodeInto(
-      str,
-      this.buf.subarray(this.pos + 4, this.pos + 4 + maxBytes),
-    );
-    this.view.setUint32(this.pos, written, true);
-    this.pos += 4 + written;
+    if (this.buf.buffer instanceof ArrayBuffer) {
+      const maxBytes = strLen * 3;
+      this.ensure(4 + maxBytes);
+      const { written } = encoder.encodeInto(
+        str,
+        this.buf.subarray(this.pos + 4, this.pos + 4 + maxBytes),
+      );
+      this.view.setUint32(this.pos, written, true);
+      this.pos += 4 + written;
+      return;
+    }
+    const encoded = encoder.encode(str);
+    this.ensure(4 + encoded.byteLength);
+    this.view.setUint32(this.pos, encoded.byteLength, true);
+    this.pos += 4;
+    this.buf.set(encoded, this.pos);
+    this.pos += encoded.byteLength;
   }
 
   finishView() {
@@ -589,4 +598,5 @@ export const BIN_OP = {
   ACTION_WAIT_DISPATCH: 15,
   STORE_PUT_MANY_BATCH: 16,
   STORE_NEXT_BATCH: 17,
+  FLOW_RUN: 18,
 };

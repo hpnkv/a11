@@ -63,9 +63,13 @@ export async function createA11WasmRuntime(options = {}) {
   if (typeof storageId !== 'string' || !storageId) {
     throw new TypeError('storageId must be a non-empty string');
   }
-  const useDirect = typeof window === 'undefined' &&
-    typeof process !== 'undefined' && Boolean(process.versions?.node) &&
-    !options.createWorker && options.useWorker !== true;
+  const isNode = typeof process !== 'undefined' && Boolean(process.versions?.node);
+  const canBrowserDirect = typeof SharedArrayBuffer === 'function' &&
+    typeof Atomics === 'object' &&
+    typeof Atomics.waitAsync === 'function' &&
+    (typeof crossOriginIsolated === 'undefined' || crossOriginIsolated === true);
+  const useDirect = !options.createWorker && options.useWorker !== true &&
+    (isNode || canBrowserDirect);
   let worker;
   let directTransport = null;
   let ready;
@@ -767,6 +771,13 @@ export async function createA11WasmRuntime(options = {}) {
         if (callbacks) sessionCallbacks.set(sessionId, callbacks);
         return result;
       }});
+    },
+    runFlowBin(request, options = {}) {
+      if (disposed || terminalError || !directTransport) return null;
+      if (options.signal?.aborted) {
+        return Promise.reject(new A11WasmError(StatusCode.CANCELLED, "Flow run cancelled"));
+      }
+      return directTransport.runFlowBin(request, options);
     },
     async runFlow(request, { signal, onOutput } = {}) {
       if (disposed) throw new Error("native WASM runtime is disposed");

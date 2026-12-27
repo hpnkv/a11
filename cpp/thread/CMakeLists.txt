@@ -83,7 +83,9 @@ target_compile_options(
 )
 target_compile_features(Thread PUBLIC cxx_std_20)
 if(WIN32)
-  target_link_libraries(Thread PUBLIC synchronization)
+  # Use the explicit .lib suffix so CMake does not resolve to Abseil's
+  # `synchronization` target.
+  target_link_libraries(Thread PUBLIC synchronization.lib)
   target_link_libraries(Thread PRIVATE ntdll)
   # Boost's CMake targets supply the libraries, including MSVC-built archives
   # consumed by Clang. Header auto-link directives select a different toolset.

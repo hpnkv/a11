@@ -36,7 +36,8 @@ import { WireMessage } from './data.js';
 import { failedPreconditionError, invalidArgumentError, isOk, okStatus, statusFromUnknown,
   unimplementedError, type Status,
   type StatusOr } from './status.js';
-import {flowToolBridge, installFlowToolingService, runFlowBridge,
+import {flowToolBridge, installFlowToolingService, registerRuntimeFlowRunner,
+  runFlowBridge, unregisterRuntimeFlowRunner,
   type FlowRunnerBridge} from './internal/wasm/flow_bridge.js';
 import {GraphAction, GraphNode, GraphSession, GraphSessionWithRecv, RuntimeGraph,
   type GraphBinding, type SessionCreateOptions} from './runtime_graph.js';
@@ -254,8 +255,10 @@ export class A11Runtime {
       }});
       if (nativeFlow) installChannelBridge(nativeFlow);
       installStatusCodecBridge(native!.status);
-      return new A11Runtime(choices, native, nativeFlow,
+      const runtime = new A11Runtime(choices, native, nativeFlow,
         options.wasm?.persistence);
+      registerRuntimeFlowRunner(runtime, nativeFlow);
+      return runtime;
     } catch (error) {
       await nativeFlow?.dispose();
       return statusFromUnknown(error, 'A11 WASM initialization failed.');
@@ -441,6 +444,7 @@ export class A11Runtime {
   async dispose(): Promise<Status> {
     if (this.disposed) return okStatus();
     this.disposed = true;
+    unregisterRuntimeFlowRunner(this);
     const persisted = await this.flushPersistence();
     if (this.nativeFlow) removeChannelBridge(this.nativeFlow);
     await this.nativeFlow?.dispose();

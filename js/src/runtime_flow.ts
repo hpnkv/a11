@@ -14,8 +14,9 @@
  * limitations under the License.
  */
 
-import {Chunk, NodeFragment, WireMessage, wireMessageFromJsonValue,
-  wireMessageToJsonValue} from './data.js';
+import {Chunk, NodeFragment, WireMessage, wireMessageToJsonValue} from './data.js';
+import {DATA_FACTORIES, wireMessageFromTrustedJson} from './internal/data_fast.js';
+import {runFlowBinaryForRuntime} from './internal/wasm/flow_bridge.js';
 import {A11Runtime} from './runtime_backend.js';
 import {invalidArgumentError, isOk, type NonOkStatus,
   type StatusOr} from './status.js';
@@ -33,7 +34,7 @@ function decodeChunk(port: string, raw: unknown): StatusOr<Chunk> {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
     return invalidArgumentError('Native Flow returned a malformed chunk.');
   }
-  const message = wireMessageFromJsonValue({node_fragments: [{id: port,
+  const message = wireMessageFromTrustedJson({node_fragments: [{id: port,
     data: raw}]});
   return isOk(message) ? message.nodeFragments[0]!.getChunk() : message;
 }
@@ -71,6 +72,19 @@ export class FlowProgram {
 
   async run(options: FlowRunOptions = {}):
       Promise<StatusOr<Record<string, Chunk[]>>> {
+    const fast = await runFlowBinaryForRuntime(this.runtime, {
+      source: this.source,
+      flow: this.name,
+      inputs: options.inputs,
+      timeoutMs: options.timeoutMs,
+      maxOutputChunks: options.maxOutputChunks,
+      maxOutputBytes: options.maxOutputBytes,
+    }, {
+      signal: options.signal,
+      onOutput: options.onOutput,
+      factories: DATA_FACTORIES,
+    });
+    if (fast !== null) return fast;
     const inputs: Record<string, Array<Record<string, unknown>>> = {};
     for (const [port, chunks] of Object.entries(options.inputs ?? {})) {
       inputs[port] = [];

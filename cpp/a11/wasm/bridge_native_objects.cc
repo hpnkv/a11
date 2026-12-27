@@ -606,6 +606,8 @@ absl::StatusOr<nlohmann::json> Command(
       ABSL_RETURN_IF_ERROR(a11::flow::RegisterInteractiveAction(
           state->graph->registry.get(), {}, {}, modules));
       state->graph->host_settings.flow_modules = std::move(modules);
+      ++state->graph->flow_modules_generation;
+      state->graph->compiled_flows.clear();
     }
     return nlohmann::json::object();
   }

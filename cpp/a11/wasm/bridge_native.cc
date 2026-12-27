@@ -287,6 +287,32 @@ absl::StatusOr<size_t> Limit(const nlohmann::json& request,
 return static_cast<size_t>(value);
 }
 
+std::string BaseRegistryKey(const a11::wasm::HostSettings& settings) {
+  std::string key = settings.register_environment ? "1:" : "0:";
+  if (settings.environment != nullptr) {
+    std::vector<std::pair<std::string, std::string>> sorted_env(
+        settings.environment->values.begin(),
+        settings.environment->values.end());
+    std::sort(sorted_env.begin(), sorted_env.end());
+    for (const auto& [k, v] : sorted_env) {
+      key.append(k);
+      key.push_back('=');
+      key.append(v);
+      key.push_back('\0');
+    }
+    key.push_back('|');
+    std::vector<std::string> sorted_allowed(
+        settings.environment->allowed_names.begin(),
+        settings.environment->allowed_names.end());
+    std::sort(sorted_allowed.begin(), sorted_allowed.end());
+    for (const auto& name : sorted_allowed) {
+      key.append(name);
+      key.push_back('\0');
+    }
+  }
+  return key;
+}
+
 absl::StatusOr<nlohmann::json> Run(
     const nlohmann::json& request,
     const std::shared_ptr<a11::wasm::NativeObjects>& state) {
@@ -351,55 +377,143 @@ absl::StatusOr<nlohmann::json> Run(
   }
 
   a11::flow::ModuleEnvironment modules;
+  std::uint64_t modules_gen = 0;
   {
     thread::MutexLock lock(&state->graph->mu);
     modules = state->graph->host_settings.flow_modules;
+    modules_gen = state->graph->flow_modules_generation;
   }
-  ABSL_ASSIGN_OR_RETURN(
-      auto program, a11::flow::CompiledProgram::Compile(
-                        source->get<std::string>(), "wasm.flow", modules.sources,
-                        modules.resolver, {}, true, modules.imports));
-  const auto* flow = program->Flow(flow_name->get_ref<const std::string&>());
-  if (flow == nullptr) {
-    return absl::NotFoundError("Flow name is not present in source");
+  const std::string& source_text = source->get_ref<const std::string&>();
+  const std::string& flow_id = flow_name->get_ref<const std::string&>();
+  std::shared_ptr<a11::wasm::CachedFlowProgram> cached_program;
+  {
+    thread::MutexLock lock(&state->graph->mu);
+    auto& cache = state->graph->compiled_flows;
+    for (auto it = cache.begin(); it != cache.end(); ++it) {
+      if ((*it)->modules_generation == modules_gen &&
+          (*it)->source == source_text) {
+        cached_program = *it;
+        if (it + 1 != cache.end()) {
+          std::rotate(it, it + 1, cache.end());
+        }
+        break;
+      }
+    }
   }
-  ABSL_ASSIGN_OR_RETURN(auto schema, a11::flow::FlowSchema(flow->plan));
-  ABSL_ASSIGN_OR_RETURN(auto handler,
-                        a11::flow::MakeHandler(program,
-                                               flow_name->get_ref<const std::string&>()));
+  if (cached_program == nullptr) {
+    ABSL_ASSIGN_OR_RETURN(
+        auto compiled,
+        a11::flow::CompiledProgram::Compile(
+            source_text, "wasm.flow", modules.sources, modules.resolver, {},
+            true, modules.imports));
+    auto entry = std::make_shared<a11::wasm::CachedFlowProgram>();
+    entry->source = source_text;
+    entry->modules_generation = modules_gen;
+    entry->may_call_http =
+        !modules.sources.empty() ||
+        source_text.find("make_http_request") != std::string::npos ||
+        source_text.find("web-fetch") != std::string::npos;
+    entry->program = std::move(compiled);
+    thread::MutexLock lock(&state->graph->mu);
+    if (state->graph->flow_modules_generation == modules_gen) {
+      constexpr size_t kMaxCachedFlows = 32;
+      if (state->graph->compiled_flows.size() >= kMaxCachedFlows) {
+        state->graph->compiled_flows.erase(
+            state->graph->compiled_flows.begin());
+      }
+      state->graph->compiled_flows.push_back(entry);
+    }
+    cached_program = std::move(entry);
+  }
+  a11::actions::ActionSchema schema;
+  a11::actions::ActionHandler handler;
+  bool found_entry = false;
+  {
+    thread::MutexLock lock(&state->graph->mu);
+    if (const auto found = cached_program->entries.find(flow_id);
+        found != cached_program->entries.end()) {
+      schema = found->second.schema;
+      handler = found->second.handler;
+      found_entry = true;
+    }
+  }
+  if (!found_entry) {
+    const auto* flow = cached_program->program->Flow(flow_id);
+    if (flow == nullptr) {
+      return absl::NotFoundError("Flow name is not present in source");
+    }
+    ABSL_ASSIGN_OR_RETURN(schema, a11::flow::FlowSchema(flow->plan));
+    ABSL_ASSIGN_OR_RETURN(
+        handler, a11::flow::MakeHandler(cached_program->program, flow_id));
+    thread::MutexLock lock(&state->graph->mu);
+    cached_program->entries.try_emplace(
+        flow_id, a11::wasm::CachedFlowEntry{schema, handler});
+  }
   ABSL_ASSIGN_OR_RETURN(auto map, a11::nodes::NodeMap::CreateShared());
   FlowMapGuard flow_map(state->graph, map);
-  auto registry = std::make_shared<a11::actions::ActionRegistry>();
-  ABSL_RETURN_IF_ERROR(a11::sdk::flow::RegisterTimeActions(*registry));
   const auto host = request.find("host");
   ABSL_ASSIGN_OR_RETURN(
       auto settings,
       a11::wasm::ParseHostSettings(
           host == request.end() ? nlohmann::json::object() : *host));
-  ABSL_RETURN_IF_ERROR(a11::wasm::RegisterSystemActions(
-      *registry, settings.environment, settings.register_environment));
-  for (const std::string_view name : {"make_http_request", "web-fetch"}) {
-    const bool enabled = name == "make_http_request"
-                             ? settings.register_make_http_request
-                             : settings.register_web_fetch;
-    if (enabled) {
-      ABSL_ASSIGN_OR_RETURN(auto http_schema,
-                            a11::wasm::SchemaFromCatalogue(name));
-      ABSL_RETURN_IF_ERROR(RegisterHostActionImpl(
-          *registry, std::move(http_schema), state->graph, host_flow_id));
+  const auto host_actions = request.find("hostActions");
+  const bool has_host_actions =
+      host_actions != request.end() && !host_actions->empty();
+  if (host_actions != request.end() && !host_actions->is_array()) {
+    return absl::InvalidArgumentError("hostActions must be an array");
+  }
+  const bool needs_http =
+      cached_program->may_call_http &&
+      (settings.register_make_http_request || settings.register_web_fetch);
+  std::shared_ptr<a11::actions::ActionRegistry> registry;
+  if (!has_host_actions && !needs_http) {
+    std::string key = BaseRegistryKey(settings);
+    {
+      thread::MutexLock lock(&state->graph->mu);
+      if (state->graph->cached_base_registry != nullptr &&
+          state->graph->cached_base_registry_key == key) {
+        registry = state->graph->cached_base_registry;
+      }
+    }
+    if (registry == nullptr) {
+      auto built = std::make_shared<a11::actions::ActionRegistry>();
+      ABSL_RETURN_IF_ERROR(a11::sdk::flow::RegisterTimeActions(*built));
+      ABSL_RETURN_IF_ERROR(a11::wasm::RegisterSystemActions(
+          *built, settings.environment, settings.register_environment));
+      thread::MutexLock lock(&state->graph->mu);
+      state->graph->cached_base_registry_key = std::move(key);
+      state->graph->cached_base_registry = built;
+      registry = std::move(built);
+    }
+  } else {
+    registry = std::make_shared<a11::actions::ActionRegistry>();
+    ABSL_RETURN_IF_ERROR(a11::sdk::flow::RegisterTimeActions(*registry));
+    ABSL_RETURN_IF_ERROR(a11::wasm::RegisterSystemActions(
+        *registry, settings.environment, settings.register_environment));
+    for (const std::string_view name : {"make_http_request", "web-fetch"}) {
+      const bool enabled = name == "make_http_request"
+                               ? settings.register_make_http_request
+                               : settings.register_web_fetch;
+      if (enabled) {
+        ABSL_ASSIGN_OR_RETURN(auto http_schema,
+                              a11::wasm::SchemaFromCatalogue(name));
+        ABSL_RETURN_IF_ERROR(RegisterHostActionImpl(
+            *registry, std::move(http_schema), state->graph, host_flow_id));
+      }
+    }
+    if (has_host_actions) {
+      for (const auto& description : *host_actions) {
+        ABSL_ASSIGN_OR_RETURN(auto host_schema,
+                              a11::actions::SchemaFromJson(description));
+        ABSL_RETURN_IF_ERROR(RegisterHostActionImpl(
+            *registry, std::move(host_schema), state->graph, host_flow_id));
+      }
     }
   }
-  if (auto host_actions = request.find("hostActions");
-      host_actions != request.end()) {
-    if (!host_actions->is_array()) {
-      return absl::InvalidArgumentError("hostActions must be an array");
-    }
-    for (const auto& description : *host_actions) {
-      ABSL_ASSIGN_OR_RETURN(auto host_schema,
-                            a11::actions::SchemaFromJson(description));
-      ABSL_RETURN_IF_ERROR(RegisterHostActionImpl(
-          *registry, std::move(host_schema), state->graph, host_flow_id));
-    }
+  if (const auto precompile = request.find("precompileOnly");
+      precompile != request.end() && precompile->is_boolean() &&
+      precompile->get<bool>()) {
+    return nlohmann::json::object();
   }
   ABSL_ASSIGN_OR_RETURN(auto action,
                         a11::actions::Action::Create(
@@ -516,6 +630,248 @@ absl::Status a11::wasm::RegisterHostAction(
 absl::Status a11::wasm::HostInvokeSessionCallback(const std::string& session_id,
                                                   const std::string& payload) {
   return HostInvokeCallback(session_id, payload, true);
+}
+
+absl::StatusOr<a11::wasm::FlowBinaryResult> a11::wasm::RunFlowBinary(
+    const std::shared_ptr<NativeGraph>& graph, FlowBinaryRequest request,
+    FlowBinaryOutputCallback on_output) {
+  a11::flow::ModuleEnvironment modules;
+  HostSettings settings;
+  std::uint64_t modules_gen = 0;
+  {
+    thread::MutexLock lock(&graph->mu);
+    modules = graph->host_settings.flow_modules;
+    settings = graph->host_settings;
+    modules_gen = graph->flow_modules_generation;
+  }
+  std::shared_ptr<CachedFlowProgram> cached_program;
+  {
+    thread::MutexLock lock(&graph->mu);
+    auto& cache = graph->compiled_flows;
+    for (auto it = cache.begin(); it != cache.end(); ++it) {
+      if ((*it)->modules_generation == modules_gen &&
+          (*it)->source == request.source) {
+        cached_program = *it;
+        if (it + 1 != cache.end()) {
+          std::rotate(it, it + 1, cache.end());
+        }
+        break;
+      }
+    }
+  }
+  if (cached_program == nullptr) {
+    ABSL_ASSIGN_OR_RETURN(
+        auto compiled,
+        a11::flow::CompiledProgram::Compile(
+            request.source, "wasm.flow", modules.sources, modules.resolver, {},
+            true, modules.imports));
+    auto entry = std::make_shared<CachedFlowProgram>();
+    entry->source = request.source;
+    entry->modules_generation = modules_gen;
+    entry->may_call_http =
+        !modules.sources.empty() ||
+        request.source.find("make_http_request") != std::string::npos ||
+        request.source.find("web-fetch") != std::string::npos;
+    entry->program = std::move(compiled);
+    thread::MutexLock lock(&graph->mu);
+    if (graph->flow_modules_generation == modules_gen) {
+      constexpr size_t kMaxCachedFlows = 32;
+      if (graph->compiled_flows.size() >= kMaxCachedFlows) {
+        graph->compiled_flows.erase(graph->compiled_flows.begin());
+      }
+      graph->compiled_flows.push_back(entry);
+    }
+    cached_program = std::move(entry);
+  }
+  a11::actions::ActionSchema schema;
+  a11::actions::ActionHandler handler;
+  bool found_entry = false;
+  {
+    thread::MutexLock lock(&graph->mu);
+    if (const auto found = cached_program->entries.find(request.flow_name);
+        found != cached_program->entries.end()) {
+      schema = found->second.schema;
+      handler = found->second.handler;
+      found_entry = true;
+    }
+  }
+  if (!found_entry) {
+    const auto* flow = cached_program->program->Flow(request.flow_name);
+    if (flow == nullptr) {
+      return absl::NotFoundError("Flow name is not present in source");
+    }
+    ABSL_ASSIGN_OR_RETURN(schema, a11::flow::FlowSchema(flow->plan));
+    ABSL_ASSIGN_OR_RETURN(
+        handler, a11::flow::MakeHandler(cached_program->program,
+                                        request.flow_name));
+    thread::MutexLock lock(&graph->mu);
+    cached_program->entries.try_emplace(
+        request.flow_name, CachedFlowEntry{schema, handler});
+  }
+  if (cached_program->may_call_http &&
+      (settings.register_make_http_request || settings.register_web_fetch)) {
+    return absl::UnimplementedError("HTTP Flow requires host action bridge");
+  }
+  std::string key = BaseRegistryKey(settings);
+  std::shared_ptr<a11::actions::ActionRegistry> registry;
+  {
+    thread::MutexLock lock(&graph->mu);
+    if (graph->cached_base_registry != nullptr &&
+        graph->cached_base_registry_key == key) {
+      registry = graph->cached_base_registry;
+    }
+  }
+  if (registry == nullptr) {
+    auto built = std::make_shared<a11::actions::ActionRegistry>();
+    ABSL_RETURN_IF_ERROR(a11::sdk::flow::RegisterTimeActions(*built));
+    ABSL_RETURN_IF_ERROR(a11::wasm::RegisterSystemActions(
+        *built, settings.environment, settings.register_environment));
+    thread::MutexLock lock(&graph->mu);
+    graph->cached_base_registry_key = std::move(key);
+    graph->cached_base_registry = built;
+    registry = std::move(built);
+  }
+  ABSL_ASSIGN_OR_RETURN(auto map, a11::nodes::NodeMap::CreateShared());
+  FlowMapGuard flow_map(graph, map);
+  ABSL_ASSIGN_OR_RETURN(auto action,
+                        a11::actions::Action::Create(
+                            schema, "wasm-flow", handler, map, nullptr,
+                            nullptr, registry));
+  absl::flat_hash_map<std::string, std::shared_ptr<a11::nodes::AsyncNode>>
+      outputs;
+  outputs.reserve(schema.outputs.size());
+  for (const auto& [name, unused] : schema.outputs) {
+    ABSL_ASSIGN_OR_RETURN(auto node, action->GetOutput(name, false));
+    outputs.emplace(name, std::move(node));
+  }
+  ABSL_RETURN_IF_ERROR(action->Run().status());
+  absl::flat_hash_map<std::string_view, std::vector<a11::data::Chunk>*>
+      input_map;
+  input_map.reserve(request.inputs.size());
+  for (auto& [name, chunks] : request.inputs) {
+    input_map.emplace(name, &chunks);
+  }
+  for (const auto& [name, unused] : schema.inputs) {
+    ABSL_ASSIGN_OR_RETURN(auto node, action->GetInput(name, false));
+    if (const auto found = input_map.find(name); found != input_map.end()) {
+      auto& chunks = *found->second;
+      if (chunks.size() == 1) {
+        ABSL_RETURN_IF_ERROR(
+            node->Finalize(std::move(chunks[0]),
+                           {.wait = true, .close = true})
+                .Await()
+                .status());
+        continue;
+      }
+      for (auto& chunk : chunks) {
+        ABSL_RETURN_IF_ERROR(
+            node->PutChunk(std::move(chunk)).Await().status());
+      }
+    }
+    ABSL_RETURN_IF_ERROR(node->Finalize({.wait = true}).Await().status());
+  }
+  const absl::Duration timeout = absl::Milliseconds(request.timeout_ms);
+  const absl::Time deadline = absl::Now() + timeout;
+  FlowBinaryResult result;
+  result.reserve(outputs.size());
+  if (outputs.size() == 1) {
+    auto& [name, node] = *outputs.begin();
+    std::vector<a11::data::Chunk> collected;
+    size_t total_chunks = 0;
+    size_t total_bytes = 0;
+    absl::Status output_status;
+    for (;;) {
+      auto next = node->NextChunk().Await(deadline);
+      if (!next.ok()) {
+        output_status = next.status();
+        break;
+      }
+      if (!next->has_value()) break;
+      a11::data::Chunk chunk = std::move(**next);
+      if (total_chunks >= request.max_chunks ||
+          chunk.data.size() > request.max_bytes - total_bytes) {
+        (void)action->Cancel();
+        output_status =
+            absl::ResourceExhaustedError("Flow output limit exceeded");
+        break;
+      }
+      ++total_chunks;
+      total_bytes += chunk.data.size();
+      if (request.stream_outputs && on_output) {
+        on_output(name, chunk);
+      }
+      collected.push_back(std::move(chunk));
+    }
+    const absl::Status action_status =
+        action->Wait(timeout).Await(deadline).status();
+    if (output_status.code() == absl::StatusCode::kResourceExhausted) {
+      return output_status;
+    }
+    ABSL_RETURN_IF_ERROR(action_status);
+    ABSL_RETURN_IF_ERROR(output_status);
+    result.emplace_back(name, std::move(collected));
+    return result;
+  }
+  absl::flat_hash_map<std::string, std::vector<a11::data::Chunk>> by_port;
+  by_port.reserve(outputs.size());
+  thread::Mutex output_mu;
+  size_t total_chunks = 0;
+  size_t total_bytes = 0;
+  std::vector<a11::Task> drains;
+  drains.reserve(outputs.size());
+  for (auto& [name, node] : outputs) {
+    by_port.emplace(name, std::vector<a11::data::Chunk>{});
+    drains.push_back(a11::SubmitTask(
+        [name, node, action, &by_port, &output_mu, &total_chunks, &total_bytes,
+         max_chunks = request.max_chunks, max_bytes = request.max_bytes,
+         deadline, stream_outputs = request.stream_outputs,
+         &on_output]() -> absl::Status {
+          for (;;) {
+            ABSL_ASSIGN_OR_RETURN(auto chunk,
+                                  node->NextChunk().Await(deadline));
+            if (!chunk.has_value()) return absl::OkStatus();
+            bool exceeded = false;
+            {
+              thread::MutexLock lock(&output_mu);
+              exceeded = total_chunks >= max_chunks ||
+                         chunk->data.size() > max_bytes - total_bytes;
+              if (!exceeded) {
+                ++total_chunks;
+                total_bytes += chunk->data.size();
+                if (stream_outputs && on_output) {
+                  on_output(name, *chunk);
+                }
+                by_port[name].push_back(std::move(*chunk));
+              }
+            }
+            if (exceeded) {
+              (void)action->Cancel();
+              return absl::ResourceExhaustedError("Flow output limit exceeded");
+            }
+          }
+        }));
+  }
+  const absl::Status action_status =
+      action->Wait(timeout).Await(deadline).status();
+  if (!action_status.ok()) {
+    for (const auto& drain : drains) {
+      if (!drain.IsReady()) (void)drain.Cancel();
+    }
+  }
+  absl::Status output_status;
+  for (const auto& drain : drains) {
+    const absl::Status status = drain.Await(deadline).status();
+    if (output_status.ok() && !status.ok()) output_status = status;
+  }
+  if (output_status.code() == absl::StatusCode::kResourceExhausted) {
+    return output_status;
+  }
+  ABSL_RETURN_IF_ERROR(action_status);
+  ABSL_RETURN_IF_ERROR(output_status);
+  for (auto& [name, chunks] : by_port) {
+    result.emplace_back(name, std::move(chunks));
+  }
+  return result;
 }
 
 extern "C" std::shared_ptr<a11::wasm::AsyncTask>* a11_wasm_native_flow_start(

@@ -1,5 +1,6 @@
 import {ActionPortSchema, ActionSchema} from '../../../js/dist/action_schema.js';
 import {createA11Runtime} from '../../../js/dist/runtime_backend.js';
+import {FlowProgram} from '../../../js/dist/runtime_flow.js';
 import {NodeRef} from '../../../js/dist/data.js';
 import {ByteReassembler, splitBytesIntoPackets} from '../../../js/dist/byte_chunking.js';
 import {statusToChunk, decodeStatusChunk} from '../../../js/dist/action_schema.js';
@@ -142,6 +143,20 @@ try {
   });
   if (!isOk(flow) || flow.result.length !== 1) {
     throw new Error('native Flow output differs');
+  }
+  const streamedOutputs = [];
+  const programResult = await new FlowProgram(
+    runtime,
+    'flow sdk_browser_bin {\n  in email: string\n  out result: string\n  std::trim(take email) -> result\n}\n',
+    'sdk_browser_bin',
+  ).run({
+    inputs: {email: [await toChunk('  ada@example.com  ')]},
+    onOutput: (port, chunk) => { streamedOutputs.push([port, chunk]); },
+  });
+  if (!isOk(programResult) || programResult.result?.length !== 1 ||
+      streamedOutputs.length !== 1 ||
+      await fromChunk(programResult.result[0]) !== 'ada@example.com') {
+    throw new Error('native FlowProgram binary output differs');
   }
   const removed = await unregister();
   if (!isOk(removed)) throw new Error(removed.message);

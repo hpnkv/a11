@@ -13,7 +13,7 @@
 // limitations under the License.
 
 import { A11WasmError, createBridge } from "./bridge.mjs";
-import { BIN_OP, BinReader, BinWriter } from "./bin_codec.mjs";
+import { BIN_OP, BinReader, BinWriter, readChunk, writeChunk } from "./bin_codec.mjs";
 import { normalizeStatus, statusFromThrown, StatusCode } from "./status.mjs";
 
 const DEFAULT_HOST_ACTION_TIMEOUT_MS = 30_000;
@@ -68,6 +68,58 @@ export async function createDirectTransport({
   let disposed = false;
   let drainingSends = false;
   let drainingDone = false;
+  let drainingFlowOutputs = false;
+  let flowStreamSerial = 0;
+  const pendingFlowOutputs = new Map();
+
+  function drainFlowOutputs() {
+    if (disposed || drainingFlowOutputs) return;
+    if (typeof module._a11_wasm_flow_drain_outputs !== "function") return;
+    drainingFlowOutputs = true;
+    try {
+      for (;;) {
+        const packed = fastView(
+          module._a11_wasm_flow_drain_outputs(),
+          (heap, addr, len) => heap.slice(addr, addr + len),
+        );
+        if (packed === null || packed.byteLength < 4) return;
+        const count = (packed[0] | (packed[1] << 8) | (packed[2] << 16) |
+          (packed[3] << 24)) >>> 0;
+        const packedNodeBuf = typeof Buffer === "function"
+          ? Buffer.from(packed.buffer, packed.byteOffset, packed.byteLength)
+          : null;
+        let pos = 4;
+        for (let i = 0; i < count; i++) {
+          const streamId = (packed[pos] | (packed[pos + 1] << 8) |
+            (packed[pos + 2] << 16) | (packed[pos + 3] << 24)) >>> 0;
+          const portLen = (packed[pos + 4] | (packed[pos + 5] << 8) |
+            (packed[pos + 6] << 16) | (packed[pos + 7] << 24)) >>> 0;
+          pos += 8;
+          const port = decoder.decode(packed.subarray(pos, pos + portLen));
+          pos += portLen;
+          const dataLen = (packed[pos] | (packed[pos + 1] << 8) |
+            (packed[pos + 2] << 16) | (packed[pos + 3] << 24)) >>> 0;
+          pos += 4;
+          const start = pos;
+          pos += dataLen;
+          const item = pendingFlowOutputs.get(streamId);
+          if (item) {
+            try {
+              const chunk = readChunk(
+                new BinReader(packed, start, dataLen, packedNodeBuf),
+                item.factories,
+              );
+              item.onOutput(port, chunk);
+            } catch (error) {
+              item.onError(error);
+            }
+          }
+        }
+      }
+    } finally {
+      drainingFlowOutputs = false;
+    }
+  }
 
   function drainSends() {
     if (disposed || drainingSends) return;
@@ -143,6 +195,7 @@ export async function createDirectTransport({
     if (disposed) return;
     module._a11_wasm_native_drain_all();
     drainSends();
+    drainFlowOutputs();
     drainBinDone();
   }
 
@@ -1028,6 +1081,93 @@ export async function createDirectTransport({
     );
   }
 
+  function runFlowBin(request, { signal, onOutput, factories } = {}) {
+    if (disposed) {
+      return Promise.reject(new Error("native WASM runtime is disposed"));
+    }
+    const hasCustomHostActions = [...hostActions.keys()].some(
+      name => name !== "make_http_request" && name !== "web-fetch",
+    );
+    if (hasCustomHostActions || request.retainNodes) {
+      return null;
+    }
+    const source = request.source;
+    const flowName = request.flow;
+    if (typeof source !== "string" || typeof flowName !== "string" ||
+        source.includes("make_http_request") || source.includes("web-fetch")) {
+      return null;
+    }
+    const streamId = typeof onOutput === "function"
+      ? (++flowStreamSerial >>> 0 || ++flowStreamSerial)
+      : 0;
+    let callbackError = null;
+    const timeoutMs = request.timeoutMs ?? DEFAULT_HOST_ACTION_TIMEOUT_MS;
+    const maxChunks = request.maxOutputChunks ?? 4096;
+    const maxBytes = request.maxOutputBytes ?? (8 * 1024 * 1024);
+    const inputs = request.inputs ?? {};
+    const portEntries = Object.entries(inputs);
+    if (streamId !== 0) {
+      pendingFlowOutputs.set(streamId, {
+        onOutput,
+        factories,
+        onError(error) {
+          if (callbackError === null) callbackError = error;
+        },
+      });
+    }
+    const readResult = (heap, addr, len, nodeBuf) => {
+      const r = new BinReader(heap, addr, len, nodeBuf);
+      const portCount = r.readU32();
+      const out = Object.create(null);
+      for (let i = 0; i < portCount; i++) {
+        const port = r.readString();
+        const count = r.readU32();
+        const chunks = new Array(count);
+        for (let j = 0; j < count; j++) {
+          chunks[j] = readChunk(r, factories);
+        }
+        out[port] = chunks;
+      }
+      return out;
+    };
+    const promise = execBin(
+      BIN_OP.FLOW_RUN,
+      w => {
+        w.writeString(source);
+        w.writeString(flowName);
+        w.writeF64(timeoutMs);
+        w.writeU32(maxChunks >>> 0);
+        w.writeU32(maxBytes >>> 0);
+        w.writeU32(streamId);
+        w.writeU32(portEntries.length >>> 0);
+        for (let i = 0; i < portEntries.length; i++) {
+          const [portName, chunks] = portEntries[i];
+          w.writeString(portName);
+          w.writeU32(chunks.length >>> 0);
+          for (let j = 0; j < chunks.length; j++) {
+            writeChunk(w, chunks[j]);
+          }
+        }
+      },
+      readResult,
+      { signal, timeoutMs },
+    );
+    return promise.then(
+      value => {
+        if (streamId !== 0) {
+          drainFlowOutputs();
+          pendingFlowOutputs.delete(streamId);
+        }
+        if (callbackError !== null) throw callbackError;
+        return value;
+      },
+      error => {
+        if (streamId !== 0) pendingFlowOutputs.delete(streamId);
+        throw callbackError ?? error;
+      },
+    );
+  }
+
   function runFlow(request, { signal, onOutput } = {}) {
     return runTask(
       id => jsonInput(
@@ -1077,6 +1217,7 @@ export async function createDirectTransport({
     runningTasks.clear();
     readyWaiters.clear();
     pendingFlows.clear();
+    pendingFlowOutputs.clear();
     for (const [key, item] of pendingBinOps) {
       pendingBinOps.delete(key);
       if (item.timer !== undefined) clearTimeout(item.timer);
@@ -1095,6 +1236,7 @@ export async function createDirectTransport({
     execBin,
     emitChannelMessage,
     runFlow,
+    runFlowBin,
     terminate,
   };
 }

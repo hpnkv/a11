@@ -744,7 +744,6 @@ absl::StatusOr<a11::wasm::FlowBinaryResult> a11::wasm::RunFlowBinary(
     ABSL_ASSIGN_OR_RETURN(auto node, action->GetOutput(name, false));
     outputs.emplace(name, std::move(node));
   }
-  ABSL_RETURN_IF_ERROR(action->Run().status());
   absl::flat_hash_map<std::string_view, std::vector<a11::data::Chunk>*>
       input_map;
   input_map.reserve(request.inputs.size());
@@ -770,6 +769,7 @@ absl::StatusOr<a11::wasm::FlowBinaryResult> a11::wasm::RunFlowBinary(
     }
     ABSL_RETURN_IF_ERROR(node->Finalize({.wait = true}).Await().status());
   }
+  ABSL_RETURN_IF_ERROR(action->Run().status());
   const absl::Duration timeout = absl::Milliseconds(request.timeout_ms);
   const absl::Time deadline = absl::Now() + timeout;
   FlowBinaryResult result;

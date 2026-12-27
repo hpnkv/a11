@@ -45,8 +45,12 @@ TEST(RedisClientOptionsTest, ParsesUrlsAndEnvironmentIndependentValidation) {
   EXPECT_EQ(options->username, "user");
   EXPECT_EQ(options->password, "p@ss");
   EXPECT_EQ(options->database, 7);
-  EXPECT_TRUE(absl::IsUnimplemented(
-      ClientOptions::FromUrl("rediss://localhost").status()));
+  absl::StatusOr<ClientOptions> tls_options =
+      ClientOptions::FromUrl("rediss://localhost");
+  ASSERT_TRUE(tls_options.ok()) << tls_options.status();
+  EXPECT_TRUE(tls_options->tls);
+  EXPECT_EQ(tls_options->host, "localhost");
+  EXPECT_EQ(tls_options->port, 6379);
   EXPECT_TRUE(absl::IsInvalidArgument(
       ClientOptions::FromUrl("http://localhost").status()));
 }

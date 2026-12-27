@@ -496,10 +496,12 @@ TEST(LocalChunkStoreTest, ConsumeOnceNextReclaimsStreamedPayloads) {
 }
 
 TEST(LocalChunkStoreTest, CompactFootprintBounds) {
-  EXPECT_LE(sizeof(data::Chunk), 80U);
-  EXPECT_LE(sizeof(data::NodeRef), 64U);
-  EXPECT_LE(sizeof(data::NodeFragment), 128U);
-  EXPECT_LE(sizeof(LocalChunkStore), 216U);
+  constexpr size_t kStringExtra =
+      sizeof(std::string) > 24 ? sizeof(std::string) - 24 : 0;
+  EXPECT_LE(sizeof(data::Chunk), 80U + kStringExtra);
+  EXPECT_LE(sizeof(data::NodeRef), 64U + kStringExtra);
+  EXPECT_LE(sizeof(data::NodeFragment), 128U + 2 * kStringExtra);
+  EXPECT_LE(sizeof(LocalChunkStore), 216U + kStringExtra);
 }
 
 TEST(LocalChunkStoreTest, BoxedOptionalValueSemantics) {

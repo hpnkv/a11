@@ -598,6 +598,9 @@ async def test_remote_call_has_symmetric_io_and_status():
         assert await action.wait() is action
         assert action.get_status().is_ok()
         assert list(client.actions()) == []
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while list(server.actions()) and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.01)
         assert list(server.actions()) == []
     finally:
         await _close_session_pair(client, server, client_stream, server_stream)
@@ -831,6 +834,9 @@ async def test_remote_cancel_action_cancels_handler_and_aborts_outputs():
                 break
             await asyncio.sleep(0.01)
         assert list(client.actions()) == []
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while list(server.actions()) and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.01)
         assert list(server.actions()) == []
         assert client_stream.get_status().is_ok()
         assert server_stream.get_status().is_ok()
@@ -876,6 +882,9 @@ async def test_remote_cancel_immediately_after_call_is_not_lost():
                 break
             await asyncio.sleep(0.01)
         assert list(client.actions()) == []
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while list(server.actions()) and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.01)
         assert list(server.actions()) == []
         assert client_stream.get_status().is_ok()
         assert server_stream.get_status().is_ok()

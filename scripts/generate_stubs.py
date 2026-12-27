@@ -530,6 +530,17 @@ def _normalise_annotations(stub: str, submodule: str | None = None) -> str:
     )
 
     stub = stub.replace("types.CapsuleType", "typing_extensions.CapsuleType")
+    # pybind11 3.0.2+ spells integer/float inputs with `| typing.SupportsIndex`.
+    stub = re.sub(
+        r"typing\.SupportsInt(?!\s*\|\s*typing\.SupportsIndex)",
+        "typing.SupportsInt | typing.SupportsIndex",
+        stub,
+    )
+    stub = re.sub(
+        r"typing\.SupportsFloat(?!\s*\|\s*typing\.SupportsIndex)",
+        "typing.SupportsFloat | typing.SupportsIndex",
+        stub,
+    )
     stub = re.sub(r"(?<![.\w])Mapping(?=\[)", "collections.abc.Mapping", stub)
     stub = re.sub(
         r"(?<![.\w])AsyncIterator(?=\[)",
@@ -775,6 +786,23 @@ def main() -> None:
             else {}
         )
         if expected != checked_in:
+            import difflib
+
+            for name in sorted(set(expected) | set(checked_in)):
+                if expected.get(name) != checked_in.get(name):
+                    diff = list(
+                        difflib.unified_diff(
+                            checked_in.get(name, b"")
+                            .decode("utf-8", "replace")
+                            .splitlines(True),
+                            expected.get(name, b"")
+                            .decode("utf-8", "replace")
+                            .splitlines(True),
+                            fromfile=f"a11/_native/{name} (checked in)",
+                            tofile=f"a11/_native/{name} (generated)",
+                        )
+                    )
+                    print("".join(diff[:80]))
             raise SystemExit(
                 "a11/_native/ is stale; run scripts/generate_stubs.py"
             )

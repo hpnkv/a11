@@ -381,14 +381,20 @@ if(A11_WASM_BUILD_BOOST_PROBE)
     target_compile_definitions(a11_wasm_native PRIVATE
       A11_WASM_WRAP_MAIN_MUTEX_LOCK_SLOW=1)
     target_compile_options(a11_wasm_native PRIVATE -pthread)
+    set(A11_WASM_ASYNCIFY_REMOVE_FILE
+      "${CMAKE_CURRENT_SOURCE_DIR}/asyncify_remove.txt")
     target_link_options(a11_wasm_native PRIVATE
-      -pthread -sASYNCIFY=1 -fwasm-exceptions -sEXIT_RUNTIME=0
+      -pthread -sASYNCIFY=1
+      -sASYNCIFY_REMOVE=@${A11_WASM_ASYNCIFY_REMOVE_FILE}
+      -fwasm-exceptions -sEXIT_RUNTIME=0
       -Wl,--wrap=_ZN6thread5Mutex8LockSlowEmm
       -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=web,worker,node
       -sPTHREAD_POOL_SIZE=1 -sALLOW_MEMORY_GROWTH=1 -sGROWABLE_ARRAYBUFFERS=1
       -sMAXIMUM_MEMORY=${A11_WASM_MAXIMUM_MEMORY_BYTES} -sFILESYSTEM=0
       -sEXPORTED_FUNCTIONS=_malloc,_free,_a11_wasm_out_header,_a11_wasm_native_flow_start,_a11_wasm_native_objects_new,_a11_wasm_native_objects_free,_a11_wasm_native_command_start,_a11_wasm_native_bin_exec,_a11_wasm_native_bin_cancel,_a11_wasm_native_drain_bin_done,_a11_wasm_flow_drain_outputs,_a11_wasm_native_drain_all,_a11_wasm_drain_seq_ptr,_a11_wasm_enable_futex_drain,_a11_wasm_node_put_chunk_fast,_a11_wasm_node_next_chunk_fast,_a11_wasm_channel_emit_message,_a11_wasm_channel_emit_error,_a11_wasm_channel_drain_sends,_a11_wasm_enable_fast_binary_channel,_a11_wasm_string_free,_a11_wasm_host_action_args_free,_a11_wasm_host_action_complete,_a11_wasm_task_key,_a11_wasm_task_launch,_a11_wasm_task_take,_a11_wasm_task_cancel,_a11_wasm_task_free,_a11_wasm_completion_notify,_a11_wasm_result_data,_a11_wasm_result_size,_a11_wasm_result_code,_a11_wasm_result_ready,_a11_wasm_result_free
       -sEXPORTED_RUNTIME_METHODS=HEAPU8,wasmMemory,PThread)
+    set_property(TARGET a11_wasm_native APPEND PROPERTY
+      LINK_DEPENDS "${A11_WASM_ASYNCIFY_REMOVE_FILE}")
     if(CMAKE_BUILD_TYPE STREQUAL "Debug")
       target_link_options(a11_wasm_native PRIVATE -g -sASSERTIONS=2)
     endif()
@@ -427,11 +433,14 @@ if(A11_WASM_BUILD_BOOST_PROBE)
       target_compile_options(a11_wasm_native_test PRIVATE
         -pthread -fwasm-exceptions)
       target_link_options(a11_wasm_native_test PRIVATE -pthread -sASYNCIFY=1
+        -sASYNCIFY_REMOVE=@${A11_WASM_ASYNCIFY_REMOVE_FILE}
         -fwasm-exceptions -sPTHREAD_POOL_SIZE=1 -sENVIRONMENT=node
         -sEXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=1
         -sMAXIMUM_MEMORY=${A11_WASM_TEST_MAXIMUM_MEMORY_BYTES}
         -sEXPORTED_RUNTIME_METHODS=callMain,ENV
         -sEXPORTED_FUNCTIONS=_main,_a11_wasm_native_test_status)
+      set_property(TARGET a11_wasm_native_test APPEND PROPERTY
+        LINK_DEPENDS "${A11_WASM_ASYNCIFY_REMOVE_FILE}")
       set_target_properties(a11_wasm_native_test PROPERTIES SUFFIX ".mjs")
     endif()
   endif()

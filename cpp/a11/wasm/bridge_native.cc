@@ -221,6 +221,8 @@ absl::Status RegisterHostActionImpl(
       return a11::FailedTask(cancel_status);
     }
     a11::Promise<a11::Unit> promise;
+    // Cancellation reaches JS via SetOnCancelled; keep task.Cancel() OK.
+    promise.SetCancellationCallback([] {}).IgnoreError();
     a11::Task task = promise.future();
     auto* pending = new PendingHostAction{
         graph, id, inserted, promise.Share()};

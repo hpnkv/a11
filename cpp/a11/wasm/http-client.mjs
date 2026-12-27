@@ -265,6 +265,8 @@ async function nodeHttp1(request, control) {
   let incoming;
   try { incoming = await head; }
   catch (error) { outgoing.destroy(); throw control.reason() ?? error; }
+  outgoing.on("error", () => {});
+  incoming.socket?.on("error", () => {});
   const finish = () => control.close();
   return {
     status: incoming.statusCode,

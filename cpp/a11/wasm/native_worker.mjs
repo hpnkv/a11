@@ -83,6 +83,8 @@ try {
     send({flowOutput: {id, port, chunk}});
   module.__a11WasmActionCancelled = globalThis.__a11WasmActionCancelled = id =>
     send({actionCancelled: id});
+  module.__a11WasmChannelDone = globalThis.__a11WasmChannelDone = (streamId, statusJson) =>
+    send({channelDone: {streamId, status: JSON.parse(statusJson)}});
   module.__a11WasmWireEvent = globalThis.__a11WasmWireEvent = (streamId, kind, payload) =>
     new Promise(resolve => {
       const id = ++hostCallId;

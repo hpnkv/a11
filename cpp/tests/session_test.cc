@@ -1304,6 +1304,8 @@ TEST(SessionTest, MultiFragmentMixedSyncAndAsyncPreservesOrderAndErrors) {
   session->Abort(absl::CancelledError("Test finished")).IgnoreError();
 }
 
+#if !defined(__EMSCRIPTEN__)
+// Spawns 8 concurrent OS threads; Emscripten runs a single pthread worker.
 TEST(SessionTest,
      ConcurrentInProcessCallCancelStormKeepsSessionAndWireStreamHealthy) {
   auto registry = std::make_shared<actions::ActionRegistry>();
@@ -1497,6 +1499,7 @@ TEST(SessionTest,
   pair.first->Abort(absl::CancelledError("Test finished")).IgnoreError();
   pair.second->Abort(absl::CancelledError("Test finished")).IgnoreError();
 }
+#endif  // !defined(__EMSCRIPTEN__)
 
 TEST(SessionTest,
      PartialOutgoingSendFailureRetiresActionStatusWithoutAbortingStream) {

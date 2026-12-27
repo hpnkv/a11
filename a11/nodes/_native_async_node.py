@@ -69,6 +69,16 @@ from a11.stores.chunk_store_writer import (
 )
 from a11.stores.local_chunk_store import LocalChunkStore
 
+
+def _mark_coroutine_function(fn: Any) -> Any:
+    marker = getattr(inspect, "markcoroutinefunction", None)
+    if marker is not None:
+        return marker(fn)
+    co_marker = getattr(getattr(asyncio, "coroutines", None), "_is_coroutine", None)
+    if co_marker is not None:
+        fn._is_coroutine = co_marker
+    return fn
+
 T = TypeVar("T")
 
 from a11._native import AsyncNode
@@ -969,7 +979,7 @@ class _AsyncNodeProtocol:
 
     # --- Writing -------------------------------------------------------------
 
-    @inspect.markcoroutinefunction
+    @_mark_coroutine_function
     def put_chunk(
         self,
         chunk: types.Chunk,
@@ -1020,7 +1030,7 @@ class _AsyncNodeProtocol:
             final=not fragment.continued,
         )
 
-    @inspect.markcoroutinefunction
+    @_mark_coroutine_function
     def put(
         self,
         value: Any,
@@ -1069,7 +1079,7 @@ class _AsyncNodeProtocol:
                 return res
         return _put_slow(self, value, seq, final, mimetype)
 
-    @inspect.markcoroutinefunction
+    @_mark_coroutine_function
     def finalize(
         self,
         value: Any = None,
@@ -1140,7 +1150,7 @@ class _AsyncNodeProtocol:
                 )
         return _finalize_slow(self, value, seq, mimetype, wait, close)
 
-    @inspect.markcoroutinefunction
+    @_mark_coroutine_function
     def close(self) -> None:
         """Flush buffered writes and close the writer, marking nothing final.
 
@@ -1153,7 +1163,7 @@ class _AsyncNodeProtocol:
 
     # --- Reading -------------------------------------------------------------
 
-    @inspect.markcoroutinefunction
+    @_mark_coroutine_function
     def next_fragment(
         self, timeout: timing.Duration | None = None
     ) -> types.NodeFragment | None:
@@ -1162,7 +1172,7 @@ class _AsyncNodeProtocol:
             return _invalid_timeout_coro()
         return _native_next_fragment_coro(self, timeout)
 
-    @inspect.markcoroutinefunction
+    @_mark_coroutine_function
     def next_fragments(
         self, limit: int, timeout: timing.Duration | None = None
     ) -> list[types.NodeFragment | None]:
@@ -1171,7 +1181,7 @@ class _AsyncNodeProtocol:
             return _invalid_timeout_coro()
         return _native_next_fragments_coro(self, limit, timeout)
 
-    @inspect.markcoroutinefunction
+    @_mark_coroutine_function
     def next_chunk(
         self, timeout: timing.Duration | None = None
     ) -> types.Chunk | None:
@@ -1180,7 +1190,7 @@ class _AsyncNodeProtocol:
             return _invalid_timeout_coro()
         return _native_next_chunk_coro(self, timeout)
 
-    @inspect.markcoroutinefunction
+    @_mark_coroutine_function
     def next_object(
         self,
         obj_type: type[T] | None = None,
@@ -1251,7 +1261,7 @@ class _AsyncNodeProtocol:
             return _next_object_slow(self, obj_type, timeout, mimetype_patterns)
         return _next_object_slow(self, obj_type, timeout, mimetype_patterns)
 
-    @inspect.markcoroutinefunction
+    @_mark_coroutine_function
     def next(
         self,
         obj_type: type[T] | None = None,
@@ -1340,7 +1350,7 @@ class _AsyncNodeProtocol:
             return None
         return fragment.get_chunk()
 
-    @inspect.markcoroutinefunction
+    @_mark_coroutine_function
     def consume(
         self,
         obj_type: type[T] | None = None,
@@ -1539,7 +1549,7 @@ class _AsyncNodeProtocol:
     def __aiter__(self) -> AsyncNode:
         return self
 
-    @inspect.markcoroutinefunction
+    @_mark_coroutine_function
     def __anext__(self, timeout: timing.Duration | None = None) -> Any:
         if timeout is None:
             try:

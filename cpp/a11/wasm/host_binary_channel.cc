@@ -314,16 +314,69 @@ void HostBinaryChannel::EmitError(absl::Status status) {
   }
 }
 
+namespace {
+
+void NotifyChannelDone(const std::string& bridge_id,
+                       const absl::Status& status) {
+  const std::string status_json =
+      a11::StatusToJsonOrEmptyDetails(status).dump();
+  if (emscripten_is_main_runtime_thread()) {
+    // clang-format off
+    EM_ASM({
+      (Module.__a11WasmChannelDone ?? globalThis.__a11WasmChannelDone)?.(
+          UTF8ToString($0), UTF8ToString($1));
+    }, bridge_id.c_str(), status_json.c_str());
+    // clang-format on
+    return;
+  }
+  auto* id_copy = new std::string(bridge_id);
+  auto* status_copy = new std::string(status_json);
+  // clang-format off
+  MAIN_THREAD_ASYNC_EM_ASM({
+    const id = UTF8ToString($0);
+    const status = UTF8ToString($1);
+    Module._a11_wasm_string_free($2);
+    Module._a11_wasm_string_free($3);
+    (Module.__a11WasmChannelDone ?? globalThis.__a11WasmChannelDone)?.(
+        id, status);
+  }, id_copy->c_str(), status_copy->c_str(), id_copy, status_copy);
+  // clang-format on
+}
+
+}  // namespace
+
 absl::StatusOr<std::shared_ptr<HostChannelWireStream>>
 HostChannelWireStream::Create(const std::shared_ptr<HostBinaryChannel>& channel,
                               std::string id, net::ChannelEndpointRole role,
                               net::WireStreamOptions options,
                               net::ChannelFramingOptions framing) {
+  std::string bridge_id = channel->bridge_id();
   ABSL_ASSIGN_OR_RETURN(auto state, MakeState(
                                         channel, std::move(id), role,
                                         [channel]() { return channel->Open(); },
                                         options, framing));
-  return CreateShared(std::move(state));
+  return CreateShared(std::move(state), std::move(bridge_id));
+}
+
+net::OnDone HostChannelWireStream::WrapOnDone(net::OnDone on_done) {
+  std::string bridge_id = bridge_id_;
+  return [this, bridge_id = std::move(bridge_id),
+          on_done = std::move(on_done)]() mutable -> a11::Task {
+    NotifyChannelDone(bridge_id, GetStatus());
+    return on_done ? on_done() : a11::ReadyTask();
+  };
+}
+
+a11::Task HostChannelWireStream::Start(net::OnMessage on_message,
+                                       net::OnDone on_done) {
+  return ChannelWireStream::Start(std::move(on_message),
+                                  WrapOnDone(std::move(on_done)));
+}
+
+a11::Task HostChannelWireStream::Accept(net::OnMessage on_message,
+                                        net::OnDone on_done) {
+  return ChannelWireStream::Accept(std::move(on_message),
+                                   WrapOnDone(std::move(on_done)));
 }
 
 }  // namespace a11::wasm

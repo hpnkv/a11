@@ -29,6 +29,7 @@ export async function createDirectTransport({
   locallyDetached,
   hostChannels,
   channelCallbacks,
+  channelDoneListeners,
   attachedChannelStreams,
   releaseHostStream,
   getApi,
@@ -444,6 +445,13 @@ export async function createDirectTransport({
       }), DEFAULT_HOST_ACTION_TIMEOUT_MS);
     });
     return Promise.race([invoked, timed]).finally(() => clearTimeout(timer));
+  };
+
+  module.__a11WasmChannelDone = (streamId, statusJson) => {
+    const cb = channelDoneListeners.get(streamId);
+    if (!cb) return;
+    channelDoneListeners.delete(streamId);
+    try { cb(JSON.parse(statusJson)); } catch {}
   };
 
   module.__a11WasmWireEvent = async (streamId, kind, payload) => {

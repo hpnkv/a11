@@ -312,6 +312,7 @@ if(A11_WASM_BUILD_BOOST_PROBE)
     add_subdirectory("${A11_CPP_ROOT}/a11/actions" actions_sources)
     add_subdirectory("${A11_CPP_ROOT}/a11/service" service_sources)
     add_subdirectory("${A11_CPP_ROOT}/a11/net" net_sources)
+    list(FILTER A11_NET_SOURCES EXCLUDE REGEX "compressing_wire_stream\\.cc$")
     add_subdirectory("${A11_CPP_ROOT}/a11/nodes" nodes_sources)
     add_library(a11_wasm_native_runtime STATIC
       thread/crypto_compat.cc

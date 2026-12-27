@@ -51,6 +51,7 @@ class HostBinaryChannel final : public net::internal::BinaryChannel {
   absl::Status Emit(std::string_view kind, const nlohmann::json& payload);
   void EmitBinaryMessage(std::string packet);
   void EmitError(absl::Status status);
+  [[nodiscard]] const std::string& bridge_id() const { return id_; }
 
  private:
   absl::StatusOr<nlohmann::json> Call(std::string_view kind,
@@ -76,9 +77,17 @@ class HostChannelWireStream final : public net::ChannelWireStream,
       net::ChannelEndpointRole role, net::WireStreamOptions options,
       net::ChannelFramingOptions framing);
 
+  a11::Task Start(net::OnMessage on_message, net::OnDone on_done) override;
+  a11::Task Accept(net::OnMessage on_message, net::OnDone on_done) override;
+
  private:
-  explicit HostChannelWireStream(std::shared_ptr<State> state)
-      : net::ChannelWireStream(std::move(state)) {}
+  HostChannelWireStream(std::shared_ptr<State> state, std::string bridge_id)
+      : net::ChannelWireStream(std::move(state)),
+        bridge_id_(std::move(bridge_id)) {}
+
+  net::OnDone WrapOnDone(net::OnDone on_done);
+
+  std::string bridge_id_;
 };
 
 void NotifyMainDrain();

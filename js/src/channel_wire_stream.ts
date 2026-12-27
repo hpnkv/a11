@@ -115,7 +115,12 @@ export class ChannelWireStream implements WireStream {
         return Promise.reject(new Error('Initialize A11 WASM before creating a channel stream.'));
       }
       this.handle = target.createChannelStream(
-        this.channel, this.id, this.role, this.options, this.framing);
+        this.channel, this.id, this.role, this.options, this.framing,
+        status => {
+          const normalized = isStatus(status) ? status : okStatus();
+          this.finalStatus = normalized;
+          this.finish(normalized);
+        });
       void this.handle.then(
         resolved => { this.resolvedHandle = resolved; },
         () => {},

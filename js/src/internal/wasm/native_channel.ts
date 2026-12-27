@@ -30,7 +30,8 @@ export interface ChannelHandle {
 export interface ChannelBridge {
   createChannelStream(channel: BinaryChannel, id: string,
     role: ChannelEndpointRole, options: WireStreamOptions,
-    framing: ChannelFramingOptions): Promise<ChannelHandle>;
+    framing: ChannelFramingOptions,
+    onFinished?: (status: Record<string, unknown>) => void): Promise<ChannelHandle>;
 }
 
 const installed: ChannelBridge[] = [];

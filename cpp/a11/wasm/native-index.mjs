@@ -81,6 +81,7 @@ export async function createA11WasmRuntime(options = {}) {
   const locallyDetached = new WeakSet();
   const hostChannels = new Map();
   const channelCallbacks = new Map();
+  const channelDoneListeners = new Map();
   const attachedChannelStreams = new Map();
   const releasingHostStreams = new Map();
   let saveQueue = Promise.resolve();
@@ -125,6 +126,10 @@ export async function createA11WasmRuntime(options = {}) {
     }
     hostChannels.clear();
     channelCallbacks.clear();
+    for (const cb of channelDoneListeners.values()) {
+      try { cb(terminal); } catch {}
+    }
+    channelDoneListeners.clear();
     attachedChannelStreams.clear();
     releasingHostStreams.clear();
     for (const [id, item] of pending) {
@@ -282,6 +287,14 @@ export async function createA11WasmRuntime(options = {}) {
           activeCallbacks.get(data.actionCancelled)?.abort();
           return;
         }
+        if (data.channelDone) {
+          const cb = channelDoneListeners.get(data.channelDone.streamId);
+          if (cb) {
+            channelDoneListeners.delete(data.channelDone.streamId);
+            try { cb(data.channelDone.status); } catch {}
+          }
+          return;
+        }
         if (data.flowOutput) {
           const output = data.flowOutput;
           const id = Number(output.id);
@@ -426,6 +439,7 @@ export async function createA11WasmRuntime(options = {}) {
       locallyDetached,
       hostChannels,
       channelCallbacks,
+      channelDoneListeners,
       attachedChannelStreams,
       releaseHostStream,
       getApi: () => apiRef,
@@ -540,7 +554,8 @@ export async function createA11WasmRuntime(options = {}) {
       hostActions.delete(name);
     },
     async createChannelStream(channel, id, role = 'either',
-                              streamOptions = {}, framing = {}) {
+                              streamOptions = {}, framing = {},
+                              onFinished = undefined) {
       if (!channel || typeof channel.setCallbacks !== 'function' ||
           typeof id !== 'string' || !id) {
         throw new TypeError('A stream id and BinaryChannel are required');
@@ -548,6 +563,9 @@ export async function createA11WasmRuntime(options = {}) {
       const wireId = id;
       id = `channel-${++serial}-${wireId}`;
       hostChannels.set(id, channel);
+      if (typeof onFinished === 'function') {
+        channelDoneListeners.set(id, onFinished);
+      }
       let prepared = false;
       try {
         await command({operation: 'channel_prepare', id, wireId, role,
@@ -560,7 +578,7 @@ export async function createA11WasmRuntime(options = {}) {
         const status = normalizeStatus(channel.setCallbacks({
           onOpen: () => emit('open'),
           onMessage: directTransport
-            ? packet => directTransport.emitChannelMessage(id, packet)
+            ? packet => directTransport?.emitChannelMessage(id, packet)
             : packet => emit('message', encodeSnapshot(packet)),
           onError: error => emit('error', error),
           onClosed: () => emit('closed'),
@@ -595,12 +613,14 @@ export async function createA11WasmRuntime(options = {}) {
           },
           async release() {
             channelCallbacks.delete(id);
+            channelDoneListeners.delete(id);
             await command({operation: 'channel_release', id});
             hostChannels.delete(id);
           },
         };
       } catch (error) {
         hostChannels.delete(id);
+        channelDoneListeners.delete(id);
         if (prepared) {
           void command({operation: 'channel_release', id}).catch(() => {});
         }

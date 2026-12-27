@@ -1103,6 +1103,8 @@ TEST(AsyncNodeTest, NodeMapTransparentLookupForLocalAndCustomStores) {
   EXPECT_EQ(custom_map->Size(), 0U);
 }
 
+#if !defined(__EMSCRIPTEN__)
+// Spawns 800 OS threads synchronously; Emscripten runs a single pthread worker.
 TEST(AsyncNodeTest,
      DirectPutValidatedRacingAbortWithStatusNeverReturnsRawFailedPrecondition) {
   const absl::Status cancel_status = absl::CancelledError("cancelled call");
@@ -1150,6 +1152,7 @@ TEST(AsyncNodeTest,
         << "iter=" << iter << " abort_status=" << abort_status;
   }
 }
+#endif  // !defined(__EMSCRIPTEN__)
 
 }  // namespace
 }  // namespace a11::nodes

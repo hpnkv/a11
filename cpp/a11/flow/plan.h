@@ -19,6 +19,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -231,6 +232,14 @@ struct Program {
   /// Host metadata used during analysis, separate from source declarations.
   std::vector<FlowPlan> context_flows;
   std::vector<DtoPlan> context_dtos;
+  /// Immutable shared context program (e.g. built-in SDK catalogue) consulted
+  /// as a zero-copy fallback after local declarations and context_* vectors.
+  std::shared_ptr<const Program> external_context;
+
+  /// Optional O(1) lookup tables for large immutable context programs.
+  struct Index;
+  std::shared_ptr<const Index> lookup_index;
+  void BuildLookupIndex();
 
   /// The flow of this name, or `nullptr`. Never returns the entry flow: an
   /// empty name matches nothing, so a `run`/`call` cannot reach it.

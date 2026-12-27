@@ -6941,6 +6941,26 @@ std::vector<std::string> FlowPlan::PortNames(
   return names;
 }
 
+struct Program::Index {
+  absl::flat_hash_map<std::string_view, size_t> flows;
+  absl::flat_hash_map<std::string_view, size_t> dtos;
+};
+
+void Program::BuildLookupIndex() {
+  auto idx = std::make_shared<Index>();
+  idx->flows.reserve(flows.size());
+  for (size_t i = 0; i < flows.size(); ++i) {
+    if (!flows[i].entry) {
+      idx->flows.try_emplace(flows[i].name, i);
+    }
+  }
+  idx->dtos.reserve(dtos.size());
+  for (size_t i = 0; i < dtos.size(); ++i) {
+    idx->dtos.try_emplace(dtos[i].name, i);
+  }
+  lookup_index = std::move(idx);
+}
+
 const FlowPlan* absl_nullable Program::Flow(std::string_view name) const {
   // An empty name matches nothing, so the entry flow cannot be reached here --
   // which is what makes it unaddressable from a `run` or a `call` rather than
@@ -6953,15 +6973,25 @@ const FlowPlan* absl_nullable Program::Flow(std::string_view name) const {
     }
     return nullptr;
   }
-  for (const FlowPlan& flow : flows) {
-    if (!flow.entry && flow.name == name) {
-      return &flow;
+  if (lookup_index != nullptr) {
+    if (const auto it = lookup_index->flows.find(name);
+        it != lookup_index->flows.end()) {
+      return &flows[it->second];
+    }
+  } else {
+    for (const FlowPlan& flow : flows) {
+      if (!flow.entry && flow.name == name) {
+        return &flow;
+      }
     }
   }
   for (const auto& flow : context_flows) {
     if (flow.name == name) {
       return &flow;
     }
+  }
+  if (external_context != nullptr) {
+    return external_context->Flow(name);
   }
   return nullptr;
 }
@@ -6976,15 +7006,25 @@ const FlowPlan* absl_nullable Program::Entry() const {
 }
 
 const DtoPlan* absl_nullable Program::Dto(std::string_view name) const {
-  for (const DtoPlan& dto : dtos) {
-    if (dto.name == name) {
-      return &dto;
+  if (lookup_index != nullptr) {
+    if (const auto it = lookup_index->dtos.find(name);
+        it != lookup_index->dtos.end()) {
+      return &dtos[it->second];
+    }
+  } else {
+    for (const DtoPlan& dto : dtos) {
+      if (dto.name == name) {
+        return &dto;
+      }
     }
   }
   for (const auto& dto : context_dtos) {
     if (dto.name == name) {
       return &dto;
     }
+  }
+  if (external_context != nullptr) {
+    return external_context->Dto(name);
   }
   return nullptr;
 }
@@ -7054,10 +7094,17 @@ std::string_view SymbolKindName(SymbolKind kind) {
   return "header";
 }
 
-ResolveResult Resolve(std::string_view source, const ParseResult& parsed,
-                      bool build_graph, const Program* context,
-                      CompilationLimits limits, CompilationBudget* budget,
-                      absl::Span<const Symbol> bindings) {
+namespace {
+ResolveResult ResolveImpl(std::string_view source, const ParseResult& parsed,
+                          bool build_graph, const Program* context,
+                          std::shared_ptr<const Program> shared_context,
+                          CompilationLimits limits, CompilationBudget* budget,
+                          absl::Span<const Symbol> bindings) {
+  if (shared_context != nullptr && context == nullptr) {
+    context = shared_context.get();
+  }
+  const bool use_zero_copy_context =
+      (shared_context != nullptr && !parsed.context);
   Program merged_context;
   if (parsed.context) {
     if (context == nullptr) {
@@ -7261,7 +7308,9 @@ ResolveResult Resolve(std::string_view source, const ParseResult& parsed,
                       constant.location);
     }
   }
-  if (context != nullptr) {
+  if (use_zero_copy_context) {
+    result.program.external_context = shared_context;
+  } else if (context != nullptr) {
     for (const auto& shape : context->dtos) {
       if (result.program.Dto(shape.name) == nullptr) {
         result.program.context_dtos.push_back(shape);
@@ -7309,8 +7358,7 @@ ResolveResult Resolve(std::string_view source, const ParseResult& parsed,
     result.diagnostics.push_back(std::move(d));
   };
   result.flows.resize(order.size());
-  result.program.flows.reserve(
-      order.size() + (context == nullptr ? 0 : context->flows.size()));
+  result.program.flows.reserve(order.size());
   std::vector<const syntax::FlowDeclaration*> selected;
   for (size_t i = 0; i < order.size(); ++i) {
     if (!budget->Check()) {
@@ -7434,7 +7482,7 @@ ResolveResult Resolve(std::string_view source, const ParseResult& parsed,
     selected.push_back(body);
     result.program.flows.push_back(resolved.plan);
   }
-  if (context != nullptr) {
+  if (!use_zero_copy_context && context != nullptr) {
     for (const auto& evidence : context->flows) {
       if (result.program.Flow(evidence.name) == nullptr) {
         result.program.context_flows.push_back(evidence);
@@ -7464,6 +7512,24 @@ ResolveResult Resolve(std::string_view source, const ParseResult& parsed,
     result.diagnostics.push_back(std::move(diagnostic));
   }
   return result;
+}
+}  // namespace
+
+ResolveResult Resolve(std::string_view source, const ParseResult& parsed,
+                      bool build_graph, const Program* context,
+                      CompilationLimits limits, CompilationBudget* budget,
+                      absl::Span<const Symbol> bindings) {
+  return ResolveImpl(source, parsed, build_graph, context, nullptr, limits,
+                     budget, bindings);
+}
+
+ResolveResult ResolveWithSharedContext(
+    std::string_view source, const ParseResult& parsed, bool build_graph,
+    std::shared_ptr<const Program> context, CompilationLimits limits,
+    CompilationBudget* budget, absl::Span<const Symbol> bindings) {
+  const Program* raw = context.get();
+  return ResolveImpl(source, parsed, build_graph, raw, std::move(context),
+                     limits, budget, bindings);
 }
 
 }  // namespace a11::flow

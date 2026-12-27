@@ -132,7 +132,7 @@ TEST_F(HttpConnectCleanupTest,
       "127.0.0.1", 0,
       [](const HttpRequest&,
          const std::shared_ptr<Http2ResponseWriter>& response) {
-        const auto status = response->SendResponse(204, {}, {});
+        const auto status = response->SendResponse(204);
         return status.ok() ? a11::ReadyTask() : a11::FailedTask(status);
       });
   ASSERT_TRUE(server.ok()) << server.status();

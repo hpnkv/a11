@@ -340,10 +340,13 @@ struct Http2ResponseWriter::State final : public Http2ResponseWriter {
   // later; read by the dispatch loop's fallback. See
   // Http2ResponseWriter::DeferResponse().
   std::atomic<bool> deferred{false};
+  std::atomic<bool> headers_sent_flag{false};
+  std::atomic<bool> finished_flag{false};
   a11::Promise<a11::Unit> done_promise;
   const a11::Task done_future;
 
   void Finish(const absl::Status& status) {
+    finished_flag.store(true, std::memory_order_release);
     {
       thread::MutexLock lock(&mu);
       if (done) {

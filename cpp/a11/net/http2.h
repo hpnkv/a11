@@ -207,6 +207,16 @@ struct Http2Options {
    * I/O threads. Setting 1 keeps every connection on the default libuv loop.
    */
   size_t io_threads = 0;
+  /**
+   * Server: invoke Http2RequestHandler directly on the connection's libuv I/O
+   * thread instead of scheduling a wrapper fiber for every HTTP/1.1 request.
+   *
+   * Safe only when the handler never blocks the calling thread (inline fast
+   * paths return a ReadyTask and blocking routes immediately dispatch to
+   * a11::SubmitTask). Off by default so handlers that block directly remain
+   * safe.
+   */
+  bool inline_request_dispatch = false;
 
   /**
    * Server: decides from a request's head whether its body arrives
@@ -415,6 +425,8 @@ class Http2ResponseWriter
   /** Sends a complete response (status, headers, and body) in one call. */
   absl::Status SendResponse(int status, HttpHeaders headers = {},
                             std::string body = {});
+  /** Sends a complete response with an io::Buffer body without flattening. */
+  absl::Status SendResponse(int status, HttpHeaders headers, io::Buffer body);
   /**
    * @brief Promises a response the client did not ask for (server push).
    *

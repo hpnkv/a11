@@ -17,9 +17,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <functional>
@@ -36,6 +38,7 @@
 
 #include <absl/base/no_destructor.h>
 #include <absl/container/flat_hash_map.h>
+#include <absl/container/inlined_vector.h>
 #include <absl/log/log.h>
 #include <absl/status/status.h>
 #include <absl/status/status_macros.h>
@@ -49,6 +52,9 @@
 #include <hiredis/async.h>
 #include <hiredis/hiredis.h>
 #include <hiredis/read.h>
+#include <hiredis/sds.h>
+#include <openssl/err.h>
+#include <openssl/ssl.h>
 #include <uv.h>
 #include <uvw/async.h>
 #include <uvw/loop.h>
@@ -58,9 +64,11 @@
 #include <adapters/libuv.h>
 #endif
 
+#include "a11/concurrency/executor.h"
 #include "a11/concurrency/future.h"
 #include "a11/internal/environment.h"
 #include "a11/percent.h"
+#include "a11/uv/loop.h"
 #include "redis/reply.h"
 #include "thread/boost_primitives.h"
 #include "thread/executor.h"
@@ -223,75 +231,20 @@ class RedisIoLoop {
     return *loop;
   }
 
+  [[nodiscard]] bool IsLoopThread() const {
+    return a11::uv::UvExecutor::Instance().IsLoopThread();
+  }
+
   absl::Status Post(std::function<void()> work) {
     if (!work) {
       return absl::InvalidArgumentError("Redis I/O work must be callable");
     }
-    {
-      thread::MutexLock lock(&mu_);
-      if (!running_) {
-        return absl::FailedPreconditionError("The Redis I/O loop is stopped");
-      }
-      work_.push_back(std::move(work));
-    }
-    const int result = async_->send();
-    if (result != 0) {
-      return absl::InternalError(
-          absl::StrCat("uv_async_send failed: ", uv_strerror(result)));
-    }
-    return absl::OkStatus();
+    return a11::uv::UvExecutor::Instance().Post(std::move(work));
   }
 
-  [[nodiscard]] uv_loop_t* loop() const { return loop_->raw(); }
-
- private:
-  friend class absl::NoDestructor<RedisIoLoop>;
-
-  RedisIoLoop() {
-    loop_ = uvw::loop::create();
-    async_ = loop_->resource<uvw::async_handle>();
-    const int initialized = async_->init();
-    if (initialized != 0) {
-      LOG(FATAL) << "Could not initialize the Redis libuv executor: "
-                 << uv_strerror(initialized);
-    }
-    async_->on<uvw::async_event>(
-        [this](const uvw::async_event&, uvw::async_handle&) { Drain(); });
-    thread_ = std::thread([this] {
-      {
-        thread::MutexLock lock(&mu_);
-        started_ = true;
-        cv_.SignalAll();
-      }
-      loop_->run();
-      thread::MutexLock lock(&mu_);
-      running_ = false;
-    });
-    thread::MutexLock lock(&mu_);
-    while (!started_) {
-      cv_.Wait(&mu_);
-    }
+  [[nodiscard]] uv_loop_t* loop() const {
+    return a11::uv::UvExecutor::Instance().loop()->raw();
   }
-
-  void Drain() {
-    std::deque<std::function<void()>> work;
-    {
-      thread::MutexLock lock(&mu_);
-      work.swap(work_);
-    }
-    for (auto& item : work) {
-      item();
-    }
-  }
-
-  thread::Mutex mu_;
-  thread::CondVar cv_;
-  bool running_ ABSL_GUARDED_BY(mu_) = true;
-  bool started_ ABSL_GUARDED_BY(mu_) = false;
-  std::deque<std::function<void()>> work_ ABSL_GUARDED_BY(mu_);
-  std::shared_ptr<uvw::loop> loop_;
-  std::shared_ptr<uvw::async_handle> async_;
-  std::thread thread_;
 };
 
 template <typename T>
@@ -332,12 +285,270 @@ struct CommandRequest : PendingResult<Reply> {
   std::vector<std::string> parts;
   std::shared_ptr<const std::string> fallback_script;
   std::weak_ptr<Client::Impl> fallback_impl;
+  absl::Time deadline = absl::InfiniteFuture();
   bool use_fallback_script = false;
 };
 
 struct CommandToken {
   std::shared_ptr<CommandRequest> request;
 };
+
+struct OpenSslPriv {
+  SSL_CTX* ctx = nullptr;
+  SSL* ssl = nullptr;
+  const redisContextFuncs* base_funcs = nullptr;
+  bool handshake_done = false;
+  bool want_read = false;
+  bool want_write = false;
+  bool* alive_flag = nullptr;
+};
+
+void OpenSslFreePriv(void* ptr) {
+  auto* priv = static_cast<OpenSslPriv*>(ptr);
+  if (priv == nullptr) {
+    return;
+  }
+  if (priv->alive_flag != nullptr) {
+    *priv->alive_flag = false;
+  }
+  if (priv->ssl != nullptr) {
+    SSL_free(priv->ssl);
+  }
+  if (priv->ctx != nullptr) {
+    SSL_CTX_free(priv->ctx);
+  }
+  delete priv;
+}
+
+void OpenSslClose(redisContext* c) {
+  auto* priv = static_cast<OpenSslPriv*>(c->privctx);
+  if (priv != nullptr && priv->ssl != nullptr) {
+    SSL_shutdown(priv->ssl);
+  }
+  if (priv != nullptr && priv->base_funcs != nullptr &&
+      priv->base_funcs->close != nullptr) {
+    priv->base_funcs->close(c);
+  }
+}
+
+void OpenSslSetError(redisContext* c, int type, const char* fallback) {
+  c->err = type;
+  const unsigned long err = ERR_get_error();
+  if (err != 0) {
+    ERR_error_string_n(err, c->errstr, sizeof(c->errstr));
+  } else {
+    std::snprintf(c->errstr, sizeof(c->errstr), "%s", fallback);
+  }
+}
+
+bool OpenSslAdvanceHandshake(redisAsyncContext* ac) {
+  redisContext* c = &ac->c;
+  auto* priv = static_cast<OpenSslPriv*>(c->privctx);
+  if (priv == nullptr || priv->ssl == nullptr) {
+    return false;
+  }
+  if (priv->handshake_done) {
+    return true;
+  }
+  const int rc = SSL_connect(priv->ssl);
+  if (rc == 1) {
+    priv->handshake_done = true;
+    priv->want_read = false;
+    priv->want_write = false;
+    if (sdslen(c->obuf) > 0 && ac->ev.addWrite != nullptr) {
+      ac->ev.addWrite(ac->ev.data);
+    }
+    return true;
+  }
+  const int err = SSL_get_error(priv->ssl, rc);
+  if (err == SSL_ERROR_WANT_READ) {
+    priv->want_read = true;
+    priv->want_write = false;
+    if (ac->ev.addRead != nullptr) {
+      ac->ev.addRead(ac->ev.data);
+    }
+    if (ac->ev.delWrite != nullptr) {
+      ac->ev.delWrite(ac->ev.data);
+    }
+    return false;
+  }
+  if (err == SSL_ERROR_WANT_WRITE) {
+    priv->want_read = false;
+    priv->want_write = true;
+    if (ac->ev.addWrite != nullptr) {
+      ac->ev.addWrite(ac->ev.data);
+    }
+    return false;
+  }
+  OpenSslSetError(c, REDIS_ERR_IO, "Redis TLS handshake failed");
+  LOG(WARNING) << "Redis TLS handshake failed: " << c->errstr;
+  ac->err = c->err;
+  ac->errstr = c->errstr;
+  redisAsyncFree(ac);
+  return false;
+}
+
+ssize_t OpenSslRead(redisContext* c, char* buf, size_t bufcap) {
+  auto* priv = static_cast<OpenSslPriv*>(c->privctx);
+  if (priv == nullptr || priv->ssl == nullptr) {
+    return -1;
+  }
+  const int rc = SSL_read(priv->ssl, buf, static_cast<int>(bufcap));
+  if (rc > 0) {
+    priv->want_read = false;
+    priv->want_write = false;
+    return rc;
+  }
+  const int err = SSL_get_error(priv->ssl, rc);
+  if (err == SSL_ERROR_WANT_READ) {
+    priv->want_read = true;
+    return 0;
+  }
+  if (err == SSL_ERROR_WANT_WRITE) {
+    priv->want_write = true;
+    return 0;
+  }
+  if (rc == 0 || err == SSL_ERROR_ZERO_RETURN) {
+    c->err = REDIS_ERR_EOF;
+    std::snprintf(c->errstr, sizeof(c->errstr), "Server closed the connection");
+    return -1;
+  }
+  OpenSslSetError(c, REDIS_ERR_IO, "Redis SSL_read failed");
+  return -1;
+}
+
+ssize_t OpenSslWrite(redisContext* c) {
+  auto* priv = static_cast<OpenSslPriv*>(c->privctx);
+  if (priv == nullptr || priv->ssl == nullptr) {
+    return -1;
+  }
+  const size_t len = sdslen(c->obuf);
+  if (len == 0) {
+    return 0;
+  }
+  const int rc = SSL_write(priv->ssl, c->obuf, static_cast<int>(len));
+  if (rc > 0) {
+    priv->want_read = false;
+    priv->want_write = false;
+    return rc;
+  }
+  const int err = SSL_get_error(priv->ssl, rc);
+  if (err == SSL_ERROR_WANT_WRITE) {
+    priv->want_write = true;
+    return 0;
+  }
+  if (err == SSL_ERROR_WANT_READ) {
+    priv->want_read = true;
+    return 0;
+  }
+  OpenSslSetError(c, REDIS_ERR_IO, "Redis SSL_write failed");
+  return -1;
+}
+
+void OpenSslAsyncRead(redisAsyncContext* ac) {
+  if (!OpenSslAdvanceHandshake(ac)) {
+    return;
+  }
+  auto* priv = static_cast<OpenSslPriv*>(ac->c.privctx);
+  bool alive = true;
+  bool* prev_alive = priv->alive_flag;
+  priv->alive_flag = &alive;
+  do {
+    redisAsyncRead(ac);
+    if (!alive) {
+      if (prev_alive != nullptr) {
+        *prev_alive = false;
+      }
+      return;
+    }
+    if (priv->want_write && ac->ev.addWrite != nullptr) {
+      ac->ev.addWrite(ac->ev.data);
+    }
+  } while (priv->ssl != nullptr && (ac->c.flags & REDIS_CONNECTED) != 0 &&
+           SSL_has_pending(priv->ssl));
+  priv->alive_flag = prev_alive;
+}
+
+void OpenSslAsyncWrite(redisAsyncContext* ac) {
+  if (!OpenSslAdvanceHandshake(ac)) {
+    return;
+  }
+  auto* priv = static_cast<OpenSslPriv*>(ac->c.privctx);
+  bool alive = true;
+  bool* prev_alive = priv->alive_flag;
+  priv->alive_flag = &alive;
+  redisAsyncWrite(ac);
+  if (!alive) {
+    if (prev_alive != nullptr) {
+      *prev_alive = false;
+    }
+    return;
+  }
+  if (priv->want_read && ac->ev.addRead != nullptr) {
+    ac->ev.addRead(ac->ev.data);
+  }
+  priv->alive_flag = prev_alive;
+}
+
+constexpr redisContextFuncs kOpenSslFuncs = {
+    .close = OpenSslClose,
+    .free_privctx = OpenSslFreePriv,
+    .async_read = OpenSslAsyncRead,
+    .async_write = OpenSslAsyncWrite,
+    .read = OpenSslRead,
+    .write = OpenSslWrite,
+};
+
+absl::Status AttachOpenSsl(redisAsyncContext* ac, const std::string& host) {
+  auto* priv = new OpenSslPriv();
+  priv->ctx = SSL_CTX_new(TLS_client_method());
+  if (priv->ctx == nullptr) {
+    OpenSslFreePriv(priv);
+    return absl::InternalError("SSL_CTX_new failed for Redis TLS");
+  }
+  (void)SSL_CTX_set_min_proto_version(priv->ctx, TLS1_2_VERSION);
+  SSL_CTX_set_options(priv->ctx,
+                      SSL_OP_NO_COMPRESSION | SSL_OP_NO_RENEGOTIATION);
+  (void)SSL_CTX_set_ciphersuites(
+      priv->ctx,
+      "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:"
+      "TLS_CHACHA20_POLY1305_SHA256");
+  (void)SSL_CTX_set_cipher_list(
+      priv->ctx,
+      "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
+      "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:"
+      "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305");
+  SSL_CTX_set_read_ahead(priv->ctx, 1);
+  SSL_CTX_set_mode(priv->ctx, SSL_MODE_RELEASE_BUFFERS |
+                                  SSL_MODE_ENABLE_PARTIAL_WRITE |
+                                  SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+  SSL_CTX_set_session_cache_mode(priv->ctx, SSL_SESS_CACHE_CLIENT);
+  SSL_CTX_set_default_verify_paths(priv->ctx);
+  // Static OpenSSL builds compile in their build-time prefix as OPENSSLDIR,
+  // which does not exist inside minimal containers. Fall back to standard OS
+  // CA bundles when available so public CAs verify cleanly everywhere.
+  for (const char* ca_file :
+       {"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/cert.pem"}) {
+    if (SSL_CTX_load_verify_locations(priv->ctx, ca_file, nullptr) == 1) {
+      break;
+    }
+  }
+  SSL_CTX_set_verify(priv->ctx, SSL_VERIFY_PEER, nullptr);
+  priv->ssl = SSL_new(priv->ctx);
+  if (priv->ssl == nullptr) {
+    OpenSslFreePriv(priv);
+    return absl::InternalError("SSL_new failed for Redis TLS");
+  }
+  SSL_set_tlsext_host_name(priv->ssl, host.c_str());
+  SSL_set1_host(priv->ssl, host.c_str());
+  SSL_set_fd(priv->ssl, ac->c.fd);
+  SSL_set_connect_state(priv->ssl);
+  priv->base_funcs = ac->c.funcs;
+  ac->c.privctx = priv;
+  ac->c.funcs = &kOpenSslFuncs;
+  return absl::OkStatus();
+}
 
 void CommandCallback(redisAsyncContext* context, void* hiredis_reply,
                      void* private_data);
@@ -376,22 +587,24 @@ absl::Status ClientOptions::Validate() const {
 }
 
 absl::StatusOr<ClientOptions> ClientOptions::FromUrl(std::string_view url) {
-  constexpr std::string_view kScheme = "redis://";
-  if (absl::StartsWith(url, "rediss://")) {
-    return absl::UnimplementedError(
-        "rediss:// is not enabled; use a TLS-terminating Redis proxy");
+  constexpr std::string_view kPlainScheme = "redis://";
+  constexpr std::string_view kTlsScheme = "rediss://";
+  ClientOptions options;
+  std::string_view remainder;
+  if (absl::StartsWith(url, kTlsScheme)) {
+    options.tls = true;
+    remainder = url.substr(kTlsScheme.size());
+  } else if (absl::StartsWith(url, kPlainScheme)) {
+    remainder = url.substr(kPlainScheme.size());
+  } else {
+    return absl::InvalidArgumentError(
+        "Redis URL must start with redis:// or rediss://");
   }
-  if (!absl::StartsWith(url, kScheme)) {
-    return absl::InvalidArgumentError("Redis URL must start with redis://");
-  }
-  std::string_view remainder = url.substr(kScheme.size());
   const size_t query = remainder.find_first_of("?#");
   if (query != std::string_view::npos) {
     return absl::InvalidArgumentError(
         "Redis URL query strings and fragments are not supported");
   }
-
-  ClientOptions options;
   std::string_view authority = remainder;
   std::string_view path;
   if (const size_t slash = remainder.find('/');
@@ -479,6 +692,11 @@ absl::StatusOr<ClientOptions> ClientOptions::FromEnvironment() {
           EnvironmentValue("A11_REDIS_CLIENT_NAME")) {
     options.client_name = std::move(*value);
   }
+  if (std::optional<std::string> value = EnvironmentValue("A11_REDIS_SSL")) {
+    const std::string lower = absl::AsciiStrToLower(*value);
+    options.tls =
+        (lower == "1" || lower == "true" || lower == "yes" || lower == "on");
+  }
   if (std::optional<std::string> value =
           EnvironmentValue("A11_REDIS_CONNECT_TIMEOUT_MS")) {
     ABSL_ASSIGN_OR_RETURN(const int parsed,
@@ -506,8 +724,11 @@ struct Subscription::State
     std::uint64_t after;
   };
 
-  explicit State(std::string subscribed_channel)
-      : channel(std::move(subscribed_channel)), ready(ready_promise.future()) {}
+  explicit State(std::string subscribed_channel,
+                 Client::OnMessage callback = {})
+      : channel(std::move(subscribed_channel)),
+        on_message(std::move(callback)),
+        ready(ready_promise.future()) {}
 
   void MarkReady() {
     bool complete = false;
@@ -521,6 +742,24 @@ struct Subscription::State
     if (complete) {
       ready_promise.SetValue(a11::Unit{}).IgnoreError();
     }
+  }
+
+  void Notify(std::string_view payload) {
+    Client::OnMessage callback;
+    {
+      thread::MutexLock lock(&mu);
+      if (terminal_status.has_value()) {
+        return;
+      }
+      callback = on_message;
+    }
+    if (callback) {
+      std::string copy(payload);
+      a11::Schedule([cb = std::move(callback), msg = std::move(copy)]() mutable {
+        cb(std::move(msg));
+      });
+    }
+    Notify();
   }
 
   void Notify() {
@@ -647,6 +886,7 @@ struct Subscription::State
 
   mutable thread::Mutex mu;
   const std::string channel;
+  Client::OnMessage on_message ABSL_GUARDED_BY(mu);
   std::uint64_t generation ABSL_GUARDED_BY(mu) = 0;
   bool ready_completed ABSL_GUARDED_BY(mu) = false;
   std::optional<absl::Status> terminal_status ABSL_GUARDED_BY(mu);
@@ -777,6 +1017,7 @@ struct Client::Impl : public std::enable_shared_from_this<Client::Impl> {
       redisAsyncFree(context);
       return absl::UnavailableError(error);
     }
+    (void)redisEnableKeepAliveWithInterval(&context->c, 30);
     context->data = this;
     if (redisLibuvAttach(context, RedisIoLoop::Instance().loop()) != REDIS_OK) {
       context->data = nullptr;
@@ -789,6 +1030,14 @@ struct Client::Impl : public std::enable_shared_from_this<Client::Impl> {
       context->data = nullptr;
       redisAsyncFree(context);
       return absl::InternalError("Could not install hiredis callbacks");
+    }
+    if (options.tls) {
+      const absl::Status tls_status = AttachOpenSsl(context, options.host);
+      if (!tls_status.ok()) {
+        context->data = nullptr;
+        redisAsyncFree(context);
+        return tls_status;
+      }
     }
     return context;
   }
@@ -888,12 +1137,121 @@ struct Client::Impl : public std::enable_shared_from_this<Client::Impl> {
     MaybeRelease();
   }
 
+  static void KeepaliveSubCallback(redisAsyncContext* /*context*/,
+                                   void* /*reply*/, void* /*priv*/) {}
+
+  static void KeepaliveTimerCallback(uv_timer_t* handle) {
+    auto* impl = static_cast<Impl*>(handle->data);
+    if (impl == nullptr || impl->closing || impl->terminal_status.has_value()) {
+      return;
+    }
+    if (impl->command_context != nullptr) {
+      (void)redisAsyncCommand(impl->command_context, nullptr, nullptr, "PING");
+    }
+    if (impl->subscriber_context != nullptr) {
+      (void)redisAsyncCommand(impl->subscriber_context, KeepaliveSubCallback,
+                              impl, "PING");
+    }
+  }
+
+  static void TimeoutTimerCallback(uv_timer_t* handle) {
+    auto* impl = static_cast<Impl*>(handle->data);
+    if (impl == nullptr || impl->closing || impl->terminal_status.has_value()) {
+      return;
+    }
+    if (impl->deadline_queue.empty()) {
+      return;
+    }
+    const absl::Time now = absl::Now();
+    while (!impl->deadline_queue.empty()) {
+      const std::shared_ptr<CommandRequest> req =
+          impl->deadline_queue.front().lock();
+      if (req == nullptr || req->completed.load(std::memory_order_acquire)) {
+        impl->deadline_queue.pop_front();
+        continue;
+      }
+      if (now >= req->deadline) {
+        req->Fail(absl::DeadlineExceededError(
+            "Redis command did not complete before the deadline"));
+        impl->deadline_queue.pop_front();
+        continue;
+      }
+      break;
+    }
+    if (impl->deadline_queue.size() > 64) {
+      std::deque<std::weak_ptr<CommandRequest>> live;
+      for (const std::weak_ptr<CommandRequest>& weak : impl->deadline_queue) {
+        const std::shared_ptr<CommandRequest> req = weak.lock();
+        if (req == nullptr || req->completed.load(std::memory_order_acquire)) {
+          continue;
+        }
+        if (now >= req->deadline) {
+          req->Fail(absl::DeadlineExceededError(
+              "Redis command did not complete before the deadline"));
+          continue;
+        }
+        live.push_back(weak);
+      }
+      impl->deadline_queue.swap(live);
+    }
+  }
+
+  void StartKeepaliveTimer() {
+    if (keepalive_timer == nullptr && !closing && !terminal_status.has_value()) {
+      keepalive_timer = new uv_timer_t();
+      keepalive_timer->data = this;
+      if (uv_timer_init(RedisIoLoop::Instance().loop(), keepalive_timer) != 0) {
+        delete keepalive_timer;
+        keepalive_timer = nullptr;
+      } else {
+        constexpr uint64_t kKeepaliveMs = 60000;
+        uv_timer_start(keepalive_timer, KeepaliveTimerCallback, kKeepaliveMs,
+                       kKeepaliveMs);
+      }
+    }
+    if (timeout_timer == nullptr && !closing && !terminal_status.has_value()) {
+      timeout_timer = new uv_timer_t();
+      timeout_timer->data = this;
+      if (uv_timer_init(RedisIoLoop::Instance().loop(), timeout_timer) != 0) {
+        delete timeout_timer;
+        timeout_timer = nullptr;
+      } else {
+        constexpr uint64_t kTimeoutSweepMs = 250;
+        uv_timer_start(timeout_timer, TimeoutTimerCallback, kTimeoutSweepMs,
+                       kTimeoutSweepMs);
+      }
+    }
+  }
+
+  void StopKeepaliveTimer() {
+    if (keepalive_timer != nullptr) {
+      uv_timer_t* timer = keepalive_timer;
+      keepalive_timer = nullptr;
+      timer->data = nullptr;
+      uv_timer_stop(timer);
+      uv_close(reinterpret_cast<uv_handle_t*>(timer), [](uv_handle_t* h) {
+        delete reinterpret_cast<uv_timer_t*>(h);
+      });
+    }
+    if (timeout_timer != nullptr) {
+      uv_timer_t* timer = timeout_timer;
+      timeout_timer = nullptr;
+      timer->data = nullptr;
+      uv_timer_stop(timer);
+      uv_close(reinterpret_cast<uv_handle_t*>(timer), [](uv_handle_t* h) {
+        delete reinterpret_cast<uv_timer_t*>(h);
+      });
+    }
+    deadline_queue.clear();
+  }
+
   void MaybeReady() {
     if (!command_initialized || !subscriber_initialized || ready_completed ||
         terminal_status.has_value() || closing) {
       return;
     }
     ready_completed = true;
+    StartKeepaliveTimer();
     ready_promise.SetValue(a11::Unit{}).IgnoreError();
 
     std::vector<QueuedCommand> commands;
@@ -918,6 +1276,9 @@ struct Client::Impl : public std::enable_shared_from_this<Client::Impl> {
       request->Fail(absl::CancelledError("Redis client is closing"));
       return;
     }
+    if (request->deadline != absl::InfiniteFuture()) {
+      deadline_queue.emplace_back(request);
+    }
     if (!ready_completed) {
       queued_commands.push_back(QueuedCommand{.request = std::move(request)});
       return;
@@ -934,8 +1295,8 @@ struct Client::Impl : public std::enable_shared_from_this<Client::Impl> {
           absl::UnavailableError("Redis command connection is unavailable")));
       return;
     }
-    std::vector<const char*> values;
-    std::vector<size_t> lengths;
+    absl::InlinedVector<const char*, 8> values;
+    absl::InlinedVector<size_t, 8> lengths;
     values.reserve(request->parts.size());
     lengths.reserve(request->parts.size());
     for (size_t index = 0; index < request->parts.size(); ++index) {
@@ -1054,7 +1415,21 @@ struct Client::Impl : public std::enable_shared_from_this<Client::Impl> {
       return;
     }
     absl::StatusOr<const std::vector<Reply>*> elements = parsed->AsElements();
-    if (!elements.ok() || (*elements)->size() < 3) {
+    if (!elements.ok()) {
+      // RESP2 simple-string "PONG" on a subscriber connection with no channels.
+      if (parsed->AsStringView().ok()) {
+        return;
+      }
+      Fail(absl::DataLossError("Malformed Redis Pub/Sub reply"));
+      return;
+    }
+    if (!(*elements)->empty()) {
+      absl::StatusOr<std::string_view> first = (**elements)[0].AsStringView();
+      if (first.ok() && absl::EqualsIgnoreCase(*first, "pong")) {
+        return;
+      }
+    }
+    if ((*elements)->size() < 3) {
       Fail(absl::DataLossError("Malformed Redis Pub/Sub reply"));
       return;
     }
@@ -1098,9 +1473,12 @@ struct Client::Impl : public std::enable_shared_from_this<Client::Impl> {
           absl::StrCat("Unexpected Redis Pub/Sub frame: ", *type)));
       return;
     }
+    absl::StatusOr<std::string_view> payload = (**elements)[2].AsStringView();
+    const std::string_view message_payload =
+        payload.ok() ? *payload : std::string_view{};
     for (const auto& weak : channel.listeners) {
       if (const std::shared_ptr<Subscription::State> listener = weak.lock()) {
-        listener->Notify();
+        listener->Notify(message_payload);
       }
     }
   }
@@ -1113,6 +1491,7 @@ struct Client::Impl : public std::enable_shared_from_this<Client::Impl> {
       return;
     }
     terminal_status = status;
+    StopKeepaliveTimer();
     if (!ready_completed) {
       ready_completed = true;
       ready_promise.SetStatus(status).IgnoreError();
@@ -1174,12 +1553,15 @@ struct Client::Impl : public std::enable_shared_from_this<Client::Impl> {
   // All fields below are confined to RedisIoLoop's thread.
   redisAsyncContext* command_context = nullptr;
   redisAsyncContext* subscriber_context = nullptr;
+  uv_timer_t* keepalive_timer = nullptr;
+  uv_timer_t* timeout_timer = nullptr;
   bool command_initialized = false;
   bool subscriber_initialized = false;
   bool ready_completed = false;
   bool closing = false;
   std::optional<absl::Status> terminal_status;
   std::vector<QueuedCommand> queued_commands;
+  std::deque<std::weak_ptr<CommandRequest>> deadline_queue;
   absl::flat_hash_map<std::string, Channel> channels;
 };
 
@@ -1302,19 +1684,16 @@ a11::Future<Reply> Client::Command(std::vector<std::string> parts,
   if (deadline == absl::InfiniteFuture() || timeout_deadline < deadline) {
     deadline = timeout_deadline;
   }
-  if (deadline != absl::InfiniteFuture()) {
-    thread::PostAt(deadline, [weak_request] {
-      if (const std::shared_ptr<CommandRequest> pending = weak_request.lock()) {
-        pending->Fail(absl::DeadlineExceededError(
-            "Redis command did not complete before the deadline"));
-      }
-    });
-  }
+  request->deadline = deadline;
 
-  absl::Status queued = RedisIoLoop::Instance().Post(
-      [impl = impl_, request] { impl->QueueOrSend(request); });
-  if (!queued.ok()) {
-    request->Fail(std::move(queued));
+  if (RedisIoLoop::Instance().IsLoopThread()) {
+    impl_->QueueOrSend(std::move(request));
+  } else {
+    absl::Status queued = RedisIoLoop::Instance().Post(
+        [impl = impl_, request] { impl->QueueOrSend(request); });
+    if (!queued.ok()) {
+      request->Fail(std::move(queued));
+    }
   }
   return future;
 }
@@ -1412,30 +1791,33 @@ a11::Future<Reply> Client::EvalShaWithFallback(
   if (deadline == absl::InfiniteFuture() || timeout_deadline < deadline) {
     deadline = timeout_deadline;
   }
-  if (deadline != absl::InfiniteFuture()) {
-    thread::PostAt(deadline, [weak_request] {
-      if (const std::shared_ptr<CommandRequest> pending = weak_request.lock()) {
-        pending->Fail(absl::DeadlineExceededError(
-            "Redis command did not complete before the deadline"));
-      }
-    });
-  }
+  request->deadline = deadline;
 
-  absl::Status queued = RedisIoLoop::Instance().Post(
-      [impl = impl_, request] { impl->QueueOrSend(request); });
-  if (!queued.ok()) {
-    request->Fail(std::move(queued));
+  if (RedisIoLoop::Instance().IsLoopThread()) {
+    impl_->QueueOrSend(std::move(request));
+  } else {
+    absl::Status queued = RedisIoLoop::Instance().Post(
+        [impl = impl_, request] { impl->QueueOrSend(request); });
+    if (!queued.ok()) {
+      request->Fail(std::move(queued));
+    }
   }
   return future;
 }
 
 a11::Future<std::shared_ptr<Subscription>> Client::Subscribe(
     std::string channel, absl::Time deadline) {
+  return Subscribe(std::move(channel), OnMessage{}, deadline);
+}
+
+a11::Future<std::shared_ptr<Subscription>> Client::Subscribe(
+    std::string channel, OnMessage on_message, absl::Time deadline) {
   if (channel.empty()) {
     return a11::FailedFuture<std::shared_ptr<Subscription>>(
         absl::InvalidArgumentError("Redis channel must not be empty"));
   }
-  auto state = std::make_shared<Subscription::State>(std::move(channel));
+  auto state = std::make_shared<Subscription::State>(std::move(channel),
+                                                     std::move(on_message));
   auto subscription = std::shared_ptr<Subscription>(new Subscription(state));
   const std::weak_ptr<Impl> weak_impl = impl_;
   const std::string channel_name = state->channel;

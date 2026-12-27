@@ -48,12 +48,13 @@ struct ClientOptions {
   std::string password;
   int database = 0;
   std::string client_name = "a11";
+  bool tls = false;
   absl::Duration connect_timeout = absl::Seconds(10);
   absl::Duration command_timeout = absl::Seconds(10);
 
   absl::Status Validate() const;
 
-  /** Parse a `redis://[user:password@]host[:port][/database]` URL. */
+  /** Parse a `redis://` or `rediss://` URL. */
   static absl::StatusOr<ClientOptions> FromUrl(std::string_view url);
 
   /**
@@ -198,6 +199,20 @@ class Client : public std::enable_shared_from_this<Client>,
 
   a11::Future<std::shared_ptr<Subscription>> Subscribe(std::string channel) {
     return Subscribe(std::move(channel), absl::InfiniteFuture());
+  }
+
+  /** Callback invoked on A11's fiber pool with each Pub/Sub message payload. */
+  using OnMessage = std::function<void(std::string payload)>;
+
+  /** Subscribe with payload delivery; callbacks run detached on A11 fibers. */
+  a11::Future<std::shared_ptr<Subscription>> Subscribe(std::string channel,
+                                                       OnMessage on_message,
+                                                       absl::Time deadline);
+
+  a11::Future<std::shared_ptr<Subscription>> Subscribe(std::string channel,
+                                                       OnMessage on_message) {
+    return Subscribe(std::move(channel), std::move(on_message),
+                     absl::InfiniteFuture());
   }
 
   /** Begin an idempotent asynchronous disconnect. */

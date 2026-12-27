@@ -102,16 +102,43 @@ nlohmann::json Success(const nlohmann::json& request, nlohmann::json result) {
 /// Returns the embedded catalogue merged with caller entries. With
 /// `"replace": true`, only the caller's catalogue is used, allowing an IDE to
 /// reflect the exact registry attached to an inline flow.
-catalogue::Catalogue KnownWorld(const nlohmann::json& request) {
+const catalogue::Catalogue& BuiltinCatalogueOr(
+    const nlohmann::json& request,
+    std::optional<catalogue::Catalogue>* absl_nonnull owned) {
   const auto context = request.find("context");
   if (context == request.end() || !context->is_object()) {
     return catalogue::Catalogue::Builtin();
   }
   catalogue::Catalogue given = catalogue::Catalogue::FromJson(*context);
   if (context->value("replace", false)) {
-    return given;
+    owned->emplace(std::move(given));
+    return **owned;
   }
-  return catalogue::Catalogue::Builtin().MergedWith(given);
+  owned->emplace(catalogue::Catalogue::Builtin().MergedWith(given));
+  return **owned;
+}
+
+const std::shared_ptr<const Program>& BuiltinSchemaProgramShared() {
+  static const auto* const kProgram = new std::shared_ptr<const Program>([]() {
+    auto p = std::make_shared<Program>(
+        catalogue::Catalogue::Builtin().SchemaProgram());
+    p->BuildLookupIndex();
+    return p;
+  }());
+  return *kProgram;
+}
+
+std::shared_ptr<const Program> KnownWorldSchemaProgramShared(
+    const nlohmann::json& request) {
+  const auto context = request.find("context");
+  if (context == request.end() || !context->is_object()) {
+    return BuiltinSchemaProgramShared();
+  }
+  std::optional<catalogue::Catalogue> custom;
+  auto p = std::make_shared<Program>(
+      BuiltinCatalogueOr(request, &custom).SchemaProgram());
+  p->BuildLookupIndex();
+  return p;
 }
 
 /// Where a catalogue entry was declared, for a hover or a definition that found
@@ -421,9 +448,9 @@ nlohmann::json Handle(const nlohmann::json& request, ModuleResolver resolver,
         LinkModules(source, path, modules, std::move(resolver), limits, &budget,
                     initial_imports);
     remember(linked);
-    const auto evidence = KnownWorld(request).SchemaProgram();
-    ResolveResult resolved = Resolve(linked.source, linked.parsed, false,
-                                     &evidence, limits, &budget);
+    ResolveResult resolved = ResolveWithSharedContext(
+        linked.source, linked.parsed, false,
+        KnownWorldSchemaProgramShared(request), limits, &budget);
     for (auto& diagnostic : Inspect(linked.source, linked.parsed, resolved)) {
       resolved.diagnostics.push_back(std::move(diagnostic));
     }
@@ -450,10 +477,9 @@ nlohmann::json Handle(const nlohmann::json& request, ModuleResolver resolver,
     LinkedModule linked = LinkModules(source, path, modules, resolver, limits,
                                       &budget, initial_imports);
     remember(linked);
-    const auto evidence = KnownWorld(request).SchemaProgram();
-    ResolveResult resolved =
-        Resolve(linked.source, linked.parsed, method == "optimizations",
-                &evidence, limits, &budget);
+    ResolveResult resolved = ResolveWithSharedContext(
+        linked.source, linked.parsed, method == "optimizations",
+        KnownWorldSchemaProgramShared(request), limits, &budget);
     linked.Locate(resolved.diagnostics);
     nlohmann::json result = PlanToJsonValue(path, resolved.program);
     if (method == "optimizations") {
@@ -530,7 +556,8 @@ nlohmann::json Handle(const nlohmann::json& request, ModuleResolver resolver,
         scope = scope.MergedWith(
             linked.CatalogueAt(reached, true, limits, &budget));
       }
-      return KnownWorld(request).MergedWith(scope);
+      std::optional<catalogue::Catalogue> custom_world;
+      return BuiltinCatalogueOr(request, &custom_world).MergedWith(scope);
     }();
     if (method == "complete") {
       return answer(CompletionsToJsonValue(
@@ -588,7 +615,8 @@ nlohmann::json Handle(const nlohmann::json& request, ModuleResolver resolver,
     // What the tools would use for this request, snapshot and override merged
     // --
     // so a frontend can see exactly what its context did rather than guess.
-    return Success(request, KnownWorld(request).ToJson());
+    std::optional<catalogue::Catalogue> custom_world;
+    return Success(request, BuiltinCatalogueOr(request, &custom_world).ToJson());
   }
   if (method == "scan") {
     // The actions a *project* declares, read out of its source.

@@ -670,6 +670,7 @@ if (A11_BUILD_REDIS)
             $<BUILD_INTERFACE:absl::statusor> $<INSTALL_INTERFACE:absl::statusor>
             $<BUILD_INTERFACE:absl::time> $<INSTALL_INTERFACE:absl::time>
             PRIVATE hiredis::hiredis uvw::uv_a uvw::uvw
+            OpenSSL::SSL OpenSSL::Crypto
             $<BUILD_INTERFACE:absl::flat_hash_map>
             $<INSTALL_INTERFACE:absl::flat_hash_map>
             $<BUILD_INTERFACE:absl::log> $<INSTALL_INTERFACE:absl::log>

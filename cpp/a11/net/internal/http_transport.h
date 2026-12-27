@@ -278,6 +278,20 @@ inline absl::StatusOr<SslContext> CreateTlsContext(
   }
   SSL_CTX_set_options(context.get(),
                       SSL_OP_NO_COMPRESSION | SSL_OP_NO_RENEGOTIATION);
+  (void)SSL_CTX_set_ciphersuites(
+      context.get(),
+      "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:"
+      "TLS_CHACHA20_POLY1305_SHA256");
+  (void)SSL_CTX_set_cipher_list(
+      context.get(),
+      "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
+      "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:"
+      "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305");
+  SSL_CTX_set_mode(context.get(), SSL_MODE_RELEASE_BUFFERS |
+                                      SSL_MODE_ENABLE_PARTIAL_WRITE |
+                                      SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+  SSL_CTX_set_session_cache_mode(
+      context.get(), server ? SSL_SESS_CACHE_SERVER : SSL_SESS_CACHE_CLIENT);
   if (server) {
     // The ALPN callback reads the policy through its argument pointer. It must
     // outlive every connection using the context; contexts are process-scoped
@@ -692,6 +706,12 @@ class HttpTransport : public HttpSession,
   /// Decrypted-plaintext scratch, reused across reads; only the loop thread
   /// touches it.
   io::ReadBuffer plaintext_;
+  /// Active zero-copy inbound ciphertext view and partial-record spillover for
+  /// the custom TLS BIO; only the loop thread touches these.
+  std::string_view tls_rx_view_{};
+  std::string tls_rx_spill_{};
+  size_t tls_rx_spill_pos_ = 0;
+  absl::Status bio_write_error_ = absl::OkStatus();
   bool closed_ = false;
   bool ready_published_ = false;
   bool tls_handshake_complete_ = false;
@@ -735,6 +755,93 @@ class HttpTransport : public HttpSession,
     return absl::OkStatus();
   }
 
+  static const BIO_METHOD* absl_nullable DirectTlsBioMethod() {
+    static const BIO_METHOD* const kMethod = []() -> const BIO_METHOD* {
+      BIO_METHOD* m = BIO_meth_new(BIO_TYPE_SOURCE_SINK, "a11_uv_tls");
+      if (m == nullptr) {
+        return nullptr;
+      }
+      BIO_meth_set_create(m, [](BIO* bio) -> int {
+        BIO_set_init(bio, 1);
+        return 1;
+      });
+      BIO_meth_set_destroy(m, [](BIO*) -> int { return 1; });
+      BIO_meth_set_write(m, [](BIO* bio, const char* data, int len) -> int {
+        if (len <= 0) {
+          return 0;
+        }
+        auto* self = static_cast<HttpTransport*>(BIO_get_data(bio));
+        if (self == nullptr) {
+          return -1;
+        }
+        absl::Status st = self->WriteTcp(data, static_cast<size_t>(len));
+        if (!st.ok()) {
+          self->bio_write_error_ = std::move(st);
+          return -1;
+        }
+        return len;
+      });
+      BIO_meth_set_read(m, [](BIO* bio, char* out, int out_len) -> int {
+        BIO_clear_retry_flags(bio);
+        if (out_len <= 0) {
+          return 0;
+        }
+        auto* self = static_cast<HttpTransport*>(BIO_get_data(bio));
+        if (self == nullptr) {
+          return -1;
+        }
+        size_t copied = 0;
+        const size_t cap = static_cast<size_t>(out_len);
+        if (self->tls_rx_spill_pos_ < self->tls_rx_spill_.size()) {
+          const size_t avail =
+              self->tls_rx_spill_.size() - self->tls_rx_spill_pos_;
+          const size_t take = std::min(cap, avail);
+          std::memcpy(out, self->tls_rx_spill_.data() + self->tls_rx_spill_pos_,
+                      take);
+          self->tls_rx_spill_pos_ += take;
+          copied += take;
+          if (self->tls_rx_spill_pos_ == self->tls_rx_spill_.size()) {
+            self->tls_rx_spill_.clear();
+            self->tls_rx_spill_pos_ = 0;
+          }
+        }
+        if (copied < cap && !self->tls_rx_view_.empty()) {
+          const size_t take = std::min(cap - copied, self->tls_rx_view_.size());
+          std::memcpy(out + copied, self->tls_rx_view_.data(), take);
+          self->tls_rx_view_.remove_prefix(take);
+          copied += take;
+        }
+        if (copied == 0) {
+          BIO_set_retry_read(bio);
+          return -1;
+        }
+        return static_cast<int>(copied);
+      });
+      BIO_meth_set_ctrl(m, [](BIO* bio, int cmd, long, void*) -> long {
+        auto* self = static_cast<HttpTransport*>(BIO_get_data(bio));
+        switch (cmd) {
+          case BIO_CTRL_FLUSH:
+            return 1;
+          case BIO_CTRL_PENDING: {
+            if (self == nullptr) {
+              return 0;
+            }
+            const size_t spill_rem =
+                self->tls_rx_spill_.size() - self->tls_rx_spill_pos_;
+            return static_cast<long>(spill_rem + self->tls_rx_view_.size());
+          }
+          case BIO_CTRL_WPENDING:
+          case BIO_CTRL_EOF:
+            return 0;
+          default:
+            return 0;
+        }
+      });
+      return m;
+    }();
+    return kMethod;
+  }
+
   absl::Status InitializeSslObject() {
     ERR_clear_error();
     ssl_ = SSL_new(ssl_context_.get());
@@ -754,17 +861,13 @@ class HttpTransport : public HttpSession,
       }
     }));
 #endif
-    BIO* encrypted_input = BIO_new(BIO_s_mem());
-    BIO* encrypted_output = BIO_new(BIO_s_mem());
-    if (encrypted_input == nullptr || encrypted_output == nullptr) {
-      BIO_free(encrypted_input);
-      BIO_free(encrypted_output);
-      return absl::InternalError("Creating TLS memory BIOs");
+    BIO* direct_bio = BIO_new(DirectTlsBioMethod());
+    if (direct_bio == nullptr) {
+      return absl::InternalError("Creating direct TLS BIO");
     }
-    BIO_set_mem_eof_return(encrypted_input, -1);
-    BIO_set_mem_eof_return(encrypted_output, -1);
-    // SSL owns both BIOs after this call.
-    SSL_set_bio(ssl_, encrypted_input, encrypted_output);
+    BIO_set_data(direct_bio, this);
+    // SSL owns direct_bio after this call (used for both read and write).
+    SSL_set_bio(ssl_, direct_bio, direct_bio);
     return absl::OkStatus();
   }
 
@@ -851,21 +954,10 @@ class HttpTransport : public HttpSession,
   }
 
   absl::Status FlushTlsOutput() {
-    if (ssl_ == nullptr) {
-      return absl::OkStatus();
-    }
-    BIO* output = SSL_get_wbio(ssl_);
-    if (output == nullptr) {
-      return absl::InternalError("The TLS connection has no output BIO");
-    }
-    std::array<char, 16 * 1024> buffer;
-    while (BIO_ctrl_pending(output) > 0) {
-      const int length = BIO_read(output, buffer.data(), buffer.size());
-      if (length <= 0) {
-        return TlsError("Reading encrypted TLS output");
-      }
-      ABSL_RETURN_IF_ERROR(
-          WriteTcp(buffer.data(), static_cast<size_t>(length)));
+    if (!bio_write_error_.ok()) {
+      absl::Status err = std::move(bio_write_error_);
+      bio_write_error_ = absl::OkStatus();
+      return err;
     }
     return absl::OkStatus();
   }
@@ -912,21 +1004,24 @@ class HttpTransport : public HttpSession,
   }
 
   absl::Status ReceiveTlsData(const char* absl_nonnull data, size_t size) {
-    BIO* input = SSL_get_rbio(ssl_);
-    if (input == nullptr) {
-      return absl::InternalError("The TLS connection has no input BIO");
-    }
-    size_t offset = 0;
-    while (offset < size) {
-      const size_t chunk_size = std::min(
-          size - offset, static_cast<size_t>(std::numeric_limits<int>::max()));
-      const int written =
-          BIO_write(input, data + offset, static_cast<int>(chunk_size));
-      if (written <= 0) {
-        return TlsError("Buffering encrypted TLS input");
+    struct SpillGuard {
+      HttpTransport* absl_nonnull self;
+      ~SpillGuard() {
+        if (!self->tls_rx_view_.empty()) {
+          if (self->tls_rx_spill_pos_ > 0) {
+            self->tls_rx_spill_.erase(0, self->tls_rx_spill_pos_);
+            self->tls_rx_spill_pos_ = 0;
+          }
+          self->tls_rx_spill_.append(self->tls_rx_view_.data(),
+                                     self->tls_rx_view_.size());
+          self->tls_rx_view_ = {};
+        }
       }
-      offset += static_cast<size_t>(written);
+    };
+    if (size > 0) {
+      tls_rx_view_ = std::string_view(data, size);
     }
+    SpillGuard spill_guard{this};
 
     absl::Status status = AdvanceTlsHandshake();
     if (!status.ok() || !tls_handshake_complete_) {

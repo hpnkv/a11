@@ -24,6 +24,7 @@
 #include <string_view>
 #include <vector>
 
+#include <absl/container/inlined_vector.h>
 #include <absl/status/status_macros.h>
 #include <absl/strings/ascii.h>
 #include <absl/strings/escaping.h>
@@ -38,11 +39,12 @@ namespace {
 
 constexpr std::string_view kCrlf = "\r\n";
 
+using LineViews = absl::InlinedVector<std::string_view, 24>;
+
 // Splits a header block (without the terminating blank line) into its start
 // line and the individual, unfolded header lines.
-absl::StatusOr<std::vector<std::string_view>> SplitLines(
-    std::string_view head_block) {
-  std::vector<std::string_view> lines;
+absl::Status SplitLines(std::string_view head_block, LineViews* lines) {
+  lines->clear();
   size_t start = 0;
   while (start <= head_block.size()) {
     const size_t newline = head_block.find('\n', start);
@@ -60,16 +62,17 @@ absl::StatusOr<std::vector<std::string_view>> SplitLines(
     if (line.empty()) {
       continue;  // Skip the trailing blank line, if any.
     }
-    lines.push_back(line);
+    lines->push_back(line);
   }
-  if (lines.empty()) {
+  if (lines->empty()) {
     return absl::InvalidArgumentError("Empty HTTP/1.1 message head");
   }
-  return lines;
+  return absl::OkStatus();
 }
 
-absl::Status ParseHeaderLines(const std::vector<std::string_view>& lines,
-                              size_t first, HttpHeaders* headers) {
+absl::Status ParseHeaderLines(const LineViews& lines, size_t first,
+                              HttpHeaders* headers) {
+  headers->reserve(lines.size() > first ? lines.size() - first : 0);
   for (size_t index = first; index < lines.size(); ++index) {
     const std::string_view line = lines[index];
     const size_t colon = line.find(':');
@@ -77,13 +80,19 @@ absl::Status ParseHeaderLines(const std::vector<std::string_view>& lines,
       return absl::InvalidArgumentError(
           absl::StrCat("Malformed HTTP/1.1 header line: ", line));
     }
-    std::string name(line.substr(0, colon));
+    const std::string_view raw_name = line.substr(0, colon);
     // Field names must not contain whitespace (obs-fold / smuggling guard).
-    if (name.find_first_of(" \t") != std::string::npos) {
+    if (raw_name.find_first_of(" \t") != std::string_view::npos) {
       return absl::InvalidArgumentError(
-          absl::StrCat("Invalid whitespace in HTTP/1.1 header name: ", name));
+          absl::StrCat("Invalid whitespace in HTTP/1.1 header name: ",
+                       raw_name));
     }
-    absl::AsciiStrToLower(&name);
+    std::string name(raw_name.size(), '\0');
+    for (size_t i = 0; i < raw_name.size(); ++i) {
+      const unsigned char c = static_cast<unsigned char>(raw_name[i]);
+      name[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a')
+                                       : static_cast<char>(c);
+    }
     std::string_view value = line.substr(colon + 1);
     value = absl::StripAsciiWhitespace(value);
     headers->emplace_back(std::move(name), std::string(value));
@@ -129,50 +138,66 @@ std::optional<std::size_t> FindHeaderBlockEnd(std::string_view data) {
 }
 
 absl::StatusOr<Http1RequestHead> ParseRequestHead(std::string_view head_block) {
-  ABSL_ASSIGN_OR_RETURN(std::vector<std::string_view> lines,
-                        SplitLines(head_block));
-  const std::vector<std::string_view> parts =
-      absl::StrSplit(lines[0], absl::MaxSplits(' ', 2));
-  if (parts.size() != 3 || parts[0].empty() || parts[1].empty()) {
+  LineViews lines;
+  ABSL_RETURN_IF_ERROR(SplitLines(head_block, &lines));
+  const std::string_view req_line = lines[0];
+  const size_t sp1 = req_line.find(' ');
+  const size_t sp2 =
+      sp1 == std::string_view::npos ? std::string_view::npos
+                                    : req_line.find(' ', sp1 + 1);
+  if (sp1 == std::string_view::npos || sp2 == std::string_view::npos ||
+      sp1 == 0 || sp2 == sp1 + 1) {
     return absl::InvalidArgumentError(
-        absl::StrCat("Malformed HTTP/1.1 request line: ", lines[0]));
+        absl::StrCat("Malformed HTTP/1.1 request line: ", req_line));
   }
-  if (parts[2] != "HTTP/1.1" && parts[2] != "HTTP/1.0") {
+  const std::string_view method = req_line.substr(0, sp1);
+  const std::string_view target = req_line.substr(sp1 + 1, sp2 - sp1 - 1);
+  const std::string_view version = req_line.substr(sp2 + 1);
+  if (version != "HTTP/1.1" && version != "HTTP/1.0") {
     return absl::InvalidArgumentError(
-        absl::StrCat("Unsupported HTTP version: ", parts[2]));
+        absl::StrCat("Unsupported HTTP version: ", version));
   }
   Http1RequestHead head;
-  head.method = std::string(parts[0]);
+  head.method = std::string(method);
   absl::AsciiStrToUpper(&head.method);
-  head.target = std::string(parts[1]);
-  head.version = std::string(parts[2]);
+  head.target = std::string(target);
+  head.version = std::string(version);
   ABSL_RETURN_IF_ERROR(ParseHeaderLines(lines, 1, &head.headers));
   return head;
 }
 
 absl::StatusOr<Http1ResponseHead> ParseResponseHead(
     std::string_view head_block) {
-  ABSL_ASSIGN_OR_RETURN(std::vector<std::string_view> lines,
-                        SplitLines(head_block));
-  const std::vector<std::string_view> parts =
-      absl::StrSplit(lines[0], absl::MaxSplits(' ', 2));
-  if (parts.size() < 2) {
+  LineViews lines;
+  ABSL_RETURN_IF_ERROR(SplitLines(head_block, &lines));
+  const std::string_view status_line = lines[0];
+  const size_t sp1 = status_line.find(' ');
+  if (sp1 == std::string_view::npos) {
     return absl::InvalidArgumentError(
-        absl::StrCat("Malformed HTTP/1.1 status line: ", lines[0]));
+        absl::StrCat("Malformed HTTP/1.1 status line: ", status_line));
   }
-  if (parts[0] != "HTTP/1.1" && parts[0] != "HTTP/1.0") {
+  const std::string_view version = status_line.substr(0, sp1);
+  const size_t sp2 = status_line.find(' ', sp1 + 1);
+  const std::string_view code_sv =
+      sp2 == std::string_view::npos
+          ? status_line.substr(sp1 + 1)
+          : status_line.substr(sp1 + 1, sp2 - sp1 - 1);
+  const std::string_view reason =
+      sp2 == std::string_view::npos ? std::string_view{}
+                                    : status_line.substr(sp2 + 1);
+  if (version != "HTTP/1.1" && version != "HTTP/1.0") {
     return absl::InvalidArgumentError(
-        absl::StrCat("Unsupported HTTP version: ", parts[0]));
+        absl::StrCat("Unsupported HTTP version: ", version));
   }
   int status = 0;
-  if (!absl::SimpleAtoi(parts[1], &status) || status < 100 || status > 599) {
+  if (!absl::SimpleAtoi(code_sv, &status) || status < 100 || status > 599) {
     return absl::InvalidArgumentError(
-        absl::StrCat("Invalid HTTP/1.1 status code: ", parts[1]));
+        absl::StrCat("Invalid HTTP/1.1 status code: ", code_sv));
   }
   Http1ResponseHead head;
-  head.version = std::string(parts[0]);
+  head.version = std::string(version);
   head.status = status;
-  head.reason = parts.size() == 3 ? std::string(parts[2]) : std::string();
+  head.reason = std::string(reason);
   ABSL_RETURN_IF_ERROR(ParseHeaderLines(lines, 1, &head.headers));
   return head;
 }

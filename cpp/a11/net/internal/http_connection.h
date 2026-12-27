@@ -75,6 +75,15 @@ class HttpConnection {
   /** Sends a complete response (status, headers, and body) in one call. */
   virtual absl::Status SendResponse(HttpStreamId stream_id, int status,
                                     HttpHeaders headers, std::string body) = 0;
+  /** Sends a complete response with an io::Buffer body without flattening. */
+  virtual absl::Status SendResponseBuffer(HttpStreamId stream_id, int status,
+                                          HttpHeaders headers,
+                                          io::Buffer body) {
+    std::string flattened;
+    absl::CopyCordToString(body, &flattened);
+    return SendResponse(stream_id, status, std::move(headers),
+                        std::move(flattened));
+  }
   /** Aborts the response with the given status. */
   virtual absl::Status AbortResponse(HttpStreamId stream_id,
                                      absl::Status status) = 0;

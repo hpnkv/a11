@@ -98,16 +98,20 @@ class UvExecutor {
     if (!work) {
       return absl::InvalidArgumentError("uv work must be callable");
     }
+    bool should_wake = false;
     {
       thread::MutexLock lock(&mu_);
       if (!running_) {
         return absl::FailedPreconditionError("The A11 libuv loop is stopped");
       }
+      should_wake = work_.empty();
       work_.push_back(Item{.key = order_key, .work = std::move(work)});
     }
-    const int result = async_->send();
-    if (result != 0) {
-      return UvError(result, "uv_async_send");
+    if (should_wake) {
+      const int result = async_->send();
+      if (result != 0) {
+        return UvError(result, "uv_async_send");
+      }
     }
     return absl::OkStatus();
   }
@@ -115,13 +119,16 @@ class UvExecutor {
   [[nodiscard]] std::shared_ptr<uvw::loop> loop() const { return loop_; }
 
   [[nodiscard]] bool IsLoopThread() const {
-    thread::MutexLock lock(&mu_);
-    return loop_thread_id_.has_value() &&
-           *loop_thread_id_ == std::this_thread::get_id();
+    return CurrentLoopOwner() == this;
   }
 
  private:
   friend class absl::NoDestructor<UvExecutor>;
+
+  static const UvExecutor*& CurrentLoopOwner() {
+    thread_local const UvExecutor* owner = nullptr;
+    return owner;
+  }
 
   /// Stops a write to a closed peer from killing the process.
   ///
@@ -174,12 +181,14 @@ class UvExecutor {
       async_->on<uvw::async_event>(
           [this](const uvw::async_event&, uvw::async_handle&) { Drain(); });
       thread_ = std::thread([this]() {
+        CurrentLoopOwner() = this;
         {
           thread::MutexLock lock(&mu_);
           loop_thread_id_ = std::this_thread::get_id();
           cv_.SignalAll();
         }
         loop_->run();
+        CurrentLoopOwner() = nullptr;
         thread::MutexLock lock(&mu_);
         running_ = false;
       });

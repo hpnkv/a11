@@ -17,6 +17,7 @@
 #ifndef A11_FLOW_RESOLVE_H_
 #define A11_FLOW_RESOLVE_H_
 
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -198,6 +199,14 @@ ResolveResult Resolve(std::string_view source, const ParseResult& parsed,
                       CompilationLimits limits = {},
                       CompilationBudget* absl_nullable budget = nullptr,
                       absl::Span<const Symbol> bindings = {});
+
+/// Like Resolve(), but shares an immutable context Program by reference
+/// without copying its flows and DTOs into every ResolveResult.
+ResolveResult ResolveWithSharedContext(
+    std::string_view source, const ParseResult& parsed, bool build_graph,
+    std::shared_ptr<const Program> context, CompilationLimits limits = {},
+    CompilationBudget* absl_nullable budget = nullptr,
+    absl::Span<const Symbol> bindings = {});
 
 /// The name of a symbol kind, for a message and for the JSON.
 std::string_view SymbolKindName(SymbolKind kind);

@@ -91,6 +91,9 @@ class Http1Connection final : public internal::HttpTransport,
                                   HttpHeaders trailers) override;
   absl::Status SendResponse(HttpStreamId stream_id, int status,
                             HttpHeaders headers, std::string body) override;
+  absl::Status SendResponseBuffer(HttpStreamId stream_id, int status,
+                                  HttpHeaders headers,
+                                  io::Buffer body) override;
   absl::Status AbortResponse(HttpStreamId stream_id,
                              absl::Status status) override;
   absl::StatusOr<std::shared_ptr<Http2ResponseWriter>> SubmitPushPromise(
@@ -151,6 +154,15 @@ class Http1Connection final : public internal::HttpTransport,
                                  HttpHeaders headers);
   absl::Status WriteOnLoop(HttpStreamId stream_id, std::string data);
   absl::Status FinishOnLoop(HttpStreamId stream_id, HttpHeaders trailers = {});
+  absl::Status SendResponseHeadOnLoop(int status, const HttpHeaders& headers,
+                                      size_t body_size);
+  absl::Status SendResponseOnLoop(HttpStreamId stream_id, int status,
+                                  const HttpHeaders& headers,
+                                  std::string_view body);
+  absl::Status SendResponseBufferOnLoop(HttpStreamId stream_id, int status,
+                                        const HttpHeaders& headers,
+                                        const io::Buffer& body);
+  absl::Status AbortResponseOnLoop(HttpStreamId stream_id, absl::Status status);
   void FinishResponseAndAdvance();
 
   const Http2RequestHandler handler_;
@@ -158,6 +170,10 @@ class Http1Connection final : public internal::HttpTransport,
 
   // Accumulated inbound bytes not yet consumed by the parser.
   std::string inbuf_;
+  // Reused outbound staging buffer for serialized response heads + small
+  // bodies, avoiding per-response heap allocations on keep-alive connections.
+  std::string outbuf_;
+  bool in_server_parse_ = false;
   ParseState state_ = ParseState::kHead;
 
   // The current exchange's synthetic id and per-exchange state.

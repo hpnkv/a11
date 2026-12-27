@@ -2704,7 +2704,12 @@ absl::Status Http2ResponseWriter::SendHeaders(int status, HttpHeaders headers) {
   if (connection == nullptr) {
     return absl::UnavailableError("HTTP/2 connection is no longer available");
   }
-  return connection->SendHeaders(stream_id_, status, std::move(headers));
+  absl::Status result =
+      connection->SendHeaders(stream_id_, status, std::move(headers));
+  if (result.ok()) {
+    state()->headers_sent_flag.store(true, std::memory_order_release);
+  }
+  return result;
 }
 
 absl::Status Http2ResponseWriter::Write(std::string data) {
@@ -2734,7 +2739,11 @@ absl::Status Http2ResponseWriter::Finish() {
   if (connection == nullptr) {
     return absl::OkStatus();
   }
-  return connection->Finish(stream_id_);
+  absl::Status result = connection->Finish(stream_id_);
+  if (result.ok()) {
+    state()->finished_flag.store(true, std::memory_order_release);
+  }
+  return result;
 }
 
 absl::StatusOr<std::shared_ptr<Http2ResponseWriter>>
@@ -2753,7 +2762,12 @@ absl::Status Http2ResponseWriter::FinishWithTrailers(HttpHeaders trailers) {
   if (connection == nullptr) {
     return absl::OkStatus();
   }
-  return connection->FinishWithTrailers(stream_id_, std::move(trailers));
+  absl::Status result =
+      connection->FinishWithTrailers(stream_id_, std::move(trailers));
+  if (result.ok()) {
+    state()->finished_flag.store(true, std::memory_order_release);
+  }
+  return result;
 }
 
 absl::Status Http2ResponseWriter::SendResponse(int status, HttpHeaders headers,
@@ -2762,8 +2776,28 @@ absl::Status Http2ResponseWriter::SendResponse(int status, HttpHeaders headers,
   if (connection == nullptr) {
     return absl::UnavailableError("HTTP/2 connection is no longer available");
   }
-  return connection->SendResponse(stream_id_, status, std::move(headers),
-                                  std::move(body));
+  absl::Status result = connection->SendResponse(
+      stream_id_, status, std::move(headers), std::move(body));
+  if (result.ok()) {
+    state()->headers_sent_flag.store(true, std::memory_order_release);
+    state()->finished_flag.store(true, std::memory_order_release);
+  }
+  return result;
+}
+
+absl::Status Http2ResponseWriter::SendResponse(int status, HttpHeaders headers,
+                                               io::Buffer body) {
+  std::shared_ptr<HttpConnection> connection = connection_.lock();
+  if (connection == nullptr) {
+    return absl::UnavailableError("HTTP/2 connection is no longer available");
+  }
+  absl::Status result = connection->SendResponseBuffer(
+      stream_id_, status, std::move(headers), std::move(body));
+  if (result.ok()) {
+    state()->headers_sent_flag.store(true, std::memory_order_release);
+    state()->finished_flag.store(true, std::memory_order_release);
+  }
+  return result;
 }
 
 absl::Status Http2ResponseWriter::Abort(absl::Status status) {
@@ -2796,21 +2830,35 @@ bool Http2ResponseWriter::response_deferred() const {
 }
 
 bool Http2ResponseWriter::headers_sent() const {
+  if (state()->headers_sent_flag.load(std::memory_order_acquire)) {
+    return true;
+  }
   std::shared_ptr<HttpConnection> connection = connection_.lock();
   if (connection == nullptr) {
     return false;
   }
-  absl::StatusOr<bool> result = connection->ResponseHeadersSent(stream_id_);
-  return result.ok() && *result;
+  // Only fall back to the loop query if the response was deferred/streamed
+  // externally; ordinary SendHeaders/SendResponse calls already set the flag.
+  if (state()->deferred.load(std::memory_order_acquire)) {
+    absl::StatusOr<bool> result = connection->ResponseHeadersSent(stream_id_);
+    return result.ok() && *result;
+  }
+  return false;
 }
 
 bool Http2ResponseWriter::finished() const {
+  if (state()->finished_flag.load(std::memory_order_acquire)) {
+    return true;
+  }
   std::shared_ptr<HttpConnection> connection = connection_.lock();
   if (connection == nullptr) {
     return true;
   }
-  absl::StatusOr<bool> result = connection->ResponseFinished(stream_id_);
-  return !result.ok() || *result;
+  if (state()->deferred.load(std::memory_order_acquire)) {
+    absl::StatusOr<bool> result = connection->ResponseFinished(stream_id_);
+    return !result.ok() || *result;
+  }
+  return false;
 }
 
 struct Http2Server::State final : public Http2Server,

@@ -77,7 +77,24 @@ bool WantsClose(std::string_view version, const HttpHeaders& headers) {
 // Small payloads coalesce with their HTTP/1.1 framing into one write call so
 // TCP_NODELAY does not split them across segments; larger ones write directly
 // to avoid allocating and copying the entire body.
-constexpr size_t kInlineCoalesceThreshold = 4096;
+constexpr size_t kInlineCoalesceThreshold = 16384;
+
+bool ContainsCrLfOrNull(std::string_view sv) {
+  for (char c : sv) {
+    if (c == '\r' || c == '\n' || c == '\0') {
+      return true;
+    }
+  }
+  return false;
+}
+
+void AppendUintDecimal(std::string* absl_nonnull out, size_t value) {
+  char buf[24];
+  const auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), value);
+  if (ec == std::errc{}) {
+    out->append(buf, static_cast<size_t>(end - buf));
+  }
+}
 
 using WriteDataFn =
     absl::FunctionRef<absl::Status(const std::uint8_t* absl_nonnull, size_t)>;
@@ -191,8 +208,13 @@ absl::Status Http1Connection::OnInboundPlaintext(const char* absl_nonnull data,
 // --- Server request parsing and dispatch. ---
 
 absl::Status Http1Connection::ServerParse() {
+  if (in_server_parse_) {
+    return absl::OkStatus();
+  }
+  in_server_parse_ = true;
   size_t offset = 0;
   const auto compact = absl::MakeCleanup([this, &offset] {
+    in_server_parse_ = false;
     if (offset >= inbuf_.size()) {
       inbuf_.clear();
     } else if (offset > 0) {
@@ -257,7 +279,11 @@ absl::Status Http1Connection::ServerParse() {
       ABSL_ASSIGN_OR_RETURN(request_body_plan_,
                             internal::PlanRequestBody(request_head_.headers));
       if (request_body_plan_.framing == BodyFraming::kNone) {
-        return DispatchRequest();
+        ABSL_RETURN_IF_ERROR(DispatchRequest());
+        if (state_ == ParseState::kHead && !closed()) {
+          continue;
+        }
+        return absl::OkStatus();
       }
       request_body_remaining_ = request_body_plan_.content_length;
       state_ = ParseState::kBody;
@@ -359,7 +385,11 @@ absl::Status Http1Connection::ServerParse() {
           return absl::OkStatus();  // Await more chunks.
         }
       }
-      return DispatchRequest();
+      ABSL_RETURN_IF_ERROR(DispatchRequest());
+      if (state_ == ParseState::kHead && !closed()) {
+        continue;
+      }
+      return absl::OkStatus();
     }
 
     // kAwaitingResponse / kRaw / kDone: nothing more to parse right now.
@@ -373,8 +403,8 @@ absl::Status Http1Connection::DispatchRequest() {
   HttpRequest request;
   request.scheme = secure() ? "https" : "http";
   request.authority = GetHttpHeader(request_head_.headers, "host").value_or("");
-  request.path = request_head_.target;
-  request.headers = request_head_.headers;
+  request.path = std::move(request_head_.target);
+  request.headers = std::move(request_head_.headers);
   if (ws_upgrade_) {
     // Present the upgrade as an extended CONNECT so the WebSocket server route
     // (which matches CONNECT + protocol "websocket") fires unchanged.
@@ -382,7 +412,7 @@ absl::Status Http1Connection::DispatchRequest() {
     request.protocol = "websocket";
     request.body_stream = request_body_state_;
   } else {
-    request.method = request_head_.method;
+    request.method = std::move(request_head_.method);
     if (streaming_request_body_) {
       request.body_stream = request_body_state_;
     } else {
@@ -392,6 +422,33 @@ absl::Status Http1Connection::DispatchRequest() {
   }
 
   std::shared_ptr<Http2ResponseWriter> writer = writer_state_;
+  if (options().inline_request_dispatch && !ws_upgrade_ &&
+      !streaming_request_body_) {
+    const HttpStreamId dispatched_stream = stream_id_;
+    a11::Task task = handler_(std::move(request), writer);
+    if (const auto* ready = task.TryGetReady(); ready != nullptr) {
+      if (!ready->ok()) {
+        if (stream_id_ == dispatched_stream && !writer->headers_sent()) {
+          (void)AbortResponseOnLoop(dispatched_stream, ready->status());
+        }
+      } else if (stream_id_ == dispatched_stream && !writer->headers_sent() &&
+                 !writer->response_deferred()) {
+        (void)SendResponseOnLoop(dispatched_stream, 204, {},
+                                 std::string_view{});
+      }
+      return absl::OkStatus();
+    }
+    task.OnReady([writer = std::move(writer)](
+                     const absl::StatusOr<a11::Unit>& result) {
+      if (!result.ok()) {
+        (void)writer->Abort(result.status());
+      } else if (!writer->headers_sent() && !writer->response_deferred()) {
+        (void)writer->SendResponse(204);
+      }
+    });
+    return absl::OkStatus();
+  }
+
   Http2RequestHandler handler = handler_;
   a11::Schedule([handler = std::move(handler), request = std::move(request),
                  writer = std::move(writer)]() mutable {
@@ -402,7 +459,7 @@ absl::Status Http1Connection::DispatchRequest() {
         handler(std::move(request), writer).Await().status();
     if (!status.ok()) {
       (void)writer->Abort(status);
-    } else if (!writer->headers_sent()) {
+    } else if (!writer->headers_sent() && !writer->response_deferred()) {
       (void)writer->SendResponse(204);
     }
   });
@@ -920,45 +977,167 @@ absl::Status Http1Connection::FinishOnLoop(HttpStreamId stream_id,
   return absl::OkStatus();
 }
 
+absl::Status Http1Connection::SendResponseHeadOnLoop(int status,
+                                                     const HttpHeaders& headers,
+                                                     size_t body_size) {
+  outbuf_.clear();
+  if (outbuf_.capacity() < 512) {
+    outbuf_.reserve(512);
+  }
+  outbuf_.append("HTTP/1.1 ");
+  AppendUintDecimal(&outbuf_, static_cast<size_t>(status));
+  outbuf_.push_back(' ');
+  const std::string_view phrase = internal::DefaultReasonPhrase(status);
+  outbuf_.append(phrase.data(), phrase.size());
+  outbuf_.append("\r\n");
+
+  bool has_connection = false;
+  for (const auto& [name, value] : headers) {
+    if (name.empty() || name[0] == ':' || ContainsCrLfOrNull(name) ||
+        ContainsCrLfOrNull(value)) {
+      return absl::InvalidArgumentError("Invalid HTTP response header");
+    }
+    if (absl::EqualsIgnoreCase(name, "content-length")) {
+      continue;
+    }
+    if (absl::EqualsIgnoreCase(name, "connection")) {
+      has_connection = true;
+    }
+    for (char c : name) {
+      const unsigned char uc = static_cast<unsigned char>(c);
+      outbuf_.push_back((uc >= 'A' && uc <= 'Z')
+                            ? static_cast<char>(uc - 'A' + 'a')
+                            : c);
+    }
+    outbuf_.append(": ");
+    outbuf_.append(value.data(), value.size());
+    outbuf_.append("\r\n");
+  }
+
+  outbuf_.append("content-length: ");
+  AppendUintDecimal(&outbuf_, body_size);
+  outbuf_.append("\r\n");
+  if (!has_connection) {
+    outbuf_.append(keep_alive_ ? "connection: keep-alive\r\n"
+                               : "connection: close\r\n");
+  }
+  outbuf_.append("\r\n");
+  return absl::OkStatus();
+}
+
+absl::Status Http1Connection::SendResponseOnLoop(HttpStreamId stream_id,
+                                                 int status,
+                                                 const HttpHeaders& headers,
+                                                 std::string_view body) {
+  if (server() == false) {
+    return absl::FailedPreconditionError(
+        "A client HTTP/1.1 connection cannot send a response");
+  }
+  if (stream_id != stream_id_) {
+    return absl::NotFoundError("HTTP/1.1 request stream is no longer active");
+  }
+  if (response_headers_sent_) {
+    return absl::FailedPreconditionError(
+        "HTTP/1.1 response headers have already been sent");
+  }
+  if (status < 100 || status > 599) {
+    return absl::InvalidArgumentError("HTTP response status is invalid");
+  }
+  ABSL_RETURN_IF_ERROR(SendResponseHeadOnLoop(status, headers, body.size()));
+  if (!body.empty() && body.size() <= kInlineCoalesceThreshold) {
+    outbuf_.append(body.data(), body.size());
+    ABSL_RETURN_IF_ERROR(WriteApplicationData(
+        reinterpret_cast<const std::uint8_t*>(outbuf_.data()), outbuf_.size()));
+  } else {
+    ABSL_RETURN_IF_ERROR(WriteApplicationData(
+        reinterpret_cast<const std::uint8_t*>(outbuf_.data()), outbuf_.size()));
+    if (!body.empty()) {
+      ABSL_RETURN_IF_ERROR(WriteApplicationData(
+          reinterpret_cast<const std::uint8_t*>(body.data()), body.size()));
+    }
+  }
+  response_headers_sent_ = true;
+  response_finished_ = true;
+  FinishResponseAndAdvance();
+  return absl::OkStatus();
+}
+
+absl::Status Http1Connection::SendResponseBufferOnLoop(
+    HttpStreamId stream_id, int status, const HttpHeaders& headers,
+    const io::Buffer& body) {
+  if (server() == false) {
+    return absl::FailedPreconditionError(
+        "A client HTTP/1.1 connection cannot send a response");
+  }
+  if (stream_id != stream_id_) {
+    return absl::NotFoundError("HTTP/1.1 request stream is no longer active");
+  }
+  if (response_headers_sent_) {
+    return absl::FailedPreconditionError(
+        "HTTP/1.1 response headers have already been sent");
+  }
+  if (status < 100 || status > 599) {
+    return absl::InvalidArgumentError("HTTP response status is invalid");
+  }
+  ABSL_RETURN_IF_ERROR(SendResponseHeadOnLoop(status, headers, body.size()));
+  if (!body.empty() && body.size() <= kInlineCoalesceThreshold) {
+    for (std::string_view chunk : body.Chunks()) {
+      outbuf_.append(chunk.data(), chunk.size());
+    }
+    ABSL_RETURN_IF_ERROR(WriteApplicationData(
+        reinterpret_cast<const std::uint8_t*>(outbuf_.data()), outbuf_.size()));
+  } else {
+    ABSL_RETURN_IF_ERROR(WriteApplicationData(
+        reinterpret_cast<const std::uint8_t*>(outbuf_.data()), outbuf_.size()));
+    for (std::string_view chunk : body.Chunks()) {
+      if (!chunk.empty()) {
+        ABSL_RETURN_IF_ERROR(WriteApplicationData(
+            reinterpret_cast<const std::uint8_t*>(chunk.data()), chunk.size()));
+      }
+    }
+  }
+  response_headers_sent_ = true;
+  response_finished_ = true;
+  FinishResponseAndAdvance();
+  return absl::OkStatus();
+}
+
 absl::Status Http1Connection::SendResponse(HttpStreamId stream_id, int status,
                                            HttpHeaders headers,
                                            std::string body) {
+  if (status < 100 || status > 599) {
+    return absl::InvalidArgumentError("HTTP response status is invalid");
+  }
+  if (internal::UvExecutor::Instance().IsLoopThread()) {
+    return SendResponseOnLoop(stream_id, status, headers, body);
+  }
   std::shared_ptr<Http1Connection> self = Self();
-  return RunStatusOnUvForConnection(
+  const size_t bytes = body.size();
+  return PostWrite(
+      bytes,
       [self = std::move(self), stream_id, status, headers = std::move(headers),
        body = std::move(body)]() mutable -> absl::Status {
-        if (self->server() == false) {
-          return absl::FailedPreconditionError(
-              "A client HTTP/1.1 connection cannot send a response");
-        }
-        if (stream_id != self->stream_id_) {
-          return absl::NotFoundError(
-              "HTTP/1.1 request stream is no longer active");
-        }
-        if (self->response_headers_sent_) {
-          return absl::FailedPreconditionError(
-              "HTTP/1.1 response headers have already been sent");
-        }
-        if (status < 100 || status > 599) {
-          return absl::InvalidArgumentError("HTTP response status is invalid");
-        }
-        NormalizeHttpHeaders(&headers);
-        ABSL_RETURN_IF_ERROR(ValidateHttpHeaders(headers));
-        SetHttpHeader(&headers, "content-length", std::to_string(body.size()));
-        if (GetHttpHeader(headers, "connection") == std::nullopt) {
-          SetHttpHeader(&headers, "connection",
-                        self->keep_alive_ ? "keep-alive" : "close");
-        }
-        std::string head = internal::SerializeResponse(status, headers);
-        ABSL_RETURN_IF_ERROR(WriteHeadAndBody(
-            std::move(head), body,
-            [&self](const std::uint8_t* absl_nonnull bytes, size_t size) {
-              return self->WriteApplicationData(bytes, size);
-            }));
-        self->response_headers_sent_ = true;
-        self->response_finished_ = true;
-        self->FinishResponseAndAdvance();
-        return absl::OkStatus();
+        return self->SendResponseOnLoop(stream_id, status, headers, body);
+      });
+}
+
+absl::Status Http1Connection::SendResponseBuffer(HttpStreamId stream_id,
+                                                 int status,
+                                                 HttpHeaders headers,
+                                                 io::Buffer body) {
+  if (status < 100 || status > 599) {
+    return absl::InvalidArgumentError("HTTP response status is invalid");
+  }
+  if (internal::UvExecutor::Instance().IsLoopThread()) {
+    return SendResponseBufferOnLoop(stream_id, status, headers, body);
+  }
+  std::shared_ptr<Http1Connection> self = Self();
+  const size_t bytes = body.size();
+  return PostWrite(
+      bytes,
+      [self = std::move(self), stream_id, status, headers = std::move(headers),
+       body = std::move(body)]() mutable -> absl::Status {
+        return self->SendResponseBufferOnLoop(stream_id, status, headers, body);
       });
 }
 
@@ -970,30 +1149,34 @@ Http1Connection::SubmitPushPromise(HttpStreamId /*stream_id*/,
   return absl::UnimplementedError("HTTP/1.1 does not support server push");
 }
 
+absl::Status Http1Connection::AbortResponseOnLoop(HttpStreamId stream_id,
+                                                  absl::Status status) {
+  if (stream_id != stream_id_) {
+    return absl::OkStatus();
+  }
+  if (!response_headers_sent_) {
+    HttpHeaders headers;
+    headers.emplace_back("content-type", "text/plain; charset=utf-8");
+    return SendResponseOnLoop(stream_id, StatusCodeToHttp(status.code()),
+                              headers, status.message());
+  }
+  CloseOnLoop(status);
+  return absl::OkStatus();
+}
+
 absl::Status Http1Connection::AbortResponse(HttpStreamId stream_id,
                                             absl::Status status) {
   if (status.ok()) {
     return absl::InvalidArgumentError("Response abort status must be non-OK");
   }
+  if (internal::UvExecutor::Instance().IsLoopThread()) {
+    return AbortResponseOnLoop(stream_id, std::move(status));
+  }
   std::shared_ptr<Http1Connection> self = Self();
   return RunStatusOnUvForConnection(
       [self = std::move(self), stream_id,
        status = std::move(status)]() mutable -> absl::Status {
-        if (stream_id != self->stream_id_) {
-          return absl::OkStatus();
-        }
-        if (!self->response_headers_sent_) {
-          HttpHeaders headers;
-          headers.emplace_back("content-type", "text/plain; charset=utf-8");
-          // Reuse the buffered-response path; SendResponse advances the
-          // exchange.
-          return self->SendResponse(stream_id, StatusCodeToHttp(status.code()),
-                                    std::move(headers),
-                                    std::string(status.message()));
-        }
-        // Headers already sent: HTTP/1.1 cannot reset a stream, so close.
-        self->CloseOnLoop(status);
-        return absl::OkStatus();
+        return self->AbortResponseOnLoop(stream_id, std::move(status));
       });
 }
 
@@ -1012,9 +1195,11 @@ void Http1Connection::FinishResponseAndAdvance() {
   // Reset per-exchange state and parse any pipelined bytes already buffered.
   writer_state_ = nullptr;
   state_ = ParseState::kHead;
-  const absl::Status parsed = ServerParse();
-  if (!parsed.ok()) {
-    CloseOnLoop(parsed);
+  if (!in_server_parse_) {
+    const absl::Status parsed = ServerParse();
+    if (!parsed.ok()) {
+      CloseOnLoop(parsed);
+    }
   }
 }
 

@@ -370,7 +370,7 @@ if(A11_WASM_BUILD_BOOST_PROBE)
 
     add_executable(a11_wasm_native
       bridge_core.cc bridge_native.cc bridge_native_objects.cc
-      bridge_native_fast.cc
+      bridge_native_fast.cc wasm_chunk_store.cc
       completion_signal.cc host_stream.cc host_binary_channel.cc host_settings.cc
       graph_snapshot.cc runtime.cc async_task.cc
       thread/ucontext_compat.cc thread/native_module_main.cc)
@@ -391,7 +391,7 @@ if(A11_WASM_BUILD_BOOST_PROBE)
       -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=web,worker,node
       -sPTHREAD_POOL_SIZE=1 -sALLOW_MEMORY_GROWTH=1 -sGROWABLE_ARRAYBUFFERS=1
       -sMAXIMUM_MEMORY=${A11_WASM_MAXIMUM_MEMORY_BYTES} -sFILESYSTEM=0
-      -sEXPORTED_FUNCTIONS=_malloc,_free,_a11_wasm_out_header,_a11_wasm_native_flow_start,_a11_wasm_native_objects_new,_a11_wasm_native_objects_free,_a11_wasm_native_command_start,_a11_wasm_native_bin_exec,_a11_wasm_native_bin_cancel,_a11_wasm_native_drain_bin_done,_a11_wasm_flow_drain_outputs,_a11_wasm_native_drain_all,_a11_wasm_drain_seq_ptr,_a11_wasm_enable_futex_drain,_a11_wasm_node_put_chunk_fast,_a11_wasm_node_next_chunk_fast,_a11_wasm_channel_emit_message,_a11_wasm_channel_emit_error,_a11_wasm_channel_drain_sends,_a11_wasm_enable_fast_binary_channel,_a11_wasm_string_free,_a11_wasm_host_action_args_free,_a11_wasm_host_action_complete,_a11_wasm_task_key,_a11_wasm_task_launch,_a11_wasm_task_take,_a11_wasm_task_cancel,_a11_wasm_task_free,_a11_wasm_completion_notify,_a11_wasm_result_data,_a11_wasm_result_size,_a11_wasm_result_code,_a11_wasm_result_ready,_a11_wasm_result_free
+      -sEXPORTED_FUNCTIONS=_malloc,_free,_a11_wasm_out_header,_a11_wasm_native_flow_start,_a11_wasm_native_objects_new,_a11_wasm_native_objects_free,_a11_wasm_native_command_start,_a11_wasm_native_bin_exec,_a11_wasm_native_bin_cancel,_a11_wasm_native_drain_bin_done,_a11_wasm_flow_drain_outputs,_a11_wasm_native_drain_all,_a11_wasm_drain_seq_ptr,_a11_wasm_enable_futex_drain,_a11_wasm_node_put_chunk_fast,_a11_wasm_node_next_chunk_fast,_a11_wasm_store_put_many_fast,_a11_wasm_store_next_fast,_a11_wasm_channel_emit_message,_a11_wasm_channel_emit_error,_a11_wasm_channel_drain_sends,_a11_wasm_has_pending_sends_ptr,_a11_wasm_enable_fast_binary_channel,_a11_wasm_string_free,_a11_wasm_host_action_args_free,_a11_wasm_host_action_complete,_a11_wasm_task_key,_a11_wasm_task_launch,_a11_wasm_task_take,_a11_wasm_task_cancel,_a11_wasm_task_free,_a11_wasm_completion_notify,_a11_wasm_result_data,_a11_wasm_result_size,_a11_wasm_result_code,_a11_wasm_result_ready,_a11_wasm_result_free
       -sEXPORTED_RUNTIME_METHODS=HEAPU8,wasmMemory,PThread)
     set_property(TARGET a11_wasm_native APPEND PROPERTY
       LINK_DEPENDS "${A11_WASM_ASYNCIFY_REMOVE_FILE}")

@@ -20,6 +20,7 @@ import a11.internal.NativeApi
 import a11.internal.NativeCleaner
 import a11.internal.NativeDispatcher
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLongFieldUpdater
 import kotlinx.coroutines.CoroutineScope
 
 /** Schema describing an A11 action's typed input and output ports. */
@@ -160,13 +161,15 @@ class ActionRegistry : AutoCloseable {
 }
 
 /** Runnable or callable A11 action instance backed by `a11_action_t`. */
-class Action
-private constructor(
-    private val owned: NativeCleaner.OwnedHandle?,
-    private val borrowedHandle: Long,
-) : AutoCloseable {
+class Action private constructor(raw: Long, private val ownsHandle: Boolean) : AutoCloseable {
+    @Volatile private var rawHandle: Long = raw
+
     private val handle: Long
-        get() = owned?.require() ?: borrowedHandle
+        get() {
+            val h = rawHandle
+            check(h != 0L) { "Action is already closed" }
+            return h
+        }
 
     val id: String
         get() = NativeApi.actionId(handle)
@@ -210,10 +213,7 @@ private constructor(
         return when (state) {
             NativeApi.START_READY_OK -> decodeStatusHandle(statusHandle)
             NativeApi.START_PENDING ->
-                NativeDispatcher.awaitOp(
-                    opHandle = opHandle,
-                    decode = { ev -> decodeStatusHandle(ev.handle) },
-                )
+                decodeStatusHandle(NativeDispatcher.awaitStatusHandle(opHandle))
             else -> Status.OK
         }
     }
@@ -255,18 +255,19 @@ private constructor(
     fun cancel() = NativeApi.actionCancel(handle)
 
     override fun close() {
-        owned?.close()
+        if (!ownsHandle) return
+        val h = HANDLE_UPDATER.getAndSet(this, 0L)
+        if (h != 0L) {
+            NativeApi.actionRelease(h)
+        }
     }
 
     companion object {
-        internal fun owned(raw: Long): Action {
-            lateinit var holder: Action
-            val clean = NativeCleaner.OwnedHandle(raw) { NativeApi.actionRelease(it) }
-            holder = Action(clean, 0L)
-            clean.register(holder)
-            return holder
-        }
+        private val HANDLE_UPDATER: AtomicLongFieldUpdater<Action> =
+            AtomicLongFieldUpdater.newUpdater(Action::class.java, "rawHandle")
 
-        internal fun borrowedFromInvocation(raw: Long): Action = Action(null, raw)
+        internal fun owned(raw: Long): Action = Action(raw, ownsHandle = true)
+
+        internal fun borrowedFromInvocation(raw: Long): Action = Action(raw, ownsHandle = false)
     }
 }

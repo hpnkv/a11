@@ -16,21 +16,26 @@
 
 import {type ByteSource} from './bytes.js';
 import {toBytesView} from './internal/bytes_view.js';
-import {framingBridge, type ReassemblerBridge} from './internal/wasm/native_framing.js';
-import {statusFromBridgeFailure} from './internal/wasm/status_bridge.js';
+import {allocOwnedBytes, copyOwnedBytes} from './internal/data_msgpack.js';
+import {framingBridge} from './internal/wasm/native_framing.js';
 import {
+  alreadyExistsError,
   failedPreconditionError,
   invalidArgumentError,
   isOk,
   okStatus,
   outOfRangeError,
+  resourceExhaustedError,
   type Status,
   type StatusOr,
 } from './status.js';
 
+const COMPLETE_METADATA_SIZE = 9;
+const CHUNK_METADATA_SIZE = 13;
 const FIRST_CHUNK_METADATA_SIZE = 17;
 /** Smallest packet that can carry first-chunk metadata and one payload byte. */
 export const MINIMUM_BYTE_PACKET_SIZE = FIRST_CHUNK_METADATA_SIZE + 1;
+const UINT32_MAX = 0xffff_ffff;
 const UINT64_MAX = 0xffff_ffff_ffff_ffffn;
 
 /** Packet shapes in the Action Engine-compatible byte framing format. */
@@ -81,6 +86,29 @@ export interface NormalizedByteChunkingOptions {
   maxPendingBytes: number;
 }
 
+function writeU32LE(buf: Uint8Array, off: number, v: number): void {
+  buf[off] = v & 0xff;
+  buf[off + 1] = (v >>> 8) & 0xff;
+  buf[off + 2] = (v >>> 16) & 0xff;
+  buf[off + 3] = (v >>> 24) & 0xff;
+}
+
+function writeU64LE(buf: Uint8Array, off: number, idLo: number, idHi: number): void {
+  writeU32LE(buf, off, idLo);
+  writeU32LE(buf, off + 4, idHi);
+}
+
+function readU32LE(buf: Uint8Array, off: number): number {
+  return (buf[off]! | (buf[off + 1]! << 8) |
+    (buf[off + 2]! << 16) | (buf[off + 3]! << 24)) >>> 0;
+}
+
+function readU64LE(buf: Uint8Array, off: number): bigint {
+  const lo = readU32LE(buf, off);
+  const hi = readU32LE(buf, off + 4);
+  return hi === 0 ? BigInt(lo) : (BigInt(hi) << 32n) | BigInt(lo);
+}
+
 /** Validate packet/memory relationships and apply channel defaults. */
 export function normalizeByteChunkingOptions(
   options: ByteChunkingOptions = {},
@@ -107,12 +135,25 @@ export function normalizeByteChunkingOptions(
     if (!Number.isSafeInteger(result.maxPendingBytes) || result.maxPendingBytes < 0) {
       return invalidArgumentError('maxPendingBytes must be a nonnegative safe integer.');
     }
-    const native = framingBridge();
-    if (native === null) return failedPreconditionError(
+    if (framingBridge() === null) return failedPreconditionError(
       'Initialize A11 WASM before validating byte chunking options.');
-    try { native.validateOptions(result); }
-    catch (error) { return statusFromBridgeFailure(error,
-      'Byte chunking options are invalid.'); }
+    if (result.packetSize < MINIMUM_BYTE_PACKET_SIZE) {
+      return invalidArgumentError(
+        `byte packet_size must be at least ${MINIMUM_BYTE_PACKET_SIZE}`,
+      );
+    }
+    if (
+      result.maxMessageSize === 0 ||
+      result.maxPendingMessages === 0 ||
+      result.maxPendingBytes === 0
+    ) {
+      return invalidArgumentError('byte chunking limits must all be positive');
+    }
+    if (result.packetSize > result.maxMessageSize + COMPLETE_METADATA_SIZE) {
+      return invalidArgumentError(
+        'byte packet_size must not exceed max_message_size plus metadata',
+      );
+    }
     return result;
   } catch (error) {
     return invalidArgumentError('Byte chunking options could not be read.', [], error);
@@ -139,7 +180,7 @@ export function splitBytesIntoPackets(
   transientId: bigint | number,
   packetSize = 64 * 1024,
 ): StatusOr<Uint8Array[]> {
-  const bytes = toBytesView(source);
+  const bytes = source instanceof Uint8Array ? source : toBytesView(source);
   if (!isOk(bytes)) return bytes;
   const id = normalizeTransientId(transientId);
   if (!isOk(id)) return id;
@@ -148,65 +189,445 @@ export function splitBytesIntoPackets(
       'packetSize must be a nonnegative safe integer.',
     );
   }
-  try {
-    const native = framingBridge();
-    if (native === null) return failedPreconditionError(
+  if (framingBridge() === null) return failedPreconditionError(
     'Initialize A11 WASM before using A11 protocol codecs.');
-    return native.split(bytes, id, packetSize);
-  } catch (error) {
-    return statusFromBridgeFailure(error, 'Failed to split byte message.');
+  if (packetSize < MINIMUM_BYTE_PACKET_SIZE) {
+    return invalidArgumentError(
+      `byte packet_size must be at least ${MINIMUM_BYTE_PACKET_SIZE}`,
+    );
   }
+  const idLo = id <= 0xffff_ffffn ? Number(id) : Number(id & 0xffff_ffffn);
+  const idHi = id <= 0xffff_ffffn ? 0 : Number(id >> 32n);
+  const totalLen = bytes.byteLength;
+  if (totalLen <= packetSize - COMPLETE_METADATA_SIZE) {
+    const out = allocOwnedBytes(totalLen + COMPLETE_METADATA_SIZE);
+    if (totalLen > 0) out.set(bytes, 0);
+    writeU64LE(out, totalLen, idLo, idHi);
+    out[totalLen + 8] = BytePacketType.COMPLETE_BYTES;
+    return [out];
+  }
+  const firstPayloadSize = packetSize - FIRST_CHUNK_METADATA_SIZE;
+  const laterPayloadSize = packetSize - CHUNK_METADATA_SIZE;
+  const remaining = totalLen - firstPayloadSize;
+  const laterCount = Math.ceil(remaining / laterPayloadSize);
+  if (laterCount >= UINT32_MAX) {
+    return outOfRangeError('byte message requires too many packets');
+  }
+  const packetCount = laterCount + 1;
+  const slabLen = totalLen + FIRST_CHUNK_METADATA_SIZE +
+    laterCount * CHUNK_METADATA_SIZE;
+  const slab = allocOwnedBytes(slabLen);
+  const packets = new Array<Uint8Array>(packetCount);
+
+  let srcOff = 0;
+  let dstOff = 0;
+  // First packet: [payload][packetCount][seq=0][transientId][0x02]
+  slab.set(bytes.subarray(0, firstPayloadSize), 0);
+  writeU32LE(slab, firstPayloadSize, packetCount);
+  writeU32LE(slab, firstPayloadSize + 4, 0);
+  writeU64LE(slab, firstPayloadSize + 8, idLo, idHi);
+  slab[firstPayloadSize + 16] = BytePacketType.LENGTH_SUFFIXED_BYTE_CHUNK;
+  const firstLen = firstPayloadSize + FIRST_CHUNK_METADATA_SIZE;
+  packets[0] = slab.subarray(0, firstLen);
+  srcOff = firstPayloadSize;
+  dstOff = firstLen;
+
+  for (let seq = 1; seq < packetCount; seq += 1) {
+    const payloadSize = Math.min(laterPayloadSize, totalLen - srcOff);
+    slab.set(bytes.subarray(srcOff, srcOff + payloadSize), dstOff);
+    const metaOff = dstOff + payloadSize;
+    writeU32LE(slab, metaOff, seq);
+    writeU64LE(slab, metaOff + 4, idLo, idHi);
+    slab[metaOff + 12] = BytePacketType.BYTE_CHUNK;
+    const pktLen = payloadSize + CHUNK_METADATA_SIZE;
+    packets[seq] = slab.subarray(dstOff, dstOff + pktLen);
+    srcOff += payloadSize;
+    dstOff += pktLen;
+  }
+  return packets;
 }
 
 /** Parse one Action Engine byte packet without retaining its input buffer. */
 export function parseBytePacket(source: ByteSource): StatusOr<BytePacket> {
-  const packet = toBytesView(source);
+  const packet = source instanceof Uint8Array ? source : toBytesView(source);
   if (!isOk(packet)) return packet;
-  const native = framingBridge();
-  if (native === null) return failedPreconditionError(
+  if (framingBridge() === null) return failedPreconditionError(
     'Initialize A11 WASM before using A11 protocol codecs.');
-  try { return native.parse(packet) as BytePacket; }
-  catch (error) { return statusFromBridgeFailure(error, 'Byte packet parse failed.'); }
+  const len = packet.byteLength;
+  if (len < COMPLETE_METADATA_SIZE) {
+    return invalidArgumentError(
+      'byte packet is shorter than complete-packet metadata',
+    );
+  }
+  const type = packet[len - 1]!;
+  let metadataSize: number;
+  if (type === BytePacketType.COMPLETE_BYTES) {
+    metadataSize = COMPLETE_METADATA_SIZE;
+  } else if (type === BytePacketType.BYTE_CHUNK) {
+    metadataSize = CHUNK_METADATA_SIZE;
+  } else if (type === BytePacketType.LENGTH_SUFFIXED_BYTE_CHUNK) {
+    metadataSize = FIRST_CHUNK_METADATA_SIZE;
+  } else {
+    return invalidArgumentError('byte packet has an unknown type');
+  }
+  if (len < metadataSize) {
+    return invalidArgumentError(
+      'byte packet is shorter than its declared metadata',
+    );
+  }
+  const transientOffset = len - COMPLETE_METADATA_SIZE;
+  const transientId = readU64LE(packet, transientOffset);
+  let sequence = 0;
+  let packetCount = 0;
+  if (type !== BytePacketType.COMPLETE_BYTES) {
+    const seqOffset = transientOffset - 4;
+    sequence = readU32LE(packet, seqOffset);
+    if (type === BytePacketType.LENGTH_SUFFIXED_BYTE_CHUNK) {
+      packetCount = readU32LE(packet, seqOffset - 4);
+      if (sequence !== 0 || packetCount === 0) {
+        return invalidArgumentError(
+          'first byte chunk must have sequence zero and a positive count',
+        );
+      }
+    }
+  }
+  return {
+    type: type as BytePacketType,
+    transientId,
+    sequence,
+    packetCount,
+    payload: copyOwnedBytes(packet, 0, len - metadataSize),
+  };
+}
+
+interface PendingMessage {
+  packetCount: number | null;
+  chunks: Map<number, Uint8Array> | null;
+  // Single contiguous buffer for in-order streams (0, 1, 2, ...).
+  contig: Uint8Array | null;
+  contigOffsets: number[] | null;
+  firstPayloadLen: number;
+  laterPayloadLen: number;
+  receivedCount: number;
+  byteCount: number;
 }
 
 /** Bounded native byte-message reassembly. */
 export class ByteReassembler {
   readonly options: Readonly<NormalizedByteChunkingOptions>;
-  private readonly native: ReassemblerBridge;
+  private readonly pending = new Map<number | bigint, PendingMessage>();
+  private pendingBytes = 0;
+  private disposed = false;
 
-  private constructor(options: NormalizedByteChunkingOptions,
-    native: ReassemblerBridge) {
+  private constructor(options: NormalizedByteChunkingOptions) {
     this.options = Object.freeze({...options});
-    this.native = native;
   }
 
   static create(options: ByteChunkingOptions = {}): StatusOr<ByteReassembler> {
     const normalized = normalizeByteChunkingOptions(options);
     if (!isOk(normalized)) return normalized;
-    const bridge = framingBridge();
-    if (bridge === null) return failedPreconditionError(
+    if (framingBridge() === null) return failedPreconditionError(
       'Initialize A11 WASM before creating a byte reassembler.');
-    try { return new ByteReassembler(normalized, bridge.reassembler(normalized)); }
-  catch (error) { return statusFromBridgeFailure(error,
-      'Native byte reassembler creation failed.'); }
+    return new ByteReassembler(normalized);
   }
 
-  get pendingMessageCount(): number { return this.native.pendingMessageCount; }
-  get pendingByteCount(): number { return this.native.pendingByteCount; }
+  private assertLive(): void {
+    if (this.disposed) throw new Error('reassembler is disposed');
+  }
+
+  get pendingMessageCount(): number {
+    this.assertLive();
+    return this.pending.size;
+  }
+
+  get pendingByteCount(): number {
+    this.assertLive();
+    return this.pendingBytes;
+  }
 
   clear(): Status {
-    try { this.native.clear(); return okStatus(); }
-  catch (error) { return statusFromBridgeFailure(error,
-      'Byte reassembly clear failed.'); }
+    try {
+      this.assertLive();
+      this.pending.clear();
+      this.pendingBytes = 0;
+      return okStatus();
+    } catch (error) {
+      return failedPreconditionError(
+        error instanceof Error ? error.message : 'Byte reassembly clear failed.',
+      );
+    }
   }
 
-  dispose(): void { this.native.dispose(); }
+  dispose(): void {
+    this.pending.clear();
+    this.pendingBytes = 0;
+    this.disposed = true;
+  }
+
+  private discard(transientKey: number | bigint): void {
+    const found = this.pending.get(transientKey);
+    if (found !== undefined) {
+      this.pendingBytes -= found.byteCount;
+      this.pending.delete(transientKey);
+    }
+  }
 
   feed(source: ByteSource): StatusOr<Uint8Array | null> {
-    const serialized = toBytesView(source);
+    const serialized = source instanceof Uint8Array ? source : toBytesView(source);
     if (!isOk(serialized)) return serialized;
-    try { return this.native.feed(serialized); }
-  catch (error) { return statusFromBridgeFailure(error,
-      'Byte reassembly failed.'); }
+    if (this.disposed) {
+      return failedPreconditionError('reassembler is disposed');
+    }
+    const opts = this.options;
+    const len = serialized.byteLength;
+    if (len > opts.packetSize) {
+      return outOfRangeError('incoming byte packet exceeds packet_size');
+    }
+    if (len < COMPLETE_METADATA_SIZE) {
+      return invalidArgumentError(
+        'byte packet is shorter than complete-packet metadata',
+      );
+    }
+    const type = serialized[len - 1]!;
+    let metadataSize: number;
+    if (type === BytePacketType.COMPLETE_BYTES) {
+      metadataSize = COMPLETE_METADATA_SIZE;
+    } else if (type === BytePacketType.BYTE_CHUNK) {
+      metadataSize = CHUNK_METADATA_SIZE;
+    } else if (type === BytePacketType.LENGTH_SUFFIXED_BYTE_CHUNK) {
+      metadataSize = FIRST_CHUNK_METADATA_SIZE;
+    } else {
+      return invalidArgumentError('byte packet has an unknown type');
+    }
+    if (len < metadataSize) {
+      return invalidArgumentError(
+        'byte packet is shorter than its declared metadata',
+      );
+    }
+    const transientOffset = len - COMPLETE_METADATA_SIZE;
+    const idLo = readU32LE(serialized, transientOffset);
+    const idHi = readU32LE(serialized, transientOffset + 4);
+    const id: number | bigint = idHi === 0
+      ? idLo
+      : (BigInt(idHi) << 32n) | BigInt(idLo);
+    let sequence = 0;
+    let packetCount = 0;
+    if (type !== BytePacketType.COMPLETE_BYTES) {
+      const seqOffset = transientOffset - 4;
+      sequence = readU32LE(serialized, seqOffset);
+      if (type === BytePacketType.LENGTH_SUFFIXED_BYTE_CHUNK) {
+        packetCount = readU32LE(serialized, seqOffset - 4);
+        if (sequence !== 0 || packetCount === 0) {
+          return invalidArgumentError(
+            'first byte chunk must have sequence zero and a positive count',
+          );
+        }
+      }
+    }
+    const payloadLen = len - metadataSize;
+    if (payloadLen > opts.maxMessageSize) {
+      this.discard(id);
+      return outOfRangeError('incoming byte message exceeds its limit');
+    }
+
+    if (type === BytePacketType.COMPLETE_BYTES) {
+      if (this.pending.has(id)) {
+        this.discard(id);
+        return alreadyExistsError(
+          'complete byte packet collides with pending chunks',
+        );
+      }
+      return copyOwnedBytes(serialized, 0, payloadLen);
+    }
+
+    if (payloadLen === 0) {
+      this.discard(id);
+      return invalidArgumentError('byte chunk has no payload');
+    }
+    if (sequence >= opts.maxMessageSize) {
+      this.discard(id);
+      return outOfRangeError(
+        'byte chunk sequence exceeds the configured message bound',
+      );
+    }
+    if (
+      type === BytePacketType.LENGTH_SUFFIXED_BYTE_CHUNK &&
+      packetCount > opts.maxMessageSize
+    ) {
+      this.discard(id);
+      return outOfRangeError(
+        'byte message declares an unreasonable packet count',
+      );
+    }
+    if (
+      this.pendingBytes > opts.maxPendingBytes ||
+      payloadLen > opts.maxPendingBytes - this.pendingBytes
+    ) {
+      this.discard(id);
+      return resourceExhaustedError(
+        'pending byte chunks exceed max_pending_bytes',
+      );
+    }
+
+    let entry = this.pending.get(id);
+    if (entry === undefined) {
+      if (this.pending.size >= opts.maxPendingMessages) {
+        return resourceExhaustedError(
+          'too many byte messages are pending reassembly',
+        );
+      }
+      // Fast path for in-order streams starting at packet 0: copy straight
+      // into one pre-sized buffer without per-packet slices or a second copy.
+      let contig: Uint8Array | null = null;
+      if (
+        type === BytePacketType.LENGTH_SUFFIXED_BYTE_CHUNK &&
+        packetCount > 1
+      ) {
+        const estMax = payloadLen +
+          (packetCount - 1) * (opts.packetSize - CHUNK_METADATA_SIZE);
+        if (estMax <= opts.maxMessageSize && estMax <= 512 * 1024) {
+          contig = allocOwnedBytes(estMax);
+        }
+      }
+      entry = {
+        packetCount: null,
+        chunks: contig !== null ? null : new Map<number, Uint8Array>(),
+        contig,
+        contigOffsets: null,
+        firstPayloadLen: payloadLen,
+        laterPayloadLen: -1,
+        receivedCount: 0,
+        byteCount: 0,
+      };
+      this.pending.set(id, entry);
+    }
+
+    if (type === BytePacketType.LENGTH_SUFFIXED_BYTE_CHUNK) {
+      if (entry.packetCount !== null && entry.packetCount !== packetCount) {
+        this.discard(id);
+        return invalidArgumentError('byte message has conflicting packet counts');
+      }
+      if (entry.chunks !== null) {
+        for (const seq of entry.chunks.keys()) {
+          if (seq >= packetCount) {
+            this.discard(id);
+            return outOfRangeError(
+              'byte chunk sequence exceeds the declared packet count',
+            );
+          }
+        }
+      }
+      entry.packetCount = packetCount;
+    }
+    if (entry.packetCount !== null && sequence >= entry.packetCount) {
+      this.discard(id);
+      return outOfRangeError(
+        'byte chunk sequence exceeds the declared packet count',
+      );
+    }
+
+    if (entry.contig !== null) {
+      if (sequence < entry.receivedCount) {
+        this.discard(id);
+        return alreadyExistsError('duplicate byte chunk sequence');
+      }
+      if (
+        entry.byteCount > opts.maxMessageSize ||
+        payloadLen > opts.maxMessageSize - entry.byteCount
+      ) {
+        this.discard(id);
+        return outOfRangeError('reassembled byte message exceeds max_message_size');
+      }
+      if (
+        sequence === entry.receivedCount &&
+        entry.byteCount + payloadLen <= entry.contig.byteLength
+      ) {
+        entry.contig.set(serialized.subarray(0, payloadLen), entry.byteCount);
+        entry.byteCount += payloadLen;
+        this.pendingBytes += payloadLen;
+        entry.receivedCount += 1;
+        if (entry.contigOffsets !== null) {
+          entry.contigOffsets.push(entry.byteCount);
+        } else if (sequence === 1) {
+          entry.laterPayloadLen = payloadLen;
+        } else if (
+          sequence > 1 &&
+          entry.receivedCount !== entry.packetCount &&
+          payloadLen !== entry.laterPayloadLen
+        ) {
+          const offsets: number[] = [0, entry.firstPayloadLen];
+          let pos = entry.firstPayloadLen;
+          for (let s = 1; s < sequence; s += 1) {
+            pos += entry.laterPayloadLen;
+            offsets.push(pos);
+          }
+          offsets.push(entry.byteCount);
+          entry.contigOffsets = offsets;
+        }
+        if (entry.receivedCount === entry.packetCount) {
+          const out = entry.byteCount === entry.contig.byteLength
+            ? entry.contig
+            : entry.contig.subarray(0, entry.byteCount);
+          this.pendingBytes -= entry.byteCount;
+          this.pending.delete(id);
+          return out;
+        }
+        return null;
+      }
+      // Out-of-order arrival: demote contiguous prefix into chunk map.
+      const map = new Map<number, Uint8Array>();
+      if (entry.contigOffsets !== null) {
+        const offsets = entry.contigOffsets;
+        for (let s = 0; s < entry.receivedCount; s += 1) {
+          map.set(s, entry.contig.subarray(offsets[s]!, offsets[s + 1]!));
+        }
+      } else if (entry.receivedCount > 0) {
+        map.set(0, entry.contig.subarray(0, entry.firstPayloadLen));
+        let pos = entry.firstPayloadLen;
+        for (let s = 1; s < entry.receivedCount; s += 1) {
+          const next = pos + entry.laterPayloadLen;
+          map.set(s, entry.contig.subarray(pos, next));
+          pos = next;
+        }
+      }
+      entry.chunks = map;
+      entry.contig = null;
+      entry.contigOffsets = null;
+    }
+
+    if (entry.chunks!.has(sequence)) {
+      this.discard(id);
+      return alreadyExistsError('duplicate byte chunk sequence');
+    }
+    if (
+      entry.byteCount > opts.maxMessageSize ||
+      payloadLen > opts.maxMessageSize - entry.byteCount
+    ) {
+      this.discard(id);
+      return outOfRangeError('reassembled byte message exceeds max_message_size');
+    }
+
+    const payload = copyOwnedBytes(serialized, 0, payloadLen);
+    entry.byteCount += payloadLen;
+    this.pendingBytes += payloadLen;
+    entry.receivedCount += 1;
+    entry.chunks!.set(sequence, payload);
+
+    if (entry.packetCount === null || entry.receivedCount !== entry.packetCount) {
+      return null;
+    }
+
+    const message = allocOwnedBytes(entry.byteCount);
+    let offset = 0;
+    const map = entry.chunks!;
+    for (let seq = 0; seq < entry.packetCount; seq += 1) {
+      const chunk = map.get(seq);
+      if (chunk === undefined) return null;
+      message.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    this.pendingBytes -= entry.byteCount;
+    this.pending.delete(id);
+    return message;
   }
 }

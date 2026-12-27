@@ -893,6 +893,45 @@ AsyncNode::TryNextLogicalFragmentsSync(size_t limit) {
   return absl::StatusOr<Batch>(std::move(result));
 }
 
+std::optional<absl::StatusOr<std::vector<std::optional<data::Chunk>>>>
+AsyncNode::TryNextChunksSync(size_t limit) {
+  using Batch = std::vector<std::optional<data::Chunk>>;
+  if (limit == 0) {
+    return std::nullopt;
+  }
+  auto ready = TryNextLogicalFragmentsSync(limit);
+  if (!ready.has_value()) {
+    return std::nullopt;
+  }
+  if (!ready->ok()) {
+    return absl::StatusOr<Batch>(ready->status());
+  }
+  Batch out;
+  out.reserve((**ready).size());
+  for (std::optional<data::NodeFragment>& item : **ready) {
+    if (!item.has_value()) {
+      out.push_back(std::nullopt);
+      break;
+    }
+    data::Chunk value;
+    if (std::holds_alternative<data::Chunk>(item->data)) {
+      value = std::get<data::Chunk>(std::move(item->data));
+    } else {
+      absl::StatusOr<const data::Chunk*> ptr = item->GetChunk();
+      if (!ptr.ok()) {
+        return absl::StatusOr<Batch>(ptr.status());
+      }
+      value = **ptr;
+    }
+    const absl::Status materialized = value.Materialize();
+    if (!materialized.ok()) {
+      return absl::StatusOr<Batch>(materialized);
+    }
+    out.push_back(std::move(value));
+  }
+  return absl::StatusOr<Batch>(std::move(out));
+}
+
 absl::StatusOr<std::shared_ptr<stores::ChunkStoreReader>> AsyncNode::OpenReader(
     stores::ChunkStoreReaderOptions options) const {
   ABSL_RETURN_IF_ERROR(options.Validate());

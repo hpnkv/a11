@@ -75,7 +75,9 @@ struct NativeGraph {
   std::shared_ptr<actions::ActionRegistry> registry;
   thread::Mutex mu;
   bool initialized ABSL_GUARDED_BY(mu) = false;
+  std::atomic<bool> initialized_atomic{false};
   bool importing_snapshot ABSL_GUARDED_BY(mu) = false;
+  std::atomic<bool> importing_snapshot_atomic{false};
   absl::Status startup ABSL_GUARDED_BY(mu);
   HostSettings host_settings ABSL_GUARDED_BY(mu);
   std::uint64_t flow_modules_generation ABSL_GUARDED_BY(mu) = 0;
@@ -111,9 +113,12 @@ struct NativeGraph {
   absl::flat_hash_map<std::uint32_t, std::function<void()>>
       pending_bin_ops ABSL_GUARDED_BY(mu);
   // 1-indexed fast handle table for AsyncNode/ChunkStore hot operations.
-  std::vector<std::shared_ptr<nodes::AsyncNode>> node_handles
-      ABSL_GUARDED_BY(mu);
-  std::vector<std::uint32_t> free_node_handles ABSL_GUARDED_BY(mu);
+  std::atomic_flag node_handles_lock = ATOMIC_FLAG_INIT;
+  std::vector<std::shared_ptr<nodes::AsyncNode>> node_handles;
+  std::vector<std::uint32_t> free_node_handles;
+  std::atomic_flag store_handles_lock = ATOMIC_FLAG_INIT;
+  std::vector<TrackedStoreHandle> store_handles;
+  std::vector<std::uint32_t> free_store_handles;
   absl::flat_hash_map<std::string, std::vector<std::uint32_t>>
       action_node_handles ABSL_GUARDED_BY(mu);
 };
@@ -123,6 +128,8 @@ struct NativeObjects {
 };
 
 absl::Status EnsureGraphInitialized(const std::shared_ptr<NativeGraph>& graph);
+void CancelFastDirectRead(const nodes::AsyncNode* node, bool is_reset);
+void ClearFastStoreHandles(NativeGraph* graph);
 
 absl::Status RegisterHostAction(actions::ActionRegistry& registry,
                                 actions::ActionSchema schema,

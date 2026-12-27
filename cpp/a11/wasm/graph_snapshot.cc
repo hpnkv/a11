@@ -33,6 +33,7 @@
 #include "a11/stores/chunk_store.h"
 #include "a11/stores/local_chunk_store.h"
 #include "runtime.h"
+#include "wasm_chunk_store.h"
 
 namespace a11::wasm {
 namespace {
@@ -45,7 +46,7 @@ struct TrackedStore {
     if (const auto owner = registry.lock()) {
       thread::MutexLock lock(&owner->mu);
       const auto found = owner->stores.find(id);
-      if (found != owner->stores.end() && found->second.expired()) {
+      if (found != owner->stores.end() && found->second.store.expired()) {
         owner->stores.erase(found);
       }
     }
@@ -53,10 +54,44 @@ struct TrackedStore {
 
   std::weak_ptr<StoreRegistry> registry;
   std::string id;
-  std::shared_ptr<stores::LocalChunkStore> store;
+  std::shared_ptr<stores::ChunkStore> store;
 };
 
 }  // namespace
+
+absl::StatusOr<TrackedStoreHandle> GetOrCreateTrackedStore(
+    const std::shared_ptr<StoreRegistry>& registry, std::string_view node_id,
+    bool prefer_packed) {
+  if (registry == nullptr) {
+    return absl::InvalidArgumentError("store registry is required");
+  }
+  thread::MutexLock lock(&registry->mu);
+  const auto found = registry->stores.find(node_id);
+  if (found != registry->stores.end()) {
+    if (auto store = found->second.store.lock()) {
+      return TrackedStoreHandle{std::move(store), found->second.packed};
+    }
+  }
+  std::string owned_id(node_id);
+  std::shared_ptr<stores::ChunkStore> store;
+  WasmChunkStore* packed_ptr = nullptr;
+  if (prefer_packed) {
+    ABSL_ASSIGN_OR_RETURN(auto packed, WasmChunkStore::CreateShared(owned_id));
+    packed_ptr = packed.get();
+    store = std::move(packed);
+  } else {
+    ABSL_ASSIGN_OR_RETURN(store,
+                          stores::LocalChunkStore::CreateShared(owned_id));
+  }
+  auto owner = std::make_shared<TrackedStore>();
+  owner->registry = registry;
+  owner->id = owned_id;
+  owner->store = std::move(store);
+  std::shared_ptr<stores::ChunkStore> tracked(owner, owner->store.get());
+  registry->stores.insert_or_assign(
+      std::move(owned_id), StoreRegistry::Entry{tracked, packed_ptr});
+  return TrackedStoreHandle{std::move(tracked), packed_ptr};
+}
 
 absl::StatusOr<std::shared_ptr<nodes::NodeMap>> MakeTrackedNodeMap(
     const std::shared_ptr<StoreRegistry>& registry, std::string storage_id) {
@@ -66,24 +101,9 @@ absl::StatusOr<std::shared_ptr<nodes::NodeMap>> MakeTrackedNodeMap(
   return nodes::NodeMap::CreateShared(
       [registry](std::string node_id)
           -> absl::StatusOr<std::shared_ptr<stores::ChunkStore>> {
-        thread::MutexLock lock(&registry->mu);
-        const auto found = registry->stores.find(node_id);
-        if (found != registry->stores.end()) {
-          if (auto store = found->second.lock()) {
-            return std::static_pointer_cast<stores::ChunkStore>(
-                std::move(store));
-          }
-        }
-        ABSL_ASSIGN_OR_RETURN(auto store,
-                              stores::LocalChunkStore::CreateShared(node_id));
-        auto owner = std::make_shared<TrackedStore>();
-        owner->registry = registry;
-        owner->id = node_id;
-        owner->store = std::move(store);
-        std::shared_ptr<stores::LocalChunkStore> tracked(owner,
-                                                         owner->store.get());
-        registry->stores.insert_or_assign(std::move(node_id), tracked);
-        return std::static_pointer_cast<stores::ChunkStore>(std::move(tracked));
+        ABSL_ASSIGN_OR_RETURN(auto tracked,
+                              GetOrCreateTrackedStore(registry, node_id, false));
+        return std::move(tracked.store);
       },
       data::StorageIdentity{
           .id = std::move(storage_id), .credentials = {}, .services = {}});
@@ -91,13 +111,13 @@ absl::StatusOr<std::shared_ptr<nodes::NodeMap>> MakeTrackedNodeMap(
 
 absl::StatusOr<std::string> ExportGraphSnapshot(StoreRegistry& registry,
                                                 const std::string& storage_id) {
-  std::vector<std::pair<std::string, std::shared_ptr<stores::LocalChunkStore>>>
+  std::vector<std::pair<std::string, std::shared_ptr<stores::ChunkStore>>>
       stores;
   {
     thread::MutexLock lock(&registry.mu);
     stores.reserve(registry.stores.size());
-    for (const auto& [id, store] : registry.stores) {
-      if (auto retained = store.lock()) {
+    for (const auto& [id, entry] : registry.stores) {
+      if (auto retained = entry.store.lock()) {
         stores.emplace_back(id, std::move(retained));
       }
     }

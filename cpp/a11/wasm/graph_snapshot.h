@@ -29,15 +29,26 @@ class NodeMap;
 }  // namespace a11::nodes
 
 namespace a11::stores {
+class ChunkStore;
 class LocalChunkStore;
 }  // namespace a11::stores
 
 namespace a11::wasm {
 
+class WasmChunkStore;
+
+struct TrackedStoreHandle {
+  std::shared_ptr<stores::ChunkStore> store;
+  WasmChunkStore* packed = nullptr;
+};
+
 struct StoreRegistry {
+  struct Entry {
+    std::weak_ptr<stores::ChunkStore> store;
+    WasmChunkStore* packed = nullptr;
+  };
   thread::Mutex mu;
-  absl::flat_hash_map<std::string, std::weak_ptr<stores::LocalChunkStore>>
-      stores ABSL_GUARDED_BY(mu);
+  absl::flat_hash_map<std::string, Entry> stores ABSL_GUARDED_BY(mu);
 };
 
 struct RestoredStores {
@@ -45,6 +56,9 @@ struct RestoredStores {
   std::shared_ptr<StoreRegistry> registry;
 };
 
+absl::StatusOr<TrackedStoreHandle> GetOrCreateTrackedStore(
+    const std::shared_ptr<StoreRegistry>& registry, std::string_view node_id,
+    bool prefer_packed = false);
 absl::StatusOr<std::shared_ptr<nodes::NodeMap>> MakeTrackedNodeMap(
     const std::shared_ptr<StoreRegistry>& registry, std::string storage_id);
 absl::StatusOr<std::string> ExportGraphSnapshot(StoreRegistry& registry,

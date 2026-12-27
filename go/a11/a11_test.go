@@ -2454,3 +2454,255 @@ func TestWebSocketServerWithHandlerAndCallbackPanic(t *testing.T) {
 		}
 	})
 }
+
+func TestBufferBuilderAppendChunksAndAppendMany(t *testing.T) {
+	before := mustCounters(t)
+	defer assertNoLeaks(t, before)
+
+	// 1) AppendChunks with contiguous flat buffer.
+	flat := make([]byte, 4*4096)
+	for i := range flat {
+		flat[i] = byte((i*17 + 3) & 0xff)
+	}
+	bb, err := a11.NewBufferBuilder(4096)
+	if err != nil {
+		t.Fatalf("NewBufferBuilder: %v", err)
+	}
+	if err := bb.AppendChunks(flat, []int32{4096, 4096, 4096, 4096}); err != nil {
+		bb.Close()
+		t.Fatalf("AppendChunks: %v", err)
+	}
+	out := make([]byte, 8192)
+	if err := bb.CommitSliceCopyTo(4096, 8192, out); err != nil {
+		t.Fatalf("CommitSliceCopyTo: %v", err)
+	}
+	if !bytes.Equal(out, flat[4096:12288]) {
+		t.Fatalf("AppendChunks slice mismatch")
+	}
+
+	// 2) AppendChunks rejects out-of-bounds lengths cleanly.
+	bbErr, err := a11.NewBufferBuilder(4096)
+	if err != nil {
+		t.Fatalf("NewBufferBuilder: %v", err)
+	}
+	if err := bbErr.AppendChunks(flat[:10], []int32{20}); !errors.Is(err, a11.ErrInvalidArgument) {
+		bbErr.Close()
+		t.Fatalf("expected ErrInvalidArgument, got %v", err)
+	}
+	bbErr.Close()
+
+	// 3) AppendMany contiguous sub-slices + non-contiguous mixed sizes.
+	bb2, err := a11.NewBufferBuilder(4096)
+	if err != nil {
+		t.Fatalf("NewBufferBuilder: %v", err)
+	}
+	contig := [][]byte{flat[0:4096], flat[4096:8192]}
+	if err := bb2.AppendMany(contig...); err != nil {
+		bb2.Close()
+		t.Fatalf("AppendMany contiguous: %v", err)
+	}
+	small1 := []byte("abc")
+	large := bytes.Repeat([]byte("Z"), 1024)
+	small2 := []byte("def")
+	if err := bb2.AppendMany(small1, large, small2); err != nil {
+		bb2.Close()
+		t.Fatalf("AppendMany mixed: %v", err)
+	}
+	buf, err := bb2.Commit()
+	if err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	defer buf.Close()
+	got, err := buf.Bytes()
+	if err != nil {
+		t.Fatalf("Bytes: %v", err)
+	}
+	want := append(append(append(append([]byte{}, flat[:8192]...), small1...), large...), small2...)
+	if !bytes.Equal(got, want) {
+		t.Fatalf("AppendMany content mismatch: len=%d want=%d", len(got), len(want))
+	}
+}
+
+func TestAsyncNodeBatchedAsyncMethods(t *testing.T) {
+	before := mustCounters(t)
+	defer assertNoLeaks(t, before)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// 1) Concurrent producer + NextBatch + PutMoveBatch + NextBytesInto.
+	t.Run("concurrent_pipeline", func(t *testing.T) {
+		nm, err := a11.NewNodeMap()
+		if err != nil {
+			t.Fatalf("NewNodeMap: %v", err)
+		}
+		defer nm.Close()
+
+		src, err := nm.Get("batch-src")
+		if err != nil {
+			t.Fatalf("Get src: %v", err)
+		}
+		defer src.Close()
+		dst, err := nm.Get("batch-dst")
+		if err != nil {
+			t.Fatalf("Get dst: %v", err)
+		}
+		defer dst.Close()
+
+		const total = 128
+		errCh := make(chan error, 2)
+		go func() {
+			for i := 0; i < total; i++ {
+				payload := []byte(fmt.Sprintf("msg-%03d", i))
+				if err := src.PutBytes(ctx, payload, a11.MediaTypeText); err != nil {
+					errCh <- err
+					return
+				}
+				if i%32 == 15 {
+					// Exceed short-wait slice to exercise async driver fallback.
+					time.Sleep(4 * time.Millisecond)
+				}
+			}
+			errCh <- src.Finalize(ctx)
+		}()
+
+		go func() {
+			for {
+				chunks, eof, err := src.NextBatch(ctx, 16)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				if len(chunks) > 0 {
+					putErr := dst.PutMoveBatch(ctx, chunks, false)
+					a11.CloseChunks(chunks)
+					if putErr != nil {
+						errCh <- putErr
+						return
+					}
+				}
+				if eof {
+					errCh <- dst.Finalize(ctx)
+					return
+				}
+			}
+		}()
+
+		buf := make([]byte, 16*32)
+		lens := make([]int32, 16)
+		var got []string
+		for {
+			n, _, eof, err := dst.NextBytesInto(ctx, 16, buf, lens)
+			if err != nil {
+				t.Fatalf("NextBytesInto: %v", err)
+			}
+			pos := 0
+			for i := 0; i < n; i++ {
+				ln := int(lens[i])
+				got = append(got, string(buf[pos:pos+ln]))
+				pos += ln
+			}
+			if eof {
+				break
+			}
+		}
+		for i := 0; i < 2; i++ {
+			if err := <-errCh; err != nil {
+				t.Fatalf("worker err: %v", err)
+			}
+		}
+		if len(got) != total {
+			t.Fatalf("got %d chunks want %d", len(got), total)
+		}
+		for i := 0; i < total; i++ {
+			want := fmt.Sprintf("msg-%03d", i)
+			if got[i] != want {
+				t.Fatalf("chunk[%d]: got %q want %q", i, got[i], want)
+			}
+		}
+	})
+
+	// 2) Context cancellation retains pending read without dropping chunks.
+	t.Run("cancel_retains_pending_read", func(t *testing.T) {
+		nm, err := a11.NewNodeMap()
+		if err != nil {
+			t.Fatalf("NewNodeMap: %v", err)
+		}
+		defer nm.Close()
+
+		node, err := nm.Get("cancel-batch-node")
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		defer node.Close()
+
+		shortCtx, shortCancel := context.WithTimeout(ctx, 10*time.Millisecond)
+		_, _, err = node.NextBatch(shortCtx, 8)
+		shortCancel()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("NextBatch expected DeadlineExceeded, got %v", err)
+		}
+
+		if err := node.PutBytes(ctx, []byte("after-cancel-1"), a11.MediaTypeText); err != nil {
+			t.Fatalf("PutBytes 1: %v", err)
+		}
+		if err := node.PutBytes(ctx, []byte("after-cancel-2"), a11.MediaTypeText); err != nil {
+			t.Fatalf("PutBytes 2: %v", err)
+		}
+		if err := node.Finalize(ctx); err != nil {
+			t.Fatalf("Finalize: %v", err)
+		}
+
+		var got []string
+		buf := make([]byte, 256)
+		lens := make([]int32, 8)
+		for {
+			n, _, eof, err := node.NextBytesInto(ctx, 8, buf, lens)
+			if err != nil {
+				t.Fatalf("NextBytesInto: %v", err)
+			}
+			pos := 0
+			for i := 0; i < n; i++ {
+				ln := int(lens[i])
+				got = append(got, string(buf[pos:pos+ln]))
+				pos += ln
+			}
+			if eof {
+				break
+			}
+		}
+		if strings.Join(got, ",") != "after-cancel-1,after-cancel-2" {
+			t.Fatalf("retained chunks mismatch: got %v", got)
+		}
+	})
+
+	// 3) PutMoveBatch with non-slab chunks + NextBytesInto undersized dst.
+	t.Run("nonslab_and_small_dst", func(t *testing.T) {
+		nm, err := a11.NewNodeMap()
+		if err != nil {
+			t.Fatalf("NewNodeMap: %v", err)
+		}
+		defer nm.Close()
+
+		node, err := nm.Get("nonslab-node")
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		defer node.Close()
+
+		c1, _ := a11.NewChunk([]byte("hello-world"), a11.MediaTypeText, nil)
+		c2, _ := a11.NewChunk([]byte("second"), a11.MediaTypeText, nil)
+		err = node.PutMoveBatch(ctx, []*a11.Chunk{c1, c2}, true)
+		c1.Close()
+		c2.Close()
+		if err != nil {
+			t.Fatalf("PutMoveBatch: %v", err)
+		}
+
+		tinyBuf := make([]byte, 4)
+		lens := make([]int32, 2)
+		if _, _, _, err := node.NextBytesInto(ctx, 2, tinyBuf, lens); !errors.Is(err, a11.ErrOutOfRange) {
+			t.Fatalf("expected ErrOutOfRange for tiny dst, got %v", err)
+		}
+	})
+}

@@ -16,6 +16,7 @@
 
 import { type ByteSource } from './bytes.js';
 import { toBytesView } from './internal/bytes_view.js';
+import {decodeStatusFast, packStatusFast} from './internal/data_msgpack.js';
 import {statusCodecBridge} from './internal/wasm/native_status_codec.js';
 import {statusFromBridgeFailure} from './internal/wasm/status_bridge.js';
 import {
@@ -56,7 +57,11 @@ export function packStatus(status: Status): StatusOr<Uint8Array> {
   const native = statusCodecBridge();
   if (native === null) return failedPreconditionError(
     'Initialize A11 WASM before using A11 protocol codecs.');
-  try { return native.pack(status as unknown as Parameters<typeof native.pack>[0]); }
+  try {
+    const fast = packStatusFast(status);
+    if (fast !== null) return fast;
+    return native.pack(status as unknown as Parameters<typeof native.pack>[0]);
+  }
   catch (error) { return statusFromBridgeFailure(error, 'Status encode failed.'); }
 }
 
@@ -68,6 +73,8 @@ export function decodeStatus(source: ByteSource): StatusOr<DecodedStatus> {
   if (native === null) return failedPreconditionError(
     'Initialize A11 WASM before using A11 protocol codecs.');
   try {
+      const fast = decodeStatusFast(bytes);
+      if (fast !== null) return {status: fast};
       const value = native.unpack(bytes);
       return isStatus(value) ? {status: value} :
         invalidArgumentError('Native status decoder returned invalid data.');

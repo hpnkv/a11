@@ -208,29 +208,12 @@ static void on_future_sem_permit_ready(void* user_ctx, a11_status_t status,
 
 static void on_action_handler(void* user_ctx, a11_action_t* action,
                               a11_promise_unit_t* promise) {
-  a11_action_t* heap_act = (a11_action_t*)calloc(1, sizeof(a11_action_t));
-  a11_promise_unit_t* heap_prom =
-      (a11_promise_unit_t*)calloc(1, sizeof(a11_promise_unit_t));
-  if (heap_act == NULL || heap_prom == NULL) {
-    free(heap_act);
-    free(heap_prom);
-    a11_string_view_t msg = {"out of memory", 13};
-    a11_status_t err = a11_status_make(A11_STATUS_RESOURCE_EXHAUSTED, msg);
-    a11_status_t r = a11_promise_unit_set_status(promise, err);
-    a11_status_destroy(&r);
-    a11_status_destroy(&err);
-    a11_promise_unit_destroy(promise);
-    a11_action_destroy(action);
-    return;
-  }
-  memcpy(heap_act, action, sizeof(a11_action_t));
-  memcpy(heap_prom, promise, sizeof(a11_promise_unit_t));
   a11_go_event_t ev;
   memset(&ev, 0, sizeof(ev));
   ev.kind = A11_GO_EV_ACTION_INVOKE;
   ev.token = (uint64_t)(uintptr_t)user_ctx;
-  ev.action = heap_act;
-  ev.promise = heap_prom;
+  memcpy(&ev.action_val, action, sizeof(a11_action_t));
+  memcpy(&ev.promise_val, promise, sizeof(a11_promise_unit_t));
   queue_push(&ev);
 }
 
@@ -531,6 +514,20 @@ void a11_go_finish_promise_status(a11_promise_unit_t* promise,
   free(promise);
 }
 
+void a11_go_finish_promise_ok_val(a11_promise_unit_t promise) {
+  a11_status_t r = a11_promise_unit_set_ok(&promise);
+  a11_status_destroy(&r);
+  a11_promise_unit_destroy(&promise);
+}
+
+void a11_go_finish_promise_status_val(a11_promise_unit_t promise,
+                                      a11_status_t status) {
+  a11_status_t r = a11_promise_unit_set_status(&promise, status);
+  a11_status_destroy(&r);
+  a11_status_destroy(&status);
+  a11_promise_unit_destroy(&promise);
+}
+
 void a11_go_arm_future_unit(const a11_future_unit_t* future, uint64_t token) {
   a11_future_unit_on_ready(future, on_future_unit_ready,
                            (void*)(uintptr_t)token);
@@ -611,15 +608,26 @@ a11_status_t a11_go_buffer_builder_append(a11_buffer_builder_t* builder,
   return a11_buffer_builder_append(builder, make_bv(data, size));
 }
 
-a11_status_t a11_go_buffer_builder_append_many(
-    a11_buffer_builder_t* builder, const uint8_t* data_buf,
-    const uint64_t* offs, const uint64_t* lens, size_t count) {
+a11_status_t a11_go_buffer_builder_append_flat(a11_buffer_builder_t* builder,
+                                               const uint8_t* flat_data,
+                                               size_t flat_len,
+                                               const int32_t* lengths,
+                                               size_t count) {
+  size_t off = 0;
   for (size_t i = 0; i < count; ++i) {
-    a11_status_t st = a11_buffer_builder_append(
-        builder,
-        make_bv(data_buf != NULL ? data_buf + offs[i] : NULL, (size_t)lens[i]));
-    if (!a11_status_is_ok(st)) {
-      return st;
+    int32_t ln = lengths[i];
+    if (ln < 0 || (size_t)ln > flat_len - off) {
+      return a11_status_make(
+          A11_STATUS_INVALID_ARGUMENT,
+          make_sv("length out of bounds of flatData", 32));
+    }
+    if (ln > 0) {
+      a11_status_t st = a11_buffer_builder_append(
+          builder, make_bv(flat_data + off, (size_t)ln));
+      if (!a11_status_is_ok(st)) {
+        return st;
+      }
+      off += (size_t)ln;
     }
   }
   return A11_STATUS_OK_VALUE;
@@ -751,7 +759,15 @@ bool a11_go_node_map_contains(const a11_node_map_t* map, const char* id,
   return a11_node_map_contains(map, make_sv(id, id_len));
 }
 
+static inline a11_time_t make_short_deadline(int64_t wait_nanos) {
+  struct timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
+  int64_t now_ns = (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+  return a11_time_from_unix_nanos(now_ns + wait_nanos);
+}
+
 static a11_status_t finish_or_keep_unit_future(a11_status_t init_st,
+                                               int64_t short_wait_nanos,
                                                a11_future_unit_t* out_future,
                                                bool* out_has_pending) {
   *out_has_pending = false;
@@ -763,6 +779,23 @@ static a11_status_t finish_or_keep_unit_future(a11_status_t init_st,
     a11_future_unit_destroy(out_future);
     return done_st;
   }
+  if (short_wait_nanos > 0) {
+    a11_status_t wait_st = a11_future_unit_await(
+        out_future, make_short_deadline(short_wait_nanos));
+    if (a11_status_is_ok(wait_st)) {
+      a11_future_unit_destroy(out_future);
+      return A11_STATUS_OK_VALUE;
+    }
+    if (a11_status_code(wait_st) != A11_STATUS_DEADLINE_EXCEEDED) {
+      a11_future_unit_destroy(out_future);
+      return wait_st;
+    }
+    a11_status_destroy(&wait_st);
+    if (a11_future_unit_try_get(out_future, &done_st)) {
+      a11_future_unit_destroy(out_future);
+      return done_st;
+    }
+  }
   *out_has_pending = true;
   return A11_STATUS_OK_VALUE;
 }
@@ -770,57 +803,67 @@ static a11_status_t finish_or_keep_unit_future(a11_status_t init_st,
 a11_status_t a11_go_node_put_chunk_try(a11_async_node_t* node,
                                        const a11_chunk_t* chunk,
                                        bool final_chunk,
+                                       int64_t short_wait_nanos,
                                        a11_future_unit_t* out_future,
                                        bool* out_has_pending) {
   a11_status_t st =
       a11_async_node_put_chunk(node, chunk, final_chunk, out_future);
-  return finish_or_keep_unit_future(st, out_future, out_has_pending);
+  return finish_or_keep_unit_future(st, short_wait_nanos, out_future,
+                                    out_has_pending);
 }
 
 a11_status_t a11_go_node_put_chunk_move_try(a11_async_node_t* node,
                                             a11_chunk_t* chunk,
                                             bool final_chunk,
+                                            int64_t short_wait_nanos,
                                             a11_future_unit_t* out_future,
                                             bool* out_has_pending) {
   a11_status_t st =
       a11_async_node_put_chunk_move(node, chunk, final_chunk, out_future);
-  return finish_or_keep_unit_future(st, out_future, out_has_pending);
+  return finish_or_keep_unit_future(st, short_wait_nanos, out_future,
+                                    out_has_pending);
 }
 
 a11_status_t a11_go_node_put_buffer_try(a11_async_node_t* node,
                                         const a11_buffer_t* buffer,
                                         const char* mime, size_t mime_len,
                                         bool final_chunk,
+                                        int64_t short_wait_nanos,
                                         a11_future_unit_t* out_future,
                                         bool* out_has_pending) {
   a11_status_t st = a11_async_node_put_buffer(
       node, buffer, make_sv(mime, mime_len), final_chunk, out_future);
-  return finish_or_keep_unit_future(st, out_future, out_has_pending);
+  return finish_or_keep_unit_future(st, short_wait_nanos, out_future,
+                                    out_has_pending);
 }
 
 a11_status_t a11_go_node_put_bytes_try(a11_async_node_t* node,
                                        const uint8_t* data, size_t data_len,
                                        const char* mime, size_t mime_len,
                                        bool final_chunk,
+                                       int64_t short_wait_nanos,
                                        a11_future_unit_t* out_future,
                                        bool* out_has_pending) {
   a11_status_t st = a11_async_node_put_bytes(
       node, make_bv(data, data_len), make_sv(mime, mime_len), final_chunk,
       out_future);
-  return finish_or_keep_unit_future(st, out_future, out_has_pending);
+  return finish_or_keep_unit_future(st, short_wait_nanos, out_future,
+                                    out_has_pending);
 }
 
 a11_status_t a11_go_node_finalize_try(a11_async_node_t* node, bool wait,
                                       bool close_writer,
+                                      int64_t short_wait_nanos,
                                       a11_future_unit_t* out_future,
                                       bool* out_has_pending) {
   a11_status_t st =
       a11_async_node_finalize(node, wait, close_writer, out_future);
-  return finish_or_keep_unit_future(st, out_future, out_has_pending);
+  return finish_or_keep_unit_future(st, short_wait_nanos, out_future,
+                                    out_has_pending);
 }
 
 a11_status_t a11_go_node_next_chunk_try(
-    a11_async_node_t* node, int64_t timeout_nanos,
+    a11_async_node_t* node, int64_t timeout_nanos, int64_t short_wait_nanos,
     a11_future_optional_chunk_t* out_future, a11_chunk_t* out_chunk,
     bool* out_has_value, bool* out_has_pending) {
   *out_has_value = false;
@@ -834,6 +877,26 @@ a11_status_t a11_go_node_next_chunk_try(
                                          out_chunk)) {
     a11_future_optional_chunk_destroy(out_future);
     return done_st;
+  }
+  if (short_wait_nanos > 0) {
+    a11_status_t wait_st = a11_future_optional_chunk_await(
+        out_future, make_short_deadline(short_wait_nanos), out_has_value,
+        out_chunk);
+    if (a11_status_is_ok(wait_st)) {
+      a11_future_optional_chunk_destroy(out_future);
+      return A11_STATUS_OK_VALUE;
+    }
+    if (a11_status_code(wait_st) != A11_STATUS_DEADLINE_EXCEEDED ||
+        !a11_future_optional_chunk_valid(out_future)) {
+      a11_future_optional_chunk_destroy(out_future);
+      return wait_st;
+    }
+    a11_status_destroy(&wait_st);
+    if (a11_future_optional_chunk_try_take(out_future, &done_st, out_has_value,
+                                           out_chunk)) {
+      a11_future_optional_chunk_destroy(out_future);
+      return done_st;
+    }
   }
   *out_has_pending = true;
   return A11_STATUS_OK_VALUE;
@@ -872,8 +935,13 @@ a11_status_t a11_go_node_put_bytes_batch(
     a11_async_node_t* node, const uint8_t* data_buf, const uint64_t* data_offs,
     const uint64_t* data_lens, const char* mime_buf, const uint64_t* mime_offs,
     const uint64_t* mime_lens, const uint8_t* finals, size_t count,
-    size_t* out_submitted, bool* out_has_pending,
+    int64_t short_wait_nanos, size_t* out_submitted, bool* out_has_pending,
     a11_future_unit_t* out_pending_future) {
+  *out_submitted = 0;
+  *out_has_pending = false;
+  if (count == 0) {
+    return A11_STATUS_OK_VALUE;
+  }
   a11_put_bytes_item_t stack_items[64];
   a11_put_bytes_item_t* items = stack_items;
   if (count > 64) {
@@ -892,12 +960,62 @@ a11_status_t a11_go_node_put_bytes_batch(
     items[i].final_chunk = finals[i] != 0;
     memset(items[i].reserved, 0, sizeof(items[i].reserved));
   }
-  a11_status_t st = a11_async_node_put_bytes_batch(
-      node, items, count, out_submitted, out_has_pending, out_pending_future);
+  a11_time_t budget_dl = a11_time_infinite_future();
+  bool have_budget_dl = false;
+  size_t total_sub = 0;
+  a11_status_t out_st = A11_STATUS_OK_VALUE;
+  while (total_sub < count) {
+    size_t submitted = 0;
+    bool has_pending = false;
+    a11_status_t st = a11_async_node_put_bytes_batch(
+        node, items + total_sub, count - total_sub, &submitted, &has_pending,
+        out_pending_future);
+    total_sub += submitted;
+    if (!a11_status_is_ok(st)) {
+      out_st = st;
+      break;
+    }
+    if (!has_pending) {
+      if (submitted == 0) {
+        break;
+      }
+      continue;
+    }
+    if (short_wait_nanos > 0) {
+      if (!have_budget_dl) {
+        budget_dl = make_short_deadline(short_wait_nanos);
+        have_budget_dl = true;
+      }
+      a11_status_t wait_st =
+          a11_future_unit_await(out_pending_future, budget_dl);
+      if (a11_status_is_ok(wait_st)) {
+        a11_future_unit_destroy(out_pending_future);
+        continue;
+      }
+      if (a11_status_code(wait_st) != A11_STATUS_DEADLINE_EXCEEDED) {
+        a11_future_unit_destroy(out_pending_future);
+        out_st = wait_st;
+        break;
+      }
+      a11_status_destroy(&wait_st);
+      a11_status_t done_st = A11_STATUS_OK_VALUE;
+      if (a11_future_unit_try_get(out_pending_future, &done_st)) {
+        a11_future_unit_destroy(out_pending_future);
+        if (!a11_status_is_ok(done_st)) {
+          out_st = done_st;
+          break;
+        }
+        continue;
+      }
+    }
+    *out_has_pending = true;
+    break;
+  }
+  *out_submitted = total_sub;
   if (items != stack_items) {
     free(items);
   }
-  return st;
+  return out_st;
 }
 
 a11_status_t a11_go_node_try_take_bytes(
@@ -971,7 +1089,8 @@ a11_status_t a11_go_node_try_take_bytes(
 a11_go_put_batch_result_t a11_go_node_put_bytes_batch_flat(
     a11_async_node_t* node, const uint8_t* flat_data, size_t flat_len,
     const int32_t* lengths, size_t count, const char* mime, size_t mime_len,
-    bool final_chunk, a11_future_unit_t* out_pending_future) {
+    bool final_chunk, int64_t short_wait_nanos,
+    a11_future_unit_t* out_pending_future) {
   a11_go_put_batch_result_t out;
   memset(&out, 0, sizeof(out));
   if (count == 0) {
@@ -1007,21 +1126,66 @@ a11_go_put_batch_result_t a11_go_node_put_bytes_batch_flat(
     memset(items[i].reserved, 0, sizeof(items[i].reserved));
     off += (size_t)ln;
   }
-  size_t submitted = 0;
-  bool has_pending = false;
-  out.status = a11_async_node_put_bytes_batch(
-      node, items, count, &submitted, &has_pending, out_pending_future);
+  a11_time_t budget_dl = a11_time_infinite_future();
+  bool have_budget_dl = false;
+  size_t total_sub = 0;
   size_t bytes_sub = 0;
-  if (submitted == count) {
-    bytes_sub = off;
-  } else {
-    for (size_t i = 0; i < submitted; ++i) {
-      bytes_sub += (size_t)lengths[i];
+  while (total_sub < count) {
+    size_t submitted = 0;
+    bool has_pending = false;
+    a11_status_t st = a11_async_node_put_bytes_batch(
+        node, items + total_sub, count - total_sub, &submitted, &has_pending,
+        out_pending_future);
+    if (total_sub == 0 && submitted == count) {
+      bytes_sub = off;
+    } else {
+      for (size_t i = 0; i < submitted; ++i) {
+        bytes_sub += (size_t)lengths[total_sub + i];
+      }
     }
+    total_sub += submitted;
+    if (!a11_status_is_ok(st)) {
+      out.status = st;
+      break;
+    }
+    if (!has_pending) {
+      if (submitted == 0) {
+        break;
+      }
+      continue;
+    }
+    if (short_wait_nanos > 0) {
+      if (!have_budget_dl) {
+        budget_dl = make_short_deadline(short_wait_nanos);
+        have_budget_dl = true;
+      }
+      a11_status_t wait_st =
+          a11_future_unit_await(out_pending_future, budget_dl);
+      if (a11_status_is_ok(wait_st)) {
+        a11_future_unit_destroy(out_pending_future);
+        continue;
+      }
+      if (a11_status_code(wait_st) != A11_STATUS_DEADLINE_EXCEEDED) {
+        a11_future_unit_destroy(out_pending_future);
+        out.status = wait_st;
+        break;
+      }
+      a11_status_destroy(&wait_st);
+      a11_status_t done_st = A11_STATUS_OK_VALUE;
+      if (a11_future_unit_try_get(out_pending_future, &done_st)) {
+        a11_future_unit_destroy(out_pending_future);
+        if (!a11_status_is_ok(done_st)) {
+          out.status = done_st;
+          break;
+        }
+        continue;
+      }
+    }
+    out.has_pending = true;
+    break;
   }
-  out.submitted = submitted;
+  out.submitted = total_sub;
   out.bytes_submitted = bytes_sub;
-  out.has_pending = has_pending;
   if (items != stack_items) {
     free(items);
   }
@@ -1051,6 +1215,232 @@ a11_go_take_bytes_result_t a11_go_node_try_take_bytes_into(
   bool eof = false;
   out.status = a11_async_node_try_take_chunks(
       node, chunks, limit, 0, &taken, &eof, NULL, NULL);
+  out.eof = eof;
+  if (!a11_status_is_ok(out.status) || taken == 0) {
+    if (taken > 0) {
+      a11_chunk_destroy_batch(chunks, taken);
+    }
+    if (chunks != stack_chunks) {
+      free(chunks);
+    }
+    return out;
+  }
+  size_t pos = 0;
+  for (size_t i = 0; i < taken; ++i) {
+    a11_bytes_view_t bv = a11_chunk_data(&chunks[i]);
+    if (bv.size > dst_cap - pos) {
+      a11_chunk_destroy_batch(chunks, taken);
+      if (chunks != stack_chunks) {
+        free(chunks);
+      }
+      out.status = a11_status_make(A11_STATUS_OUT_OF_RANGE,
+                                   make_sv("destination buffer too small", 28));
+      return out;
+    }
+    if (bv.size > 0 && bv.data != NULL) {
+      memcpy(dst + pos, bv.data, bv.size);
+    }
+    lengths_dst[i] = (int32_t)bv.size;
+    pos += bv.size;
+  }
+  a11_chunk_destroy_batch(chunks, taken);
+  if (chunks != stack_chunks) {
+    free(chunks);
+  }
+  out.count = taken;
+  out.total_bytes = pos;
+  return out;
+}
+
+a11_status_t a11_go_node_put_chunks_move_try(
+    a11_async_node_t* node, a11_chunk_t* chunks, size_t count, bool final_chunk,
+    int64_t short_wait_nanos, size_t* out_submitted, bool* out_has_pending,
+    a11_future_unit_t* out_pending_future) {
+  *out_submitted = 0;
+  *out_has_pending = false;
+  if (count == 0) {
+    return A11_STATUS_OK_VALUE;
+  }
+  a11_time_t budget_dl = a11_time_infinite_future();
+  bool have_budget_dl = false;
+  for (size_t i = 0; i < count; ++i) {
+    bool is_final = final_chunk && (i == count - 1);
+    a11_status_t st = a11_async_node_put_chunk_move(node, &chunks[i], is_final,
+                                                    out_pending_future);
+    if (!a11_status_is_ok(st)) {
+      *out_submitted = i;
+      return st;
+    }
+    *out_submitted = i + 1;
+    a11_status_t done_st = A11_STATUS_OK_VALUE;
+    if (a11_future_unit_try_get(out_pending_future, &done_st)) {
+      a11_future_unit_destroy(out_pending_future);
+      if (!a11_status_is_ok(done_st)) {
+        return done_st;
+      }
+      continue;
+    }
+    if (short_wait_nanos > 0) {
+      if (!have_budget_dl) {
+        budget_dl = make_short_deadline(short_wait_nanos);
+        have_budget_dl = true;
+      }
+      a11_status_t wait_st =
+          a11_future_unit_await(out_pending_future, budget_dl);
+      if (a11_status_is_ok(wait_st)) {
+        a11_future_unit_destroy(out_pending_future);
+        continue;
+      }
+      if (a11_status_code(wait_st) != A11_STATUS_DEADLINE_EXCEEDED) {
+        a11_future_unit_destroy(out_pending_future);
+        return wait_st;
+      }
+      a11_status_destroy(&wait_st);
+      if (a11_future_unit_try_get(out_pending_future, &done_st)) {
+        a11_future_unit_destroy(out_pending_future);
+        if (!a11_status_is_ok(done_st)) {
+          return done_st;
+        }
+        continue;
+      }
+    }
+    *out_has_pending = true;
+    return A11_STATUS_OK_VALUE;
+  }
+  return A11_STATUS_OK_VALUE;
+}
+
+a11_status_t a11_go_node_next_chunks_try(
+    a11_async_node_t* node, a11_chunk_t* out_chunks, size_t max_chunks,
+    int64_t timeout_nanos, int64_t short_wait_nanos, bool has_existing_pending,
+    size_t* out_count, bool* out_eof, bool* out_has_pending,
+    a11_future_optional_chunk_t* in_out_pending_future) {
+  *out_count = 0;
+  *out_eof = false;
+  *out_has_pending = has_existing_pending;
+  if (max_chunks == 0) {
+    return A11_STATUS_OK_VALUE;
+  }
+  bool have_fut = has_existing_pending;
+  size_t taken = 0;
+  while (taken < max_chunks) {
+    if (!have_fut) {
+      a11_status_t st = a11_async_node_next_chunk(node, timeout_nanos,
+                                                  in_out_pending_future);
+      if (!a11_status_is_ok(st)) {
+        *out_count = taken;
+        *out_has_pending = false;
+        return st;
+      }
+      have_fut = true;
+    }
+    a11_status_t done_st = A11_STATUS_OK_VALUE;
+    bool has_val = false;
+    if (a11_future_optional_chunk_try_take(in_out_pending_future, &done_st,
+                                           &has_val, &out_chunks[taken])) {
+      a11_future_optional_chunk_destroy(in_out_pending_future);
+      have_fut = false;
+      if (!a11_status_is_ok(done_st)) {
+        *out_count = taken;
+        *out_has_pending = false;
+        return done_st;
+      }
+      if (!has_val) {
+        *out_count = taken;
+        *out_eof = true;
+        *out_has_pending = false;
+        return A11_STATUS_OK_VALUE;
+      }
+      taken++;
+      continue;
+    }
+    if (taken > 0) {
+      *out_count = taken;
+      *out_has_pending = true;
+      return A11_STATUS_OK_VALUE;
+    }
+    if (short_wait_nanos > 0) {
+      a11_status_t wait_st = a11_future_optional_chunk_await(
+          in_out_pending_future, make_short_deadline(short_wait_nanos),
+          &has_val, &out_chunks[0]);
+      if (a11_status_is_ok(wait_st)) {
+        a11_future_optional_chunk_destroy(in_out_pending_future);
+        have_fut = false;
+        if (!has_val) {
+          *out_count = 0;
+          *out_eof = true;
+          *out_has_pending = false;
+          return A11_STATUS_OK_VALUE;
+        }
+        taken = 1;
+        short_wait_nanos = 0;
+        continue;
+      }
+      if (a11_status_code(wait_st) != A11_STATUS_DEADLINE_EXCEEDED ||
+          !a11_future_optional_chunk_valid(in_out_pending_future)) {
+        a11_future_optional_chunk_destroy(in_out_pending_future);
+        *out_count = 0;
+        *out_has_pending = false;
+        return wait_st;
+      }
+      a11_status_destroy(&wait_st);
+      if (a11_future_optional_chunk_try_take(in_out_pending_future, &done_st,
+                                             &has_val, &out_chunks[0])) {
+        a11_future_optional_chunk_destroy(in_out_pending_future);
+        have_fut = false;
+        if (!a11_status_is_ok(done_st)) {
+          *out_count = 0;
+          *out_has_pending = false;
+          return done_st;
+        }
+        if (!has_val) {
+          *out_count = 0;
+          *out_eof = true;
+          *out_has_pending = false;
+          return A11_STATUS_OK_VALUE;
+        }
+        taken = 1;
+        short_wait_nanos = 0;
+        continue;
+      }
+    }
+    *out_count = 0;
+    *out_has_pending = true;
+    return A11_STATUS_OK_VALUE;
+  }
+  *out_count = taken;
+  *out_has_pending = have_fut;
+  return A11_STATUS_OK_VALUE;
+}
+
+a11_go_take_bytes_result_t a11_go_node_next_bytes_into_try(
+    a11_async_node_t* node, size_t max_chunks, int64_t timeout_nanos,
+    int64_t short_wait_nanos, bool has_existing_pending, uint8_t* dst,
+    size_t dst_cap, int32_t* lengths_dst, size_t lengths_cap,
+    bool* out_has_pending, a11_future_optional_chunk_t* in_out_pending_future) {
+  a11_go_take_bytes_result_t out;
+  memset(&out, 0, sizeof(out));
+  *out_has_pending = has_existing_pending;
+  size_t limit = max_chunks < lengths_cap ? max_chunks : lengths_cap;
+  if (limit == 0) {
+    return out;
+  }
+  a11_chunk_t stack_chunks[64];
+  a11_chunk_t* chunks = stack_chunks;
+  if (limit > 64) {
+    chunks = (a11_chunk_t*)calloc(limit, sizeof(a11_chunk_t));
+    if (chunks == NULL) {
+      out.status = a11_status_make(A11_STATUS_RESOURCE_EXHAUSTED,
+                                   make_sv("out of memory", 13));
+      return out;
+    }
+  }
+  size_t taken = 0;
+  bool eof = false;
+  out.status = a11_go_node_next_chunks_try(
+      node, chunks, limit, timeout_nanos, short_wait_nanos,
+      has_existing_pending, &taken, &eof, out_has_pending,
+      in_out_pending_future);
   out.eof = eof;
   if (!a11_status_is_ok(out.status) || taken == 0) {
     if (taken > 0) {
@@ -1150,6 +1540,73 @@ a11_status_t a11_go_action_get_output(a11_action_t* action, const char* port,
                                       size_t port_len,
                                       a11_async_node_t* out_node) {
   return a11_action_get_output(action, make_sv(port, port_len), out_node);
+}
+
+a11_status_t a11_go_action_call_try(a11_action_t* action,
+                                    int64_t short_wait_nanos,
+                                    a11_future_unit_t* out_future,
+                                    bool* out_has_pending) {
+  a11_status_t st = a11_action_call(action, out_future);
+  return finish_or_keep_unit_future(st, short_wait_nanos, out_future,
+                                    out_has_pending);
+}
+
+a11_status_t a11_go_action_wait_for_dispatch_try(
+    a11_action_t* action, int64_t short_wait_nanos,
+    a11_future_status_t* out_future, a11_status_t* out_inner_status,
+    bool* out_has_pending) {
+  *out_inner_status = A11_STATUS_OK_VALUE;
+  *out_has_pending = false;
+  a11_status_t st = a11_action_wait_for_dispatch(action, out_future);
+  if (!a11_status_is_ok(st)) {
+    return st;
+  }
+  a11_status_t outer_st = A11_STATUS_OK_VALUE;
+  if (a11_future_status_try_get(out_future, &outer_st, out_inner_status)) {
+    a11_future_status_destroy(out_future);
+    return outer_st;
+  }
+  if (short_wait_nanos > 0) {
+    a11_status_t wait_st = a11_future_status_await(
+        out_future, make_short_deadline(short_wait_nanos), out_inner_status);
+    if (a11_status_is_ok(wait_st)) {
+      a11_future_status_destroy(out_future);
+      return A11_STATUS_OK_VALUE;
+    }
+    if (a11_status_code(wait_st) != A11_STATUS_DEADLINE_EXCEEDED) {
+      a11_status_destroy(out_inner_status);
+      *out_inner_status = A11_STATUS_OK_VALUE;
+      a11_future_status_destroy(out_future);
+      return wait_st;
+    }
+    a11_status_destroy(&wait_st);
+    a11_status_destroy(out_inner_status);
+    *out_inner_status = A11_STATUS_OK_VALUE;
+    if (a11_future_status_try_get(out_future, &outer_st, out_inner_status)) {
+      a11_future_status_destroy(out_future);
+      return outer_st;
+    }
+  }
+  *out_has_pending = true;
+  return A11_STATUS_OK_VALUE;
+}
+
+a11_status_t a11_go_action_wait_try(a11_action_t* action,
+                                    int64_t short_wait_nanos,
+                                    a11_future_unit_t* out_future,
+                                    bool* out_has_pending) {
+  a11_status_t st = a11_action_wait(action, out_future);
+  return finish_or_keep_unit_future(st, short_wait_nanos, out_future,
+                                    out_has_pending);
+}
+
+a11_status_t a11_go_action_wait_for_cleanup_try(a11_action_t* action,
+                                                int64_t short_wait_nanos,
+                                                a11_future_unit_t* out_future,
+                                                bool* out_has_pending) {
+  a11_status_t st = a11_action_wait_for_cleanup(action, out_future);
+  return finish_or_keep_unit_future(st, short_wait_nanos, out_future,
+                                    out_has_pending);
 }
 
 a11_status_t a11_go_session_init(

@@ -460,6 +460,16 @@ class AsyncNode : public std::enable_shared_from_this<AsyncNode>,
       absl::Duration timeout = absl::InfiniteDuration());
 
   /**
+   * @brief Synchronously take up to `limit` already-buffered chunks.
+   *
+   * Returns `std::nullopt` without advancing the reader when no chunks are
+   * immediately available (or the backing store requires asynchronous reads).
+   * A `std::nullopt` element in the returned vector marks end of stream.
+   */
+  std::optional<absl::StatusOr<std::vector<std::optional<data::Chunk>>>>
+  TryNextChunksSync(size_t limit);
+
+  /**
    * @brief Read and deserialize the next value.
    * @tparam T The type to deserialize into.
    * @param timeout How long to wait for a value.

@@ -51,6 +51,7 @@ struct WorkerDefaults {
     // Allow brief active spinning (bounded by SpinBudget) so streaming bursts
     // do not park in kMaxPark between consecutive frames.
     setenv("A11_POOL_SPINNERS", "1", 1);
+    setenv("A11_POOL_SPIN_US", "5000", 0);
   }
 };
 

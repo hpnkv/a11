@@ -39,7 +39,11 @@ internal object NativeApi {
     const val RESULT_SEMAPHORE_PERMIT = 7L
     const val RESULT_HTTP2_CLIENT = 8L
 
-    fun ensureLoaded() = NativeLoader.ensureLoaded()
+    init {
+        NativeLoader.ensureLoaded()
+    }
+
+    fun ensureLoaded() {}
 
     // ABI & diagnostics
     @JvmStatic external fun abiMajor(): Int
@@ -125,6 +129,43 @@ internal object NativeApi {
     )
 
     @JvmStatic
+    external fun builderAppendDirectMany(
+        handle: Long,
+        buf: ByteBuffer,
+        offsets: IntArray,
+        lengths: IntArray,
+    )
+
+    @JvmStatic
+    external fun builderAppendDirectChunks(
+        handle: Long,
+        buf: ByteBuffer,
+        offset: Int,
+        chunkSize: Int,
+        count: Int,
+    )
+
+    @JvmStatic
+    external fun builderFinishSliceCopyTo(
+        handle: Long,
+        sliceOffset: Long,
+        sliceLength: Long,
+        dst: ByteArray,
+        dstOffset: Int,
+        detach: Boolean,
+    ): Long
+
+    @JvmStatic
+    external fun builderFinishSliceCopyToDirect(
+        handle: Long,
+        sliceOffset: Long,
+        sliceLength: Long,
+        dst: ByteBuffer,
+        dstOffset: Int,
+        detach: Boolean,
+    ): Long
+
+    @JvmStatic
     external fun builderReserveDirect(handle: Long, minBytes: Int, maxBytes: Int): ByteBuffer
 
     @JvmStatic external fun builderAdvance(handle: Long, written: Int)
@@ -172,6 +213,9 @@ internal object NativeApi {
     @JvmStatic external fun invocationCancelSource(handle: Long): Long
 
     @JvmStatic external fun invocationComplete(handle: Long, statusCode: Int, message: String)
+
+    @JvmStatic
+    external fun invocationCompleteAndRelease(handle: Long, statusCode: Int, message: String)
 
     @JvmStatic external fun invocationRelease(handle: Long)
 
@@ -227,6 +271,19 @@ internal object NativeApi {
     external fun nodePutChunkStart(node: Long, chunk: Long, finalChunk: Boolean, out: LongArray)
 
     @JvmStatic
+    external fun nodePutChunkMoveStart(node: Long, chunk: Long, finalChunk: Boolean, out: LongArray)
+
+    @JvmStatic
+    external fun nodePutChunksMoveStart(
+        node: Long,
+        chunkHandles: LongArray,
+        startIndex: Int,
+        count: Int,
+        finalChunk: Boolean,
+        out: LongArray,
+    )
+
+    @JvmStatic
     external fun nodePutBytesStart(
         node: Long,
         data: ByteArray,
@@ -239,6 +296,50 @@ internal object NativeApi {
     external fun nodeFinalizeStart(node: Long, wait: Boolean, closeWriter: Boolean, out: LongArray)
 
     @JvmStatic external fun nodeNextChunkStart(node: Long, timeoutNanos: Long, out: LongArray)
+
+    @JvmStatic external fun nodePollPendingChunk(pendingOp: Long, out: LongArray)
+
+    @JvmStatic
+    external fun nodeTakeChunksStart(
+        node: Long,
+        pendingOp: Long,
+        maxChunks: Int,
+        timeoutNanos: Long,
+        outHandles: LongArray,
+        outMeta: LongArray,
+    )
+
+    @JvmStatic
+    external fun nodeFinishPendingChunks(
+        node: Long,
+        firstChunkHandle: Long,
+        maxChunks: Int,
+        timeoutNanos: Long,
+        outHandles: LongArray,
+        outMeta: LongArray,
+    ): Int
+
+    @JvmStatic
+    external fun nodeTakeBytesIntoStart(
+        node: Long,
+        pendingOp: Long,
+        maxChunks: Int,
+        timeoutNanos: Long,
+        dstBytes: ByteArray,
+        dstLengths: IntArray,
+        outMeta: LongArray,
+    )
+
+    @JvmStatic
+    external fun nodeFinishPendingBytesInto(
+        node: Long,
+        chunkHandle: Long,
+        maxChunks: Int,
+        timeoutNanos: Long,
+        dstBytes: ByteArray,
+        dstLengths: IntArray,
+        outMeta: LongArray,
+    ): Int
 
     @JvmStatic
     external fun nodePutBytesBatchStart(

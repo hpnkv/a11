@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -369,12 +370,22 @@ void ReleaseEvent(JniEvent& ev) {
   a11_status_destroy(&ev.status_value);
 }
 
+inline void CpuPause() {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  __asm__ volatile("isb" ::: "memory");
+#elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+  __asm__ volatile("pause" ::: "memory");
+#endif
+}
+
 // Host-side event queue bridging A11 fiber callbacks to Kotlin's pump thread
 // without invoking JNI on A11 fiber stacks.
 class JniAttachmentQueue {
  public:
   JniAttachmentQueue(size_t max_events, size_t max_invocations)
-      : max_events_(max_events), max_invocations_(max_invocations) {}
+      : max_events_(max_events), max_invocations_(max_invocations) {
+    ring_.resize(256);
+  }
 
   ~JniAttachmentQueue() { Shutdown(); }
 
@@ -383,14 +394,19 @@ class JniAttachmentQueue {
 
   void PushEvent(JniEvent ev) {
     bool rejected = false;
+    bool notify = false;
     {
       std::lock_guard<std::mutex> lock(mu_);
-      if (shutdown_ || (max_events_ > 0 && events_.size() >= max_events_)) {
+      if (shutdown_ || (max_events_ > 0 && size_ >= max_events_)) {
         rejected = true;
       } else {
-        events_.push_back(ev);
-        cv_.notify_one();
+        PushRingLocked(ev);
+        approx_size_.store(size_, std::memory_order_release);
+        notify = (waiting_ > 0);
       }
+    }
+    if (notify) {
+      cv_.notify_one();
     }
     if (rejected) {
       ReleaseEvent(ev);
@@ -400,13 +416,14 @@ class JniAttachmentQueue {
   bool PushInvocation(uint64_t token, JniInvocation* inv) {
     bool is_shutdown = false;
     bool is_full = false;
+    bool notify = false;
     {
       std::lock_guard<std::mutex> lock(mu_);
       if (shutdown_) {
         is_shutdown = true;
       } else if ((max_invocations_ > 0 &&
                   queued_invocations_ >= max_invocations_) ||
-                 (max_events_ > 0 && events_.size() >= max_events_)) {
+                 (max_events_ > 0 && size_ >= max_events_)) {
         is_full = true;
       } else {
         JniEvent ev{};
@@ -415,11 +432,17 @@ class JniAttachmentQueue {
         ev.token = token;
         ev.invocation = inv;
         ev.present = true;
-        events_.push_back(ev);
+        PushRingLocked(ev);
         ++queued_invocations_;
-        cv_.notify_one();
-        return true;
+        approx_size_.store(size_, std::memory_order_release);
+        notify = (waiting_ > 0);
       }
+    }
+    if (notify) {
+      cv_.notify_one();
+    }
+    if (!is_shutdown && !is_full) {
+      return true;
     }
     if (is_shutdown) {
       a11_status_t err =
@@ -438,13 +461,14 @@ class JniAttachmentQueue {
   bool PushCallback(uint64_t token, JniCallbackCall* call, bool has_message) {
     bool is_shutdown = false;
     bool is_full = false;
+    bool notify = false;
     {
       std::lock_guard<std::mutex> lock(mu_);
       if (shutdown_) {
         is_shutdown = true;
       } else if ((max_invocations_ > 0 &&
                   queued_invocations_ >= max_invocations_) ||
-                 (max_events_ > 0 && events_.size() >= max_events_)) {
+                 (max_events_ > 0 && size_ >= max_events_)) {
         is_full = true;
       } else {
         JniEvent ev{};
@@ -453,11 +477,17 @@ class JniAttachmentQueue {
         ev.token = token;
         ev.callback_call = call;
         ev.present = has_message;
-        events_.push_back(ev);
+        PushRingLocked(ev);
         ++queued_invocations_;
-        cv_.notify_one();
-        return true;
+        approx_size_.store(size_, std::memory_order_release);
+        notify = (waiting_ > 0);
       }
+    }
+    if (notify) {
+      cv_.notify_one();
+    }
+    if (!is_shutdown && !is_full) {
+      return true;
     }
     if (is_shutdown) {
       a11_status_t err =
@@ -473,37 +503,65 @@ class JniAttachmentQueue {
   }
 
   void PushHandlerDestroy(uint64_t token) {
-    std::lock_guard<std::mutex> lock(mu_);
-    if (shutdown_) {
-      return;
+    bool notify = false;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (shutdown_) {
+        return;
+      }
+      JniEvent ev{};
+      ev.kind = kEventHandlerDestroy;
+      ev.token = token;
+      PushRingLocked(ev);
+      approx_size_.store(size_, std::memory_order_release);
+      notify = (waiting_ > 0);
     }
-    JniEvent ev{};
-    ev.kind = kEventHandlerDestroy;
-    ev.token = token;
-    events_.push_back(ev);
-    cv_.notify_one();
+    if (notify) {
+      cv_.notify_one();
+    }
   }
 
   size_t TakeBatch(JniEvent* out, size_t max_count, int64_t timeout_nanos) {
-    std::unique_lock<std::mutex> lock(mu_);
-    if (events_.empty() && !shutdown_) {
-      if (timeout_nanos < 0) {
-        cv_.wait(lock, [&] { return shutdown_ || !events_.empty(); });
-      } else if (timeout_nanos > 0) {
-        cv_.wait_for(lock, std::chrono::nanoseconds(timeout_nanos),
-                     [&] { return shutdown_ || !events_.empty(); });
+    // Brief adaptive spin after recent activity; idle threads park at once.
+    if (timeout_nanos != 0 && last_active_ &&
+        approx_size_.load(std::memory_order_acquire) == 0 &&
+        !shutdown_atomic_.load(std::memory_order_acquire)) {
+      for (int spin = 0; spin < 4000; ++spin) {
+        if (approx_size_.load(std::memory_order_acquire) > 0 ||
+            shutdown_atomic_.load(std::memory_order_acquire)) {
+          break;
+        }
+        CpuPause();
       }
     }
+    std::unique_lock<std::mutex> lock(mu_);
+    if (size_ == 0 && !shutdown_) {
+      last_active_ = false;
+      ++waiting_;
+      if (timeout_nanos < 0) {
+        cv_.wait(lock, [&] { return shutdown_ || size_ > 0; });
+      } else if (timeout_nanos > 0) {
+        cv_.wait_for(lock, std::chrono::nanoseconds(timeout_nanos),
+                     [&] { return shutdown_ || size_ > 0; });
+      }
+      --waiting_;
+    }
     size_t count = 0;
-    while (count < max_count && !events_.empty()) {
-      out[count] = events_.front();
-      events_.pop_front();
+    const size_t mask = ring_.size() - 1;
+    while (count < max_count && size_ > 0) {
+      out[count] = ring_[head_];
+      head_ = (head_ + 1) & mask;
+      --size_;
       if ((out[count].kind == kEventHandlerInvoke ||
            out[count].kind == kEventCallbackInvoke) &&
           queued_invocations_ > 0) {
         --queued_invocations_;
       }
       ++count;
+    }
+    approx_size_.store(size_, std::memory_order_release);
+    if (count > 0) {
+      last_active_ = true;
     }
     if (count == 0 && shutdown_ && !shutdown_emitted_ && max_count > 0) {
       shutdown_emitted_ = true;
@@ -516,26 +574,58 @@ class JniAttachmentQueue {
   }
 
   void Shutdown() {
-    std::deque<JniEvent> leftover;
+    std::vector<JniEvent> leftover;
     {
       std::lock_guard<std::mutex> lock(mu_);
       shutdown_ = true;
-      leftover.swap(events_);
+      shutdown_atomic_.store(true, std::memory_order_release);
+      if (size_ > 0) {
+        leftover.reserve(size_);
+        const size_t mask = ring_.size() - 1;
+        for (size_t i = 0; i < size_; ++i) {
+          leftover.push_back(ring_[(head_ + i) & mask]);
+        }
+        head_ = 0;
+        size_ = 0;
+      }
+      approx_size_.store(0, std::memory_order_release);
       queued_invocations_ = 0;
-      cv_.notify_all();
     }
+    cv_.notify_all();
     for (auto& ev : leftover) {
       ReleaseEvent(ev);
     }
   }
 
  private:
+  void PushRingLocked(const JniEvent& ev) {
+    if (size_ == ring_.size()) {
+      const size_t old_cap = ring_.size();
+      const size_t old_mask = old_cap - 1;
+      std::vector<JniEvent> next(old_cap * 2);
+      for (size_t i = 0; i < size_; ++i) {
+        next[i] = ring_[(head_ + i) & old_mask];
+      }
+      ring_.swap(next);
+      head_ = 0;
+    }
+    const size_t tail = (head_ + size_) & (ring_.size() - 1);
+    ring_[tail] = ev;
+    ++size_;
+  }
+
   size_t max_events_ = 0;
   size_t max_invocations_ = 0;
   std::mutex mu_;
   std::condition_variable cv_;
-  std::deque<JniEvent> events_;
+  std::vector<JniEvent> ring_;
+  size_t head_ = 0;
+  size_t size_ = 0;
+  size_t waiting_ = 0;
   size_t queued_invocations_ = 0;
+  std::atomic<size_t> approx_size_{0};
+  std::atomic<bool> shutdown_atomic_{false};
+  bool last_active_ = false;
   bool shutdown_ = false;
   bool shutdown_emitted_ = false;
 };
@@ -555,9 +645,8 @@ enum class JniOpKind {
 
 struct JniOp {
   JniOpKind kind;
-  std::mutex mu;
   bool has_future = false;
-  bool observed = false;
+  std::atomic<bool> observed{false};
   union {
     a11_future_unit_t unit;
     a11_future_status_t status;
@@ -1010,8 +1099,7 @@ void WriteStartOut(JNIEnv* env, jlongArray out, jlong v0, jlong v1, jlong v2,
     return;
   }
   jlong vals[4] = {v0, v1, v2, v3};
-  const jsize n = env->GetArrayLength(out);
-  env->SetLongArrayRegion(out, 0, n < 4 ? n : 4, vals);
+  env->SetLongArrayRegion(out, 0, 4, vals);
 }
 
 template <typename StartFn>
@@ -1536,7 +1624,7 @@ JNIEXPORT void JNICALL Java_a11_internal_NativeApi_bufferRelease(JNIEnv*,
 JNIEXPORT jlong JNICALL Java_a11_internal_NativeApi_builderCreate(JNIEnv* env,
                                                                   jclass,
                                                                   jlong hint) {
-  auto* b = new a11_buffer_builder_t{};
+  auto* b = new a11_buffer_builder_t;
   a11_status_t err =
       a11_buffer_builder_init(hint > 0 ? static_cast<size_t>(hint) : 0, b);
   if (!a11_status_is_ok(err)) {
@@ -1795,6 +1883,250 @@ JNIEXPORT void JNICALL Java_a11_internal_NativeApi_builderAdvance(
                        static_cast<size_t>(written)));
 }
 
+JNIEXPORT void JNICALL Java_a11_internal_NativeApi_builderAppendDirectMany(
+    JNIEnv* env, jclass, jlong handle, jobject buf, jintArray offsets,
+    jintArray lengths) {
+  if (buf == nullptr || offsets == nullptr || lengths == nullptr) {
+    return;
+  }
+  const jsize n = env->GetArrayLength(lengths);
+  if (n <= 0) {
+    return;
+  }
+  if (env->GetArrayLength(offsets) < n) {
+    ThrowStatus(env, a11_status_make(A11_STATUS_INVALID_ARGUMENT,
+                                     {"offsets shorter than lengths", 28}));
+    return;
+  }
+  void* addr = env->GetDirectBufferAddress(buf);
+  const jlong cap = env->GetDirectBufferCapacity(buf);
+  if (addr == nullptr || cap < 0) {
+    ThrowStatus(env, a11_status_make(A11_STATUS_INVALID_ARGUMENT,
+                                     {"ByteBuffer must be direct", 25}));
+    return;
+  }
+  const size_t count = static_cast<size_t>(n);
+  jint stack_offs[256];
+  jint stack_lens[256];
+  std::vector<jint> heap_offs;
+  std::vector<jint> heap_lens;
+  jint* offs_ptr = stack_offs;
+  jint* lens_ptr = stack_lens;
+  if (count > 256) {
+    heap_offs.resize(count);
+    heap_lens.resize(count);
+    offs_ptr = heap_offs.data();
+    lens_ptr = heap_lens.data();
+  }
+  env->GetIntArrayRegion(offsets, 0, n, offs_ptr);
+  env->GetIntArrayRegion(lengths, 0, n, lens_ptr);
+  for (size_t i = 0; i < count; ++i) {
+    if (offs_ptr[i] < 0 || lens_ptr[i] < 0 ||
+        static_cast<jlong>(offs_ptr[i]) > cap ||
+        static_cast<jlong>(lens_ptr[i]) >
+            cap - static_cast<jlong>(offs_ptr[i])) {
+      ThrowStatus(env,
+                  a11_status_make(A11_STATUS_OUT_OF_RANGE,
+                                  {"appendDirectMany slice out of bounds", 36}));
+      return;
+    }
+  }
+  auto* builder = FromHandle<a11_buffer_builder_t>(handle);
+  const auto* base = static_cast<const uint8_t*>(addr);
+  for (size_t i = 0; i < count; ++i) {
+    const size_t len = static_cast<size_t>(lens_ptr[i]);
+    if (len > 0) {
+      a11_status_t err = a11_buffer_builder_append(
+          builder, {base + static_cast<size_t>(offs_ptr[i]), len});
+      if (!a11_status_is_ok(err)) {
+        ThrowStatus(env, err);
+        return;
+      }
+    }
+  }
+}
+
+JNIEXPORT void JNICALL Java_a11_internal_NativeApi_builderAppendDirectChunks(
+    JNIEnv* env, jclass, jlong handle, jobject buf, jint offset,
+    jint chunk_size, jint count) {
+  if (buf == nullptr || offset < 0 || chunk_size < 0 || count < 0) {
+    ThrowStatus(
+        env, a11_status_make(A11_STATUS_INVALID_ARGUMENT,
+                             {"invalid builderAppendDirectChunks arguments",
+                              43}));
+    return;
+  }
+  void* addr = env->GetDirectBufferAddress(buf);
+  const jlong cap = env->GetDirectBufferCapacity(buf);
+  if (addr == nullptr || cap < 0) {
+    ThrowStatus(env, a11_status_make(A11_STATUS_INVALID_ARGUMENT,
+                                     {"ByteBuffer must be direct", 25}));
+    return;
+  }
+  const int64_t total_len =
+      static_cast<int64_t>(chunk_size) * static_cast<int64_t>(count);
+  if (static_cast<jlong>(offset) > cap ||
+      total_len > static_cast<int64_t>(cap - static_cast<jlong>(offset))) {
+    ThrowStatus(env,
+                a11_status_make(A11_STATUS_OUT_OF_RANGE,
+                                {"direct ByteBuffer range out of bounds", 37}));
+    return;
+  }
+  if (chunk_size == 0 || count == 0) {
+    return;
+  }
+  auto* builder = FromHandle<a11_buffer_builder_t>(handle);
+  const auto* base =
+      static_cast<const uint8_t*>(addr) + static_cast<size_t>(offset);
+  const size_t step = static_cast<size_t>(chunk_size);
+  for (jint i = 0; i < count; ++i) {
+    a11_status_t err = a11_buffer_builder_append(
+        builder, {base + static_cast<size_t>(i) * step, step});
+    if (!a11_status_is_ok(err)) {
+      ThrowStatus(env, err);
+      return;
+    }
+  }
+}
+
+JNIEXPORT jlong JNICALL Java_a11_internal_NativeApi_builderFinishSliceCopyTo(
+    JNIEnv* env, jclass, jlong handle, jlong slice_offset, jlong slice_length,
+    jbyteArray dst, jint dst_offset, jboolean detach) {
+  auto* b = FromHandle<a11_buffer_builder_t>(handle);
+  if (dst == nullptr || slice_offset < 0 || slice_length < 0 ||
+      dst_offset < 0) {
+    if (b != nullptr) {
+      a11_buffer_builder_destroy(b);
+      delete b;
+    }
+    ThrowStatus(env,
+                a11_status_make(A11_STATUS_INVALID_ARGUMENT,
+                                {"invalid builderFinishSliceCopyTo arguments",
+                                 42}));
+    return 0;
+  }
+  const jsize dst_len = env->GetArrayLength(dst);
+  if (dst_offset > dst_len || slice_length > dst_len - dst_offset) {
+    if (b != nullptr) {
+      a11_buffer_builder_destroy(b);
+      delete b;
+    }
+    ThrowStatus(env, a11_status_make(A11_STATUS_OUT_OF_RANGE,
+                                     {"dst byte array range out of bounds", 34}));
+    return 0;
+  }
+  a11_buffer_t buf;
+  a11_status_t err = a11_buffer_builder_commit(b, &buf);
+  delete b;
+  if (!a11_status_is_ok(err)) {
+    ThrowStatus(env, err);
+    return 0;
+  }
+  const size_t total = a11_buffer_size(&buf);
+  a11_buffer_t slice;
+  err = a11_buffer_slice(&buf, static_cast<size_t>(slice_offset),
+                         static_cast<size_t>(slice_length), detach == JNI_TRUE,
+                         &slice);
+  if (!a11_status_is_ok(err)) {
+    a11_buffer_destroy(&buf);
+    ThrowStatus(env, err);
+    return 0;
+  }
+  if (slice_length > 0) {
+    void* raw = env->GetPrimitiveArrayCritical(dst, nullptr);
+    if (raw == nullptr) {
+      a11_buffer_destroy(&slice);
+      a11_buffer_destroy(&buf);
+      return 0;
+    }
+    err = a11_buffer_copy_to(
+        &slice, 0,
+        static_cast<uint8_t*>(raw) + static_cast<size_t>(dst_offset),
+        static_cast<size_t>(slice_length));
+    env->ReleasePrimitiveArrayCritical(dst, raw,
+                                       a11_status_is_ok(err) ? 0 : JNI_ABORT);
+  }
+  a11_buffer_destroy(&slice);
+  a11_buffer_destroy(&buf);
+  if (!a11_status_is_ok(err)) {
+    ThrowStatus(env, err);
+    return 0;
+  }
+  return static_cast<jlong>(total);
+}
+
+JNIEXPORT jlong JNICALL
+Java_a11_internal_NativeApi_builderFinishSliceCopyToDirect(
+    JNIEnv* env, jclass, jlong handle, jlong slice_offset, jlong slice_length,
+    jobject dst, jint dst_offset, jboolean detach) {
+  auto* b = FromHandle<a11_buffer_builder_t>(handle);
+  if (dst == nullptr || slice_offset < 0 || slice_length < 0 ||
+      dst_offset < 0) {
+    if (b != nullptr) {
+      a11_buffer_builder_destroy(b);
+      delete b;
+    }
+    ThrowStatus(
+        env,
+        a11_status_make(A11_STATUS_INVALID_ARGUMENT,
+                        {"invalid builderFinishSliceCopyToDirect arguments",
+                         48}));
+    return 0;
+  }
+  void* addr = env->GetDirectBufferAddress(dst);
+  const jlong cap = env->GetDirectBufferCapacity(dst);
+  if (addr == nullptr || cap < 0) {
+    if (b != nullptr) {
+      a11_buffer_builder_destroy(b);
+      delete b;
+    }
+    ThrowStatus(env, a11_status_make(A11_STATUS_INVALID_ARGUMENT,
+                                     {"ByteBuffer must be direct", 25}));
+    return 0;
+  }
+  if (static_cast<jlong>(dst_offset) > cap ||
+      slice_length > cap - static_cast<jlong>(dst_offset)) {
+    if (b != nullptr) {
+      a11_buffer_builder_destroy(b);
+      delete b;
+    }
+    ThrowStatus(env,
+                a11_status_make(A11_STATUS_OUT_OF_RANGE,
+                                {"direct ByteBuffer range out of bounds", 37}));
+    return 0;
+  }
+  a11_buffer_t buf;
+  a11_status_t err = a11_buffer_builder_commit(b, &buf);
+  delete b;
+  if (!a11_status_is_ok(err)) {
+    ThrowStatus(env, err);
+    return 0;
+  }
+  const size_t total = a11_buffer_size(&buf);
+  a11_buffer_t slice;
+  err = a11_buffer_slice(&buf, static_cast<size_t>(slice_offset),
+                         static_cast<size_t>(slice_length), detach == JNI_TRUE,
+                         &slice);
+  if (!a11_status_is_ok(err)) {
+    a11_buffer_destroy(&buf);
+    ThrowStatus(env, err);
+    return 0;
+  }
+  if (slice_length > 0) {
+    err = a11_buffer_copy_to(
+        &slice, 0,
+        static_cast<uint8_t*>(addr) + static_cast<size_t>(dst_offset),
+        static_cast<size_t>(slice_length));
+  }
+  a11_buffer_destroy(&slice);
+  a11_buffer_destroy(&buf);
+  if (!a11_status_is_ok(err)) {
+    ThrowStatus(env, err);
+    return 0;
+  }
+  return static_cast<jlong>(total);
+}
+
 JNIEXPORT jlong JNICALL Java_a11_internal_NativeApi_builderFinish(JNIEnv* env,
                                                                   jclass,
                                                                   jlong handle) {
@@ -1904,12 +2236,8 @@ JNIEXPORT void JNICALL Java_a11_internal_NativeApi_opObserve(
                                      {"invalid op or attachment", 24}));
     return;
   }
-  {
-    std::lock_guard<std::mutex> lock(op->mu);
-    if (!op->has_future || op->observed) {
-      return;
-    }
-    op->observed = true;
+  if (!op->has_future || op->observed.exchange(true, std::memory_order_acq_rel)) {
+    return;
   }
   auto* ctx = new JniOnReadyCtx{att->queue, static_cast<uint64_t>(token),
                                 static_cast<uint64_t>(generation)};
@@ -2087,8 +2415,32 @@ JNIEXPORT void JNICALL Java_a11_internal_NativeApi_invocationComplete(
   if (inv == nullptr) {
     return;
   }
-  const std::string m = FromJString(env, msg);
-  ThrowStatus(env, inv->Complete(static_cast<int32_t>(status_code), AsView(m)));
+  if (status_code == A11_STATUS_OK) {
+    ThrowStatus(env, inv->Complete(A11_STATUS_OK, {nullptr, 0}));
+    return;
+  }
+  a11_status_t st = WithJStringView(env, msg, [&](a11_string_view_t m) {
+    return inv->Complete(static_cast<int32_t>(status_code), m);
+  });
+  ThrowStatus(env, st);
+}
+
+JNIEXPORT void JNICALL Java_a11_internal_NativeApi_invocationCompleteAndRelease(
+    JNIEnv* env, jclass, jlong handle, jint status_code, jstring msg) {
+  auto* inv = FromHandle<JniInvocation>(handle);
+  if (inv == nullptr) {
+    return;
+  }
+  a11_status_t st = A11_STATUS_OK_VALUE;
+  if (status_code == A11_STATUS_OK) {
+    st = inv->Complete(A11_STATUS_OK, {nullptr, 0});
+  } else {
+    st = WithJStringView(env, msg, [&](a11_string_view_t m) {
+      return inv->Complete(static_cast<int32_t>(status_code), m);
+    });
+  }
+  delete inv;
+  ThrowStatus(env, st);
 }
 
 JNIEXPORT void JNICALL Java_a11_internal_NativeApi_invocationRelease(
@@ -2305,10 +2657,10 @@ JNIEXPORT jlong JNICALL Java_a11_internal_NativeApi_nodeMapGet(JNIEnv* env,
                                                                jclass,
                                                                jlong map,
                                                                jstring id) {
-  const std::string s = FromJString(env, id);
   auto* node = new a11_async_node_t{};
-  a11_status_t err =
-      a11_node_map_get(FromHandle<a11_node_map_t>(map), AsView(s), node);
+  a11_status_t err = WithJStringView(env, id, [&](a11_string_view_t s) {
+    return a11_node_map_get(FromHandle<a11_node_map_t>(map), s, node);
+  });
   if (!a11_status_is_ok(err)) {
     delete node;
     ThrowStatus(env, err);
@@ -2374,15 +2726,103 @@ JNIEXPORT void JNICALL Java_a11_internal_NativeApi_nodePutChunkStart(
   });
 }
 
+JNIEXPORT void JNICALL Java_a11_internal_NativeApi_nodePutChunkMoveStart(
+    JNIEnv* env, jclass, jlong node, jlong chunk, jboolean final_chunk,
+    jlongArray out) {
+  auto* c = FromHandle<a11_chunk_t>(chunk);
+  StartUnitOp(env, out, [&](a11_future_unit_t* fut) {
+    a11_status_t err = a11_async_node_put_chunk_move(
+        FromHandle<a11_async_node_t>(node), c, final_chunk == JNI_TRUE, fut);
+    if (c != nullptr) {
+      a11_chunk_destroy(c);
+      delete c;
+    }
+    return err;
+  });
+}
+
+JNIEXPORT void JNICALL Java_a11_internal_NativeApi_nodePutChunksMoveStart(
+    JNIEnv* env, jclass, jlong node, jlongArray chunk_handles, jint start_index,
+    jint count, jboolean final_chunk, jlongArray out) {
+  if (chunk_handles == nullptr || count <= 0 || start_index < 0) {
+    WriteStartOut(env, out, kStartReadyOk, 0, 0, 0);
+    return;
+  }
+  const jsize total = env->GetArrayLength(chunk_handles);
+  if (start_index >= total) {
+    WriteStartOut(env, out, kStartReadyOk, 0, 0, 0);
+    return;
+  }
+  const size_t n = std::min<size_t>(static_cast<size_t>(count),
+                                    static_cast<size_t>(total - start_index));
+  jlong stack_handles[64];
+  std::vector<jlong> heap_handles;
+  jlong* handles = stack_handles;
+  if (n > 64) {
+    heap_handles.resize(n);
+    handles = heap_handles.data();
+  }
+  env->GetLongArrayRegion(chunk_handles, start_index, static_cast<jsize>(n),
+                          handles);
+
+  auto* nptr = FromHandle<a11_async_node_t>(node);
+  auto destroy_rest = [&](size_t from) {
+    for (size_t k = from; k < n; ++k) {
+      auto* rem = FromHandle<a11_chunk_t>(handles[k]);
+      if (rem != nullptr) {
+        a11_chunk_destroy(rem);
+        delete rem;
+      }
+    }
+  };
+
+  size_t submitted = 0;
+  for (size_t i = 0; i < n; ++i) {
+    auto* c = FromHandle<a11_chunk_t>(handles[i]);
+    const bool is_final = (final_chunk == JNI_TRUE && i + 1 == n);
+    a11_future_unit_t stack_fut{};
+    a11_status_t err =
+        a11_async_node_put_chunk_move(nptr, c, is_final, &stack_fut);
+    if (c != nullptr) {
+      a11_chunk_destroy(c);
+      delete c;
+    }
+    ++submitted;
+    if (!a11_status_is_ok(err)) {
+      destroy_rest(i + 1);
+      ThrowStatus(env, err);
+      return;
+    }
+    a11_status_t ready_st = A11_STATUS_OK_VALUE;
+    if (a11_future_unit_try_get(&stack_fut, &ready_st)) {
+      a11_future_unit_destroy(&stack_fut);
+      if (!a11_status_is_ok(ready_st)) {
+        destroy_rest(i + 1);
+        ThrowStatus(env, ready_st);
+        return;
+      }
+      continue;
+    }
+    auto* op = new JniOp(JniOpKind::kUnit);
+    std::memcpy(&op->u.unit, &stack_fut, sizeof(stack_fut));
+    op->has_future = true;
+    WriteStartOut(env, out, kStartPending, ToHandle(op),
+                  static_cast<jlong>(submitted), 0);
+    return;
+  }
+  WriteStartOut(env, out, kStartReadyOk, 0, static_cast<jlong>(submitted), 0);
+}
+
 JNIEXPORT void JNICALL Java_a11_internal_NativeApi_nodePutBytesStart(
     JNIEnv* env, jclass, jlong node, jbyteArray data, jstring mimetype,
     jboolean final_chunk, jlongArray out) {
-  const std::string mime = FromJString(env, mimetype);
   StartUnitOp(env, out, [&](a11_future_unit_t* fut) {
-    return WithJByteArray(env, data, [&](a11_bytes_view_t view) {
-      return a11_async_node_put_bytes(FromHandle<a11_async_node_t>(node), view,
-                                      AsView(mime), final_chunk == JNI_TRUE,
-                                      fut);
+    return WithJStringView(env, mimetype, [&](a11_string_view_t mime) {
+      return WithJByteArray(env, data, [&](a11_bytes_view_t view) {
+        return a11_async_node_put_bytes(FromHandle<a11_async_node_t>(node),
+                                        view, mime, final_chunk == JNI_TRUE,
+                                        fut);
+      });
     });
   });
 }
@@ -2397,43 +2837,595 @@ JNIEXPORT void JNICALL Java_a11_internal_NativeApi_nodeFinalizeStart(
   });
 }
 
+static a11_status_t RelocateChunkToHeap(a11_chunk_t* src,
+                                        a11_chunk_t** out_heap) {
+  auto* heap_chunk = new a11_chunk_t{};
+#if defined(_LIBCPP_VERSION)
+  std::memcpy(heap_chunk, src, sizeof(*heap_chunk));
+  *out_heap = heap_chunk;
+  return A11_STATUS_OK_VALUE;
+#else
+  a11_status_t err = a11_chunk_clone(src, heap_chunk);
+  a11_chunk_destroy(src);
+  if (!a11_status_is_ok(err)) {
+    delete heap_chunk;
+    *out_heap = nullptr;
+    return err;
+  }
+  *out_heap = heap_chunk;
+  return A11_STATUS_OK_VALUE;
+#endif
+}
+
 JNIEXPORT void JNICALL Java_a11_internal_NativeApi_nodeNextChunkStart(
     JNIEnv* env, jclass, jlong node, jlong timeout_nanos, jlongArray out) {
-  auto* op = new JniOp(JniOpKind::kOptionalChunk);
+  a11_future_optional_chunk_t stack_fut{};
   a11_status_t err = a11_async_node_next_chunk(
       FromHandle<a11_async_node_t>(node), static_cast<int64_t>(timeout_nanos),
-      &op->u.opt_chunk);
+      &stack_fut);
   if (!a11_status_is_ok(err)) {
-    delete op;
     ThrowStatus(env, err);
     return;
   }
-  op->has_future = true;
   a11_status_t ready_st = A11_STATUS_OK_VALUE;
   bool has_value = false;
-  auto* chunk = new a11_chunk_t{};
-  if (a11_future_optional_chunk_try_take(&op->u.opt_chunk, &ready_st,
-                                         &has_value, chunk)) {
-    delete op;
+  a11_chunk_t stack_chunk{};
+  if (a11_future_optional_chunk_try_take(&stack_fut, &ready_st, &has_value,
+                                         &stack_chunk)) {
+    a11_future_optional_chunk_destroy(&stack_fut);
     if (!a11_status_is_ok(ready_st)) {
       if (has_value) {
-        a11_chunk_destroy(chunk);
+        a11_chunk_destroy(&stack_chunk);
       }
-      delete chunk;
       ThrowStatus(env, ready_st);
       return;
     }
     jlong chunk_handle = 0;
     if (has_value) {
-      chunk_handle = ToHandle(chunk);
-    } else {
-      delete chunk;
+      a11_chunk_t* heap_chunk = nullptr;
+      err = RelocateChunkToHeap(&stack_chunk, &heap_chunk);
+      if (!a11_status_is_ok(err)) {
+        ThrowStatus(env, err);
+        return;
+      }
+      chunk_handle = ToHandle(heap_chunk);
     }
     WriteStartOut(env, out, kStartReadyOk, 0, chunk_handle, has_value ? 1 : 0);
     return;
   }
-  delete chunk;
+  auto* op = new JniOp(JniOpKind::kOptionalChunk);
+  std::memcpy(&op->u.opt_chunk, &stack_fut, sizeof(stack_fut));
+  op->has_future = true;
   WriteStartOut(env, out, kStartPending, ToHandle(op), 0, 0);
+}
+
+JNIEXPORT void JNICALL Java_a11_internal_NativeApi_nodePollPendingChunk(
+    JNIEnv* env, jclass, jlong pending_op, jlongArray out) {
+  auto* op = FromHandle<JniOp>(pending_op);
+  if (op == nullptr || !op->has_future) {
+    WriteStartOut(env, out, kStartReadyOk, 0, 0, 0);
+    return;
+  }
+  a11_status_t ready_st = A11_STATUS_OK_VALUE;
+  bool has_value = false;
+  a11_chunk_t stack_chunk{};
+  if (a11_future_optional_chunk_try_take(&op->u.opt_chunk, &ready_st,
+                                         &has_value, &stack_chunk)) {
+    delete op;
+    if (!a11_status_is_ok(ready_st)) {
+      if (has_value) {
+        a11_chunk_destroy(&stack_chunk);
+      }
+      ThrowStatus(env, ready_st);
+      return;
+    }
+    jlong chunk_handle = 0;
+    if (has_value) {
+      a11_chunk_t* heap_chunk = nullptr;
+      a11_status_t err = RelocateChunkToHeap(&stack_chunk, &heap_chunk);
+      if (!a11_status_is_ok(err)) {
+        ThrowStatus(env, err);
+        return;
+      }
+      chunk_handle = ToHandle(heap_chunk);
+    }
+    WriteStartOut(env, out, kStartReadyOk, 0, chunk_handle, has_value ? 1 : 0);
+    return;
+  }
+  WriteStartOut(env, out, kStartPending, pending_op, 0, 0);
+}
+
+JNIEXPORT void JNICALL Java_a11_internal_NativeApi_nodeTakeChunksStart(
+    JNIEnv* env, jclass, jlong node, jlong pending_op, jint max_chunks,
+    jlong timeout_nanos, jlongArray out_handles, jlongArray out_meta) {
+  if (max_chunks <= 0 || out_handles == nullptr) {
+    WriteStartOut(env, out_meta, kStartReadyOk, pending_op, 0, 0);
+    return;
+  }
+  const jsize out_cap = env->GetArrayLength(out_handles);
+  if (out_cap <= 0) {
+    WriteStartOut(env, out_meta, kStartReadyOk, pending_op, 0, 0);
+    return;
+  }
+  const size_t cap = std::min<size_t>(static_cast<size_t>(max_chunks),
+                                      static_cast<size_t>(out_cap));
+  a11_chunk_t stack_raw[64];
+  std::vector<a11_chunk_t> heap_raw;
+  a11_chunk_t* raw = stack_raw;
+  if (cap > 64) {
+    heap_raw.resize(cap);
+    raw = heap_raw.data();
+  }
+  auto* nptr = FromHandle<a11_async_node_t>(node);
+  size_t count = 0;
+  bool eof = false;
+  jlong next_pending_op = 0;
+
+  if (pending_op != 0) {
+    auto* op = FromHandle<JniOp>(pending_op);
+    a11_status_t ready_st = A11_STATUS_OK_VALUE;
+    bool has_value = false;
+    if (a11_future_optional_chunk_try_take(&op->u.opt_chunk, &ready_st,
+                                           &has_value, &raw[0])) {
+      delete op;
+      if (!a11_status_is_ok(ready_st)) {
+        if (has_value) {
+          a11_chunk_destroy(&raw[0]);
+        }
+        ThrowStatus(env, ready_st);
+        return;
+      }
+      if (!has_value) {
+        WriteStartOut(env, out_meta, kStartReadyOk, 0, 0, 1);
+        return;
+      }
+      count = 1;
+    } else {
+      WriteStartOut(env, out_meta, kStartPending, pending_op, 0, 0);
+      return;
+    }
+  }
+
+  while (count < cap) {
+    a11_future_optional_chunk_t stack_fut{};
+    a11_status_t err = a11_async_node_next_chunk(
+        nptr, static_cast<int64_t>(timeout_nanos), &stack_fut);
+    if (!a11_status_is_ok(err)) {
+      if (count > 0) {
+        a11_chunk_destroy_batch(raw, count);
+      }
+      ThrowStatus(env, err);
+      return;
+    }
+    a11_status_t ready_st = A11_STATUS_OK_VALUE;
+    bool has_value = false;
+    if (a11_future_optional_chunk_try_take(&stack_fut, &ready_st, &has_value,
+                                           &raw[count])) {
+      a11_future_optional_chunk_destroy(&stack_fut);
+      if (!a11_status_is_ok(ready_st)) {
+        if (has_value) {
+          a11_chunk_destroy(&raw[count]);
+        }
+        if (count > 0) {
+          a11_chunk_destroy_batch(raw, count);
+        }
+        ThrowStatus(env, ready_st);
+        return;
+      }
+      if (!has_value) {
+        eof = true;
+        break;
+      }
+      ++count;
+      continue;
+    }
+    auto* op = new JniOp(JniOpKind::kOptionalChunk);
+    std::memcpy(&op->u.opt_chunk, &stack_fut, sizeof(stack_fut));
+    op->has_future = true;
+    next_pending_op = ToHandle(op);
+    break;
+  }
+
+  if (count == 0) {
+    if (next_pending_op != 0) {
+      WriteStartOut(env, out_meta, kStartPending, next_pending_op, 0, 0);
+    } else {
+      WriteStartOut(env, out_meta, kStartReadyOk, 0, 0, 1);
+    }
+    return;
+  }
+
+  jlong stack_handles[64];
+  std::vector<jlong> heap_handles;
+  jlong* handles = stack_handles;
+  if (count > 64) {
+    heap_handles.resize(count);
+    handles = heap_handles.data();
+  }
+  for (size_t i = 0; i < count; ++i) {
+    a11_chunk_t* heap_chunk = nullptr;
+    a11_status_t err = RelocateChunkToHeap(&raw[i], &heap_chunk);
+    if (!a11_status_is_ok(err)) {
+      for (size_t j = 0; j < i; ++j) {
+        auto* prev = FromHandle<a11_chunk_t>(handles[j]);
+        a11_chunk_destroy(prev);
+        delete prev;
+      }
+      if (i + 1 < count) {
+        a11_chunk_destroy_batch(&raw[i + 1], count - (i + 1));
+      }
+      if (next_pending_op != 0) {
+        delete FromHandle<JniOp>(next_pending_op);
+      }
+      ThrowStatus(env, err);
+      return;
+    }
+    handles[i] = ToHandle(heap_chunk);
+  }
+  env->SetLongArrayRegion(out_handles, 0, static_cast<jsize>(count), handles);
+  WriteStartOut(env, out_meta, kStartReadyOk, next_pending_op,
+                static_cast<jlong>(count), eof ? 1 : 0);
+}
+
+JNIEXPORT jint JNICALL Java_a11_internal_NativeApi_nodeFinishPendingChunks(
+    JNIEnv* env, jclass, jlong node, jlong first_chunk_handle, jint max_chunks,
+    jlong timeout_nanos, jlongArray out_handles, jlongArray out_meta) {
+  if (first_chunk_handle == 0 || out_handles == nullptr || max_chunks <= 0) {
+    WriteStartOut(env, out_meta, 0, 0, 0, 0);
+    return 0;
+  }
+  const jsize out_cap = env->GetArrayLength(out_handles);
+  if (out_cap <= 0) {
+    auto* c = FromHandle<a11_chunk_t>(first_chunk_handle);
+    a11_chunk_destroy(c);
+    delete c;
+    WriteStartOut(env, out_meta, 0, 0, 0, 0);
+    return 0;
+  }
+  const size_t cap = std::min<size_t>(static_cast<size_t>(max_chunks),
+                                      static_cast<size_t>(out_cap));
+  jlong stack_handles[64];
+  std::vector<jlong> heap_handles;
+  jlong* handles = stack_handles;
+  if (cap > 64) {
+    heap_handles.resize(cap);
+    handles = heap_handles.data();
+  }
+  handles[0] = first_chunk_handle;
+  size_t total = 1;
+  jlong next_pending_op = 0;
+  auto* nptr = FromHandle<a11_async_node_t>(node);
+  while (total < cap) {
+    a11_future_optional_chunk_t stack_fut{};
+    a11_status_t err = a11_async_node_next_chunk(
+        nptr, static_cast<int64_t>(timeout_nanos), &stack_fut);
+    if (!a11_status_is_ok(err)) {
+      for (size_t j = 0; j < total; ++j) {
+        auto* prev = FromHandle<a11_chunk_t>(handles[j]);
+        a11_chunk_destroy(prev);
+        delete prev;
+      }
+      ThrowStatus(env, err);
+      return 0;
+    }
+    a11_status_t ready_st = A11_STATUS_OK_VALUE;
+    bool has_value = false;
+    a11_chunk_t stack_chunk{};
+    if (a11_future_optional_chunk_try_take(&stack_fut, &ready_st, &has_value,
+                                           &stack_chunk)) {
+      a11_future_optional_chunk_destroy(&stack_fut);
+      if (!a11_status_is_ok(ready_st)) {
+        if (has_value) {
+          a11_chunk_destroy(&stack_chunk);
+        }
+        for (size_t j = 0; j < total; ++j) {
+          auto* prev = FromHandle<a11_chunk_t>(handles[j]);
+          a11_chunk_destroy(prev);
+          delete prev;
+        }
+        ThrowStatus(env, ready_st);
+        return 0;
+      }
+      if (!has_value) {
+        break;
+      }
+      a11_chunk_t* heap_chunk = nullptr;
+      err = RelocateChunkToHeap(&stack_chunk, &heap_chunk);
+      if (!a11_status_is_ok(err)) {
+        for (size_t j = 0; j < total; ++j) {
+          auto* prev = FromHandle<a11_chunk_t>(handles[j]);
+          a11_chunk_destroy(prev);
+          delete prev;
+        }
+        ThrowStatus(env, err);
+        return 0;
+      }
+      handles[total++] = ToHandle(heap_chunk);
+      continue;
+    }
+    auto* op = new JniOp(JniOpKind::kOptionalChunk);
+    std::memcpy(&op->u.opt_chunk, &stack_fut, sizeof(stack_fut));
+    op->has_future = true;
+    next_pending_op = ToHandle(op);
+    break;
+  }
+  env->SetLongArrayRegion(out_handles, 0, static_cast<jsize>(total), handles);
+  WriteStartOut(env, out_meta, static_cast<jlong>(total), next_pending_op, 0,
+                0);
+  return static_cast<jint>(total);
+}
+
+static bool CopyChunksIntoDst(JNIEnv* env, const a11_chunk_t* first_opt,
+                              const a11_chunk_t* extra, size_t extra_count,
+                              jbyteArray dst_bytes, jintArray dst_lengths,
+                              jint* out_count) {
+  const size_t total_items = (first_opt != nullptr ? 1 : 0) + extra_count;
+  jint stack_lens[64];
+  a11_bytes_view_t stack_views[64];
+  std::vector<jint> heap_lens;
+  std::vector<a11_bytes_view_t> heap_views;
+  jint* lens = stack_lens;
+  a11_bytes_view_t* views = stack_views;
+  if (total_items > 64) {
+    heap_lens.resize(total_items);
+    heap_views.resize(total_items);
+    lens = heap_lens.data();
+    views = heap_views.data();
+  }
+  size_t total_bytes = 0;
+  size_t idx = 0;
+  if (first_opt != nullptr) {
+    const a11_bytes_view_t v = a11_chunk_data(first_opt);
+    views[idx] = v;
+    lens[idx++] = static_cast<jint>(v.size);
+    total_bytes += v.size;
+  }
+  for (size_t i = 0; i < extra_count; ++i) {
+    const a11_bytes_view_t v = a11_chunk_data(&extra[i]);
+    views[idx] = v;
+    lens[idx++] = static_cast<jint>(v.size);
+    total_bytes += v.size;
+  }
+  const size_t dst_cap = static_cast<size_t>(env->GetArrayLength(dst_bytes));
+  if (total_bytes > dst_cap) {
+    return false;
+  }
+  env->SetIntArrayRegion(dst_lengths, 0, static_cast<jsize>(total_items), lens);
+  if (total_bytes > 0) {
+    void* dst = env->GetPrimitiveArrayCritical(dst_bytes, nullptr);
+    if (dst != nullptr) {
+      size_t off = 0;
+      for (size_t i = 0; i < total_items; ++i) {
+        if (views[i].size > 0 && views[i].data != nullptr) {
+          std::memcpy(static_cast<uint8_t*>(dst) + off, views[i].data,
+                      views[i].size);
+          off += views[i].size;
+        }
+      }
+      env->ReleasePrimitiveArrayCritical(dst_bytes, dst, 0);
+    }
+  }
+  *out_count = static_cast<jint>(total_items);
+  return true;
+}
+
+JNIEXPORT void JNICALL Java_a11_internal_NativeApi_nodeTakeBytesIntoStart(
+    JNIEnv* env, jclass, jlong node, jlong pending_op, jint max_chunks,
+    jlong timeout_nanos, jbyteArray dst_bytes, jintArray dst_lengths,
+    jlongArray out_meta) {
+  if (max_chunks <= 0 || dst_bytes == nullptr || dst_lengths == nullptr) {
+    WriteStartOut(env, out_meta, kStartReadyOk, pending_op, 0, 0);
+    return;
+  }
+  const jsize max_len_slots = env->GetArrayLength(dst_lengths);
+  if (max_len_slots <= 0) {
+    WriteStartOut(env, out_meta, kStartReadyOk, pending_op, 0, 0);
+    return;
+  }
+  const size_t cap = std::min<size_t>(static_cast<size_t>(max_chunks),
+                                      static_cast<size_t>(max_len_slots));
+  a11_chunk_t stack_raw[64];
+  std::vector<a11_chunk_t> heap_raw;
+  a11_chunk_t* raw = stack_raw;
+  if (cap > 64) {
+    heap_raw.resize(cap);
+    raw = heap_raw.data();
+  }
+  auto* nptr = FromHandle<a11_async_node_t>(node);
+  size_t count = 0;
+  bool eof = false;
+  jlong next_pending_op = 0;
+
+  if (pending_op != 0) {
+    auto* op = FromHandle<JniOp>(pending_op);
+    a11_status_t ready_st = A11_STATUS_OK_VALUE;
+    bool has_value = false;
+    if (a11_future_optional_chunk_try_take(&op->u.opt_chunk, &ready_st,
+                                           &has_value, &raw[0])) {
+      delete op;
+      if (!a11_status_is_ok(ready_st)) {
+        if (has_value) {
+          a11_chunk_destroy(&raw[0]);
+        }
+        ThrowStatus(env, ready_st);
+        return;
+      }
+      if (!has_value) {
+        WriteStartOut(env, out_meta, kStartReadyOk, 0, -1, 1);
+        return;
+      }
+      count = 1;
+    } else {
+      WriteStartOut(env, out_meta, kStartPending, pending_op, 0, 0);
+      return;
+    }
+  }
+
+  while (count < cap) {
+    a11_future_optional_chunk_t stack_fut{};
+    a11_status_t err = a11_async_node_next_chunk(
+        nptr, static_cast<int64_t>(timeout_nanos), &stack_fut);
+    if (!a11_status_is_ok(err)) {
+      if (count > 0) {
+        a11_chunk_destroy_batch(raw, count);
+      }
+      ThrowStatus(env, err);
+      return;
+    }
+    a11_status_t ready_st = A11_STATUS_OK_VALUE;
+    bool has_value = false;
+    if (a11_future_optional_chunk_try_take(&stack_fut, &ready_st, &has_value,
+                                           &raw[count])) {
+      a11_future_optional_chunk_destroy(&stack_fut);
+      if (!a11_status_is_ok(ready_st)) {
+        if (has_value) {
+          a11_chunk_destroy(&raw[count]);
+        }
+        if (count > 0) {
+          a11_chunk_destroy_batch(raw, count);
+        }
+        ThrowStatus(env, ready_st);
+        return;
+      }
+      if (!has_value) {
+        eof = true;
+        break;
+      }
+      ++count;
+      continue;
+    }
+    auto* op = new JniOp(JniOpKind::kOptionalChunk);
+    std::memcpy(&op->u.opt_chunk, &stack_fut, sizeof(stack_fut));
+    op->has_future = true;
+    next_pending_op = ToHandle(op);
+    break;
+  }
+
+  if (count == 0) {
+    if (next_pending_op != 0) {
+      WriteStartOut(env, out_meta, kStartPending, next_pending_op, 0, 0);
+    } else {
+      WriteStartOut(env, out_meta, kStartReadyOk, 0, -1, 1);
+    }
+    return;
+  }
+
+  jint copied = 0;
+  const bool ok =
+      CopyChunksIntoDst(env, nullptr, raw, count, dst_bytes, dst_lengths,
+                        &copied);
+  a11_chunk_destroy_batch(raw, count);
+  if (!ok) {
+    if (next_pending_op != 0) {
+      delete FromHandle<JniOp>(next_pending_op);
+    }
+    ThrowStatus(env, a11_status_make(A11_STATUS_OUT_OF_RANGE,
+                                     {"dstBytes buffer too small", 25}));
+    return;
+  }
+  WriteStartOut(env, out_meta, kStartReadyOk, next_pending_op,
+                static_cast<jlong>(copied), eof ? 1 : 0);
+}
+
+JNIEXPORT jint JNICALL Java_a11_internal_NativeApi_nodeFinishPendingBytesInto(
+    JNIEnv* env, jclass, jlong node, jlong chunk_handle, jint max_chunks,
+    jlong timeout_nanos, jbyteArray dst_bytes, jintArray dst_lengths,
+    jlongArray out_meta) {
+  auto* first = FromHandle<a11_chunk_t>(chunk_handle);
+  if (first == nullptr) {
+    WriteStartOut(env, out_meta, -1, 0, 0, 0);
+    return -1;
+  }
+  if (max_chunks <= 0 || dst_bytes == nullptr || dst_lengths == nullptr) {
+    a11_chunk_destroy(first);
+    delete first;
+    WriteStartOut(env, out_meta, 0, 0, 0, 0);
+    return 0;
+  }
+  const jsize max_len_slots = env->GetArrayLength(dst_lengths);
+  if (max_len_slots <= 0) {
+    a11_chunk_destroy(first);
+    delete first;
+    WriteStartOut(env, out_meta, 0, 0, 0, 0);
+    return 0;
+  }
+  const size_t cap = std::min<size_t>(static_cast<size_t>(max_chunks),
+                                      static_cast<size_t>(max_len_slots));
+  a11_chunk_t stack_raw[64];
+  std::vector<a11_chunk_t> heap_raw;
+  a11_chunk_t* raw = stack_raw;
+  size_t extra = 0;
+  jlong next_pending_op = 0;
+  if (cap > 1) {
+    const size_t extra_cap = cap - 1;
+    if (extra_cap > 64) {
+      heap_raw.resize(extra_cap);
+      raw = heap_raw.data();
+    }
+    auto* nptr = FromHandle<a11_async_node_t>(node);
+    while (extra < extra_cap) {
+      a11_future_optional_chunk_t stack_fut{};
+      a11_status_t err = a11_async_node_next_chunk(
+          nptr, static_cast<int64_t>(timeout_nanos), &stack_fut);
+      if (!a11_status_is_ok(err)) {
+        a11_chunk_destroy(first);
+        delete first;
+        if (extra > 0) {
+          a11_chunk_destroy_batch(raw, extra);
+        }
+        ThrowStatus(env, err);
+        return 0;
+      }
+      a11_status_t ready_st = A11_STATUS_OK_VALUE;
+      bool has_value = false;
+      if (a11_future_optional_chunk_try_take(&stack_fut, &ready_st, &has_value,
+                                             &raw[extra])) {
+        a11_future_optional_chunk_destroy(&stack_fut);
+        if (!a11_status_is_ok(ready_st)) {
+          if (has_value) {
+            a11_chunk_destroy(&raw[extra]);
+          }
+          a11_chunk_destroy(first);
+          delete first;
+          if (extra > 0) {
+            a11_chunk_destroy_batch(raw, extra);
+          }
+          ThrowStatus(env, ready_st);
+          return 0;
+        }
+        if (!has_value) {
+          break;
+        }
+        ++extra;
+        continue;
+      }
+      auto* op = new JniOp(JniOpKind::kOptionalChunk);
+      std::memcpy(&op->u.opt_chunk, &stack_fut, sizeof(stack_fut));
+      op->has_future = true;
+      next_pending_op = ToHandle(op);
+      break;
+    }
+  }
+  jint copied = 0;
+  const bool ok =
+      CopyChunksIntoDst(env, first, raw, extra, dst_bytes, dst_lengths,
+                        &copied);
+  a11_chunk_destroy(first);
+  delete first;
+  if (extra > 0) {
+    a11_chunk_destroy_batch(raw, extra);
+  }
+  if (!ok) {
+    if (next_pending_op != 0) {
+      delete FromHandle<JniOp>(next_pending_op);
+    }
+    ThrowStatus(env, a11_status_make(A11_STATUS_OUT_OF_RANGE,
+                                     {"dstBytes buffer too small", 25}));
+    return 0;
+  }
+  WriteStartOut(env, out_meta, static_cast<jlong>(copied), next_pending_op, 0,
+                0);
+  return copied;
 }
 
 JNIEXPORT void JNICALL Java_a11_internal_NativeApi_nodePutBytesBatchStart(
@@ -2551,21 +3543,6 @@ JNIEXPORT void JNICALL Java_a11_internal_NativeApi_nodePutBytesBatchFlatStart(
     return;
   }
 
-  uint8_t stack_buf[16384];
-  std::vector<uint8_t> heap_buf;
-  uint8_t* data_ptr = nullptr;
-  if (slice_bytes > 0) {
-    if (slice_bytes <= sizeof(stack_buf)) {
-      data_ptr = stack_buf;
-    } else {
-      heap_buf.resize(slice_bytes);
-      data_ptr = heap_buf.data();
-    }
-    env->GetByteArrayRegion(flat_bytes, start_byte_offset,
-                            static_cast<jsize>(slice_bytes),
-                            reinterpret_cast<jbyte*>(data_ptr));
-  }
-
   a11_put_bytes_item_t stack_items[256];
   std::vector<a11_put_bytes_item_t> heap_items;
   a11_put_bytes_item_t* items_ptr = stack_items;
@@ -2578,6 +3555,17 @@ JNIEXPORT void JNICALL Java_a11_internal_NativeApi_nodePutBytesBatchFlatStart(
   size_t submitted = 0;
   bool has_pending = false;
   a11_status_t err = WithJStringView(env, mimetype, [&](a11_string_view_t mime) {
+    void* raw = nullptr;
+    const uint8_t* data_ptr = nullptr;
+    if (slice_bytes > 0) {
+      raw = env->GetPrimitiveArrayCritical(flat_bytes, nullptr);
+      if (raw == nullptr) {
+        return a11_status_make(A11_STATUS_RESOURCE_EXHAUSTED,
+                               {"failed to pin flatBytes", 23});
+      }
+      data_ptr = static_cast<const uint8_t*>(raw) +
+                 static_cast<size_t>(start_byte_offset);
+    }
     size_t off = 0;
     for (size_t i = 0; i < count; ++i) {
       const size_t len = static_cast<size_t>(lens_ptr[i]);
@@ -2587,9 +3575,13 @@ JNIEXPORT void JNICALL Java_a11_internal_NativeApi_nodePutBytesBatchFlatStart(
       items_ptr[i].final_chunk = (final_chunk == JNI_TRUE && i + 1 == count);
       off += len;
     }
-    return a11_async_node_put_bytes_batch(FromHandle<a11_async_node_t>(node),
-                                          items_ptr, count, &submitted,
-                                          &has_pending, &stack_fut);
+    a11_status_t st = a11_async_node_put_bytes_batch(
+        FromHandle<a11_async_node_t>(node), items_ptr, count, &submitted,
+        &has_pending, &stack_fut);
+    if (raw != nullptr) {
+      env->ReleasePrimitiveArrayCritical(flat_bytes, raw, JNI_ABORT);
+    }
+    return st;
   });
   if (!a11_status_is_ok(err)) {
     ThrowStatus(env, err);
@@ -2785,43 +3777,17 @@ JNIEXPORT jint JNICALL Java_a11_internal_NativeApi_nodeTryTakeBytesInto(
   if (count == 0) {
     return 0;
   }
-  jint stack_lens[64];
-  std::vector<jint> heap_lens;
-  jint* lens = stack_lens;
-  if (count > 64) {
-    heap_lens.resize(count);
-    lens = heap_lens.data();
-  }
-  size_t total_bytes = 0;
-  for (size_t i = 0; i < count; ++i) {
-    const a11_bytes_view_t v = a11_chunk_data(&raw[i]);
-    lens[i] = static_cast<jint>(v.size);
-    total_bytes += v.size;
-  }
-  const size_t dst_cap = static_cast<size_t>(env->GetArrayLength(dst_bytes));
-  if (total_bytes > dst_cap) {
-    a11_chunk_destroy_batch(raw, count);
+  jint copied = 0;
+  const bool ok =
+      CopyChunksIntoDst(env, nullptr, raw, count, dst_bytes, dst_lengths,
+                        &copied);
+  a11_chunk_destroy_batch(raw, count);
+  if (!ok) {
     ThrowStatus(env, a11_status_make(A11_STATUS_OUT_OF_RANGE,
                                      {"dstBytes buffer too small", 25}));
     return 0;
   }
-  env->SetIntArrayRegion(dst_lengths, 0, static_cast<jsize>(count), lens);
-  if (total_bytes > 0) {
-    void* dst = env->GetPrimitiveArrayCritical(dst_bytes, nullptr);
-    if (dst != nullptr) {
-      size_t off = 0;
-      for (size_t i = 0; i < count; ++i) {
-        const a11_bytes_view_t v = a11_chunk_data(&raw[i]);
-        if (v.size > 0 && v.data != nullptr) {
-          std::memcpy(static_cast<uint8_t*>(dst) + off, v.data, v.size);
-          off += v.size;
-        }
-      }
-      env->ReleasePrimitiveArrayCritical(dst_bytes, dst, 0);
-    }
-  }
-  a11_chunk_destroy_batch(raw, count);
-  return static_cast<jint>(count);
+  return copied;
 }
 
 JNIEXPORT void JNICALL Java_a11_internal_NativeApi_nodeDrainStart(
@@ -2959,14 +3925,16 @@ JNIEXPORT jboolean JNICALL Java_a11_internal_NativeApi_registryIsRegistered(
 JNIEXPORT jlong JNICALL Java_a11_internal_NativeApi_registryMakeAction(
     JNIEnv* env, jclass, jlong reg, jstring action_name, jstring action_id,
     jlong node_map, jlong stream, jlong session) {
-  const std::string n = FromJString(env, action_name);
-  const std::string id = FromJString(env, action_id);
   auto* act = new a11_action_t{};
-  a11_status_t err = a11_action_registry_make_action(
-      FromHandle<a11_action_registry_t>(reg), AsView(n), AsView(id),
-      FromHandle<a11_node_map_t>(node_map),
-      FromHandle<a11_wire_stream_t>(stream),
-      FromHandle<a11_session_t>(session), act);
+  a11_status_t err = WithJStringView(env, action_name, [&](a11_string_view_t n) {
+    return WithJStringView(env, action_id, [&](a11_string_view_t id) {
+      return a11_action_registry_make_action(
+          FromHandle<a11_action_registry_t>(reg), n, id,
+          FromHandle<a11_node_map_t>(node_map),
+          FromHandle<a11_wire_stream_t>(stream),
+          FromHandle<a11_session_t>(session), act);
+    });
+  });
   if (!a11_status_is_ok(err)) {
     delete act;
     ThrowStatus(env, err);
@@ -3004,10 +3972,10 @@ JNIEXPORT jstring JNICALL Java_a11_internal_NativeApi_actionName(JNIEnv* env,
 
 JNIEXPORT jlong JNICALL Java_a11_internal_NativeApi_actionGetInput(
     JNIEnv* env, jclass, jlong action, jstring port) {
-  const std::string p = FromJString(env, port);
   auto* node = new a11_async_node_t{};
-  a11_status_t err = a11_action_get_input(FromHandle<a11_action_t>(action),
-                                          AsView(p), node);
+  a11_status_t err = WithJStringView(env, port, [&](a11_string_view_t p) {
+    return a11_action_get_input(FromHandle<a11_action_t>(action), p, node);
+  });
   if (!a11_status_is_ok(err)) {
     delete node;
     ThrowStatus(env, err);
@@ -3018,10 +3986,10 @@ JNIEXPORT jlong JNICALL Java_a11_internal_NativeApi_actionGetInput(
 
 JNIEXPORT jlong JNICALL Java_a11_internal_NativeApi_actionGetOutput(
     JNIEnv* env, jclass, jlong action, jstring port) {
-  const std::string p = FromJString(env, port);
   auto* node = new a11_async_node_t{};
-  a11_status_t err = a11_action_get_output(FromHandle<a11_action_t>(action),
-                                           AsView(p), node);
+  a11_status_t err = WithJStringView(env, port, [&](a11_string_view_t p) {
+    return a11_action_get_output(FromHandle<a11_action_t>(action), p, node);
+  });
   if (!a11_status_is_ok(err)) {
     delete node;
     ThrowStatus(env, err);

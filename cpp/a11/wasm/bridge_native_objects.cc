@@ -98,6 +98,7 @@ absl::Status EnsureInitialized(
   graph->nodes = std::move(*nodes);
   graph->stores = std::move(stores);
   graph->registry = std::move(registry);
+  graph->initialized_atomic.store(true, std::memory_order_release);
   return absl::OkStatus();
 }
 
@@ -693,16 +694,21 @@ absl::StatusOr<nlohmann::json> Command(
             "snapshot import requires an empty node map");
       }
       state->graph->importing_snapshot = true;
+      state->graph->importing_snapshot_atomic.store(true,
+                                                    std::memory_order_release);
     }
     auto restored = a11::wasm::RestoreGraphSnapshot(bytes, storage_id);
     {
       thread::MutexLock lock(&state->graph->mu);
       state->graph->importing_snapshot = false;
+      state->graph->importing_snapshot_atomic.store(false,
+                                                    std::memory_order_release);
       if (!restored.ok()) {
         return restored.status();
       }
       state->graph->nodes = std::move(restored->nodes);
       state->graph->stores = std::move(restored->registry);
+      a11::wasm::ClearFastStoreHandles(state->graph.get());
     }
     return nlohmann::json::object();
   }
@@ -1769,6 +1775,9 @@ absl::StatusOr<nlohmann::json> Command(
   }
   if (operation == "node_map_discard") {
     ABSL_ASSIGN_OR_RETURN(auto removed, node_map->Discard(id));
+    if (removed != nullptr) {
+      a11::wasm::CancelFastDirectRead(removed.get(), false);
+    }
     return removed != nullptr;
   }
   if (operation == "node_map_resolve") {
@@ -2087,13 +2096,18 @@ absl::StatusOr<nlohmann::json> Command(
       if (operation == "node_set_reader_options") {
         return absl::InvalidArgumentError("reader options are required");
       }
+      a11::wasm::CancelFastDirectRead(node.get(), true);
       ABSL_RETURN_IF_ERROR(node->ResetReader());
     } else {
       ABSL_ASSIGN_OR_RETURN(
           auto options, ReadReaderOptions(*found, node->GetReaderOptions()));
-      ABSL_RETURN_IF_ERROR(operation == "node_reset_reader"
-                               ? node->ResetReader(std::move(options))
-                               : node->SetReaderOptions(std::move(options)));
+      if (operation == "node_reset_reader") {
+        a11::wasm::CancelFastDirectRead(node.get(), true);
+        ABSL_RETURN_IF_ERROR(node->ResetReader(std::move(options)));
+      } else {
+        ABSL_RETURN_IF_ERROR(node->SetReaderOptions(std::move(options)));
+        a11::wasm::CancelFastDirectRead(node.get(), true);
+      }
     }
     return nlohmann::json::object();
   }
@@ -2131,6 +2145,7 @@ absl::StatusOr<nlohmann::json> Command(
     return nlohmann::json::object();
   }
   if (operation == "node_cancel_reader") {
+    a11::wasm::CancelFastDirectRead(node.get(), false);
     node->CancelReader();
     return nlohmann::json::object();
   }
@@ -2146,6 +2161,7 @@ absl::StatusOr<nlohmann::json> Command(
     return nlohmann::json::object();
   }
   if (operation == "node_cancel") {
+    a11::wasm::CancelFastDirectRead(node.get(), false);
     node->Cancel();
     return nlohmann::json::object();
   }

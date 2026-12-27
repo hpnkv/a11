@@ -402,41 +402,49 @@ A11_C_API a11_status_t a11_async_node_try_take_chunks(
     return A11_STATUS_OK_VALUE;
   }
   auto& sp = RefSharedHandle<a11::nodes::AsyncNode>(node);
+  if (auto ready = sp->TryNextChunksSync(max_chunks); ready.has_value()) {
+    if (!ready->ok()) {
+      return WrapStatus(ready->status());
+    }
+    size_t taken = 0;
+    for (std::optional<a11::data::Chunk>& item : **ready) {
+      if (!item.has_value()) {
+        *out_eof = true;
+        break;
+      }
+      ConstructIn<a11::data::Chunk>(&out_chunks[taken], std::move(*item));
+      Counters().runtime_handles.fetch_add(1, std::memory_order_relaxed);
+      ++taken;
+    }
+    *out_count = taken;
+    return A11_STATUS_OK_VALUE;
+  }
+  if (out_pending_future == nullptr) {
+    return A11_STATUS_OK_VALUE;
+  }
   const absl::Duration timeout = pending_timeout_nanos < 0
                                      ? absl::InfiniteDuration()
                                      : absl::Nanoseconds(pending_timeout_nanos);
-  size_t taken = 0;
-  while (taken < max_chunks) {
-    auto fut = sp->NextChunk(taken == 0 ? timeout : absl::ZeroDuration());
-    if (fut.TryGetReady() != nullptr) {
-      auto res = std::move(fut).Await();
-      if (!res.ok()) {
-        if (taken > 0) {
-          *out_count = taken;
-          return A11_STATUS_OK_VALUE;
-        }
-        return WrapStatus(res.status());
-      }
-      if (!res->has_value()) {
-        *out_count = taken;
-        *out_eof = true;
-        return A11_STATUS_OK_VALUE;
-      }
-      ConstructIn<a11::data::Chunk>(&out_chunks[taken], std::move(**res));
-      Counters().runtime_handles.fetch_add(1, std::memory_order_relaxed);
-      ++taken;
-      continue;
+  auto fut = sp->NextChunk(timeout);
+  if (fut.TryGetReady() != nullptr) {
+    auto res = std::move(fut).Await();
+    if (!res.ok()) {
+      return WrapStatus(res.status());
     }
-    if (taken == 0 && out_pending_future != nullptr) {
-      InitFutureExact<std::optional<a11::data::Chunk>>(out_pending_future,
-                                                       std::move(fut));
-      if (out_has_pending != nullptr) {
-        *out_has_pending = true;
-      }
+    if (!res->has_value()) {
+      *out_eof = true;
+      return A11_STATUS_OK_VALUE;
     }
-    break;
+    ConstructIn<a11::data::Chunk>(&out_chunks[0], std::move(**res));
+    Counters().runtime_handles.fetch_add(1, std::memory_order_relaxed);
+    *out_count = 1;
+    return A11_STATUS_OK_VALUE;
   }
-  *out_count = taken;
+  InitFutureExact<std::optional<a11::data::Chunk>>(out_pending_future,
+                                                   std::move(fut));
+  if (out_has_pending != nullptr) {
+    *out_has_pending = true;
+  }
   return A11_STATUS_OK_VALUE;
 }
 

@@ -105,44 +105,58 @@ public final class A11Buffer: @unchecked Sendable {
   }
 }
 
+@usableFromInline
+internal struct A11BufferBuilderStorage {
+  @usableFromInline
+  internal var raw: a11_buffer_builder_t
+  @usableFromInline
+  internal var alive: Bool
+}
+
 /// Single-owner slab builder that commits directly into an immutable `A11Buffer`.
 public final class A11BufferBuilder {
   @usableFromInline
-  internal var raw = a11_buffer_builder_t()
-  @usableFromInline
-  internal var alive = true
+  internal let storage: UnsafeMutablePointer<A11BufferBuilderStorage>
 
   @inlinable
   @inline(__always)
   public init(initialCapacity: Int = 0) throws {
-    try checkStatus(a11_buffer_builder_init(max(0, initialCapacity), &raw))
+    let ptr = UnsafeMutablePointer<A11BufferBuilderStorage>.allocate(capacity: 1)
+    ptr.pointer(to: \.alive)!.initialize(to: false)
+    self.storage = ptr
+    try checkStatus(a11_buffer_builder_init(max(0, initialCapacity), ptr.pointer(to: \.raw)!))
+    ptr.pointee.alive = true
   }
 
   deinit {
-    if alive {
-      a11_buffer_builder_destroy(&raw)
+    if storage.pointee.alive {
+      a11_buffer_builder_destroy(&storage.pointee.raw)
     }
+    storage.deinitialize(count: 1)
+    storage.deallocate()
   }
 
   @inlinable
   @inline(__always)
   public func append(_ data: Data) throws {
-    guard alive else {
+    guard storage.pointee.alive else {
       throw A11Status(code: .failedPrecondition, message: "Builder already consumed")
     }
     try withCBytesView(data) { view in
-      try checkStatus(a11_buffer_builder_append(&raw, view))
+      try checkStatus(a11_buffer_builder_append(&storage.pointee.raw, view))
     }
   }
 
   @inlinable
   @inline(__always)
   public func append(_ bytes: UnsafeRawBufferPointer) throws {
-    guard alive else {
+    guard storage.pointee.alive else {
       throw A11Status(code: .failedPrecondition, message: "Builder already consumed")
     }
     let ptr = bytes.baseAddress?.assumingMemoryBound(to: UInt8.self)
-    try checkStatus(a11_buffer_builder_append(&raw, a11_bytes_view_t(data: ptr, size: bytes.count)))
+    try checkStatus(
+      a11_buffer_builder_append(&storage.pointee.raw, a11_bytes_view_t(data: ptr, size: bytes.count))
+    )
   }
 
   @inlinable
@@ -152,25 +166,29 @@ public final class A11BufferBuilder {
     maxBytes: Int,
     _ writer: (UnsafeMutableRawBufferPointer) throws -> Int
   ) throws {
-    guard alive else {
+    guard storage.pointee.alive else {
       throw A11Status(code: .failedPrecondition, message: "Builder already consumed")
     }
     var ptr: UnsafeMutablePointer<UInt8>?
     var cap = 0
-    try checkStatus(a11_buffer_builder_reserve(&raw, max(1, minBytes), max(minBytes, maxBytes), &ptr, &cap))
+    try checkStatus(
+      a11_buffer_builder_reserve(
+        &storage.pointee.raw, max(1, minBytes), max(minBytes, maxBytes), &ptr, &cap
+      )
+    )
     let written = try writer(UnsafeMutableRawBufferPointer(start: ptr, count: cap))
-    try checkStatus(a11_buffer_builder_advance(&raw, max(0, written)))
+    try checkStatus(a11_buffer_builder_advance(&storage.pointee.raw, max(0, written)))
   }
 
   @inlinable
   @inline(__always)
   public func commit() throws -> A11Buffer {
-    guard alive else {
+    guard storage.pointee.alive else {
       throw A11Status(code: .failedPrecondition, message: "Builder already consumed")
     }
-    alive = false
+    storage.pointee.alive = false
     var out = a11_buffer_t()
-    try checkStatus(a11_buffer_builder_commit(&raw, &out))
+    try checkStatus(a11_buffer_builder_commit(&storage.pointee.raw, &out))
     return A11Buffer(owned: out)
   }
 }

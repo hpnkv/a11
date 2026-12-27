@@ -15,6 +15,15 @@
 package capi
 
 /*
+#cgo nocallback a11_go_drain_events
+#cgo noescape a11_go_finish_promise_ok
+#cgo nocallback a11_go_finish_promise_ok
+#cgo noescape a11_go_finish_promise_status
+#cgo nocallback a11_go_finish_promise_status
+#cgo noescape a11_go_finish_promise_ok_val
+#cgo nocallback a11_go_finish_promise_ok_val
+#cgo noescape a11_go_finish_promise_status_val
+#cgo nocallback a11_go_finish_promise_status_val
 #include <stdlib.h>
 #include "bridge.h"
 */
@@ -29,26 +38,29 @@ import (
 
 const (
 	driverBatchSize       = 64
-	driverPollTimeoutMs   = 5000
+	driverPollTimeoutMs   = -1
 	maxConcurrentHandlers = 1024
 )
 
 type ActionInvokeFunc func(act *Action, settle func(StatusData))
 
 type waitTracker struct {
-	mu     sync.Mutex
-	active int
-	doneCh chan struct{}
+	active  atomic.Int64
+	waiting atomic.Bool
+	mu      sync.Mutex
+	doneCh  chan struct{}
 }
 
 func (w *waitTracker) Add(delta int) {
-	w.mu.Lock()
-	w.active += delta
-	if w.active == 0 && w.doneCh != nil {
-		close(w.doneCh)
-		w.doneCh = nil
+	if w.active.Add(int64(delta)) == 0 && w.waiting.Load() {
+		w.mu.Lock()
+		if w.active.Load() == 0 && w.doneCh != nil {
+			close(w.doneCh)
+			w.doneCh = nil
+			w.waiting.Store(false)
+		}
+		w.mu.Unlock()
 	}
-	w.mu.Unlock()
 }
 
 func (w *waitTracker) Done() {
@@ -57,8 +69,13 @@ func (w *waitTracker) Done() {
 
 func (w *waitTracker) Wait() {
 	for {
+		if w.active.Load() == 0 {
+			return
+		}
 		w.mu.Lock()
-		if w.active == 0 {
+		w.waiting.Store(true)
+		if w.active.Load() == 0 {
+			w.waiting.Store(false)
 			w.mu.Unlock()
 			return
 		}
@@ -130,7 +147,7 @@ func runDriverLoop() {
 			case C.A11_GO_EV_FUTURE_READY:
 				handleFutureReady(uint64(ev.token))
 			case C.A11_GO_EV_ACTION_INVOKE:
-				handleActionInvoke(uint64(ev.token), ev.action, ev.promise)
+				handleActionInvoke(uint64(ev.token), ev.action_val, ev.promise_val)
 			case C.A11_GO_EV_HANDLER_DESTROY:
 				driverMu.Lock()
 				delete(handlers, uint64(ev.token))
@@ -298,28 +315,32 @@ func finishPromise(prom *C.a11_promise_unit_t, st StatusData) {
 	C.a11_go_finish_promise_status(prom, statusToC(st))
 }
 
-func handleActionInvoke(tok uint64, rawAct *C.a11_action_t, prom *C.a11_promise_unit_t) {
+func finishPromiseVal(prom C.a11_promise_unit_t, st StatusData) {
+	if st.IsOK() {
+		C.a11_go_finish_promise_ok_val(prom)
+		return
+	}
+	C.a11_go_finish_promise_status_val(prom, statusToC(st))
+}
+
+func handleActionInvoke(tok uint64, rawActVal C.a11_action_t, prom C.a11_promise_unit_t) {
 	driverMu.Lock()
 	entry := handlers[tok]
 	driverMu.Unlock()
 	if entry == nil {
-		if rawAct != nil {
-			C.a11_action_destroy(rawAct)
-			C.free(unsafe.Pointer(rawAct))
-		}
-		finishPromise(prom, StatusData{Code: CodeNotFound, Message: "action handler unregistered"})
+		C.a11_action_destroy(&rawActVal)
+		finishPromiseVal(prom, StatusData{Code: CodeNotFound, Message: "action handler unregistered"})
 		return
 	}
 	select {
 	case handlerSem <- struct{}{}:
 	default:
-		if rawAct != nil {
-			C.a11_action_destroy(rawAct)
-			C.free(unsafe.Pointer(rawAct))
-		}
-		finishPromise(prom, StatusData{Code: CodeResourceExhausted, Message: "max concurrent Go action handlers reached"})
+		C.a11_action_destroy(&rawActVal)
+		finishPromiseVal(prom, StatusData{Code: CodeResourceExhausted, Message: "max concurrent Go action handlers reached"})
 		return
 	}
+	rawAct := allocAction()
+	*rawAct = rawActVal
 	if entry.wg != nil {
 		entry.wg.Add(1)
 	}
@@ -340,9 +361,9 @@ func handleActionInvoke(tok uint64, rawAct *C.a11_action_t, prom *C.a11_promise_
 					Message: "action handler exited abnormally via runtime.Goexit",
 				}
 			}
-			// Release action handle before settling so callers observe clean handle counts.
+			// Release action handle before settling so callers see clean counts.
 			act.Close()
-			finishPromise(prom, result)
+			finishPromiseVal(prom, result)
 			<-handlerSem
 			if entry.wg != nil {
 				entry.wg.Done()

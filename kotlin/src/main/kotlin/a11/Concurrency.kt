@@ -23,20 +23,13 @@ import a11.internal.NativeDispatcher
 /** Runtime introspection and cooperative timer helpers over the native A11 scheduler. */
 object A11Runtime {
     /** Returns true when the calling OS thread is currently executing inside an A11 fiber. */
-    fun onFiber(): Boolean {
-        NativeApi.ensureLoaded()
-        return NativeApi.runtimeOnFiber()
-    }
+    fun onFiber(): Boolean = NativeApi.runtimeOnFiber()
 
     /** Returns total live native C ABI handle count for leak verification. */
-    fun liveHandleCount(): Long {
-        NativeApi.ensureLoaded()
-        return NativeApi.liveHandleCount()
-    }
+    fun liveHandleCount(): Long = NativeApi.liveHandleCount()
 
     /** Suspends cooperatively on the native scheduler for [delayNanos] nanoseconds. */
     suspend fun sleepNanos(delayNanos: Long, cancelSource: CancellationSource? = null) {
-        NativeApi.ensureLoaded()
         val out = NativeDispatcher.scratchOut()
         NativeApi.sleepOpStart(delayNanos, cancelSource?.rawHandle ?: 0L, out)
         val state = out[0]
@@ -258,15 +251,16 @@ class Notification private constructor(raw: Long) : AutoCloseable {
         get() = owned.require()
 
     val hasBeenNotified: Boolean
-        get() {
-            if (notifiedLocal) return true
-            val v = NativeApi.notificationHasBeenNotified(owned.require())
-            if (v) notifiedLocal = true
-            return v
-        }
+        get() = if (notifiedLocal) true else pollNativeNotified()
+
+    private fun pollNativeNotified(): Boolean {
+        val v = NativeApi.notificationHasBeenNotified(owned.require())
+        if (v) notifiedLocal = true
+        return v
+    }
 
     /** Non-suspending fast check returning true once this notification has been signalled. */
-    fun tryWait(): Boolean = hasBeenNotified
+    fun tryWait(): Boolean = if (notifiedLocal) true else pollNativeNotified()
 
     @JvmName("notifySignal")
     fun notify(): Boolean {

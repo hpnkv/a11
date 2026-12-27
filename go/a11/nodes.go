@@ -208,7 +208,7 @@ func (n *AsyncNode) Put(ctx context.Context, chunk *Chunk, final ...bool) error 
 	if chunk == nil || chunk.raw == nil {
 		return NewError(CodeInvalidArgument, "chunk is nil")
 	}
-	fut, st := n.raw.PutChunkTry(chunk.raw, optFinal(final))
+	fut, st := n.raw.PutChunkTry(ctx, chunk.raw, optFinal(final))
 	if err := statusToErr(st); err != nil {
 		if fut != nil {
 			fut.Close()
@@ -230,7 +230,7 @@ func (n *AsyncNode) PutMove(ctx context.Context, chunk *Chunk, final ...bool) er
 	if chunk == nil || chunk.raw == nil {
 		return NewError(CodeInvalidArgument, "chunk is nil")
 	}
-	fut, st := n.raw.PutChunkMoveTry(chunk.raw, optFinal(final))
+	fut, st := n.raw.PutChunkMoveTry(ctx, chunk.raw, optFinal(final))
 	if err := statusToErr(st); err != nil {
 		if fut != nil {
 			fut.Close()
@@ -252,7 +252,7 @@ func (n *AsyncNode) PutBuffer(ctx context.Context, buf *Buffer, mimetype string,
 	if buf == nil {
 		return NewError(CodeInvalidArgument, "buffer is nil")
 	}
-	fut, st := n.raw.PutBufferTry(&buf.raw, mimetype, optFinal(final))
+	fut, st := n.raw.PutBufferTry(ctx, &buf.raw, mimetype, optFinal(final))
 	if err := statusToErr(st); err != nil {
 		if fut != nil {
 			fut.Close()
@@ -271,7 +271,7 @@ func (n *AsyncNode) PutBytes(ctx context.Context, data []byte, mimetype string, 
 	if n == nil || n.raw == nil {
 		return NewError(CodeFailedPrecondition, "async node is closed")
 	}
-	fut, st := n.raw.PutBytesTry(data, mimetype, optFinal(final))
+	fut, st := n.raw.PutBytesTry(ctx, data, mimetype, optFinal(final))
 	if err := statusToErr(st); err != nil {
 		if fut != nil {
 			fut.Close()
@@ -295,7 +295,7 @@ func (n *AsyncNode) PutBytesBatch(ctx context.Context, items []PutBytesItem) (in
 	}
 	totalSubmitted := 0
 	for totalSubmitted < len(items) {
-		submitted, pending, st := n.raw.PutBytesBatch(items[totalSubmitted:])
+		submitted, pending, st := n.raw.PutBytesBatch(ctx, items[totalSubmitted:])
 		totalSubmitted += submitted
 		if err := statusToErr(st); err != nil {
 			if pending != nil {
@@ -330,7 +330,7 @@ func (n *AsyncNode) PutBytesBatchFlat(ctx context.Context, flatData []byte, leng
 	idx := 0
 	byteOff := 0
 	for idx < len(lengths) {
-		sub, bytesSub, pending, st := n.raw.PutBytesBatchFlat(flatData[byteOff:], lengths[idx:], mimetype, finalChunk)
+		sub, bytesSub, pending, st := n.raw.PutBytesBatchFlat(ctx, flatData[byteOff:], lengths[idx:], mimetype, finalChunk)
 		idx += sub
 		byteOff += bytesSub
 		if err := statusToErr(st); err != nil {
@@ -377,7 +377,7 @@ func (n *AsyncNode) Next(ctx context.Context) (*Chunk, bool, error) {
 	n.readMu.Lock()
 	fut := n.pendingRead
 	if fut == nil {
-		rawChunk, hasVal, pending, st := n.raw.NextChunkTry(-1)
+		rawChunk, hasVal, pending, st := n.raw.NextChunkTry(ctx, -1)
 		if pending == nil {
 			n.readMu.Unlock()
 			if err := statusToErr(st); err != nil {
@@ -411,6 +411,157 @@ func (n *AsyncNode) Next(ctx context.Context) (*Chunk, bool, error) {
 		return nil, false, nil
 	}
 	return &Chunk{raw: rawChunk}, true, nil
+}
+
+// PutMoveBatch moves chunks into the node in minimal native crossings,
+// awaiting any backpressure. When finalChunk is true, the last chunk marks
+// end of stream.
+func (n *AsyncNode) PutMoveBatch(ctx context.Context, chunks []*Chunk, finalChunk bool) error {
+	if n == nil || n.raw == nil {
+		return NewError(CodeFailedPrecondition, "async node is closed")
+	}
+	if len(chunks) == 0 {
+		return nil
+	}
+	var stack [64]*capi.Chunk
+	var raws []*capi.Chunk
+	if len(chunks) <= len(stack) {
+		raws = stack[:len(chunks)]
+	} else {
+		raws = make([]*capi.Chunk, len(chunks))
+	}
+	for i, c := range chunks {
+		if c == nil || c.raw == nil {
+			return NewError(CodeInvalidArgument, "chunk is nil")
+		}
+		raws[i] = c.raw
+	}
+	idx := 0
+	for idx < len(raws) {
+		sub, pending, st := n.raw.PutChunksMoveTry(ctx, raws[idx:], finalChunk)
+		idx += sub
+		if err := statusToErr(st); err != nil {
+			if pending != nil {
+				pending.Close()
+			}
+			return err
+		}
+		if pending != nil {
+			waitSt := pending.Await(ctx)
+			pending.Close()
+			if err := statusToErr(waitSt); err != nil {
+				return err
+			}
+		}
+		if sub == 0 {
+			break
+		}
+	}
+	return nil
+}
+
+// NextBatch reads up to maxChunks ready chunks in one native crossing, waiting
+// when empty for at least one chunk or EOF. Process any returned chunks before
+// checking eof, and release them with Close or CloseChunks.
+func (n *AsyncNode) NextBatch(ctx context.Context, maxChunks int) ([]*Chunk, bool, error) {
+	if n == nil || n.raw == nil {
+		return nil, false, NewError(CodeFailedPrecondition, "async node is closed")
+	}
+	if maxChunks <= 0 {
+		return nil, false, nil
+	}
+	n.readMu.Lock()
+	raws, eof, pending, st := n.raw.NextChunksTry(ctx, maxChunks, -1, n.pendingRead)
+	n.pendingRead = pending
+	if len(raws) > 0 || eof || pending == nil || !st.IsOK() {
+		n.readMu.Unlock()
+		if err := statusToErr(st); err != nil {
+			capi.CloseChunks(raws)
+			return nil, eof, err
+		}
+		if len(raws) == 0 {
+			return nil, eof, nil
+		}
+		backing := make([]Chunk, len(raws))
+		out := make([]*Chunk, len(raws))
+		for i, r := range raws {
+			backing[i].raw = r
+			out[i] = &backing[i]
+		}
+		return out, eof, nil
+	}
+	fut := pending
+	n.readMu.Unlock()
+
+	rawChunk, hasVal, st, completed := fut.AwaitAndClose(ctx)
+	if !completed {
+		return nil, false, statusToErr(st)
+	}
+	n.readMu.Lock()
+	if n.pendingRead == fut {
+		n.pendingRead = nil
+	}
+	n.readMu.Unlock()
+
+	if err := statusToErr(st); err != nil {
+		return nil, false, err
+	}
+	if !hasVal {
+		return nil, true, nil
+	}
+	return []*Chunk{{raw: rawChunk}}, false, nil
+}
+
+// NextBytesInto reads up to min(maxChunks, len(lengthsDst)) chunks directly
+// into dst and lengthsDst without allocating per-chunk Go handles, waiting
+// when empty. Process the count returned chunks before checking eof.
+func (n *AsyncNode) NextBytesInto(ctx context.Context, maxChunks int, dst []byte, lengthsDst []int32) (int, int, bool, error) {
+	if n == nil || n.raw == nil {
+		return 0, 0, false, NewError(CodeFailedPrecondition, "async node is closed")
+	}
+	if maxChunks <= 0 || len(lengthsDst) == 0 {
+		return 0, 0, false, nil
+	}
+	n.readMu.Lock()
+	count, totalBytes, eof, pending, st := n.raw.NextBytesIntoTry(ctx, maxChunks, -1, dst, lengthsDst, n.pendingRead)
+	n.pendingRead = pending
+	if count > 0 || eof || pending == nil || !st.IsOK() {
+		n.readMu.Unlock()
+		if err := statusToErr(st); err != nil {
+			return count, totalBytes, eof, err
+		}
+		return count, totalBytes, eof, nil
+	}
+	fut := pending
+	n.readMu.Unlock()
+
+	rawChunk, hasVal, st, completed := fut.AwaitAndClose(ctx)
+	if !completed {
+		return 0, 0, false, statusToErr(st)
+	}
+	n.readMu.Lock()
+	if n.pendingRead == fut {
+		n.pendingRead = nil
+	}
+	n.readMu.Unlock()
+
+	if err := statusToErr(st); err != nil {
+		return 0, 0, false, err
+	}
+	if !hasVal {
+		return 0, 0, true, nil
+	}
+	ln := rawChunk.DataLen()
+	if ln > len(dst) {
+		rawChunk.Close()
+		return 0, 0, false, NewError(CodeOutOfRange, "destination buffer too small")
+	}
+	if ln > 0 {
+		rawChunk.CopyDataTo(dst[:ln])
+	}
+	rawChunk.Close()
+	lengthsDst[0] = int32(ln)
+	return 1, ln, false, nil
 }
 
 // Chunks returns a Go range iterator over chunks from the node until EOF, error, or
@@ -486,7 +637,7 @@ func (n *AsyncNode) Finalize(ctx context.Context, opts ...FinalizeOption) error 
 			opt(&cfg)
 		}
 	}
-	fut, st := n.raw.FinalizeTry(cfg.wait, cfg.closeWriter)
+	fut, st := n.raw.FinalizeTry(ctx, cfg.wait, cfg.closeWriter)
 	if err := statusToErr(st); err != nil {
 		if fut != nil {
 			fut.Close()

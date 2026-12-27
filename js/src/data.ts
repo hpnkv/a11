@@ -48,6 +48,22 @@ import {
   wireMessageFromTrustedJson,
   wireMessageToJsonFast,
 } from './internal/data_fast.js';
+import {
+  decodeActionMessageMsgpack,
+  decodeChunkMetadataMsgpack,
+  decodeChunkMsgpack,
+  decodeNodeFragmentMsgpack,
+  decodeNodeRefMsgpack,
+  decodePortMsgpack,
+  decodeWireMessageMsgpack,
+  encodeActionMessageMsgpack,
+  encodeChunkMetadataMsgpack,
+  encodeChunkMsgpack,
+  encodeNodeFragmentMsgpack,
+  encodeNodeRefMsgpack,
+  encodePortMsgpack,
+  encodeWireMessageMsgpack,
+} from './internal/data_msgpack.js';
 import {dataCodecBridge} from './internal/wasm/native_data_codec.js';
 import {statusFromBridgeFailure} from './internal/wasm/status_bridge.js';
 import {
@@ -248,7 +264,13 @@ export class ChunkMetadata {
 
   /** Encode the concatenated MessagePack metadata record. */
   toMsgpack(): StatusOr<Uint8Array> {
+    if (dataCodecBridge() === null) {
+      return failedPreconditionError(
+        'Initialize A11 WASM before encoding A11 values.');
+    }
     if (fastValidMetadata(this)) {
+      const fast = encodeChunkMetadataMsgpack(this);
+      if (fast !== null) return fast;
       const bin = encodeBinData('chunk_metadata', this);
       if (bin !== null) return bin;
     }
@@ -257,6 +279,14 @@ export class ChunkMetadata {
 
   /** Decode a concatenated MessagePack metadata record. */
   static fromMsgpack(bytes: Uint8Array): StatusOr<ChunkMetadata> {
+    if (dataCodecBridge() === null) {
+      return failedPreconditionError(
+        'Initialize A11 WASM before decoding A11 values.');
+    }
+    if (bytes instanceof Uint8Array) {
+      const fast = decodeChunkMetadataMsgpack(bytes);
+      if (fast !== null) return fast;
+    }
     const bin = decodeBinData<ChunkMetadata>('chunk_metadata', bytes);
     if (bin !== null) return bin;
     const native = decodeNativeData('chunk_metadata', bytes);
@@ -353,7 +383,13 @@ export class Chunk {
 
   /** Encode the concatenated MessagePack chunk record. */
   toMsgpack(): StatusOr<Uint8Array> {
+    if (dataCodecBridge() === null) {
+      return failedPreconditionError(
+        'Initialize A11 WASM before encoding A11 values.');
+    }
     if (fastValidChunk(this)) {
+      const fast = encodeChunkMsgpack(this);
+      if (fast !== null) return fast;
       const bin = encodeBinData('chunk', this);
       if (bin !== null) return bin;
     }
@@ -362,6 +398,14 @@ export class Chunk {
 
   /** Decode a concatenated MessagePack chunk record. */
   static fromMsgpack(bytes: Uint8Array): StatusOr<Chunk> {
+    if (dataCodecBridge() === null) {
+      return failedPreconditionError(
+        'Initialize A11 WASM before decoding A11 values.');
+    }
+    if (bytes instanceof Uint8Array) {
+      const fast = decodeChunkMsgpack(bytes);
+      if (fast !== null) return fast;
+    }
     const bin = decodeBinData<Chunk>('chunk', bytes);
     if (bin !== null) return bin;
     const native = decodeNativeData('chunk', bytes);
@@ -518,7 +562,13 @@ export class NodeRef {
 
   /** Encode the concatenated MessagePack node-reference record. */
   toMsgpack(): StatusOr<Uint8Array> {
+    if (dataCodecBridge() === null) {
+      return failedPreconditionError(
+        'Initialize A11 WASM before encoding A11 values.');
+    }
     if (fastValidNodeRef(this)) {
+      const fast = encodeNodeRefMsgpack(this);
+      if (fast !== null) return fast;
       const bin = encodeBinData('node_ref', this);
       if (bin !== null) return bin;
     }
@@ -527,6 +577,14 @@ export class NodeRef {
 
   /** Decode a concatenated MessagePack node-reference record. */
   static fromMsgpack(bytes: Uint8Array): StatusOr<NodeRef> {
+    if (dataCodecBridge() === null) {
+      return failedPreconditionError(
+        'Initialize A11 WASM before decoding A11 values.');
+    }
+    if (bytes instanceof Uint8Array) {
+      const fast = decodeNodeRefMsgpack(bytes);
+      if (fast !== null) return fast;
+    }
     const bin = decodeBinData<NodeRef>('node_ref', bytes);
     if (bin !== null) return bin;
     const native = decodeNativeData('node_ref', bytes);
@@ -617,7 +675,13 @@ export class NodeFragment {
 
   /** Encode the concatenated MessagePack fragment record. */
   toMsgpack(): StatusOr<Uint8Array> {
+    if (dataCodecBridge() === null) {
+      return failedPreconditionError(
+        'Initialize A11 WASM before encoding A11 values.');
+    }
     if (fastValidFragment(this)) {
+      const fast = encodeNodeFragmentMsgpack(this);
+      if (fast !== null) return fast;
       const bin = encodeBinData('node_fragment', this);
       if (bin !== null) return bin;
     }
@@ -626,6 +690,14 @@ export class NodeFragment {
 
   /** Decode a concatenated MessagePack fragment record. */
   static fromMsgpack(bytes: Uint8Array): StatusOr<NodeFragment> {
+    if (dataCodecBridge() === null) {
+      return failedPreconditionError(
+        'Initialize A11 WASM before decoding A11 values.');
+    }
+    if (bytes instanceof Uint8Array) {
+      const fast = decodeNodeFragmentMsgpack(bytes);
+      if (fast !== null) return fast;
+    }
     const bin = decodeBinData<NodeFragment>('node_fragment', bytes);
     if (bin !== null) return bin;
     const native = decodeNativeData('node_fragment', bytes);
@@ -673,7 +745,13 @@ export class Port {
 
   /** Encode the concatenated MessagePack port record. */
   toMsgpack(): StatusOr<Uint8Array> {
+    if (dataCodecBridge() === null) {
+      return failedPreconditionError(
+        'Initialize A11 WASM before encoding A11 values.');
+    }
     if (fastValidPort(this)) {
+      const fast = encodePortMsgpack(this);
+      if (fast !== null) return fast;
       const bin = encodeBinData('port', this);
       if (bin !== null) return bin;
     }
@@ -682,6 +760,14 @@ export class Port {
 
   /** Decode a concatenated MessagePack port record. */
   static fromMsgpack(bytes: Uint8Array): StatusOr<Port> {
+    if (dataCodecBridge() === null) {
+      return failedPreconditionError(
+        'Initialize A11 WASM before decoding A11 values.');
+    }
+    if (bytes instanceof Uint8Array) {
+      const fast = decodePortMsgpack(bytes);
+      if (fast !== null) return fast;
+    }
     const bin = decodeBinData<Port>('port', bytes);
     if (bin !== null) return bin;
     const native = decodeNativeData('port', bytes);
@@ -767,7 +853,13 @@ export class ActionMessage {
 
   /** Encode the concatenated MessagePack action record. */
   toMsgpack(): StatusOr<Uint8Array> {
+    if (dataCodecBridge() === null) {
+      return failedPreconditionError(
+        'Initialize A11 WASM before encoding A11 values.');
+    }
     if (fastValidActionMessage(this)) {
+      const fast = encodeActionMessageMsgpack(this);
+      if (fast !== null) return fast;
       const bin = encodeBinData('action_message', this);
       if (bin !== null) return bin;
     }
@@ -776,6 +868,14 @@ export class ActionMessage {
 
   /** Decode a concatenated MessagePack action record. */
   static fromMsgpack(bytes: Uint8Array): StatusOr<ActionMessage> {
+    if (dataCodecBridge() === null) {
+      return failedPreconditionError(
+        'Initialize A11 WASM before decoding A11 values.');
+    }
+    if (bytes instanceof Uint8Array) {
+      const fast = decodeActionMessageMsgpack(bytes);
+      if (fast !== null) return fast;
+    }
     const bin = decodeBinData<ActionMessage>('action_message', bytes);
     if (bin !== null) return bin;
     const native = decodeNativeData('action_message', bytes);
@@ -859,7 +959,13 @@ export class WireMessage {
 
   /** Encode the current concatenated MessagePack wire record. */
   toMsgpack(): StatusOr<Uint8Array> {
+    if (dataCodecBridge() === null) {
+      return failedPreconditionError(
+        'Initialize A11 WASM before encoding A11 values.');
+    }
     if (fastValidWireMessage(this)) {
+      const fast = encodeWireMessageMsgpack(this);
+      if (fast !== null) return fast;
       const bin = encodeBinData('wire_message', this);
       if (bin !== null) return bin;
     }
@@ -868,6 +974,14 @@ export class WireMessage {
 
   /** Decode a concatenated MessagePack wire record. */
   static fromMsgpack(bytes: Uint8Array): StatusOr<WireMessage> {
+    if (dataCodecBridge() === null) {
+      return failedPreconditionError(
+        'Initialize A11 WASM before decoding A11 values.');
+    }
+    if (bytes instanceof Uint8Array) {
+      const fast = decodeWireMessageMsgpack(bytes);
+      if (fast !== null) return fast;
+    }
     const bin = decodeBinData<WireMessage>('wire_message', bytes);
     if (bin !== null) return bin;
     const native = decodeNativeData('wire_message', bytes);

@@ -125,31 +125,35 @@ private func withPinnedDataSlice<R>(
 
 public final class A11Node: @unchecked Sendable {
   @usableFromInline
-  internal var raw: a11_async_node_t
+  internal let rawPtr: UnsafeMutablePointer<a11_async_node_t>
 
   internal init(owned: a11_async_node_t) {
-    self.raw = owned
+    let ptr = UnsafeMutablePointer<a11_async_node_t>.allocate(capacity: 1)
+    ptr.initialize(to: owned)
+    self.rawPtr = ptr
   }
 
   deinit {
-    a11_async_node_destroy(&raw)
+    a11_async_node_destroy(rawPtr)
+    rawPtr.deinitialize(count: 1)
+    rawPtr.deallocate()
   }
 
   public var id: String {
     (try? copyCString { dst, cap, outLen in
-      a11_async_node_get_id_copy(&raw, dst, cap, outLen)
+      a11_async_node_get_id_copy(rawPtr, dst, cap, outLen)
     }) ?? ""
   }
 
   public func put(_ chunk: A11Chunk, final: Bool = false) async throws {
     var fut = a11_future_unit_t()
-    try checkStatus(a11_async_node_put_chunk(&raw, &chunk.raw, final, &fut))
+    try checkStatus(a11_async_node_put_chunk(rawPtr, &chunk.raw, final, &fut))
     try await awaitFutureUnit(fut)
   }
 
   public func putChunkMove(_ chunk: A11Chunk, finalChunk: Bool = false) async throws {
     var fut = a11_future_unit_t()
-    try checkStatus(a11_async_node_put_chunk_move(&raw, &chunk.raw, finalChunk, &fut))
+    try checkStatus(a11_async_node_put_chunk_move(rawPtr, &chunk.raw, finalChunk, &fut))
     try await awaitFutureUnit(fut)
   }
 
@@ -164,7 +168,7 @@ public final class A11Node: @unchecked Sendable {
   ) async throws {
     var fut = a11_future_unit_t()
     try withCStringView(mimetype) { mView in
-      try checkStatus(a11_async_node_put_buffer(&raw, &buffer.raw, mView, finalChunk, &fut))
+      try checkStatus(a11_async_node_put_buffer(rawPtr, &buffer.raw, mView, finalChunk, &fut))
     }
     try await awaitFutureUnit(fut)
   }
@@ -173,7 +177,7 @@ public final class A11Node: @unchecked Sendable {
     var fut = a11_future_unit_t()
     try withCBytesView(bytes) { bView in
       try withCStringView(mimetype) { mView in
-        try checkStatus(a11_async_node_put_bytes(&raw, bView, mView, final, &fut))
+        try checkStatus(a11_async_node_put_bytes(rawPtr, bView, mView, final, &fut))
       }
     }
     try await awaitFutureUnit(fut)
@@ -209,7 +213,7 @@ public final class A11Node: @unchecked Sendable {
               var pending = a11_future_unit_t()
               try checkStatus(
                 a11_async_node_put_bytes_batch(
-                  &raw,
+                  rawPtr,
                   cItems.baseAddress,
                   pinned.count,
                   &sub,
@@ -270,7 +274,7 @@ public final class A11Node: @unchecked Sendable {
             var pending = a11_future_unit_t()
             try checkStatus(
               a11_async_node_put_bytes_batch(
-                &raw,
+                rawPtr,
                 cItems.baseAddress,
                 count,
                 &sub,
@@ -320,7 +324,7 @@ public final class A11Node: @unchecked Sendable {
         var pending = a11_future_unit_t()
         try checkStatus(
           a11_async_node_put_bytes_batch(
-            &raw,
+            rawPtr,
             cItems.baseAddress,
             buffers.count,
             &submitted,
@@ -340,7 +344,7 @@ public final class A11Node: @unchecked Sendable {
       var taken = 0
       var eof = false
       var st = a11_async_node_try_take_chunks(
-        &raw,
+        rawPtr,
         buf.baseAddress,
         maxCount,
         0,
@@ -382,7 +386,7 @@ public final class A11Node: @unchecked Sendable {
       var taken = 0
       var eof = false
       var st = a11_async_node_try_take_chunks(
-        &raw,
+        rawPtr,
         buf.baseAddress,
         maxCount,
         0,
@@ -418,28 +422,28 @@ public final class A11Node: @unchecked Sendable {
 
   public func finalize(wait: Bool = false, closeWriter: Bool = true) async throws {
     var fut = a11_future_unit_t()
-    try checkStatus(a11_async_node_finalize(&raw, wait, closeWriter, &fut))
+    try checkStatus(a11_async_node_finalize(rawPtr, wait, closeWriter, &fut))
     try await awaitFutureUnit(fut)
   }
 
   public func nextChunk(timeoutNanos: Int64 = -1) async throws -> A11Chunk? {
     var fut = a11_future_optional_chunk_t()
-    try checkStatus(a11_async_node_next_chunk(&raw, timeoutNanos, &fut))
+    try checkStatus(a11_async_node_next_chunk(rawPtr, timeoutNanos, &fut))
     return try await awaitFutureOptionalChunk(fut)
   }
 
   public func drain() async throws {
     var fut = a11_future_unit_t()
-    try checkStatus(a11_async_node_wait_for_buffer_to_drain(&raw, &fut))
+    try checkStatus(a11_async_node_wait_for_buffer_to_drain(rawPtr, &fut))
     try await awaitFutureUnit(fut)
   }
 
-  public func cancelReader() { a11_async_node_cancel_reader(&raw) }
-  public func close() { a11_async_node_close(&raw) }
+  public func cancelReader() { a11_async_node_cancel_reader(rawPtr) }
+  public func close() { a11_async_node_close(rawPtr) }
 
   public func abort(_ status: A11Status) {
     status.withOwnedCStatus { cStatus in
-      a11_async_node_abort_with_status(&raw, cStatus)
+      a11_async_node_abort_with_status(rawPtr, cStatus)
     }
   }
 

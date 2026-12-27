@@ -304,9 +304,15 @@ func (a *Action) Call(ctx context.Context) error {
 	if a == nil || a.raw == nil {
 		return NewError(CodeFailedPrecondition, "action is closed")
 	}
-	fut, st := a.raw.Call()
+	fut, st := a.raw.CallTry(ctx)
 	if err := statusToErr(st); err != nil {
+		if fut != nil {
+			fut.Close()
+		}
 		return err
+	}
+	if fut == nil {
+		return nil
 	}
 	defer fut.Close()
 	return statusToErr(fut.Await(ctx))
@@ -318,12 +324,18 @@ func (a *Action) WaitForDispatch(ctx context.Context) (Status, error) {
 	if a == nil || a.raw == nil {
 		return Status{}, NewError(CodeFailedPrecondition, "action is closed")
 	}
-	fut, st := a.raw.WaitForDispatch()
-	if err := statusToErr(st); err != nil {
+	inner, fut, outer := a.raw.WaitForDispatchTry(ctx)
+	if err := statusToErr(outer); err != nil {
+		if fut != nil {
+			fut.Close()
+		}
 		return Status{}, err
 	}
+	if fut == nil {
+		return statusFromCAPI(inner), nil
+	}
 	defer fut.Close()
-	inner, outer := fut.Await(ctx)
+	inner, outer = fut.Await(ctx)
 	if err := statusToErr(outer); err != nil {
 		return Status{}, err
 	}
@@ -335,9 +347,15 @@ func (a *Action) Wait(ctx context.Context) error {
 	if a == nil || a.raw == nil {
 		return NewError(CodeFailedPrecondition, "action is closed")
 	}
-	fut, st := a.raw.Wait()
+	fut, st := a.raw.WaitTry(ctx)
 	if err := statusToErr(st); err != nil {
+		if fut != nil {
+			fut.Close()
+		}
 		return err
+	}
+	if fut == nil {
+		return nil
 	}
 	defer fut.Close()
 	return statusToErr(fut.Await(ctx))
@@ -348,9 +366,15 @@ func (a *Action) WaitForCleanup(ctx context.Context) error {
 	if a == nil || a.raw == nil {
 		return NewError(CodeFailedPrecondition, "action is closed")
 	}
-	fut, st := a.raw.WaitForCleanup()
+	fut, st := a.raw.WaitForCleanupTry(ctx)
 	if err := statusToErr(st); err != nil {
+		if fut != nil {
+			fut.Close()
+		}
 		return err
+	}
+	if fut == nil {
+		return nil
 	}
 	defer fut.Close()
 	return statusToErr(fut.Await(ctx))

@@ -16,10 +16,11 @@
 
 import type {ChunkStore, Deadline} from './runtime_options.js';
 import {type A11Runtime} from './runtime_backend.js';
-import {NodeFragment, validateName} from './data.js';
+import {Chunk, ChunkMetadata, NodeFragment, validateName} from './data.js';
 import {
   DATA_FACTORIES,
   fastValidFragment,
+  fastValidMetadata,
   isNodeRefValue,
   type BinDataFactories,
 } from './internal/data_fast.js';
@@ -44,7 +45,7 @@ export interface WorkerStoreHandle {
   nextBin?(limit: number, factories: BinDataFactories,
     options?: {deadlineMs?: number}): Promise<Array<NodeFragment | null>> | null;
   nextBinSync?(limit: number, factories: BinDataFactories,
-    options?: {deadlineMs?: number}):
+    deadlineMsOrOptions?: number | {deadlineMs?: number}):
     Array<NodeFragment | null> | Promise<Array<NodeFragment | null>> | undefined;
   clearData(sequence: number): Promise<Record<string, unknown>>;
   arrivalSequence(order: number): Promise<number>;
@@ -120,12 +121,26 @@ export class WorkerChunkStore implements ChunkStore {
 
   next(deadline?: Deadline, limit = 1):
       Promise<StatusOr<Array<NodeFragment | null>>> {
-    const options = deadlineOptions(deadline);
-    if (!isOk(options)) return Promise.resolve(options);
+    let deadlineMs: number | undefined;
+    if (deadline !== undefined && deadline !== null) {
+      if (typeof deadline === 'number') {
+        if (!Number.isFinite(deadline) || !Number.isSafeInteger(Math.ceil(deadline))) {
+          const options = deadlineOptions(deadline);
+          if (!isOk(options)) return Promise.resolve(options);
+          deadlineMs = options.deadlineMs;
+        } else {
+          deadlineMs = Math.ceil(deadline);
+        }
+      } else {
+        const options = deadlineOptions(deadline);
+        if (!isOk(options)) return Promise.resolve(options);
+        deadlineMs = options.deadlineMs;
+      }
+    }
     if (Number.isSafeInteger(limit) && limit > 0 && limit <= 0xffff_ffff) {
       if (this.native.nextBinSync !== undefined) {
         try {
-          const fast = this.native.nextBinSync(limit, DATA_FACTORIES, options);
+          const fast = this.native.nextBinSync(limit, DATA_FACTORIES, deadlineMs);
           if (fast !== undefined) {
             if (!(fast instanceof Promise)) return Promise.resolve(fast);
             return fast.then(undefined, onStoreCursorError);
@@ -135,6 +150,7 @@ export class WorkerChunkStore implements ChunkStore {
         }
       }
       if (this.native.nextBin !== undefined) {
+        const options = deadlineMs === undefined ? EMPTY_DEADLINE_OPTIONS : {deadlineMs};
         try {
           const fast = this.native.nextBin(limit, DATA_FACTORIES, options);
           if (fast !== null) return fast.then(undefined, onStoreCursorError);
@@ -143,6 +159,7 @@ export class WorkerChunkStore implements ChunkStore {
         }
       }
     }
+    const options = deadlineMs === undefined ? EMPTY_DEADLINE_OPTIONS : {deadlineMs};
     return this.native.next(limit, options).then(raw => {
       const count = raw.length;
       const result = new Array<NodeFragment | null>(count);
@@ -172,15 +189,47 @@ export class WorkerChunkStore implements ChunkStore {
     const hasSync = this.native.putManyBinSync !== undefined;
     if (hasSync || this.native.putManyBin !== undefined) {
       let allFastValid = true;
+      let lastValidMeta: ChunkMetadata | null = null;
       for (let i = 0; i < count; i += 1) {
         const fragment = fragments[i]!;
-        if (!(fragment instanceof NodeFragment) || !fastValidFragment(fragment)) {
+        if (!(fragment instanceof NodeFragment)) {
           allFastValid = false;
           break;
         }
         if (fragment.id !== storeId) {
           return Promise.resolve(
             invalidArgumentError('Fragment belongs to another node.'));
+        }
+        if (typeof fragment.continued !== 'boolean') {
+          allFastValid = false;
+          break;
+        }
+        const seq = fragment.seq;
+        if (seq !== null &&
+            (typeof seq !== 'number' || !Number.isSafeInteger(seq) ||
+              seq < 0 || seq > 0xffff_ffff)) {
+          allFastValid = false;
+          break;
+        }
+        const payload = fragment.data;
+        if (payload instanceof Chunk) {
+          if (typeof payload.ref !== 'string' ||
+              !(payload.data instanceof Uint8Array) ||
+              (payload.ref.length > 0 && payload.data.byteLength > 0)) {
+            allFastValid = false;
+            break;
+          }
+          const meta = payload.metadata;
+          if (meta !== null && meta !== lastValidMeta) {
+            if (!(meta instanceof ChunkMetadata) || !fastValidMetadata(meta)) {
+              allFastValid = false;
+              break;
+            }
+            lastValidMeta = meta;
+          }
+        } else if (!fastValidFragment(fragment)) {
+          allFastValid = false;
+          break;
         }
       }
       if (allFastValid) {

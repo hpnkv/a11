@@ -103,6 +103,26 @@ class A11Abi21Test {
                 assertContentEquals(payload.copyOfRange(32, 48), all.copyOfRange(292, 308))
             }
         }
+
+        // appendDirectMany, appendDirectChunks, finishSliceCopyTo, finishSliceCopyToDirect
+        val directOut = ByteBuffer.allocateDirect(128)
+        A11BufferBuilder(128L).use { b ->
+            b.appendDirectMany(directIn, intArrayOf(0, 64), intArrayOf(64, 64))
+            b.appendDirectChunks(directIn, 128, 64, 2)
+            val total = b.finishSliceCopyToDirect(64L, 128L, directOut, 0, detach = false)
+            assertEquals(256L, total)
+        }
+        val sliceDirectBytes = ByteArray(128)
+        directOut.get(sliceDirectBytes)
+        assertContentEquals(directPayload.copyOfRange(64, 192), sliceDirectBytes)
+
+        val sliceHeapBytes = ByteArray(64)
+        A11BufferBuilder(128L).use { b ->
+            b.appendDirectChunks(directIn, 0, 64, 4)
+            val total = b.finishSliceCopyTo(128L, 64L, sliceHeapBytes, 0, detach = true)
+            assertEquals(256L, total)
+        }
+        assertContentEquals(directPayload.copyOfRange(128, 192), sliceHeapBytes)
         assertEquals(before, A11Runtime.liveHandleCount())
     }
 
@@ -323,6 +343,47 @@ class A11Abi21Test {
                     assertEquals((0 until count).map { "into-$it" }, received)
                     assertEquals(0, node.tryTakeBytesInto(64, reusableBytes, reusableLengths))
                     assertEquals(ReadResult.End, node.nextChunk())
+                }
+
+                // 4) Suspending takeChunks + putMove + putChunksMove + takeBytesInto
+                map.get("stream-src").use { src ->
+                    map.get("stream-dst").use { dst ->
+                        val producer =
+                            launch(Dispatchers.Default) {
+                                Chunk.text("single").use { c -> src.putMove(c, finalChunk = false) }
+                                A11Runtime.sleepNanos(5_000_000L)
+                                val batch = List(10) { i -> Chunk.text("moved-$i") }
+                                src.putChunksMove(batch, finalChunk = false)
+                                src.finalizeStream(wait = false, closeWriter = true)
+                            }
+                        val forwarder =
+                            launch(Dispatchers.Default) {
+                                while (true) {
+                                    val chunks = src.takeChunks(8)
+                                    if (chunks.isEmpty()) {
+                                        dst.finalizeStream(wait = true, closeWriter = true)
+                                        break
+                                    }
+                                    dst.putChunksMove(chunks, finalChunk = false)
+                                }
+                            }
+                        val outBytes = ByteArray(1024)
+                        val outLengths = IntArray(8)
+                        val got = mutableListOf<String>()
+                        while (true) {
+                            val n = dst.takeBytesInto(8, outBytes, outLengths)
+                            if (n < 0) break
+                            var off = 0
+                            for (i in 0 until n) {
+                                val len = outLengths[i]
+                                got.add(outBytes.decodeToString(off, off + len))
+                                off += len
+                            }
+                        }
+                        producer.join()
+                        forwarder.join()
+                        assertEquals(listOf("single") + (0 until 10).map { "moved-$it" }, got)
+                    }
                 }
             }
 

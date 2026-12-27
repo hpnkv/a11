@@ -23,6 +23,7 @@ import {
   makeOwnedChunkMetadata,
 } from './internal/data_fast.js';
 import {schemaBridge} from './internal/wasm/native_schema.js';
+import {decodeStatusFast, packStatusFast} from './internal/data_msgpack.js';
 import {statusCodecBridge} from './internal/wasm/native_status_codec.js';
 import {statusFromBridgeFailure} from './internal/wasm/status_bridge.js';
 import { type DecodedStatus } from './status_codec.js';
@@ -403,17 +404,18 @@ export function statusToChunk(status: Status, closing = false): StatusOr<Chunk> 
   if (native === null) return failedPreconditionError(
     'Initialize A11 WASM before using A11 protocol codecs.');
   try {
-    const canPassDirect =
-      typeof status === 'object' &&
-      status !== null &&
-      Number.isInteger(status.code) &&
-      typeof status.message === 'string' &&
-      (status.details === undefined || Array.isArray(status.details));
-    const payload = native.pack(
-      canPassDirect
-        ? (status as unknown as ReturnType<typeof statusToJson>)
-        : statusToJson(status),
-    );
+    const fast = packStatusFast(status);
+    const payload = fast !== null
+      ? fast
+      : native.pack(
+          (typeof status === 'object' &&
+            status !== null &&
+            Number.isInteger(status.code) &&
+            typeof status.message === 'string' &&
+            (status.details === undefined || Array.isArray(status.details)))
+            ? (status as unknown as ReturnType<typeof statusToJson>)
+            : statusToJson(status),
+        );
     const attributes = closing
       ? new Map<string, Uint8Array>([[CLOSE_STATUS_ATTRIBUTE, new Uint8Array([0x31])]])
       : null;
@@ -440,7 +442,10 @@ export function decodeStatusChunk(chunk: Chunk): StatusOr<DecodedStatus> {
   if (chunk.mimetype !== ACTION_STATUS_MIMETYPE) {
     return invalidArgumentError('Chunk does not contain a status');
   }
-  try { return {status: native.unpack(chunk.data)}; }
+  try {
+    const fast = decodeStatusFast(chunk.data);
+    return {status: fast !== null ? fast : native.unpack(chunk.data)};
+  }
   catch (error) { return statusFromBridgeFailure(error,
       'Native status chunk decoding failed.'); }
 }

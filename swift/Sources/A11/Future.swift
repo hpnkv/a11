@@ -14,6 +14,9 @@
 
 import A11C
 import Foundation
+#if canImport(os)
+import os
+#endif
 
 internal struct A11Unit: Sendable {}
 
@@ -22,10 +25,19 @@ internal struct A11Unit: Sendable {}
 /// The C future handle lives in heap storage accessed through an immutable pointer
 /// so concurrent `on_ready` registration and `onCancel` cancellation never violate
 /// Swift exclusivity. Every initialized future handle is destroyed exactly once,
-/// and `lock` is never held across C callbacks or continuation resumption.
+/// and the lock is never held across C callbacks or continuation resumption.
 internal final class A11FutureWaiter<Raw, Value: Sendable>: @unchecked Sendable {
+  #if canImport(os)
+  private struct Storage {
+    var lock = os_unfair_lock()
+    var raw: Raw
+  }
+  private let storage: UnsafeMutablePointer<Storage>
+  private var rawPtr: UnsafeMutablePointer<Raw> { storage.pointer(to: \.raw)! }
+  #else
   private let lock = NSLock()
   private let rawPtr: UnsafeMutablePointer<Raw>
+  #endif
   private let destroyFn: @Sendable (UnsafeMutablePointer<Raw>) -> Void
   private let cancelFn: (@Sendable (UnsafePointer<Raw>) -> a11_status_t)?
 
@@ -33,7 +45,7 @@ internal final class A11FutureWaiter<Raw, Value: Sendable>: @unchecked Sendable 
   private var wantsDestroy: Bool = false
   private var rawDestroyed: Bool = false
 
-  private var continuation: CheckedContinuation<Value, Error>?
+  private var continuation: UnsafeContinuation<Value, Error>?
   private var result: Result<Value, Error>?
   private var cancelled: Bool = false
 
@@ -42,9 +54,15 @@ internal final class A11FutureWaiter<Raw, Value: Sendable>: @unchecked Sendable 
     destroy: @escaping @Sendable (UnsafeMutablePointer<Raw>) -> Void,
     cancel: (@Sendable (UnsafePointer<Raw>) -> a11_status_t)?
   ) {
+    #if canImport(os)
+    let ptr = UnsafeMutablePointer<Storage>.allocate(capacity: 1)
+    ptr.initialize(to: Storage(raw: raw))
+    self.storage = ptr
+    #else
     let ptr = UnsafeMutablePointer<Raw>.allocate(capacity: 1)
     ptr.initialize(to: raw)
     self.rawPtr = ptr
+    #endif
     self.destroyFn = destroy
     self.cancelFn = cancel
   }
@@ -54,12 +72,29 @@ internal final class A11FutureWaiter<Raw, Value: Sendable>: @unchecked Sendable 
       rawDestroyed = true
       destroyFn(rawPtr)
     }
+    #if canImport(os)
+    storage.deinitialize(count: 1)
+    storage.deallocate()
+    #else
     rawPtr.deinitialize(count: 1)
     rawPtr.deallocate()
+    #endif
+  }
+
+  @inline(__always)
+  private func withLock<R>(_ body: () -> R) -> R {
+    #if canImport(os)
+    let lockPtr = storage.pointer(to: \.lock)!
+    os_unfair_lock_lock(lockPtr)
+    defer { os_unfair_lock_unlock(lockPtr) }
+    return body()
+    #else
+    return lock.withLock(body)
+    #endif
   }
 
   private func endRawUse() {
-    let shouldDestroy: Bool = lock.withLock {
+    let shouldDestroy: Bool = withLock {
       rawUsers -= 1
       if wantsDestroy && rawUsers == 0 && !rawDestroyed {
         rawDestroyed = true
@@ -73,7 +108,7 @@ internal final class A11FutureWaiter<Raw, Value: Sendable>: @unchecked Sendable 
   }
 
   private func requestDestroyRaw() {
-    let shouldDestroy: Bool = lock.withLock {
+    let shouldDestroy: Bool = withLock {
       wantsDestroy = true
       if rawUsers == 0 && !rawDestroyed {
         rawDestroyed = true
@@ -87,7 +122,7 @@ internal final class A11FutureWaiter<Raw, Value: Sendable>: @unchecked Sendable 
   }
 
   func complete(_ res: Result<Value, Error>) {
-    let contToResume: CheckedContinuation<Value, Error>? = lock.withLock {
+    let contToResume: UnsafeContinuation<Value, Error>? = withLock {
       if cancelled {
         return nil
       }
@@ -103,7 +138,7 @@ internal final class A11FutureWaiter<Raw, Value: Sendable>: @unchecked Sendable 
 
   func cancel() {
     var shouldCancelRaw = false
-    let contToResume: CheckedContinuation<Value, Error>? = lock.withLock {
+    let contToResume: UnsafeContinuation<Value, Error>? = withLock {
       if cancelled { return nil }
       cancelled = true
       result = nil
@@ -130,8 +165,8 @@ internal final class A11FutureWaiter<Raw, Value: Sendable>: @unchecked Sendable 
   ) async throws -> Value {
     defer { requestDestroyRaw() }
     return try await withTaskCancellationHandler {
-      try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Value, Error>) in
-        let shouldAttach: Bool = lock.withLock {
+      try await withUnsafeThrowingContinuation { (cont: UnsafeContinuation<Value, Error>) in
+        let shouldAttach: Bool = withLock {
           if cancelled { return false }
           rawUsers += 1
           return true
@@ -144,7 +179,7 @@ internal final class A11FutureWaiter<Raw, Value: Sendable>: @unchecked Sendable 
         registerOnReady(UnsafePointer(rawPtr), ctx)
         endRawUse()
 
-        let immediate: Result<Value, Error>? = lock.withLock {
+        let immediate: Result<Value, Error>? = withLock {
           if cancelled {
             result = nil
             return .failure(CancellationError())
@@ -499,7 +534,7 @@ private final class A11BorrowedUnitWaiter: @unchecked Sendable {
   private let lock = NSLock()
   private let owner: A11FutureUnit
   private let cancelOnTaskCancel: Bool
-  private var continuation: CheckedContinuation<Void, Error>?
+  private var continuation: UnsafeContinuation<Void, Error>?
   private var result: Result<Void, Error>?
   private var cancelled = false
 
@@ -509,7 +544,7 @@ private final class A11BorrowedUnitWaiter: @unchecked Sendable {
   }
 
   func complete(_ res: Result<Void, Error>) {
-    let contToResume: CheckedContinuation<Void, Error>? = lock.withLock {
+    let contToResume: UnsafeContinuation<Void, Error>? = lock.withLock {
       if cancelled { return nil }
       if let cont = continuation {
         continuation = nil
@@ -522,7 +557,7 @@ private final class A11BorrowedUnitWaiter: @unchecked Sendable {
   }
 
   func cancel() {
-    let (shouldCancel, contToResume): (Bool, CheckedContinuation<Void, Error>?) = lock.withLock {
+    let (shouldCancel, contToResume): (Bool, UnsafeContinuation<Void, Error>?) = lock.withLock {
       if cancelled { return (false, nil) }
       cancelled = true
       result = nil
@@ -531,7 +566,7 @@ private final class A11BorrowedUnitWaiter: @unchecked Sendable {
       return (cancelOnTaskCancel, cont)
     }
     if shouldCancel {
-      var err = a11_future_unit_cancel(&owner.raw)
+      var err = a11_future_unit_cancel(owner.rawPtr)
       if !a11_status_is_ok(err) {
         a11_status_destroy(&err)
       }
@@ -541,7 +576,7 @@ private final class A11BorrowedUnitWaiter: @unchecked Sendable {
 
   func awaitValue() async throws {
     try await withTaskCancellationHandler {
-      try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+      try await withUnsafeThrowingContinuation { (cont: UnsafeContinuation<Void, Error>) in
         let shouldAttach: Bool = lock.withLock { !cancelled }
         if !shouldAttach {
           cont.resume(throwing: CancellationError())
@@ -549,7 +584,7 @@ private final class A11BorrowedUnitWaiter: @unchecked Sendable {
         }
         let ctx = Unmanaged.passRetained(self).toOpaque()
         a11_future_unit_on_ready(
-          &owner.raw,
+          owner.rawPtr,
           { userCtx, st in
             guard let userCtx else {
               var s = st

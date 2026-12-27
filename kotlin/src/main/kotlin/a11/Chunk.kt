@@ -18,18 +18,24 @@ package a11
 
 import a11.internal.NativeApi
 import a11.internal.NativeCleaner
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicLongFieldUpdater
 
 /** Owned A11 chunk backed by `a11_chunk_t`. */
 class Chunk internal constructor(raw: Long) : AutoCloseable {
-    private val handle = AtomicLong(raw)
+    @Volatile private var handle: Long = raw
 
     internal val rawHandle: Long
         get() {
-            val h = handle.get()
+            val h = handle
             check(h != 0L) { "Chunk is already closed" }
             return h
         }
+
+    internal fun takeRawHandle(): Long {
+        val h = HANDLE_UPDATER.getAndSet(this, 0L)
+        check(h != 0L) { "Chunk is already closed" }
+        return h
+    }
 
     fun data(): ByteArray = NativeApi.chunkData(rawHandle)
 
@@ -55,33 +61,30 @@ class Chunk internal constructor(raw: Long) : AutoCloseable {
     }
 
     override fun close() {
-        val h = handle.getAndSet(0L)
+        if (handle == 0L) return
+        val h = HANDLE_UPDATER.getAndSet(this, 0L)
         if (h != 0L) {
             NativeApi.chunkRelease(h)
         }
     }
 
     companion object {
+        private val HANDLE_UPDATER: AtomicLongFieldUpdater<Chunk> =
+            AtomicLongFieldUpdater.newUpdater(Chunk::class.java, "handle")
+
         const val STATUS_MIMETYPE = "application/x-a11-status"
         const val CLOSE_ATTRIBUTE = "a11-close"
 
-        fun create(data: ByteArray, mimetype: String = "application/octet-stream"): Chunk {
-            NativeApi.ensureLoaded()
-            return Chunk(NativeApi.chunkCreate(data, mimetype))
-        }
+        fun create(data: ByteArray, mimetype: String = "application/octet-stream"): Chunk =
+            Chunk(NativeApi.chunkCreate(data, mimetype))
 
         fun text(value: String, mimetype: String = "text/plain"): Chunk =
             create(value.encodeToByteArray(), mimetype)
 
-        fun fromMsgpack(bytes: ByteArray): Chunk {
-            NativeApi.ensureLoaded()
-            return Chunk(NativeApi.chunkFromMsgpack(bytes))
-        }
+        fun fromMsgpack(bytes: ByteArray): Chunk = Chunk(NativeApi.chunkFromMsgpack(bytes))
 
-        fun fromStatus(status: Status): Chunk {
-            NativeApi.ensureLoaded()
-            return Chunk(NativeApi.statusToChunk(status.code.rawValue, status.message))
-        }
+        fun fromStatus(status: Status): Chunk =
+            Chunk(NativeApi.statusToChunk(status.code.rawValue, status.message))
     }
 }
 

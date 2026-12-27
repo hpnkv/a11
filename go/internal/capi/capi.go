@@ -15,9 +15,22 @@
 package capi
 
 /*
-#cgo CFLAGS: -std=c11 -DA11_C_API_WITH_RUNTIME=1
+#cgo CFLAGS: -std=c11 -O3 -DA11_C_API_WITH_RUNTIME=1
 #cgo darwin LDFLAGS: -lc++ -lz -framework Foundation -framework CoreServices -framework Security -framework CoreFoundation -framework SystemConfiguration -framework CoreAudio -framework AudioToolbox -framework AVFoundation -framework Accelerate -framework Metal -framework MetalKit -framework WebKit -framework GSS
 #cgo linux LDFLAGS: -lstdc++ -lm -lpthread -ldl -lz
+#cgo nocallback a11_on_fiber
+#cgo noescape a11_get_handle_counters
+#cgo nocallback a11_get_handle_counters
+#cgo noescape a11_status_is_ok
+#cgo nocallback a11_status_is_ok
+#cgo noescape a11_status_code
+#cgo nocallback a11_status_code
+#cgo noescape a11_status_destroy
+#cgo nocallback a11_status_destroy
+#cgo noescape a11_go_status_make
+#cgo nocallback a11_go_status_make
+#cgo noescape a11_go_status_message
+#cgo nocallback a11_go_status_message
 #include <stdlib.h>
 #include <string.h>
 #include "bridge.h"

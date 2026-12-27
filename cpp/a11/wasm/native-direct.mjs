@@ -71,6 +71,19 @@ export async function createDirectTransport({
   let drainingFlowOutputs = false;
   let flowStreamSerial = 0;
   const pendingFlowOutputs = new Map();
+  let lastSendIdBytes = null;
+  let lastSendIdStr = "";
+  const hasPendingSendsIdx =
+    typeof module._a11_wasm_has_pending_sends_ptr === "function"
+      ? (module._a11_wasm_has_pending_sends_ptr() >>> 2)
+      : -1;
+  function maybeDrainSends() {
+    if (hasPendingSendsIdx >= 0) {
+      if (getHeapI32()[hasPendingSendsIdx] !== 0) drainSends();
+    } else {
+      drainSends();
+    }
+  }
 
   function drainFlowOutputs() {
     if (disposed || drainingFlowOutputs) return;
@@ -138,7 +151,24 @@ export async function createDirectTransport({
           const idLen = (packed[pos] | (packed[pos + 1] << 8) |
             (packed[pos + 2] << 16) | (packed[pos + 3] << 24)) >>> 0;
           pos += 4;
-          const streamId = decoder.decode(packed.subarray(pos, pos + idLen));
+          let streamId;
+          if (lastSendIdBytes !== null && lastSendIdBytes.length === idLen) {
+            let same = true;
+            for (let k = 0; k < idLen; k++) {
+              if (packed[pos + k] !== lastSendIdBytes[k]) { same = false; break; }
+            }
+            if (same) {
+              streamId = lastSendIdStr;
+            } else {
+              streamId = decoder.decode(packed.subarray(pos, pos + idLen));
+              lastSendIdStr = streamId;
+              lastSendIdBytes = packed.slice(pos, pos + idLen);
+            }
+          } else {
+            streamId = decoder.decode(packed.subarray(pos, pos + idLen));
+            lastSendIdStr = streamId;
+            lastSendIdBytes = packed.slice(pos, pos + idLen);
+          }
           pos += idLen;
           const dataLen = (packed[pos] | (packed[pos + 1] << 8) |
             (packed[pos + 2] << 16) | (packed[pos + 3] << 24)) >>> 0;
@@ -257,21 +287,24 @@ export async function createDirectTransport({
     }
   }
 
-  // Shared deadline sweeper avoids per-chunk setTimeout/clearTimeout churn
-  // when callers pass large timeouts (e.g. 10_000 ms) on streaming reads.
+  // Shared deadline sweeper avoids per-chunk/per-action setTimeout churn
+  // when callers pass large timeouts (e.g. 10_000 ms or 30_000 ms).
   let sweepTimer = null;
+  let sweepNow = 0;
   let timedCount = 0;
   let idleSweeps = 0;
+  const timedActions = new Set();
   function ensureSweeper() {
     idleSweeps = 0;
     if (sweepTimer !== null) return;
+    sweepNow = Date.now();
     sweepTimer = setInterval(() => {
       if (disposed) {
         clearInterval(sweepTimer);
         sweepTimer = null;
         return;
       }
-      if (timedCount === 0) {
+      if (timedCount === 0 && timedActions.size === 0) {
         if (++idleSweeps >= 2) {
           clearInterval(sweepTimer);
           sweepTimer = null;
@@ -280,6 +313,7 @@ export async function createDirectTransport({
       }
       idleSweeps = 0;
       const now = Date.now();
+      sweepNow = now;
       for (const [key, entry] of pendingBinOps) {
         if (entry.deadlineAt !== undefined && now >= entry.deadlineAt) {
           pendingBinOps.delete(key);
@@ -295,6 +329,12 @@ export async function createDirectTransport({
             StatusCode.DEADLINE_EXCEEDED,
             "native operation deadline exceeded",
           ));
+        }
+      }
+      for (const act of timedActions) {
+        if (now >= act.deadlineAt) {
+          timedActions.delete(act);
+          act.onTimeout();
         }
       }
     }, 25);
@@ -315,8 +355,8 @@ export async function createDirectTransport({
     if (item === undefined) return;
     pendingBinOps.delete(key);
     releaseLoop();
-    if (item.timer !== undefined) clearTimeout(item.timer);
     if (item.deadlineAt !== undefined) timedCount--;
+    if (item.timer !== undefined) clearTimeout(item.timer);
     if (item.signal !== undefined) {
       item.signal.removeEventListener("abort", item.abort);
       if (item.signal.aborted) {
@@ -324,20 +364,24 @@ export async function createDirectTransport({
         return;
       }
     }
-    try {
-      if (code !== 0) {
-        const message = len === 0 ? ""
-          : nodeBuf !== null ? nodeBuf.toString("utf8", addr, addr + len)
-          : bytes.buffer instanceof ArrayBuffer
-            ? decoder.decode(bytes.subarray(addr, addr + len))
-            : decoder.decode(bytes.slice(addr, addr + len));
-        let status;
-        try { status = normalizeStatus(JSON.parse(message), message); }
-        catch { status = { code, message, details: [] }; }
-        throw new A11WasmError(status);
+    if (code === 0) {
+      try {
+        item.resolve(ready === 0 ? null : item.readFn(bytes, addr, len, nodeBuf));
+      } catch (error) {
+        item.reject(error);
       }
-      const value = ready === 0 ? null : item.readFn(bytes, addr, len, nodeBuf);
-      item.resolve(value);
+      return;
+    }
+    try {
+      const message = len === 0 ? ""
+        : nodeBuf !== null ? nodeBuf.toString("utf8", addr, addr + len)
+        : bytes.buffer instanceof ArrayBuffer
+          ? decoder.decode(bytes.subarray(addr, addr + len))
+          : decoder.decode(bytes.slice(addr, addr + len));
+      let status;
+      try { status = normalizeStatus(JSON.parse(message), message); }
+      catch { status = { code, message, details: [] }; }
+      item.reject(new A11WasmError(status));
     } catch (error) {
       item.reject(error);
     }
@@ -409,23 +453,32 @@ export async function createDirectTransport({
     );
     let settled = false;
     let timer = null;
+    let sweepEntry = null;
     const onAbort = () => callbackController.abort();
     const finish = status => {
       if (settled) return;
       settled = true;
       if (timer !== null) clearTimeout(timer);
+      if (sweepEntry !== null) timedActions.delete(sweepEntry);
       signal?.removeEventListener("abort", onAbort);
       activeCallbacks.delete(actionId);
       completeHostAction(pendingPtr, status);
     };
-    timer = setTimeout(() => {
+    const onTimeout = () => {
       callbackController.abort();
       finish({
         code: StatusCode.DEADLINE_EXCEEDED,
         message: "Host action deadline exceeded",
         details: [],
       });
-    }, remaining);
+    };
+    if (remaining >= 100) {
+      sweepEntry = { deadlineAt: Date.now() + remaining, onTimeout };
+      timedActions.add(sweepEntry);
+      ensureSweeper();
+    } else {
+      timer = setTimeout(onTimeout, remaining);
+    }
     callbackController.signal.addEventListener("abort", () => {
       finish({
         code: StatusCode.CANCELLED,
@@ -703,18 +756,39 @@ export async function createDirectTransport({
     scratchString(streamId, (ip, il) =>
       scratchInput(packet, (dp, dl) =>
         module._a11_wasm_channel_emit_message(objects, ip, il, dp, dl)));
-    drainSends();
+    maybeDrainSends();
   }
 
   function attachPendingBinOp(op, readFn, options) {
+    return attachPendingBinOpFast(
+      op,
+      readFn,
+      options?.timeoutMs,
+      options?.deadlineMs,
+      options?.signal,
+    );
+  }
+
+  function attachPendingBinOpFast(op, readFn, timeoutMs, deadlineMs, signal) {
     const key = getHeapU32()[outAsyncKeyPtr >>> 2];
-    const signal = options?.signal;
-    const timeoutMs = options?.timeoutMs;
-    const deadlineMs = options?.deadlineMs;
+    // Fast path for the common streaming read (timeoutMs >= 100, no signal).
+    if (signal === undefined && deadlineMs === undefined &&
+        timeoutMs !== undefined && timeoutMs >= 100) {
+      retainLoop();
+      ensureSweeper();
+      timedCount++;
+      const deadlineAt = sweepNow + timeoutMs;
+      return new Promise((resolve, reject) => {
+        pendingBinOps.set(key, { resolve, reject, readFn, op, deadlineAt });
+      });
+    }
+    const now = (deadlineMs !== undefined || (timeoutMs !== undefined && timeoutMs >= 100))
+      ? Date.now()
+      : 0;
     const waitMs = timeoutMs !== undefined
       ? timeoutMs
       : deadlineMs !== undefined
-        ? Math.max(0, deadlineMs - Date.now())
+        ? Math.max(0, deadlineMs - now)
         : undefined;
     if (waitMs !== undefined && waitMs <= 0) {
       if (op !== BIN_OP.ACTION_WAIT && op !== BIN_OP.ACTION_WAIT_DISPATCH) {
@@ -746,7 +820,7 @@ export async function createDirectTransport({
         }
         if (waitMs !== undefined) {
           if (waitMs >= 100) {
-            entry.deadlineAt = Date.now() + waitMs;
+            entry.deadlineAt = deadlineMs !== undefined ? deadlineMs : now + waitMs;
             timedCount++;
             ensureSweeper();
           } else {
@@ -788,27 +862,39 @@ export async function createDirectTransport({
     writeScratch(writeFn, (p, n) =>
       module._a11_wasm_native_bin_exec(objects, op, p, n, outAsyncKeyPtr));
     const rc = getOutRc();
-    if (rc === -2) return null;
+    if (rc === -2) {
+      maybeDrainSends();
+      return null;
+    }
     if (rc === 0) {
+      let value;
       try {
-        return Promise.resolve(fastView(0, readFn));
+        value = fastView(0, readFn);
       } catch (error) {
+        maybeDrainSends();
         return Promise.reject(error);
       }
+      maybeDrainSends();
+      return Promise.resolve(value);
     }
     if (rc > 0) {
       try {
         fastView(rc, readFn);
       } catch (error) {
+        maybeDrainSends();
         return Promise.reject(error);
       }
     }
-    return attachPendingBinOp(op, readFn, options);
+    const pending = attachPendingBinOp(op, readFn, options);
+    maybeDrainSends();
+    return pending;
   }
 
   const readU32Result = (heap, addr) =>
     (heap[addr] | (heap[addr + 1] << 8) | (heap[addr + 2] << 16) |
       (heap[addr + 3] << 24)) >>> 0;
+
+  execBin.lastAsyncKey = () => getHeapU32()[outAsyncKeyPtr >>> 2];
 
   execBin.putChunkFastSync = (handle, flags, seq, mime, data, signal) => {
     if (disposed) {
@@ -838,15 +924,24 @@ export async function createDirectTransport({
     }
     const rc = getOutRc();
     if (rc === 0) {
-      return getHeapU32()[outAsyncKeyPtr >>> 2];
+      const seqOut = getHeapU32()[outAsyncKeyPtr >>> 2];
+      if (hasPendingSendsIdx >= 0 && getHeapI32()[hasPendingSendsIdx] !== 0) {
+        drainSends();
+      }
+      return seqOut;
+    }
+    if (hasPendingSendsIdx >= 0 && getHeapI32()[hasPendingSendsIdx] !== 0) {
+      drainSends();
     }
     if (rc > 0) {
       fastView(rc, readU32Result);
     }
-    return attachPendingBinOp(
+    return attachPendingBinOpFast(
       BIN_OP.NODE_PUT_CHUNK,
       readU32Result,
-      signal !== undefined ? { signal } : undefined,
+      undefined,
+      undefined,
+      signal,
     );
   };
 
@@ -862,19 +957,79 @@ export async function createDirectTransport({
     module._a11_wasm_node_next_chunk_fast(
       objects, handle, outAsyncKeyPtr);
     const rc = getOutRc();
+    if (rc === -2) return undefined;
     if (rc === 0) {
       return fastView(0, readFn);
     }
     if (rc > 0) {
       fastView(rc, readFn);
     }
-    return attachPendingBinOp(
+    return attachPendingBinOpFast(
       BIN_OP.NODE_NEXT_CHUNK,
       readFn,
-      timeoutMs !== undefined || signal !== undefined
-        ? { timeoutMs, signal }
-        : undefined,
+      timeoutMs,
+      undefined,
+      signal,
     );
+  };
+
+  const hasStoreFast =
+    typeof module._a11_wasm_store_put_many_fast === "function" &&
+    typeof module._a11_wasm_store_next_fast === "function";
+
+  execBin.storePutManyFastSync = (writeFn, readFn) => {
+    if (disposed) {
+      return Promise.reject(new Error("native WASM runtime is disposed"));
+    }
+    if (hasStoreFast) {
+      writeScratch(writeFn, (p, n) =>
+        module._a11_wasm_store_put_many_fast(objects, p, n, outAsyncKeyPtr));
+    } else {
+      writeScratch(writeFn, (p, n) =>
+        module._a11_wasm_native_bin_exec(
+          objects, BIN_OP.STORE_PUT_MANY_BATCH, p, n, outAsyncKeyPtr));
+    }
+    const rc = getOutRc();
+    if (rc === -2) return undefined;
+    if (rc === 0) {
+      const value = fastView(0, readFn);
+      if (hasPendingSendsIdx >= 0 && getHeapI32()[hasPendingSendsIdx] !== 0) {
+        drainSends();
+      }
+      return value;
+    }
+    if (hasPendingSendsIdx >= 0 && getHeapI32()[hasPendingSendsIdx] !== 0) {
+      drainSends();
+    }
+    if (rc > 0) {
+      fastView(rc, readFn);
+    }
+    return attachPendingBinOpFast(
+      BIN_OP.STORE_PUT_MANY_BATCH, readFn, undefined, undefined, undefined);
+  };
+
+  execBin.storeNextFastSync = (writeFn, readFn, deadlineMs) => {
+    if (disposed) {
+      return Promise.reject(new Error("native WASM runtime is disposed"));
+    }
+    if (hasStoreFast) {
+      writeScratch(writeFn, (p, n) =>
+        module._a11_wasm_store_next_fast(objects, p, n, outAsyncKeyPtr));
+    } else {
+      writeScratch(writeFn, (p, n) =>
+        module._a11_wasm_native_bin_exec(
+          objects, BIN_OP.STORE_NEXT_BATCH, p, n, outAsyncKeyPtr));
+    }
+    const rc = getOutRc();
+    if (rc === -2) return undefined;
+    if (rc === 0) {
+      return fastView(0, readFn);
+    }
+    if (rc > 0) {
+      fastView(rc, readFn);
+    }
+    return attachPendingBinOpFast(
+      BIN_OP.STORE_NEXT_BATCH, readFn, undefined, deadlineMs, undefined);
   };
 
   execBin.execBinSync = (op, writeFn, readFn, options) => {
@@ -892,7 +1047,14 @@ export async function createDirectTransport({
     const rc = getOutRc();
     if (rc === -2) return undefined;
     if (rc === 0) {
-      return fastView(0, readFn);
+      const value = fastView(0, readFn);
+      if (hasPendingSendsIdx >= 0 && getHeapI32()[hasPendingSendsIdx] !== 0) {
+        drainSends();
+      }
+      return value;
+    }
+    if (hasPendingSendsIdx >= 0 && getHeapI32()[hasPendingSendsIdx] !== 0) {
+      drainSends();
     }
     if (rc > 0) {
       fastView(rc, readFn);
@@ -1208,6 +1370,7 @@ export async function createDirectTransport({
       clearInterval(sweepTimer);
       sweepTimer = null;
     }
+    timedActions.clear();
     activeAsync = 0;
     loopRefd = false;
     timedCount = 0;

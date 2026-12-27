@@ -18,14 +18,14 @@ package a11
 
 import a11.internal.NativeApi
 import java.nio.ByteBuffer
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicLongFieldUpdater
 
 /** Owned immutable native byte buffer backed by `a11_buffer_t`. */
 class A11Buffer internal constructor(raw: Long) : AutoCloseable {
-    private val handle = AtomicLong(raw)
+    @Volatile private var handle: Long = raw
 
     private fun requireHandle(): Long {
-        val h = handle.get()
+        val h = handle
         check(h != 0L) { "A11Buffer is already closed" }
         return h
     }
@@ -58,31 +58,27 @@ class A11Buffer internal constructor(raw: Long) : AutoCloseable {
         A11Buffer(NativeApi.bufferSlice(requireHandle(), offset, length, detach))
 
     override fun close() {
-        val h = handle.getAndSet(0L)
+        if (handle == 0L) return
+        val h = HANDLE_UPDATER.getAndSet(this, 0L)
         if (h != 0L) {
             NativeApi.bufferRelease(h)
         }
     }
 
     companion object {
-        fun copyOf(bytes: ByteArray): A11Buffer {
-            NativeApi.ensureLoaded()
-            return A11Buffer(NativeApi.bufferCreateCopy(bytes))
-        }
+        private val HANDLE_UPDATER: AtomicLongFieldUpdater<A11Buffer> =
+            AtomicLongFieldUpdater.newUpdater(A11Buffer::class.java, "handle")
+
+        fun copyOf(bytes: ByteArray): A11Buffer = A11Buffer(NativeApi.bufferCreateCopy(bytes))
     }
 }
 
 /** Mutable builder that transfers ownership into an immutable [A11Buffer] on [finish]. */
 class A11BufferBuilder(capacityHint: Long = 0L) : AutoCloseable {
-    private val handle: AtomicLong
-
-    init {
-        NativeApi.ensureLoaded()
-        handle = AtomicLong(NativeApi.builderCreate(capacityHint))
-    }
+    @Volatile private var handle: Long = NativeApi.builderCreate(capacityHint)
 
     private fun requireHandle(): Long {
-        val h = handle.get()
+        val h = handle
         check(h != 0L) { "A11BufferBuilder is already finished or closed" }
         return h
     }
@@ -127,6 +123,28 @@ class A11BufferBuilder(capacityHint: Long = 0L) : AutoCloseable {
     }
 
     /**
+     * Appends multiple slices of a direct [ByteBuffer] in a single JNI crossing without pinning.
+     */
+    fun appendDirectMany(buf: ByteBuffer, offsets: IntArray, lengths: IntArray): A11BufferBuilder {
+        NativeApi.builderAppendDirectMany(requireHandle(), buf, offsets, lengths)
+        return this
+    }
+
+    /**
+     * Appends [count] contiguous [chunkSize]-byte slabs starting at [offset] in direct [buf] in a
+     * single JNI crossing without pinning.
+     */
+    fun appendDirectChunks(
+        buf: ByteBuffer,
+        offset: Int,
+        chunkSize: Int,
+        count: Int,
+    ): A11BufferBuilder {
+        NativeApi.builderAppendDirectChunks(requireHandle(), buf, offset, chunkSize, count)
+        return this
+    }
+
+    /**
      * Reserves a writable native slab slice wrapped as a direct [ByteBuffer].
      *
      * Write directly into the returned buffer and call [advance] with the written byte count before
@@ -142,15 +160,69 @@ class A11BufferBuilder(capacityHint: Long = 0L) : AutoCloseable {
     }
 
     fun finish(): A11Buffer {
-        val h = handle.getAndSet(0L)
+        val h = HANDLE_UPDATER.getAndSet(this, 0L)
         check(h != 0L) { "A11BufferBuilder is already finished or closed" }
         return A11Buffer(NativeApi.builderFinish(h))
     }
 
+    /**
+     * Commits, slices `[sliceOffset, sliceOffset + sliceLength)`, copies into [dst] at [dstOffset],
+     * and releases all temporary native buffers in one JNI crossing, returning total committed
+     * size.
+     */
+    fun finishSliceCopyTo(
+        sliceOffset: Long,
+        sliceLength: Long,
+        dst: ByteArray,
+        dstOffset: Int = 0,
+        detach: Boolean = false,
+    ): Long {
+        val h = HANDLE_UPDATER.getAndSet(this, 0L)
+        check(h != 0L) { "A11BufferBuilder is already finished or closed" }
+        return NativeApi.builderFinishSliceCopyTo(
+            h,
+            sliceOffset,
+            sliceLength,
+            dst,
+            dstOffset,
+            detach,
+        )
+    }
+
+    /**
+     * Commits, slices `[sliceOffset, sliceOffset + sliceLength)`, copies into direct [dst] at
+     * [dstOffset], and releases all temporary native buffers in one JNI crossing, returning total
+     * committed size.
+     */
+    fun finishSliceCopyToDirect(
+        sliceOffset: Long,
+        sliceLength: Long,
+        dst: ByteBuffer,
+        dstOffset: Int = 0,
+        detach: Boolean = false,
+    ): Long {
+        val h = HANDLE_UPDATER.getAndSet(this, 0L)
+        check(h != 0L) { "A11BufferBuilder is already finished or closed" }
+        return NativeApi.builderFinishSliceCopyToDirect(
+            h,
+            sliceOffset,
+            sliceLength,
+            dst,
+            dstOffset,
+            detach,
+        )
+    }
+
     override fun close() {
-        val h = handle.getAndSet(0L)
+        if (handle == 0L) return
+        val h = HANDLE_UPDATER.getAndSet(this, 0L)
         if (h != 0L) {
             NativeApi.builderRelease(h)
         }
+    }
+
+    companion object {
+        private val HANDLE_UPDATER: AtomicLongFieldUpdater<A11BufferBuilder> =
+            AtomicLongFieldUpdater.newUpdater(A11BufferBuilder::class.java, "handle")
     }
 }

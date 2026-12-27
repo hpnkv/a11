@@ -51,6 +51,8 @@ typedef struct a11_go_event {
   uint64_t token;
   a11_action_t* action;
   a11_promise_unit_t* promise;
+  a11_action_t action_val;
+  a11_promise_unit_t promise_val;
   a11_semaphore_permit_t* permit;
   a11_wire_message_t* message;
   a11_wire_stream_t* stream;
@@ -79,6 +81,9 @@ void a11_go_status_message(const a11_status_t* status, const char** out_data,
 void a11_go_finish_promise_ok(a11_promise_unit_t* promise);
 void a11_go_finish_promise_status(a11_promise_unit_t* promise,
                                   a11_status_t status);
+void a11_go_finish_promise_ok_val(a11_promise_unit_t promise);
+void a11_go_finish_promise_status_val(a11_promise_unit_t promise,
+                                      a11_status_t status);
 
 /* Future arming helpers (register C callbacks that push to the event queue). */
 void a11_go_arm_future_unit(const a11_future_unit_t* future, uint64_t token);
@@ -116,9 +121,11 @@ a11_status_t a11_go_buffer_init_copy(const uint8_t* data, size_t size,
                                      a11_buffer_t* out_buffer);
 a11_status_t a11_go_buffer_builder_append(a11_buffer_builder_t* builder,
                                           const uint8_t* data, size_t size);
-a11_status_t a11_go_buffer_builder_append_many(
-    a11_buffer_builder_t* builder, const uint8_t* data_buf,
-    const uint64_t* offs, const uint64_t* lens, size_t count);
+a11_status_t a11_go_buffer_builder_append_flat(a11_buffer_builder_t* builder,
+                                               const uint8_t* flat_data,
+                                               size_t flat_len,
+                                               const int32_t* lengths,
+                                               size_t count);
 a11_status_t a11_go_buffer_builder_commit_slice_copy_to(
     a11_buffer_builder_t* builder, size_t offset, size_t length, uint8_t* dst,
     size_t dst_size);
@@ -164,35 +171,40 @@ a11_status_t a11_go_node_map_get_if_exists(a11_node_map_t* map, const char* id,
 bool a11_go_node_map_contains(const a11_node_map_t* map, const char* id,
                               size_t id_len);
 
-/* AsyncNode flat helpers (1-call fast path when ready). */
+/* AsyncNode flat helpers (1-call fast path with optional short wait). */
 a11_status_t a11_go_node_put_chunk_try(a11_async_node_t* node,
                                        const a11_chunk_t* chunk,
                                        bool final_chunk,
+                                       int64_t short_wait_nanos,
                                        a11_future_unit_t* out_future,
                                        bool* out_has_pending);
 a11_status_t a11_go_node_put_chunk_move_try(a11_async_node_t* node,
                                             a11_chunk_t* chunk,
                                             bool final_chunk,
+                                            int64_t short_wait_nanos,
                                             a11_future_unit_t* out_future,
                                             bool* out_has_pending);
 a11_status_t a11_go_node_put_buffer_try(a11_async_node_t* node,
                                         const a11_buffer_t* buffer,
                                         const char* mime, size_t mime_len,
                                         bool final_chunk,
+                                        int64_t short_wait_nanos,
                                         a11_future_unit_t* out_future,
                                         bool* out_has_pending);
 a11_status_t a11_go_node_put_bytes_try(a11_async_node_t* node,
                                        const uint8_t* data, size_t data_len,
                                        const char* mime, size_t mime_len,
                                        bool final_chunk,
+                                       int64_t short_wait_nanos,
                                        a11_future_unit_t* out_future,
                                        bool* out_has_pending);
 a11_status_t a11_go_node_finalize_try(a11_async_node_t* node, bool wait,
                                       bool close_writer,
+                                      int64_t short_wait_nanos,
                                       a11_future_unit_t* out_future,
                                       bool* out_has_pending);
 a11_status_t a11_go_node_next_chunk_try(
-    a11_async_node_t* node, int64_t timeout_nanos,
+    a11_async_node_t* node, int64_t timeout_nanos, int64_t short_wait_nanos,
     a11_future_optional_chunk_t* out_future, a11_chunk_t* out_chunk,
     bool* out_has_value, bool* out_has_pending);
 bool a11_go_future_opt_chunk_take_and_destroy(
@@ -211,7 +223,7 @@ a11_status_t a11_go_node_put_bytes_batch(
     a11_async_node_t* node, const uint8_t* data_buf, const uint64_t* data_offs,
     const uint64_t* data_lens, const char* mime_buf, const uint64_t* mime_offs,
     const uint64_t* mime_lens, const uint8_t* finals, size_t count,
-    size_t* out_submitted, bool* out_has_pending,
+    int64_t short_wait_nanos, size_t* out_submitted, bool* out_has_pending,
     a11_future_unit_t* out_pending_future);
 a11_status_t a11_go_node_try_take_bytes(
     a11_async_node_t* node, size_t max_chunks, uint8_t** out_flat_buf,
@@ -234,10 +246,25 @@ typedef struct a11_go_take_bytes_result {
 a11_go_put_batch_result_t a11_go_node_put_bytes_batch_flat(
     a11_async_node_t* node, const uint8_t* flat_data, size_t flat_len,
     const int32_t* lengths, size_t count, const char* mime, size_t mime_len,
-    bool final_chunk, a11_future_unit_t* out_pending_future);
+    bool final_chunk, int64_t short_wait_nanos,
+    a11_future_unit_t* out_pending_future);
 a11_go_take_bytes_result_t a11_go_node_try_take_bytes_into(
     a11_async_node_t* node, size_t max_chunks, uint8_t* dst, size_t dst_cap,
     int32_t* lengths_dst, size_t lengths_cap);
+a11_status_t a11_go_node_put_chunks_move_try(
+    a11_async_node_t* node, a11_chunk_t* chunks, size_t count, bool final_chunk,
+    int64_t short_wait_nanos, size_t* out_submitted, bool* out_has_pending,
+    a11_future_unit_t* out_pending_future);
+a11_status_t a11_go_node_next_chunks_try(
+    a11_async_node_t* node, a11_chunk_t* out_chunks, size_t max_chunks,
+    int64_t timeout_nanos, int64_t short_wait_nanos, bool has_existing_pending,
+    size_t* out_count, bool* out_eof, bool* out_has_pending,
+    a11_future_optional_chunk_t* in_out_pending_future);
+a11_go_take_bytes_result_t a11_go_node_next_bytes_into_try(
+    a11_async_node_t* node, size_t max_chunks, int64_t timeout_nanos,
+    int64_t short_wait_nanos, bool has_existing_pending, uint8_t* dst,
+    size_t dst_cap, int32_t* lengths_dst, size_t lengths_cap,
+    bool* out_has_pending, a11_future_optional_chunk_t* in_out_pending_future);
 
 /* Actions flat helpers. */
 a11_status_t a11_go_action_schema_init(const char* name, size_t name_len,
@@ -270,6 +297,22 @@ a11_status_t a11_go_action_get_input(a11_action_t* action, const char* port,
 a11_status_t a11_go_action_get_output(a11_action_t* action, const char* port,
                                       size_t port_len,
                                       a11_async_node_t* out_node);
+a11_status_t a11_go_action_call_try(a11_action_t* action,
+                                    int64_t short_wait_nanos,
+                                    a11_future_unit_t* out_future,
+                                    bool* out_has_pending);
+a11_status_t a11_go_action_wait_for_dispatch_try(
+    a11_action_t* action, int64_t short_wait_nanos,
+    a11_future_status_t* out_future, a11_status_t* out_inner_status,
+    bool* out_has_pending);
+a11_status_t a11_go_action_wait_try(a11_action_t* action,
+                                    int64_t short_wait_nanos,
+                                    a11_future_unit_t* out_future,
+                                    bool* out_has_pending);
+a11_status_t a11_go_action_wait_for_cleanup_try(a11_action_t* action,
+                                                int64_t short_wait_nanos,
+                                                a11_future_unit_t* out_future,
+                                                bool* out_has_pending);
 
 /* Service and Session flat helpers. */
 a11_status_t a11_go_session_init(

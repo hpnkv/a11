@@ -141,6 +141,15 @@ func (bb *BufferBuilder) AppendMany(slices ...[]byte) error {
 	return statusToErr(bb.raw.AppendMany(slices))
 }
 
+// AppendChunks appends len(lengths) contiguous slices from flatData into the
+// builder in a single native crossing without intermediate copying.
+func (bb *BufferBuilder) AppendChunks(flatData []byte, lengths []int32) error {
+	if bb == nil {
+		return NewError(CodeFailedPrecondition, "buffer builder is closed")
+	}
+	return statusToErr(bb.raw.AppendChunks(flatData, lengths))
+}
+
 // Write implements io.Writer by appending data to the builder.
 func (bb *BufferBuilder) Write(data []byte) (int, error) {
 	if err := bb.Append(data); err != nil {

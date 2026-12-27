@@ -15,7 +15,35 @@
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const HAS_NODE_BUFFER =
-  typeof Buffer === "function" && typeof Buffer.from === "function";
+  typeof Buffer === "function" &&
+  typeof Buffer.from === "function" &&
+  typeof Buffer.allocUnsafeSlow === "function";
+
+let fastSlab = null;
+let fastSlabOff = 0;
+const FAST_SLAB_SIZE = 256 * 1024;
+
+// Carve owned Uint8Array slices from a 256 KiB ArrayBuffer slab for WASM reads.
+export function allocFastBytes(len) {
+  if (len === 0) return new Uint8Array(0);
+  if (len <= 65536) {
+    if (fastSlab === null || fastSlabOff + len > FAST_SLAB_SIZE) {
+      fastSlab = new ArrayBuffer(FAST_SLAB_SIZE);
+      fastSlabOff = 0;
+    }
+    const out = new Uint8Array(fastSlab, fastSlabOff, len);
+    fastSlabOff += len;
+    return out;
+  }
+  return new Uint8Array(len);
+}
+
+export function copyFastBytes(heap, start, len) {
+  if (len === 0) return new Uint8Array(0);
+  const out = allocFastBytes(len);
+  out.set(heap.subarray(start, start + len), 0);
+  return out;
+}
 
 const INITIAL_CAP = 65536;
 let sharedBuf = new Uint8Array(INITIAL_CAP);
@@ -566,9 +594,7 @@ export function readChunkFast(heap, addr, len, nodeBuf, f) {
             lastFastMimeBytes = heap.slice(mStart, mStart + mimeLen);
           }
         }
-        const data = dataLen === 0
-          ? new Uint8Array(0)
-          : heap.slice(dataStart, dataStart + dataLen);
+        const data = copyFastBytes(heap, dataStart, dataLen);
         return f.makeChunk(
           f.makeChunkMetadata(mimetype, null, null),
           "",

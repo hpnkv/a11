@@ -15,6 +15,22 @@
 package capi
 
 /*
+#cgo noescape a11_future_unit_try_get
+#cgo nocallback a11_future_unit_try_get
+#cgo noescape a11_future_unit_is_ready
+#cgo nocallback a11_future_unit_is_ready
+#cgo noescape a11_future_unit_destroy
+#cgo nocallback a11_future_unit_destroy
+#cgo noescape a11_go_arm_future_unit
+#cgo nocallback a11_go_arm_future_unit
+#cgo noescape a11_future_status_try_get
+#cgo nocallback a11_future_status_try_get
+#cgo noescape a11_future_status_is_ready
+#cgo nocallback a11_future_status_is_ready
+#cgo noescape a11_future_status_destroy
+#cgo nocallback a11_future_status_destroy
+#cgo noescape a11_go_arm_future_status
+#cgo nocallback a11_go_arm_future_status
 #include <stdlib.h>
 #include "bridge.h"
 */
@@ -91,6 +107,47 @@ func (cs *CancellationSource) Close() {
 			cs.ptr = nil
 		}
 	})
+}
+
+const (
+	shortWaitSliceNanos = 2_000_000
+	shortWaitBatchNanos = 2_000_000
+)
+
+var directWaitActive atomic.Int32
+
+func acquireDirectWait(ctx context.Context, maxNanos int64) (int64, bool) {
+	budget := maxNanos
+	if ctx != nil && ctx.Done() != nil {
+		if ctx.Err() != nil {
+			return 0, false
+		}
+		if dl, ok := ctx.Deadline(); ok {
+			rem := time.Until(dl).Nanoseconds()
+			if rem <= 0 {
+				return 0, false
+			}
+			if rem < budget {
+				budget = rem
+			}
+		}
+	}
+	limit := int32(runtime.GOMAXPROCS(0))
+	if limit < 4 {
+		limit = 4
+	}
+	if limit > 16 {
+		limit = 16
+	}
+	if directWaitActive.Add(1) > limit {
+		directWaitActive.Add(-1)
+		return 0, false
+	}
+	return budget, true
+}
+
+func releaseDirectWait() {
+	directWaitActive.Add(-1)
 }
 
 func contextStatus(ctx context.Context) StatusData {
@@ -281,8 +338,20 @@ type FutureStatus struct {
 	tok     uint64
 }
 
+var futureStatusSlotPool = sync.Pool{
+	New: func() any {
+		return (*C.a11_future_status_t)(C.calloc(1, C.size_t(unsafe.Sizeof(C.a11_future_status_t{}))))
+	},
+}
+
 func allocFutureStatus() *C.a11_future_status_t {
-	return (*C.a11_future_status_t)(C.calloc(1, C.size_t(unsafe.Sizeof(C.a11_future_status_t{}))))
+	return futureStatusSlotPool.Get().(*C.a11_future_status_t)
+}
+
+func recycleFutureStatus(ptr *C.a11_future_status_t) {
+	if ptr != nil {
+		futureStatusSlotPool.Put(ptr)
+	}
 }
 
 func (f *FutureStatus) IsReady() bool {
@@ -370,7 +439,7 @@ func (f *FutureStatus) Close() {
 	f.lease.closeWith(func() {
 		if f.ptr != nil {
 			C.a11_future_status_destroy(f.ptr)
-			C.free(unsafe.Pointer(f.ptr))
+			recycleFutureStatus(f.ptr)
 			f.ptr = nil
 		}
 	})
@@ -504,7 +573,7 @@ func SleepFor(delayNanos int64, cancelSrc *CancellationSource) (*FutureUnit, Sta
 	var st StatusData
 	if cancelSrc != nil {
 		if !cancelSrc.lease.acquire() {
-			C.free(unsafe.Pointer(raw))
+			recycleFutureUnit(raw)
 			return nil, closedStatus("cancellation source")
 		}
 		st = statusFromC(C.a11_sleep_for(C.int64_t(delayNanos), cancelSrc.ptr, raw))
@@ -513,7 +582,7 @@ func SleepFor(delayNanos int64, cancelSrc *CancellationSource) (*FutureUnit, Sta
 		st = statusFromC(C.a11_sleep_for(C.int64_t(delayNanos), nil, raw))
 	}
 	if !st.IsOK() {
-		C.free(unsafe.Pointer(raw))
+		recycleFutureUnit(raw)
 		return nil, st
 	}
 	return &FutureUnit{ptr: raw}, StatusData{Code: CodeOK}
@@ -639,7 +708,7 @@ func (s *Strand) PostTask(fn func() StatusData) (*FutureUnit, StatusData) {
 	fut := allocFutureUnit()
 	st := statusFromC(C.a11_go_strand_post_task(s.ptr, C.uint64_t(tok), fut))
 	if !st.IsOK() {
-		C.free(unsafe.Pointer(fut))
+		recycleFutureUnit(fut)
 		unregisterTaskEntry(tok)
 		return nil, st
 	}
@@ -654,7 +723,7 @@ func (s *Strand) DrainAsync() (*FutureUnit, StatusData) {
 	fut := allocFutureUnit()
 	st := statusFromC(C.a11_strand_drain_async(s.ptr, fut))
 	if !st.IsOK() {
-		C.free(unsafe.Pointer(fut))
+		recycleFutureUnit(fut)
 		return nil, st
 	}
 	return &FutureUnit{ptr: fut}, StatusData{Code: CodeOK}
@@ -728,7 +797,7 @@ func (g *TaskGroup) Spawn(fn func() StatusData) (*FutureUnit, StatusData) {
 	fut := allocFutureUnit()
 	st := statusFromC(C.a11_go_task_group_spawn(g.ptr, C.uint64_t(tok), fut))
 	if !st.IsOK() {
-		C.free(unsafe.Pointer(fut))
+		recycleFutureUnit(fut)
 		unregisterTaskEntry(tok)
 		return nil, st
 	}
@@ -774,7 +843,7 @@ func (g *TaskGroup) DrainAsync() (*FutureUnit, StatusData) {
 	fut := allocFutureUnit()
 	st := statusFromC(C.a11_task_group_drain_async(g.ptr, fut))
 	if !st.IsOK() {
-		C.free(unsafe.Pointer(fut))
+		recycleFutureUnit(fut)
 		return nil, st
 	}
 	return &FutureUnit{ptr: fut}, StatusData{Code: CodeOK}
@@ -1166,7 +1235,7 @@ func (n *Notification) WaitFuture(deadline time.Time, cancelSrc *CancellationSou
 	var st StatusData
 	if cancelSrc != nil {
 		if !cancelSrc.lease.acquire() {
-			C.free(unsafe.Pointer(fut))
+			recycleFutureUnit(fut)
 			return nil, closedStatus("cancellation source")
 		}
 		st = statusFromC(C.a11_notification_wait(n.ptr, timeToC(deadline), cancelSrc.ptr, fut))
@@ -1175,7 +1244,7 @@ func (n *Notification) WaitFuture(deadline time.Time, cancelSrc *CancellationSou
 		st = statusFromC(C.a11_notification_wait(n.ptr, timeToC(deadline), nil, fut))
 	}
 	if !st.IsOK() {
-		C.free(unsafe.Pointer(fut))
+		recycleFutureUnit(fut)
 		return nil, st
 	}
 	return &FutureUnit{ptr: fut}, StatusData{Code: CodeOK}

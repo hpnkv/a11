@@ -46,7 +46,8 @@ bool IsLowerHex(std::string_view value) {
     // Lower case only: a traceparent's ids are defined over `[0-9a-f]`, and
     // accepting upper case here would let two spellings of one trace id
     // through.
-    if (percent::HexDigit(c) < 0 || absl::ascii_isupper(c)) {
+    if (percent::HexDigit(c) < 0 ||
+        absl::ascii_isupper(static_cast<unsigned char>(c))) {
       return false;
     }
   }

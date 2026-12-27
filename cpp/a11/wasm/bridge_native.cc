@@ -52,6 +52,27 @@
 #include "sdk/flow/actions/time_actions.h"
 #include "thread/wasm_system_actions.h"
 
+// Direct WASM->JS import skips EM_ASM varargs packing on main-thread actions.
+// clang-format off
+EM_JS(void, a11_wasm_invoke_action_async_js,
+      (void* pending, const char* id_ptr, const char* name_ptr,
+       const char* flow_ptr), {
+  const id = UTF8ToString(id_ptr);
+  const name = UTF8ToString(name_ptr);
+  const flowId = UTF8ToString(flow_ptr);
+  const invoke = Module.__a11WasmInvokeActionAsync;
+  if (typeof invoke === 'function') {
+    invoke(pending, id, name, flowId);
+  } else {
+    Promise.resolve().then(() => (Module.__a11WasmInvokeAction ??
+      globalThis.__a11WasmInvokeAction)(id, name, flowId)).then(
+      res => Module._a11_wasm_host_action_complete(pending,
+        Number.isInteger(res?.code) ? res.code : 13, 0, 0, 0, 0),
+      err => Module._a11_wasm_host_action_complete(pending, 13, 0, 0, 0, 0));
+  }
+});
+// clang-format on
+
 namespace {
 
 absl::Status HostInvokeCallback(const std::string& callback_id,
@@ -227,21 +248,8 @@ absl::Status RegisterHostActionImpl(
     auto* pending = new PendingHostAction{
         graph, id, inserted, promise.Share()};
     if (emscripten_is_main_runtime_thread()) {
-      // clang-format off
-      EM_ASM({
-        const invoke = Module.__a11WasmInvokeActionAsync;
-        if (typeof invoke === 'function') {
-          invoke($0, UTF8ToString($1), UTF8ToString($2), UTF8ToString($3));
-        } else {
-          Promise.resolve().then(() => (Module.__a11WasmInvokeAction ??
-            globalThis.__a11WasmInvokeAction)(
-            UTF8ToString($1), UTF8ToString($2), UTF8ToString($3))).then(
-            res => Module._a11_wasm_host_action_complete($0,
-              Number.isInteger(res?.code) ? res.code : 13, 0, 0, 0, 0),
-            err => Module._a11_wasm_host_action_complete($0, 13, 0, 0, 0, 0));
-        }
-      }, pending, id.c_str(), name.c_str(), flow_id.c_str());
-      // clang-format on
+      a11_wasm_invoke_action_async_js(pending, id.c_str(), name.c_str(),
+                                      flow_id.c_str());
     } else {
       auto* args = new std::array<std::string, 3>{id, name, flow_id};
       // clang-format off

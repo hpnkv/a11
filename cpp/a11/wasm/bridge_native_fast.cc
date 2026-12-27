@@ -42,12 +42,24 @@
 #include "a11/service/session.h"
 #include "a11/status.h"
 #include "a11/stores/chunk_store.h"
+#include "a11/stores/local_chunk_store.h"
 #include "bin_codec.h"
 #include "bridge_core.h"
+#include "graph_snapshot.h"
 #include "host_binary_channel.h"
 #include "native_objects.h"
+#include "wasm_chunk_store.h"
 
 extern "C" FastOutHeader* a11_wasm_out_header();
+
+// Direct WASM->JS import avoids EM_ASM varargs stack packing on every chunk.
+// clang-format off
+EM_JS(void, a11_wasm_call_bin_done,
+      (std::uint32_t key, std::int32_t code, std::uint32_t ready,
+       const char* ptr, size_t len), {
+  (Module.__a11WasmBinDone ?? globalThis.__a11WasmBinDone)?.(key, code, ready, ptr, len);
+});
+// clang-format on
 
 namespace {
 
@@ -204,6 +216,276 @@ void ReleasePendingSlot(int idx) {
   g_pending_free[g_pending_free_top++] = static_cast<std::uint16_t>(idx);
 }
 
+// Typed zero-allocation waiter pool for hot node NextChunk reads.
+struct FastReadHint {
+  std::uint64_t next_seq = 0;
+  bool escalated = false;
+};
+
+std::atomic_flag g_hint_lock = ATOMIC_FLAG_INIT;
+absl::flat_hash_map<const a11::nodes::AsyncNode*, FastReadHint> g_fast_hints;
+
+FastReadHint GetReadHint(const a11::nodes::AsyncNode* node) {
+  SpinGuard guard(&g_hint_lock);
+  const auto it = g_fast_hints.find(node);
+  return it != g_fast_hints.end() ? it->second : FastReadHint{};
+}
+
+void BumpReadHintSeq(const a11::nodes::AsyncNode* node) {
+  SpinGuard guard(&g_hint_lock);
+  g_fast_hints[node].next_seq += 1;
+}
+
+void MarkReadHintEscalated(const a11::nodes::AsyncNode* node) {
+  SpinGuard guard(&g_hint_lock);
+  g_fast_hints[node].escalated = true;
+}
+
+void EraseReadHint(const a11::nodes::AsyncNode* node) {
+  SpinGuard guard(&g_hint_lock);
+  g_fast_hints.erase(node);
+}
+
+struct ChunkWaitSlot {
+  std::atomic_flag lock = ATOMIC_FLAG_INIT;
+  std::atomic<bool> claimed{false};
+  bool in_use = false;
+  bool installing = false;
+  bool has_inline = false;
+  bool direct_mode = false;
+  std::uint32_t key = 0;
+  const a11::nodes::AsyncNode* node_ptr = nullptr;
+  std::shared_ptr<a11::nodes::AsyncNode> node;
+  std::shared_ptr<a11::stores::ChunkStore> store;
+  std::shared_ptr<void> read_handle;
+  a11::Future<std::optional<a11::data::Chunk>> fut;
+  PendingDone inline_done;
+};
+
+std::atomic_flag g_chunk_pool_lock = ATOMIC_FLAG_INIT;
+std::array<ChunkWaitSlot, kPendingPoolSize> g_chunk_pool;
+std::array<std::uint16_t, kPendingPoolSize> g_chunk_free;
+size_t g_chunk_free_top = 0;
+size_t g_chunk_high_water = 0;
+std::atomic<size_t> g_active_direct_count{0};
+bool g_chunk_pool_init = false;
+
+void EnsureChunkPoolInitLocked() {
+  if (!g_chunk_pool_init) {
+    g_chunk_pool_init = true;
+    for (size_t i = 0; i < kPendingPoolSize; ++i) {
+      g_chunk_free[i] = static_cast<std::uint16_t>(kPendingPoolSize - 1 - i);
+    }
+    g_chunk_free_top = kPendingPoolSize;
+  }
+}
+
+int AllocChunkWaitSlot(std::uint32_t key,
+                       const a11::Future<std::optional<a11::data::Chunk>>& fut) {
+  SpinGuard guard(&g_chunk_pool_lock);
+  EnsureChunkPoolInitLocked();
+  if (g_chunk_free_top == 0) return -1;
+  const int idx = g_chunk_free[--g_chunk_free_top];
+  if (static_cast<size_t>(idx) + 1 > g_chunk_high_water) {
+    g_chunk_high_water = static_cast<size_t>(idx) + 1;
+  }
+  ChunkWaitSlot& slot = g_chunk_pool[idx];
+  slot.in_use = true;
+  slot.installing = true;
+  slot.has_inline = false;
+  slot.direct_mode = false;
+  slot.claimed.store(false, std::memory_order_relaxed);
+  slot.key = key;
+  slot.node_ptr = nullptr;
+  slot.node.reset();
+  slot.store.reset();
+  slot.read_handle.reset();
+  slot.fut = fut;
+  return idx;
+}
+
+int AllocDirectChunkWaitSlot(std::uint32_t key,
+                             std::shared_ptr<a11::nodes::AsyncNode> node,
+                             std::shared_ptr<a11::stores::ChunkStore> store) {
+  SpinGuard guard(&g_chunk_pool_lock);
+  EnsureChunkPoolInitLocked();
+  if (g_chunk_free_top == 0) return -1;
+  const int idx = g_chunk_free[--g_chunk_free_top];
+  if (static_cast<size_t>(idx) + 1 > g_chunk_high_water) {
+    g_chunk_high_water = static_cast<size_t>(idx) + 1;
+  }
+  g_active_direct_count.fetch_add(1, std::memory_order_relaxed);
+  ChunkWaitSlot& slot = g_chunk_pool[idx];
+  slot.in_use = true;
+  slot.installing = true;
+  slot.has_inline = false;
+  slot.direct_mode = true;
+  slot.claimed.store(false, std::memory_order_relaxed);
+  slot.key = key;
+  slot.node_ptr = node.get();
+  slot.node = std::move(node);
+  slot.store = std::move(store);
+  slot.read_handle.reset();
+  slot.fut = {};
+  return idx;
+}
+
+void ReleaseChunkWaitSlot(int idx) {
+  std::shared_ptr<a11::nodes::AsyncNode> drop_node;
+  std::shared_ptr<a11::stores::ChunkStore> drop_store;
+  std::shared_ptr<void> drop_handle;
+  a11::Future<std::optional<a11::data::Chunk>> drop_fut;
+  {
+    SpinGuard guard(&g_chunk_pool_lock);
+    ChunkWaitSlot& slot = g_chunk_pool[idx];
+    if (slot.direct_mode) {
+      g_active_direct_count.fetch_sub(1, std::memory_order_relaxed);
+    }
+    slot.in_use = false;
+    slot.direct_mode = false;
+    slot.key = 0;
+    slot.node_ptr = nullptr;
+    drop_node = std::move(slot.node);
+    drop_store = std::move(slot.store);
+    drop_handle = std::move(slot.read_handle);
+    drop_fut = std::move(slot.fut);
+    slot.inline_done.bytes.clear();
+    g_chunk_free[g_chunk_free_top++] = static_cast<std::uint16_t>(idx);
+  }
+}
+
+void DeliverChunkBinDone(std::uint32_t key, std::int32_t code,
+                         std::uint32_t ready, std::string&& bytes) {
+  if (emscripten_is_main_runtime_thread()) {
+    a11_wasm_call_bin_done(key, code, ready, bytes.data(), bytes.size());
+  } else {
+    PendingDone item;
+    item.key = key;
+    item.code = code;
+    item.ready = ready;
+    item.bytes = std::move(bytes);
+    {
+      SpinGuard guard(&g_done_queue_lock);
+      g_done_queue.push_back(std::move(item));
+      g_has_pending_done.store(true, std::memory_order_release);
+    }
+    a11::wasm::NotifyMainDrain();
+  }
+}
+
+bool CancelChunkWaitByKey(std::uint32_t key) {
+  a11::Future<std::optional<a11::data::Chunk>> fut;
+  std::shared_ptr<a11::stores::ChunkStore> store;
+  std::shared_ptr<void> read_handle;
+  bool found = false;
+  bool is_direct = false;
+  int release_idx = -1;
+  {
+    SpinGuard guard(&g_chunk_pool_lock);
+    if (!g_chunk_pool_init) return false;
+    for (size_t i = 0; i < g_chunk_high_water; ++i) {
+      ChunkWaitSlot& slot = g_chunk_pool[i];
+      if (slot.in_use && slot.key == key) {
+        found = true;
+        if (slot.direct_mode) {
+          is_direct = true;
+          if (!slot.claimed.exchange(true, std::memory_order_acq_rel)) {
+            SpinGuard sl(&slot.lock);
+            store = std::move(slot.store);
+            read_handle = std::move(slot.read_handle);
+            release_idx = static_cast<int>(i);
+          }
+        } else {
+          fut = std::move(slot.fut);
+        }
+        break;
+      }
+    }
+  }
+  if (!found) return false;
+  if (is_direct) {
+    if (release_idx >= 0) {
+      ReleaseChunkWaitSlot(release_idx);
+      if (store != nullptr && read_handle != nullptr) {
+        store->CancelDirectRead(read_handle);
+      }
+    }
+    return true;
+  }
+  (void)fut.Cancel();
+  return true;
+}
+
+void EncodeChunkFast(const a11::data::Chunk& chunk, std::string* out) {
+  if (chunk.metadata.has_value() && !chunk.metadata->timestamp.has_value() &&
+      chunk.metadata->attributes.empty() && chunk.ref.empty()) {
+    const auto mime_len = static_cast<std::uint32_t>(chunk.metadata->mimetype.size());
+    const auto data_len = static_cast<std::uint32_t>(chunk.data.size());
+    out->resize(10 + mime_len + data_len);
+    char* dst = out->data();
+    dst[0] = 5;  // hasMeta | hasData (matches readChunkFast)
+    dst[1] = 0;  // no timestamp, no attributes
+    std::memcpy(dst + 2, &mime_len, 4);
+    if (mime_len > 0) {
+      std::memcpy(dst + 6, chunk.metadata->mimetype.data(), mime_len);
+    }
+    std::memcpy(dst + 6 + mime_len, &data_len, 4);
+    if (data_len > 0) {
+      std::memcpy(dst + 10 + mime_len, chunk.data.data(), data_len);
+    }
+    return;
+  }
+  out->clear();
+  out->reserve(chunk.data.size() + 64);
+  a11::wasm::bin::Writer w(out);
+  a11::wasm::bin::WriteChunk(&w, chunk);
+}
+
+void AttachChunkFutureToSlot(
+    int slot_idx, ChunkWaitSlot* slot, std::uint32_t key,
+    a11::Future<std::optional<a11::data::Chunk>> fut);
+
+// Escalates any active direct waiter on `node` to AsyncNode::NextChunk() so a
+// second concurrent reader preserves strict FIFO ordering.
+bool EscalateActiveDirectWait(const a11::nodes::AsyncNode* node) {
+  if (g_active_direct_count.load(std::memory_order_relaxed) == 0) return false;
+  std::shared_ptr<a11::nodes::AsyncNode> active_node;
+  std::shared_ptr<a11::stores::ChunkStore> store;
+  std::shared_ptr<void> read_handle;
+  std::uint32_t key = 0;
+  int slot_idx = -1;
+  {
+    SpinGuard guard(&g_chunk_pool_lock);
+    if (!g_chunk_pool_init) return false;
+    for (size_t i = 0; i < g_chunk_high_water; ++i) {
+      ChunkWaitSlot& slot = g_chunk_pool[i];
+      if (slot.in_use && slot.direct_mode && slot.node_ptr == node) {
+        if (!slot.claimed.exchange(true, std::memory_order_acq_rel)) {
+          SpinGuard sl(&slot.lock);
+          active_node = slot.node;
+          store = std::move(slot.store);
+          read_handle = std::move(slot.read_handle);
+          key = slot.key;
+          slot_idx = static_cast<int>(i);
+          slot.direct_mode = false;
+          g_active_direct_count.fetch_sub(1, std::memory_order_relaxed);
+          slot.node_ptr = nullptr;
+        }
+        break;
+      }
+    }
+  }
+  if (slot_idx < 0) return false;
+  if (store != nullptr && read_handle != nullptr) {
+    store->CancelDirectRead(read_handle);
+  }
+  MarkReadHintEscalated(node);
+  auto fut = active_node->NextChunk();
+  AttachChunkFutureToSlot(slot_idx, &g_chunk_pool[slot_idx], key,
+                          std::move(fut));
+  return true;
+}
+
 std::function<void()> TakePoolCancelByKey(std::uint32_t key) {
   SpinGuard guard(&g_pool_lock);
   if (!g_pending_pool_init) return nullptr;
@@ -223,6 +505,91 @@ void EncodeErrorBytes(const absl::Status& status, std::string* out) {
   } else {
     *out = std::string(status.message());
   }
+}
+
+void AttachChunkFutureToSlot(
+    int slot_idx, ChunkWaitSlot* slot, std::uint32_t key,
+    a11::Future<std::optional<a11::data::Chunk>> fut) {
+  {
+    SpinGuard guard(&slot->lock);
+    slot->fut = fut;
+    slot->direct_mode = false;
+    slot->node_ptr = nullptr;
+    slot->node.reset();
+    slot->store.reset();
+    slot->read_handle.reset();
+  }
+  fut.OnReady([slot_idx, slot, key](
+                  const absl::StatusOr<std::optional<a11::data::Chunk>>& res) {
+    bool handled_inline = false;
+    {
+      SpinGuard guard(&slot->lock);
+      if (slot->installing) {
+        slot->has_inline = true;
+        slot->inline_done.key = key;
+        if (res.ok()) {
+          slot->inline_done.code = 0;
+          if (res->has_value()) {
+            slot->inline_done.ready = 1;
+            EncodeChunkFast(**res, &slot->inline_done.bytes);
+          } else {
+            slot->inline_done.ready = 0;
+          }
+        } else {
+          slot->inline_done.code =
+              static_cast<std::int32_t>(res.status().code());
+          slot->inline_done.ready = 1;
+          EncodeErrorBytes(res.status(), &slot->inline_done.bytes);
+        }
+        handled_inline = true;
+      }
+    }
+    if (handled_inline) return;
+    ReleaseChunkWaitSlot(slot_idx);
+    if (emscripten_is_main_runtime_thread()) {
+      std::string stack_buf;
+      const bool use_static = !g_inline_done_busy;
+      if (use_static) g_inline_done_busy = true;
+      std::string* target = use_static ? &g_inline_done_buf : &stack_buf;
+      target->clear();
+      std::int32_t code = 0;
+      std::uint32_t ready = 1;
+      if (res.ok()) {
+        if (res->has_value()) {
+          EncodeChunkFast(**res, target);
+        } else {
+          ready = 0;
+        }
+      } else {
+        code = static_cast<std::int32_t>(res.status().code());
+        EncodeErrorBytes(res.status(), target);
+      }
+      a11_wasm_call_bin_done(key, code, ready, target->data(), target->size());
+      if (use_static) g_inline_done_busy = false;
+    } else {
+      PendingDone item;
+      item.key = key;
+      if (res.ok()) {
+        item.code = 0;
+        if (res->has_value()) {
+          item.ready = 1;
+          EncodeChunkFast(**res, &item.bytes);
+        } else {
+          item.ready = 0;
+        }
+      } else {
+        item.code = static_cast<std::int32_t>(res.status().code());
+        item.ready = 1;
+        EncodeErrorBytes(res.status(), &item.bytes);
+      }
+      {
+        SpinGuard guard(&g_done_queue_lock);
+        g_done_queue.push_back(std::move(item));
+        g_has_pending_done.store(true, std::memory_order_release);
+      }
+      a11::wasm::NotifyMainDrain();
+    }
+  });
 }
 
 std::int32_t ReturnPendingDoneInline(PendingDone* done) {
@@ -344,11 +711,7 @@ std::int32_t ResolveOrAttach(
           code = static_cast<std::int32_t>(res.status().code());
           EncodeErrorBytes(res.status(), target);
         }
-        // clang-format off
-        EM_ASM({
-          (Module.__a11WasmBinDone ?? globalThis.__a11WasmBinDone)?.($0, $1, $2, $3, $4);
-        }, key, code, ready, target->data(), target->size());
-        // clang-format on
+        a11_wasm_call_bin_done(key, code, ready, target->data(), target->size());
         if (use_static) g_inline_done_busy = false;
       } else {
         PendingDone item;
@@ -440,11 +803,7 @@ std::int32_t ResolveOrAttach(
         code = static_cast<std::int32_t>(res.status().code());
         EncodeErrorBytes(res.status(), target);
       }
-      // clang-format off
-      EM_ASM({
-        (Module.__a11WasmBinDone ?? globalThis.__a11WasmBinDone)?.($0, $1, $2, $3, $4);
-      }, st->key, code, ready, target->data(), target->size());
-      // clang-format on
+      a11_wasm_call_bin_done(st->key, code, ready, target->data(), target->size());
       if (use_static) g_inline_done_busy = false;
     } else {
       PendingDone item;
@@ -478,10 +837,10 @@ std::int32_t ResolveOrAttach(
   return -1;
 }
 
-std::uint32_t AllocNodeHandleLocked(
+std::uint32_t AllocNodeHandle(
     a11::wasm::NativeGraph* graph,
-    std::shared_ptr<a11::nodes::AsyncNode> node)
-    ABSL_EXCLUSIVE_LOCKS_REQUIRED(graph->mu) {
+    std::shared_ptr<a11::nodes::AsyncNode> node) {
+  SpinGuard guard(&graph->node_handles_lock);
   if (!graph->free_node_handles.empty()) {
     const std::uint32_t idx = graph->free_node_handles.back();
     graph->free_node_handles.pop_back();
@@ -497,22 +856,56 @@ void ReleaseActionHandlesLocked(a11::wasm::NativeGraph* graph,
     ABSL_EXCLUSIVE_LOCKS_REQUIRED(graph->mu) {
   const auto it = graph->action_node_handles.find(action_id);
   if (it == graph->action_node_handles.end()) return;
-  for (const std::uint32_t h : it->second) {
-    if (h > 0 && h <= graph->node_handles.size()) {
-      graph->node_handles[h - 1].reset();
-      graph->free_node_handles.push_back(h);
+  {
+    SpinGuard guard(&graph->node_handles_lock);
+    for (const std::uint32_t h : it->second) {
+      if (h > 0 && h <= graph->node_handles.size()) {
+        if (graph->node_handles[h - 1] != nullptr) {
+          EraseReadHint(graph->node_handles[h - 1].get());
+        }
+        graph->node_handles[h - 1].reset();
+        graph->free_node_handles.push_back(h);
+      }
     }
   }
   graph->action_node_handles.erase(it);
 }
 
+std::uint32_t AllocStoreHandle(
+    a11::wasm::NativeGraph* graph,
+    a11::wasm::TrackedStoreHandle store) {
+  SpinGuard guard(&graph->store_handles_lock);
+  if (!graph->free_store_handles.empty()) {
+    const std::uint32_t idx = graph->free_store_handles.back();
+    graph->free_store_handles.pop_back();
+    graph->store_handles[idx - 1] = std::move(store);
+    return idx;
+  }
+  graph->store_handles.push_back(std::move(store));
+  return static_cast<std::uint32_t>(graph->store_handles.size());
+}
+
+absl::StatusOr<a11::wasm::TrackedStoreHandle> ResolveStoreByHandle(
+    const std::shared_ptr<a11::wasm::NativeGraph>& graph,
+    std::uint32_t handle) {
+  if (graph->importing_snapshot_atomic.load(std::memory_order_acquire)) {
+    return absl::FailedPreconditionError("snapshot import is in progress");
+  }
+  SpinGuard guard(&graph->store_handles_lock);
+  if (handle == 0 || handle > graph->store_handles.size() ||
+      graph->store_handles[handle - 1].store == nullptr) {
+    return absl::NotFoundError("Chunk store handle is unknown");
+  }
+  return graph->store_handles[handle - 1];
+}
+
 absl::StatusOr<std::shared_ptr<a11::nodes::AsyncNode>> ResolveNodeByHandle(
     const std::shared_ptr<a11::wasm::NativeGraph>& graph,
     std::uint32_t handle) {
-  thread::MutexLock lock(&graph->mu);
-  if (graph->importing_snapshot) {
+  if (graph->importing_snapshot_atomic.load(std::memory_order_acquire)) {
     return absl::FailedPreconditionError("snapshot import is in progress");
   }
+  SpinGuard guard(&graph->node_handles_lock);
   if (handle == 0 || handle > graph->node_handles.size() ||
       graph->node_handles[handle - 1] == nullptr) {
     return absl::NotFoundError("Action port owner was released");
@@ -643,9 +1036,411 @@ void EncodeU32(std::string* out, std::uint32_t value) {
   std::memcpy(out->data(), &value, 4);
 }
 
+absl::StatusOr<a11::wasm::TrackedStoreHandle> ResolveStore(
+    const std::shared_ptr<a11::wasm::NativeGraph>& graph,
+    std::string_view store_id, std::string_view scope_id) {
+  if (scope_id.empty()) {
+    bool has_flow = false;
+    {
+      thread::MutexLock lock(&graph->mu);
+      has_flow = !graph->flow_nodes.empty();
+    }
+    if (!has_flow) {
+      return a11::wasm::GetOrCreateTrackedStore(graph->stores, store_id, true);
+    }
+  }
+  ABSL_ASSIGN_OR_RETURN(auto node, ResolveNode(graph, store_id, {}, scope_id));
+  return a11::wasm::TrackedStoreHandle{node->GetChunkStore(), nullptr};
+}
+
+void EncodeFragmentBatchFast(
+    const std::vector<std::optional<a11::data::NodeFragment>>& frags,
+    std::string* out) {
+  // Fast two-pass check: if all items are simple chunks or EOF, size once and
+  // memcpy directly without intermediate Writer appends.
+  size_t total = 4;
+  std::string_view last_id;
+  std::string_view last_mime;
+  bool has_last_id = false;
+  bool has_last_mime = false;
+  bool all_simple = true;
+  for (const auto& opt : frags) {
+    if (!opt.has_value()) {
+      total += 1;
+      continue;
+    }
+    const auto& frag = *opt;
+    if (!std::holds_alternative<a11::data::Chunk>(frag.data)) {
+      all_simple = false;
+      break;
+    }
+    const auto& chunk = std::get<a11::data::Chunk>(frag.data);
+    if (!chunk.metadata.has_value() || chunk.metadata->timestamp.has_value() ||
+        !chunk.metadata->attributes.empty() || !chunk.ref.empty()) {
+      all_simple = false;
+      break;
+    }
+    total += 1;
+    if (!has_last_id || frag.id != last_id) {
+      total += 4 + frag.id.size();
+      last_id = frag.id;
+      has_last_id = true;
+    }
+    if (frag.seq.has_value()) total += 4;
+    if (!has_last_mime || chunk.metadata->mimetype != last_mime) {
+      total += 4 + chunk.metadata->mimetype.size();
+      last_mime = chunk.metadata->mimetype;
+      has_last_mime = true;
+    }
+    if (!chunk.data.empty()) total += 4 + chunk.data.size();
+  }
+  if (all_simple) {
+    out->resize(total);
+    char* dst = out->data();
+    const auto count = static_cast<std::uint32_t>(frags.size());
+    std::memcpy(dst, &count, 4);
+    dst += 4;
+    last_id = {};
+    last_mime = {};
+    has_last_id = false;
+    has_last_mime = false;
+    for (const auto& opt : frags) {
+      if (!opt.has_value()) {
+        *dst++ = 0;
+        continue;
+      }
+      const auto& frag = *opt;
+      const auto& chunk = std::get<a11::data::Chunk>(frag.data);
+      const bool same_id = has_last_id && frag.id == last_id;
+      const bool same_mime =
+          has_last_mime && chunk.metadata->mimetype == last_mime;
+      const bool has_data = !chunk.data.empty();
+      std::uint8_t tag = 2u;
+      if (frag.continued) tag |= 4u;
+      if (frag.seq.has_value()) tag |= 8u;
+      if (same_id) tag |= 16u;
+      if (same_mime) tag |= 32u;
+      if (has_data) tag |= 64u;
+      *dst++ = static_cast<char>(tag);
+      if (!same_id) {
+        const auto sl = static_cast<std::uint32_t>(frag.id.size());
+        std::memcpy(dst, &sl, 4);
+        dst += 4;
+        if (sl > 0) {
+          std::memcpy(dst, frag.id.data(), sl);
+          dst += sl;
+        }
+        last_id = frag.id;
+        has_last_id = true;
+      }
+      if (frag.seq.has_value()) {
+        const std::uint32_t sq = *frag.seq;
+        std::memcpy(dst, &sq, 4);
+        dst += 4;
+      }
+      if (!same_mime) {
+        const auto ml =
+            static_cast<std::uint32_t>(chunk.metadata->mimetype.size());
+        std::memcpy(dst, &ml, 4);
+        dst += 4;
+        if (ml > 0) {
+          std::memcpy(dst, chunk.metadata->mimetype.data(), ml);
+          dst += ml;
+        }
+        last_mime = chunk.metadata->mimetype;
+        has_last_mime = true;
+      }
+      if (has_data) {
+        const auto dl = static_cast<std::uint32_t>(chunk.data.size());
+        std::memcpy(dst, &dl, 4);
+        dst += 4;
+        std::memcpy(dst, chunk.data.data(), dl);
+        dst += dl;
+      }
+    }
+    return;
+  }
+  out->clear();
+  out->reserve(frags.size() * 80 + 32);
+  a11::wasm::bin::Writer w(out);
+  w.WriteU32(static_cast<std::uint32_t>(frags.size()));
+  last_id = {};
+  last_mime = {};
+  has_last_id = false;
+  has_last_mime = false;
+  for (const auto& opt : frags) {
+    if (!opt.has_value()) {
+      w.WriteU8(0);
+      continue;
+    }
+    const auto& frag = *opt;
+    const bool same_id = has_last_id && frag.id == last_id;
+    if (std::holds_alternative<a11::data::Chunk>(frag.data)) {
+      const auto& chunk = std::get<a11::data::Chunk>(frag.data);
+      const bool simple = chunk.metadata.has_value() &&
+                          !chunk.metadata->timestamp.has_value() &&
+                          chunk.metadata->attributes.empty() &&
+                          chunk.ref.empty();
+      if (simple) {
+        const bool same_mime =
+            has_last_mime && chunk.metadata->mimetype == last_mime;
+        const bool has_data = !chunk.data.empty();
+        std::uint8_t tag = 2u;
+        if (frag.continued) tag |= 4u;
+        if (frag.seq.has_value()) tag |= 8u;
+        if (same_id) tag |= 16u;
+        if (same_mime) tag |= 32u;
+        if (has_data) tag |= 64u;
+        w.WriteU8(tag);
+        if (!same_id) {
+          w.WriteBytes(frag.id);
+          last_id = frag.id;
+          has_last_id = true;
+        }
+        if (frag.seq.has_value()) w.WriteU32(*frag.seq);
+        if (!same_mime) {
+          w.WriteBytes(chunk.metadata->mimetype);
+          last_mime = chunk.metadata->mimetype;
+          has_last_mime = true;
+        }
+        if (has_data) w.WriteBytes(chunk.data);
+        continue;
+      }
+    }
+    w.WriteU8(1);
+    a11::wasm::bin::WriteNodeFragment(&w, frag);
+    last_id = frag.id;
+    has_last_id = true;
+  }
+}
+
+std::int32_t ExecStorePutManyBatch(
+    const std::shared_ptr<a11::wasm::NativeGraph>& graph,
+    const std::uint8_t* data, size_t size, std::uint32_t* out_async_key) {
+  a11::wasm::bin::Reader r(data, size);
+  std::uint32_t handle = 0;
+  if (auto s = r.ReadU32(&handle); !s.ok()) return ReturnFastError(s);
+  std::string_view store_id;
+  std::string_view scope_id;
+  absl::StatusOr<a11::wasm::TrackedStoreHandle> store_or;
+  if (handle != 0) {
+    if (auto s = r.ReadBytesView(&store_id); !s.ok()) return ReturnFastError(s);
+    store_or = ResolveStoreByHandle(graph, handle);
+  } else {
+    if (auto s = r.ReadBytesView(&store_id); !s.ok()) return ReturnFastError(s);
+    if (auto s = r.ReadBytesView(&scope_id); !s.ok()) return ReturnFastError(s);
+    store_or = ResolveStore(graph, store_id, scope_id);
+    if (store_or.ok()) {
+      handle = AllocStoreHandle(graph.get(), *store_or);
+    }
+  }
+  if (!store_or.ok()) return ReturnFastError(store_or.status());
+  std::uint32_t count = 0;
+  if (auto s = r.ReadU32(&count); !s.ok()) return ReturnFastError(s);
+  if (store_or->packed != nullptr) {
+    const size_t rem = r.Remaining();
+    if (auto packed_res = store_or->packed->TryPutManyPacked(
+            data + (size - rem), rem, count, &FastOutBuffer());
+        packed_res.has_value()) {
+      if (!packed_res->ok()) return ReturnFastError(*packed_res);
+      *out_async_key = handle;
+      return ReturnFastOk();
+    }
+  }
+  static std::vector<a11::data::NodeFragment> g_batch_frags;
+  g_batch_frags.clear();
+  g_batch_frags.reserve(count);
+  std::string last_mime;
+  for (std::uint32_t i = 0; i < count; ++i) {
+    a11::data::NodeFragment frag;
+    frag.id.assign(store_id.data(), store_id.size());
+    std::uint8_t flags = 0;
+    if (auto s = r.ReadU8(&flags); !s.ok()) return ReturnFastError(s);
+    frag.continued = (flags & 1u) != 0;
+    if ((flags & 2u) != 0) {
+      std::uint32_t seq = 0;
+      if (auto s = r.ReadU32(&seq); !s.ok()) return ReturnFastError(s);
+      frag.seq = seq;
+    }
+    if ((flags & 4u) != 0) {
+      auto ref = a11::wasm::bin::ReadNodeRef(&r);
+      if (!ref.ok()) return ReturnFastError(ref.status());
+      frag.data = std::move(*ref);
+    } else if ((flags & 8u) != 0) {
+      a11::data::Chunk chunk;
+      if ((flags & 16u) != 0) {
+        chunk.metadata = a11::data::ChunkMetadata{};
+        chunk.metadata->mimetype = last_mime;
+      } else {
+        std::string_view mime;
+        if (auto s = r.ReadBytesView(&mime); !s.ok()) return ReturnFastError(s);
+        last_mime.assign(mime.data(), mime.size());
+        chunk.metadata = a11::data::ChunkMetadata{};
+        chunk.metadata->mimetype = last_mime;
+      }
+      if ((flags & 32u) != 0) {
+        std::string_view payload;
+        if (auto s = r.ReadBytesView(&payload); !s.ok()) {
+          return ReturnFastError(s);
+        }
+        chunk.data.assign(payload.data(), payload.size());
+      }
+      frag.data = std::move(chunk);
+    } else {
+      auto chunk = a11::wasm::bin::ReadChunk(&r);
+      if (!chunk.ok()) return ReturnFastError(chunk.status());
+      if (chunk->metadata.has_value()) {
+        last_mime = chunk->metadata->mimetype;
+      }
+      frag.data = std::move(*chunk);
+    }
+    g_batch_frags.push_back(std::move(frag));
+  }
+  auto* store = store_or->store.get();
+  if (auto sync = store->TryPutManySync(&g_batch_frags); sync.has_value()) {
+    if (!sync->ok()) return ReturnFastError(sync->status());
+    *out_async_key = handle;
+    EncodeSeqList(&FastOutBuffer(), **sync);
+    return ReturnFastOk();
+  }
+  std::vector<a11::data::NodeFragment> async_frags(
+      std::make_move_iterator(g_batch_frags.begin()),
+      std::make_move_iterator(g_batch_frags.end()));
+  g_batch_frags.clear();
+  auto fut = store->PutMany(std::move(async_frags));
+  return ResolveOrAttach(
+      graph, std::move(fut), out_async_key,
+      [handle, out_async_key](const std::vector<std::uint32_t>& seqs) {
+        *out_async_key = handle;
+        EncodeSeqList(&FastOutBuffer(), seqs);
+        return ReturnFastOk();
+      },
+      [](const std::vector<std::uint32_t>& seqs, std::string* out) {
+        EncodeSeqList(out, seqs);
+        return true;
+      });
+}
+
+std::int32_t ExecStoreNextBatch(
+    const std::shared_ptr<a11::wasm::NativeGraph>& graph,
+    const std::uint8_t* data, size_t size, std::uint32_t* out_async_key) {
+  a11::wasm::bin::Reader r(data, size);
+  std::uint32_t handle = 0;
+  if (auto s = r.ReadU32(&handle); !s.ok()) return ReturnFastError(s);
+  absl::StatusOr<a11::wasm::TrackedStoreHandle> store_or;
+  if (handle != 0) {
+    store_or = ResolveStoreByHandle(graph, handle);
+  } else {
+    std::string_view store_id;
+    std::string_view scope_id;
+    if (auto s = r.ReadBytesView(&store_id); !s.ok()) return ReturnFastError(s);
+    if (auto s = r.ReadBytesView(&scope_id); !s.ok()) return ReturnFastError(s);
+    store_or = ResolveStore(graph, store_id, scope_id);
+    if (store_or.ok()) {
+      handle = AllocStoreHandle(graph.get(), *store_or);
+    }
+  }
+  if (!store_or.ok()) return ReturnFastError(store_or.status());
+  std::uint32_t limit = 0;
+  std::uint8_t has_deadline = 0;
+  double deadline_ms = 0;
+  if (auto s = r.ReadU32(&limit); !s.ok()) return ReturnFastError(s);
+  if (limit == 0) {
+    return ReturnFastError(
+        absl::InvalidArgumentError("limit must be positive"));
+  }
+  if (auto s = r.ReadU8(&has_deadline); !s.ok()) return ReturnFastError(s);
+  absl::Time deadline = absl::InfiniteFuture();
+  if (has_deadline != 0) {
+    if (auto s = r.ReadF64(&deadline_ms); !s.ok()) return ReturnFastError(s);
+    deadline = absl::FromUnixMillis(static_cast<std::int64_t>(deadline_ms));
+  }
+  if (store_or->packed != nullptr) {
+    if (auto packed_res =
+            store_or->packed->TryNextPacked(limit, &FastOutBuffer());
+        packed_res.has_value()) {
+      if (!packed_res->ok()) return ReturnFastError(*packed_res);
+      *out_async_key = handle;
+      return ReturnFastOk();
+    }
+  }
+  auto fut = store_or->store->Next(deadline, limit);
+  return ResolveOrAttach(
+      graph, std::move(fut), out_async_key,
+      [handle, out_async_key](
+          const std::vector<std::optional<a11::data::NodeFragment>>& frags) {
+        *out_async_key = handle;
+        EncodeFragmentBatchFast(frags, &FastOutBuffer());
+        return ReturnFastOk();
+      },
+      [](const std::vector<std::optional<a11::data::NodeFragment>>& frags,
+         std::string* out) {
+        EncodeFragmentBatchFast(frags, out);
+        return true;
+      });
+}
+
 }  // namespace
 
 namespace a11::wasm {
+
+void CancelFastDirectRead(const nodes::AsyncNode* node, bool is_reset) {
+  if (node == nullptr) return;
+  if (g_active_direct_count.load(std::memory_order_relaxed) == 0) {
+    if (is_reset) EraseReadHint(node);
+    return;
+  }
+  std::shared_ptr<stores::ChunkStore> store;
+  std::shared_ptr<void> read_handle;
+  std::uint32_t key = 0;
+  int release_idx = -1;
+  {
+    SpinGuard guard(&g_chunk_pool_lock);
+    if (g_chunk_pool_init) {
+      for (size_t i = 0; i < g_chunk_high_water; ++i) {
+        ChunkWaitSlot& slot = g_chunk_pool[i];
+        if (slot.in_use && slot.direct_mode && slot.node_ptr == node) {
+          if (!slot.claimed.exchange(true, std::memory_order_acq_rel)) {
+            SpinGuard sl(&slot.lock);
+            store = std::move(slot.store);
+            read_handle = std::move(slot.read_handle);
+            key = slot.key;
+            release_idx = static_cast<int>(i);
+          }
+          break;
+        }
+      }
+    }
+  }
+  if (release_idx >= 0) {
+    ReleaseChunkWaitSlot(release_idx);
+    if (store != nullptr && read_handle != nullptr) {
+      store->CancelDirectRead(read_handle);
+    }
+    const absl::Status cancelled =
+        absl::CancelledError("ChunkStoreReader Next was cancelled");
+    std::string err_bytes;
+    EncodeErrorBytes(cancelled, &err_bytes);
+    DeliverChunkBinDone(key, static_cast<std::int32_t>(cancelled.code()), 1,
+                        std::move(err_bytes));
+  }
+  if (is_reset) {
+    EraseReadHint(node);
+  }
+}
+
+void ClearFastStoreHandles(NativeGraph* graph) {
+  if (graph == nullptr) return;
+  {
+    SpinGuard guard(&graph->store_handles_lock);
+    graph->store_handles.clear();
+    graph->free_store_handles.clear();
+  }
+  {
+    SpinGuard guard(&g_hint_lock);
+    g_fast_hints.clear();
+  }
+}
 
 void NotifyMainDrain() {
   if (g_use_futex_drain.load(std::memory_order_acquire)) {
@@ -676,12 +1471,9 @@ std::int32_t ExecBinImpl(a11::wasm::NativeObjects* state, std::uint32_t op,
   const auto& graph = state->graph;
   const absl::Status init_status = a11::wasm::EnsureGraphInitialized(graph);
   if (!init_status.ok()) return ReturnFastError(init_status);
-  {
-    thread::MutexLock lock(&graph->mu);
-    if (graph->importing_snapshot) {
-      return ReturnFastError(
-          absl::FailedPreconditionError("snapshot import is in progress"));
-    }
+  if (graph->importing_snapshot_atomic.load(std::memory_order_acquire)) {
+    return ReturnFastError(
+        absl::FailedPreconditionError("snapshot import is in progress"));
   }
   a11::wasm::bin::Reader r(data, size);
 
@@ -697,14 +1489,12 @@ std::int32_t ExecBinImpl(a11::wasm::NativeObjects* state, std::uint32_t op,
       if (auto s = r.ReadBytesView(&scope_id); !s.ok()) return ReturnFastError(s);
       auto node = ResolveNode(graph, node_id, owner_action_id, scope_id);
       if (!node.ok()) return ReturnFastError(node.status());
-      std::uint32_t handle = 0;
-      {
+      const std::uint32_t handle =
+          AllocNodeHandle(graph.get(), std::move(*node));
+      if (!owner_action_id.empty()) {
         thread::MutexLock lock(&graph->mu);
-        handle = AllocNodeHandleLocked(graph.get(), std::move(*node));
-        if (!owner_action_id.empty()) {
-          graph->action_node_handles[std::string(owner_action_id)].push_back(
-              handle);
-        }
+        graph->action_node_handles[std::string(owner_action_id)].push_back(
+            handle);
       }
       EncodeU32(&FastOutBuffer(), handle);
       return ReturnFastOk();
@@ -751,95 +1541,8 @@ std::int32_t ExecBinImpl(a11::wasm::NativeObjects* state, std::uint32_t op,
           });
     }
 
-    case kOpStorePutManyBatch: {
-      std::uint32_t handle = 0;
-      if (auto s = r.ReadU32(&handle); !s.ok()) return ReturnFastError(s);
-      std::string_view node_id;
-      std::string_view scope_id;
-      absl::StatusOr<std::shared_ptr<a11::nodes::AsyncNode>> node;
-      if (handle != 0) {
-        if (auto s = r.ReadBytesView(&node_id); !s.ok()) return ReturnFastError(s);
-        node = ResolveNodeByHandle(graph, handle);
-      } else {
-        if (auto s = r.ReadBytesView(&node_id); !s.ok()) return ReturnFastError(s);
-        if (auto s = r.ReadBytesView(&scope_id); !s.ok()) return ReturnFastError(s);
-        node = ResolveNode(graph, node_id, {}, scope_id);
-      }
-      if (!node.ok()) return ReturnFastError(node.status());
-      std::uint32_t count = 0;
-      if (auto s = r.ReadU32(&count); !s.ok()) return ReturnFastError(s);
-      static std::vector<a11::data::NodeFragment> g_batch_frags;
-      g_batch_frags.clear();
-      g_batch_frags.reserve(count);
-      std::string last_mime;
-      for (std::uint32_t i = 0; i < count; ++i) {
-        a11::data::NodeFragment frag;
-        frag.id.assign(node_id.data(), node_id.size());
-        std::uint8_t flags = 0;
-        if (auto s = r.ReadU8(&flags); !s.ok()) return ReturnFastError(s);
-        frag.continued = (flags & 1u) != 0;
-        if ((flags & 2u) != 0) {
-          std::uint32_t seq = 0;
-          if (auto s = r.ReadU32(&seq); !s.ok()) return ReturnFastError(s);
-          frag.seq = seq;
-        }
-        if ((flags & 4u) != 0) {
-          auto ref = a11::wasm::bin::ReadNodeRef(&r);
-          if (!ref.ok()) return ReturnFastError(ref.status());
-          frag.data = std::move(*ref);
-        } else if ((flags & 8u) != 0) {
-          // Simple chunk fast layout: bit 4 = same mime, bit 5 = has data.
-          a11::data::Chunk chunk;
-          if ((flags & 16u) != 0) {
-            chunk.metadata = a11::data::ChunkMetadata{};
-            chunk.metadata->mimetype = last_mime;
-          } else {
-            std::string_view mime;
-            if (auto s = r.ReadBytesView(&mime); !s.ok()) return ReturnFastError(s);
-            last_mime.assign(mime.data(), mime.size());
-            chunk.metadata = a11::data::ChunkMetadata{};
-            chunk.metadata->mimetype = last_mime;
-          }
-          if ((flags & 32u) != 0) {
-            std::string_view payload;
-            if (auto s = r.ReadBytesView(&payload); !s.ok()) {
-              return ReturnFastError(s);
-            }
-            chunk.data.assign(payload.data(), payload.size());
-          }
-          frag.data = std::move(chunk);
-        } else {
-          auto chunk = a11::wasm::bin::ReadChunk(&r);
-          if (!chunk.ok()) return ReturnFastError(chunk.status());
-          if (chunk->metadata.has_value()) {
-            last_mime = chunk->metadata->mimetype;
-          }
-          frag.data = std::move(*chunk);
-        }
-        g_batch_frags.push_back(std::move(frag));
-      }
-      auto* store = (*node)->GetChunkStore().get();
-      if (auto sync = store->TryPutManySync(&g_batch_frags); sync.has_value()) {
-        if (!sync->ok()) return ReturnFastError(sync->status());
-        EncodeSeqList(&FastOutBuffer(), **sync);
-        return ReturnFastOk();
-      }
-      std::vector<a11::data::NodeFragment> async_frags(
-          std::make_move_iterator(g_batch_frags.begin()),
-          std::make_move_iterator(g_batch_frags.end()));
-      g_batch_frags.clear();
-      auto fut = store->PutMany(std::move(async_frags));
-      return ResolveOrAttach(
-          graph, std::move(fut), out_async_key,
-          [](const std::vector<std::uint32_t>& seqs) {
-            EncodeSeqList(&FastOutBuffer(), seqs);
-            return ReturnFastOk();
-          },
-          [](const std::vector<std::uint32_t>& seqs, std::string* out) {
-            EncodeSeqList(out, seqs);
-            return true;
-          });
-    }
+    case kOpStorePutManyBatch:
+      return ExecStorePutManyBatch(graph, data, size, out_async_key);
 
     case kOpStoreNext: {
       std::uint32_t handle = 0;
@@ -853,6 +1556,9 @@ std::int32_t ExecBinImpl(a11::wasm::NativeObjects* state, std::uint32_t op,
         if (auto s = r.ReadBytesView(&node_id); !s.ok()) return ReturnFastError(s);
         if (auto s = r.ReadBytesView(&scope_id); !s.ok()) return ReturnFastError(s);
         node = ResolveNode(graph, node_id, {}, scope_id);
+        if (node.ok()) {
+          handle = AllocNodeHandle(graph.get(), *node);
+        }
       }
       if (!node.ok()) return ReturnFastError(node.status());
       std::uint32_t limit = 0;
@@ -883,105 +1589,8 @@ std::int32_t ExecBinImpl(a11::wasm::NativeObjects* state, std::uint32_t op,
           });
     }
 
-    case kOpStoreNextBatch: {
-      std::uint32_t handle = 0;
-      if (auto s = r.ReadU32(&handle); !s.ok()) return ReturnFastError(s);
-      absl::StatusOr<std::shared_ptr<a11::nodes::AsyncNode>> node;
-      if (handle != 0) {
-        node = ResolveNodeByHandle(graph, handle);
-      } else {
-        std::string_view node_id;
-        std::string_view scope_id;
-        if (auto s = r.ReadBytesView(&node_id); !s.ok()) return ReturnFastError(s);
-        if (auto s = r.ReadBytesView(&scope_id); !s.ok()) return ReturnFastError(s);
-        node = ResolveNode(graph, node_id, {}, scope_id);
-      }
-      if (!node.ok()) return ReturnFastError(node.status());
-      std::uint32_t limit = 0;
-      std::uint8_t has_deadline = 0;
-      double deadline_ms = 0;
-      if (auto s = r.ReadU32(&limit); !s.ok()) return ReturnFastError(s);
-      if (limit == 0) {
-        return ReturnFastError(
-            absl::InvalidArgumentError("limit must be positive"));
-      }
-      if (auto s = r.ReadU8(&has_deadline); !s.ok()) return ReturnFastError(s);
-      absl::Time deadline = absl::InfiniteFuture();
-      if (has_deadline != 0) {
-        if (auto s = r.ReadF64(&deadline_ms); !s.ok()) return ReturnFastError(s);
-        deadline = absl::FromUnixMillis(static_cast<std::int64_t>(deadline_ms));
-      }
-      auto encode_batch =
-          [](const std::vector<std::optional<a11::data::NodeFragment>>& frags,
-             std::string* out) {
-            out->clear();
-            out->reserve(frags.size() * 80 + 32);
-            a11::wasm::bin::Writer w(out);
-            w.WriteU32(static_cast<std::uint32_t>(frags.size()));
-            std::string_view last_id;
-            std::string_view last_mime;
-            bool has_last_id = false;
-            bool has_last_mime = false;
-            for (const auto& opt : frags) {
-              if (!opt.has_value()) {
-                w.WriteU8(0);
-                continue;
-              }
-              const auto& frag = *opt;
-              const bool same_id = has_last_id && frag.id == last_id;
-              if (std::holds_alternative<a11::data::Chunk>(frag.data)) {
-                const auto& chunk = std::get<a11::data::Chunk>(frag.data);
-                const bool simple =
-                    chunk.metadata.has_value() &&
-                    !chunk.metadata->timestamp.has_value() &&
-                    chunk.metadata->attributes.empty() && chunk.ref.empty();
-                if (simple) {
-                  const bool same_mime =
-                      has_last_mime && chunk.metadata->mimetype == last_mime;
-                  const bool has_data = !chunk.data.empty();
-                  std::uint8_t tag = 2u;  // 2 = simple chunk fragment
-                  if (frag.continued) tag |= 4u;
-                  if (frag.seq.has_value()) tag |= 8u;
-                  if (same_id) tag |= 16u;
-                  if (same_mime) tag |= 32u;
-                  if (has_data) tag |= 64u;
-                  w.WriteU8(tag);
-                  if (!same_id) {
-                    w.WriteBytes(frag.id);
-                    last_id = frag.id;
-                    has_last_id = true;
-                  }
-                  if (frag.seq.has_value()) w.WriteU32(*frag.seq);
-                  if (!same_mime) {
-                    w.WriteBytes(chunk.metadata->mimetype);
-                    last_mime = chunk.metadata->mimetype;
-                    has_last_mime = true;
-                  }
-                  if (has_data) w.WriteBytes(chunk.data);
-                  continue;
-                }
-              }
-              w.WriteU8(1);
-              a11::wasm::bin::WriteNodeFragment(&w, frag);
-              last_id = frag.id;
-              has_last_id = true;
-            }
-          };
-      auto fut = (*node)->GetChunkStore()->Next(deadline, limit);
-      return ResolveOrAttach(
-          graph, std::move(fut), out_async_key,
-          [encode_batch](
-              const std::vector<std::optional<a11::data::NodeFragment>>& frags) {
-            encode_batch(frags, &FastOutBuffer());
-            return ReturnFastOk();
-          },
-          [encode_batch](
-              const std::vector<std::optional<a11::data::NodeFragment>>& frags,
-              std::string* out) {
-            encode_batch(frags, out);
-            return true;
-          });
-    }
+    case kOpStoreNextBatch:
+      return ExecStoreNextBatch(graph, data, size, out_async_key);
 
     case kOpNodePutChunk: {
       std::uint32_t handle = 0;
@@ -1373,7 +1982,7 @@ std::int32_t ExecBinImpl(a11::wasm::NativeObjects* state, std::uint32_t op,
           return ReturnFastError(
               absl::NotFoundError("Action port owner was released"));
         }
-        handle = AllocNodeHandleLocked(graph.get(), *port);
+        handle = AllocNodeHandle(graph.get(), *port);
         graph->action_node_handles[owner_id].push_back(handle);
         graph->action_nodes[owner_id].insert_or_assign(*node_id,
                                                        std::move(*port));
@@ -1642,6 +2251,7 @@ std::int32_t a11_wasm_native_bin_exec(a11::wasm::NativeObjects* state,
                                       std::uint32_t op,
                                       const std::uint8_t* data, size_t size,
                                       std::uint32_t* out_async_key) {
+  a11::wasm::JsFastCallScope fast_scope;
   const std::int32_t rc = ExecBinImpl(state, op, data, size, out_async_key);
   a11_wasm_out_header()->rc = rc;
   return rc;
@@ -1667,11 +2277,64 @@ void a11_wasm_enable_futex_drain(int enabled) {
   g_use_futex_drain.store(enabled != 0, std::memory_order_release);
 }
 
+std::int32_t a11_wasm_store_put_many_fast(a11::wasm::NativeObjects* state,
+                                          const std::uint8_t* data, size_t size,
+                                          std::uint32_t* out_async_key) {
+  a11::wasm::JsFastCallScope fast_scope;
+  if (state == nullptr) {
+    const std::int32_t rc =
+        ReturnFastError(absl::InvalidArgumentError("native state is null"));
+    a11_wasm_out_header()->rc = rc;
+    return rc;
+  }
+  const auto& graph = state->graph;
+  if (!graph->initialized_atomic.load(std::memory_order_acquire)) {
+    a11_wasm_out_header()->rc = -2;
+    return -2;
+  }
+  if (graph->importing_snapshot_atomic.load(std::memory_order_acquire)) {
+    const std::int32_t rc = ReturnFastError(
+        absl::FailedPreconditionError("snapshot import is in progress"));
+    a11_wasm_out_header()->rc = rc;
+    return rc;
+  }
+  const std::int32_t rc = ExecStorePutManyBatch(graph, data, size, out_async_key);
+  a11_wasm_out_header()->rc = rc;
+  return rc;
+}
+
+std::int32_t a11_wasm_store_next_fast(a11::wasm::NativeObjects* state,
+                                      const std::uint8_t* data, size_t size,
+                                      std::uint32_t* out_async_key) {
+  a11::wasm::JsFastCallScope fast_scope;
+  if (state == nullptr) {
+    const std::int32_t rc =
+        ReturnFastError(absl::InvalidArgumentError("native state is null"));
+    a11_wasm_out_header()->rc = rc;
+    return rc;
+  }
+  const auto& graph = state->graph;
+  if (!graph->initialized_atomic.load(std::memory_order_acquire)) {
+    a11_wasm_out_header()->rc = -2;
+    return -2;
+  }
+  if (graph->importing_snapshot_atomic.load(std::memory_order_acquire)) {
+    const std::int32_t rc = ReturnFastError(
+        absl::FailedPreconditionError("snapshot import is in progress"));
+    a11_wasm_out_header()->rc = rc;
+    return rc;
+  }
+  const std::int32_t rc = ExecStoreNextBatch(graph, data, size, out_async_key);
+  a11_wasm_out_header()->rc = rc;
+  return rc;
+}
+
 std::int32_t a11_wasm_node_put_chunk_fast(
     a11::wasm::NativeObjects* state, std::uint32_t handle, std::uint32_t flags,
     std::uint32_t seq, const char* mime_ptr, size_t mime_len,
     const std::uint8_t* data_ptr, size_t data_len,
     std::uint32_t* out_seq_or_key) {
+  a11::wasm::JsFastCallScope fast_scope;
   if (state == nullptr || handle == 0) {
     const std::int32_t rc =
         ReturnFastError(absl::InvalidArgumentError("invalid node handle"));
@@ -1698,7 +2361,11 @@ std::int32_t a11_wasm_node_put_chunk_fast(
   std::optional<std::uint32_t> opt_seq;
   if ((flags & 1u) != 0) opt_seq = seq;
   const bool final_flag = (flags & 2u) != 0;
-  auto fut = (*node)->PutChunk(std::move(chunk), opt_seq, final_flag);
+  a11::data::NodeFragment fragment;
+  fragment.data = std::move(chunk);
+  fragment.seq = opt_seq;
+  fragment.continued = !final_flag;
+  auto fut = (*node)->PutFragmentValidated(std::move(fragment));
   if (const auto* ready = fut.TryGetReady(); ready != nullptr) {
     if (!ready->ok()) {
       const std::int32_t rc = ReturnFastError(ready->status());
@@ -1729,6 +2396,7 @@ std::int32_t a11_wasm_node_put_chunk_fast(
 std::int32_t a11_wasm_node_next_chunk_fast(a11::wasm::NativeObjects* state,
                                            std::uint32_t handle,
                                            std::uint32_t* out_async_key) {
+  a11::wasm::JsFastCallScope fast_scope;
   if (state == nullptr || handle == 0) {
     const std::int32_t rc =
         ReturnFastError(absl::InvalidArgumentError("invalid node handle"));
@@ -1742,24 +2410,202 @@ std::int32_t a11_wasm_node_next_chunk_fast(a11::wasm::NativeObjects* state,
     a11_wasm_out_header()->rc = rc;
     return rc;
   }
+  if (auto sync = (*node)->TryNextChunksSync(1); sync.has_value()) {
+    std::int32_t rc = 0;
+    if (!sync->ok()) {
+      rc = ReturnFastError(sync->status());
+    } else if (sync->value().empty() || !sync->value()[0].has_value()) {
+      rc = ReturnFastNotReady();
+    } else {
+      BumpReadHintSeq(node->get());
+      EncodeChunkFast(*sync->value()[0], &FastOutBuffer());
+      rc = ReturnFastOk();
+    }
+    a11_wasm_out_header()->rc = rc;
+    return rc;
+  }
+
+  // Keep AsyncNode on its direct sync path across consecutive chunks by
+  // waiting on LocalChunkStore::ReadDirect instead of escalating to
+  // ChunkStoreReader + LogicalChunkStoreReader.
+  const FastReadHint hint = GetReadHint(node->get());
+  auto store = (*node)->GetChunkStore();
+  bool can_direct = !hint.escalated && store->SupportsSyncFastPath() &&
+                    store->SupportsDirectRead();
+  if (can_direct) {
+    const auto opts = (*node)->GetReaderOptions();
+    can_direct = opts.ordered && !opts.pop_chunks && opts.offset == 0 &&
+                 !opts.max_chunks_to_read.has_value();
+  }
+  if (can_direct && EscalateActiveDirectWait(node->get())) {
+    can_direct = false;
+  }
+  if (can_direct) {
+    const std::uint32_t key =
+        graph->next_bin_op_key.fetch_add(1, std::memory_order_relaxed);
+    const int slot_idx = AllocDirectChunkWaitSlot(key, *node, store);
+    if (slot_idx >= 0) {
+      ChunkWaitSlot* slot = &g_chunk_pool[slot_idx];
+      auto target_node = *node;
+      std::shared_ptr<void> read_handle = store->ReadDirect(
+          /*ordered=*/true, hint.next_seq,
+          [slot_idx, slot, key,
+           target_node](absl::StatusOr<a11::data::NodeFragment>) {
+            if (slot->claimed.exchange(true, std::memory_order_acq_rel)) {
+              return;
+            }
+            auto ready = target_node->TryNextChunksSync(1);
+            if (!ready.has_value()) {
+              MarkReadHintEscalated(target_node.get());
+              auto fut = target_node->NextChunk();
+              AttachChunkFutureToSlot(slot_idx, slot, key, std::move(fut));
+              return;
+            }
+            const bool is_chunk = ready->ok() && !ready->value().empty() &&
+                                  ready->value()[0].has_value();
+            if (is_chunk) {
+              BumpReadHintSeq(target_node.get());
+            }
+            bool handled_inline = false;
+            {
+              SpinGuard guard(&slot->lock);
+              if (slot->installing) {
+                slot->has_inline = true;
+                slot->inline_done.key = key;
+                if (ready->ok()) {
+                  slot->inline_done.code = 0;
+                  if (is_chunk) {
+                    slot->inline_done.ready = 1;
+                    EncodeChunkFast(*ready->value()[0],
+                                    &slot->inline_done.bytes);
+                  } else {
+                    slot->inline_done.ready = 0;
+                  }
+                } else {
+                  slot->inline_done.code =
+                      static_cast<std::int32_t>(ready->status().code());
+                  slot->inline_done.ready = 1;
+                  EncodeErrorBytes(ready->status(), &slot->inline_done.bytes);
+                }
+                handled_inline = true;
+              }
+            }
+            if (handled_inline) return;
+            ReleaseChunkWaitSlot(slot_idx);
+            if (emscripten_is_main_runtime_thread()) {
+              std::string stack_buf;
+              const bool use_static = !g_inline_done_busy;
+              if (use_static) g_inline_done_busy = true;
+              std::string* target = use_static ? &g_inline_done_buf : &stack_buf;
+              target->clear();
+              std::int32_t code = 0;
+              std::uint32_t rdy = 1;
+              if (ready->ok()) {
+                if (is_chunk) {
+                  EncodeChunkFast(*ready->value()[0], target);
+                } else {
+                  rdy = 0;
+                }
+              } else {
+                code = static_cast<std::int32_t>(ready->status().code());
+                EncodeErrorBytes(ready->status(), target);
+              }
+              a11_wasm_call_bin_done(key, code, rdy, target->data(),
+                                     target->size());
+              if (use_static) g_inline_done_busy = false;
+            } else {
+              std::string bytes;
+              std::int32_t code = 0;
+              std::uint32_t rdy = 1;
+              if (ready->ok()) {
+                if (is_chunk) {
+                  EncodeChunkFast(*ready->value()[0], &bytes);
+                } else {
+                  rdy = 0;
+                }
+              } else {
+                code = static_cast<std::int32_t>(ready->status().code());
+                EncodeErrorBytes(ready->status(), &bytes);
+              }
+              DeliverChunkBinDone(key, code, rdy, std::move(bytes));
+            }
+          });
+      bool has_inline = false;
+      PendingDone inline_copy;
+      {
+        SpinGuard guard(&slot->lock);
+        if (read_handle != nullptr &&
+            !slot->claimed.load(std::memory_order_acquire)) {
+          slot->read_handle = std::move(read_handle);
+        }
+        slot->installing = false;
+        has_inline = slot->has_inline;
+        if (has_inline) {
+          inline_copy = std::move(slot->inline_done);
+        }
+      }
+      if (has_inline) {
+        ReleaseChunkWaitSlot(slot_idx);
+        const std::int32_t rc = ReturnPendingDoneInline(&inline_copy);
+        a11_wasm_out_header()->rc = rc;
+        return rc;
+      }
+      *out_async_key = key;
+      a11_wasm_out_header()->rc = -1;
+      return -1;
+    }
+  }
+
   auto fut = (*node)->NextChunk();
+  if (const auto* ready = fut.TryGetReady(); ready != nullptr) {
+    std::int32_t rc = 0;
+    if (!ready->ok()) {
+      rc = ReturnFastError(ready->status());
+    } else if (!ready->value().has_value()) {
+      rc = ReturnFastNotReady();
+    } else {
+      EncodeChunkFast(ready->value().value(), &FastOutBuffer());
+      rc = ReturnFastOk();
+    }
+    a11_wasm_out_header()->rc = rc;
+    return rc;
+  }
+  const std::uint32_t key =
+      graph->next_bin_op_key.fetch_add(1, std::memory_order_relaxed);
+  const int slot_idx = AllocChunkWaitSlot(key, fut);
+  if (slot_idx >= 0) {
+    ChunkWaitSlot* slot = &g_chunk_pool[slot_idx];
+    AttachChunkFutureToSlot(slot_idx, slot, key, std::move(fut));
+    bool has_inline = false;
+    PendingDone inline_copy;
+    {
+      SpinGuard guard(&slot->lock);
+      slot->installing = false;
+      has_inline = slot->has_inline;
+      if (has_inline) {
+        inline_copy = std::move(slot->inline_done);
+      }
+    }
+    if (has_inline) {
+      ReleaseChunkWaitSlot(slot_idx);
+      const std::int32_t rc = ReturnPendingDoneInline(&inline_copy);
+      a11_wasm_out_header()->rc = rc;
+      return rc;
+    }
+    *out_async_key = key;
+    a11_wasm_out_header()->rc = -1;
+    return -1;
+  }
   const std::int32_t rc = ResolveOrAttach(
       graph, std::move(fut), out_async_key,
       [](const std::optional<a11::data::Chunk>& chunk) {
         if (!chunk.has_value()) return ReturnFastNotReady();
-        auto& out = FastOutBuffer();
-        out.clear();
-        out.reserve(chunk->data.size() + 64);
-        a11::wasm::bin::Writer w(&out);
-        a11::wasm::bin::WriteChunk(&w, *chunk);
+        EncodeChunkFast(*chunk, &FastOutBuffer());
         return ReturnFastOk();
       },
       [](const std::optional<a11::data::Chunk>& chunk, std::string* out) {
         if (!chunk.has_value()) return false;
-        out->clear();
-        out->reserve(chunk->data.size() + 64);
-        a11::wasm::bin::Writer w(out);
-        a11::wasm::bin::WriteChunk(&w, *chunk);
+        EncodeChunkFast(*chunk, out);
         return true;
       });
   a11_wasm_out_header()->rc = rc;
@@ -1769,6 +2615,7 @@ std::int32_t a11_wasm_node_next_chunk_fast(a11::wasm::NativeObjects* state,
 void a11_wasm_native_bin_cancel(a11::wasm::NativeObjects* state,
                                 std::uint32_t key) {
   if (state == nullptr) return;
+  if (CancelChunkWaitByKey(key)) return;
   std::function<void()> cancel = TakePoolCancelByKey(key);
   if (!cancel) {
     thread::MutexLock lock(&state->graph->mu);
@@ -1785,6 +2632,7 @@ std::int32_t a11_wasm_channel_emit_message(a11::wasm::NativeObjects* state,
                                            const char* id_data, size_t id_size,
                                            const std::uint8_t* data,
                                            size_t size) {
+  a11::wasm::JsFastCallScope fast_scope;
   if (state == nullptr) return static_cast<std::int32_t>(absl::StatusCode::kInvalidArgument);
   std::shared_ptr<a11::wasm::HostBinaryChannel> channel;
   {

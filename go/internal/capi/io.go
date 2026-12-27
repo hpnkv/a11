@@ -31,8 +31,14 @@ package capi
 #cgo nocallback a11_buffer_builder_init
 #cgo noescape a11_go_buffer_builder_append
 #cgo nocallback a11_go_buffer_builder_append
-#cgo noescape a11_go_buffer_builder_append_many
-#cgo nocallback a11_go_buffer_builder_append_many
+#cgo noescape a11_go_buffer_builder_append_flat
+#cgo nocallback a11_go_buffer_builder_append_flat
+#cgo noescape a11_buffer_builder_append_buffer
+#cgo nocallback a11_buffer_builder_append_buffer
+#cgo noescape a11_buffer_builder_reserve
+#cgo nocallback a11_buffer_builder_reserve
+#cgo noescape a11_buffer_builder_advance
+#cgo nocallback a11_buffer_builder_advance
 #cgo noescape a11_buffer_builder_commit
 #cgo nocallback a11_buffer_builder_commit
 #cgo noescape a11_go_buffer_builder_commit_slice_copy_to
@@ -287,6 +293,22 @@ func (bb *BufferBuilder) Append(data []byte) StatusData {
 	return st
 }
 
+func (bb *BufferBuilder) AppendChunks(flatData []byte, lengths []int32) StatusData {
+	if len(lengths) == 0 {
+		return StatusData{Code: CodeOK}
+	}
+	if bb.closed.Load() || bb.ptr == nil {
+		return closedStatus("buffer builder")
+	}
+	dp, dl := bytesPtr(flatData)
+	st := statusFromC(C.a11_go_buffer_builder_append_flat(
+		bb.ptr, dp, dl, (*C.int32_t)(unsafe.Pointer(&lengths[0])), C.size_t(len(lengths)),
+	))
+	runtime.KeepAlive(flatData)
+	runtime.KeepAlive(lengths)
+	return st
+}
+
 func (bb *BufferBuilder) AppendMany(slices [][]byte) StatusData {
 	if len(slices) == 0 {
 		return StatusData{Code: CodeOK}
@@ -298,27 +320,105 @@ func (bb *BufferBuilder) AppendMany(slices [][]byte) StatusData {
 		return closedStatus("buffer builder")
 	}
 
-	sc := batchPackPool.Get().(*batchPackScratch)
-	sc.dataBuf = sc.dataBuf[:0]
-	n := len(slices)
-	if cap(sc.dataOffs) < n {
-		sc.dataOffs = make([]uint64, n)
-		sc.dataLens = make([]uint64, n)
-	} else {
-		sc.dataOffs = sc.dataOffs[:n]
-		sc.dataLens = sc.dataLens[:n]
-	}
+	// Fast path: when all non-empty slices lie contiguously within slices[0]'s
+	// backing array, pass one flat view + lengths in a single cgo crossing.
+	firstIdx := -1
 	for i, s := range slices {
-		sc.dataOffs[i] = uint64(len(sc.dataBuf))
-		sc.dataLens[i] = uint64(len(s))
+		if len(s) > 0 {
+			firstIdx = i
+			break
+		}
+	}
+	if firstIdx < 0 {
+		return StatusData{Code: CodeOK}
+	}
+	first := slices[firstIdx]
+	base := unsafe.Pointer(&first[0])
+	baseCap := cap(first)
+	off := len(first)
+	contiguous := true
+	for i := firstIdx + 1; i < len(slices); i++ {
+		ln := len(slices[i])
+		if ln == 0 {
+			continue
+		}
+		if off+ln > baseCap || unsafe.Pointer(&slices[i][0]) != unsafe.Add(base, off) {
+			contiguous = false
+			break
+		}
+		off += ln
+	}
+	if contiguous {
+		var stackLens [64]int32
+		var lens []int32
+		if len(slices) <= len(stackLens) {
+			lens = stackLens[:len(slices)]
+		} else {
+			lens = make([]int32, len(slices))
+		}
+		n := 0
+		for i := firstIdx; i < len(slices); i++ {
+			if len(slices[i]) > 0 {
+				lens[n] = int32(len(slices[i]))
+				n++
+			}
+		}
+		st := statusFromC(C.a11_go_buffer_builder_append_flat(
+			bb.ptr, (*C.uint8_t)(base), C.size_t(off),
+			(*C.int32_t)(unsafe.Pointer(&lens[0])), C.size_t(n),
+		))
+		runtime.KeepAlive(first)
+		runtime.KeepAlive(lens)
+		return st
+	}
+
+	// General path: append large slices directly and pack small ones.
+	const packThreshold = 512
+	var sc *batchPackScratch
+	for _, s := range slices {
+		if len(s) == 0 {
+			continue
+		}
+		if len(s) >= packThreshold {
+			if sc != nil && len(sc.dataBuf) > 0 {
+				st := statusFromC(C.a11_go_buffer_builder_append(
+					bb.ptr, u8SlicePtr(sc.dataBuf), C.size_t(len(sc.dataBuf)),
+				))
+				sc.dataBuf = sc.dataBuf[:0]
+				if !st.IsOK() {
+					if cap(sc.dataBuf) <= 1<<20 && cap(sc.dataOffs) <= 4096 {
+						batchPackPool.Put(sc)
+					}
+					return st
+				}
+			}
+			dp, dl := bytesPtr(s)
+			st := statusFromC(C.a11_go_buffer_builder_append(bb.ptr, dp, dl))
+			runtime.KeepAlive(s)
+			if !st.IsOK() {
+				if sc != nil && cap(sc.dataBuf) <= 1<<20 && cap(sc.dataOffs) <= 4096 {
+					batchPackPool.Put(sc)
+				}
+				return st
+			}
+			continue
+		}
+		if sc == nil {
+			sc = batchPackPool.Get().(*batchPackScratch)
+			sc.dataBuf = sc.dataBuf[:0]
+		}
 		sc.dataBuf = append(sc.dataBuf, s...)
 	}
-	st := statusFromC(C.a11_go_buffer_builder_append_many(
-		bb.ptr, u8SlicePtr(sc.dataBuf), u64SlicePtr(sc.dataOffs), u64SlicePtr(sc.dataLens), C.size_t(n),
-	))
-	runtime.KeepAlive(sc)
-	if cap(sc.dataBuf) <= 1<<20 && cap(sc.dataOffs) <= 4096 {
-		batchPackPool.Put(sc)
+	var st StatusData
+	if sc != nil {
+		if len(sc.dataBuf) > 0 {
+			st = statusFromC(C.a11_go_buffer_builder_append(
+				bb.ptr, u8SlicePtr(sc.dataBuf), C.size_t(len(sc.dataBuf)),
+			))
+		}
+		if cap(sc.dataBuf) <= 1<<20 && cap(sc.dataOffs) <= 4096 {
+			batchPackPool.Put(sc)
+		}
 	}
 	return st
 }

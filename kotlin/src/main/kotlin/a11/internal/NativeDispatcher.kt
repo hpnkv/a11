@@ -46,6 +46,16 @@ internal data class CompletedEvent(
     val present: Boolean,
 )
 
+internal fun interface OpWaiter {
+    fun onComplete(
+        resultKind: Long,
+        errorHandle: Long,
+        scalarI64: Long,
+        handle: Long,
+        present: Boolean,
+    )
+}
+
 internal fun interface HostInvocationDispatcher {
     fun dispatch(invocationHandle: Long)
 }
@@ -63,10 +73,11 @@ internal fun interface HostCallbackDispatcher {
  */
 internal object NativeDispatcher {
     private val nextToken = AtomicLong(1L)
-    private val waiters = ConcurrentHashMap<Long, (CompletedEvent) -> Unit>()
+    private val waiters = ConcurrentHashMap<Long, OpWaiter>()
     private val handlers = ConcurrentHashMap<Long, HostInvocationDispatcher>()
     private val callbacks = ConcurrentHashMap<Long, HostCallbackDispatcher>()
     private val scratchOutTls = ThreadLocal.withInitial { LongArray(4) }
+    private val scratchHandlesTls = ThreadLocal.withInitial { LongArray(64) }
 
     val defaultCallbackScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
@@ -84,7 +95,10 @@ internal object NativeDispatcher {
         get() = queueHandle
 
     /** Returns a per-thread 4-element scratch array for zero-allocation native `*Start` calls. */
-    fun scratchOut(): LongArray = scratchOutTls.get()
+    fun scratchOut(): LongArray = scratchOutTls.get()!!
+
+    /** Returns a per-thread 64-element scratch handle array for batched chunk ops. */
+    fun scratchHandles(): LongArray = scratchHandlesTls.get()!!
 
     fun allocateHandlerToken(dispatcher: HostInvocationDispatcher): Long {
         val token = nextToken.getAndIncrement()
@@ -130,12 +144,10 @@ internal object NativeDispatcher {
                 when (kind) {
                     NativeApi.EVENT_OP_COMPLETE -> {
                         val cb = waiters.remove(token)
-                        val ev =
-                            CompletedEvent(resultKind, errorHandle, scalarI64, evHandle, present)
                         if (cb != null) {
-                            cb(ev)
+                            cb.onComplete(resultKind, errorHandle, scalarI64, evHandle, present)
                         } else {
-                            releaseUnclaimed(ev)
+                            releaseUnclaimedRaw(resultKind, errorHandle, evHandle)
                         }
                     }
                     NativeApi.EVENT_HANDLER_INVOKE -> {
@@ -170,17 +182,20 @@ internal object NativeDispatcher {
         }
     }
 
-    fun releaseUnclaimed(ev: CompletedEvent) {
-        if (ev.errorHandle != 0L) NativeApi.statusRelease(ev.errorHandle)
-        if (ev.handle != 0L) {
-            when (ev.resultKind) {
-                NativeApi.RESULT_OPTIONAL_HANDLE -> NativeApi.chunkRelease(ev.handle)
-                NativeApi.RESULT_STATUS_VALUE -> NativeApi.statusRelease(ev.handle)
-                NativeApi.RESULT_SEMAPHORE_PERMIT -> NativeApi.semaphorePermitRelease(ev.handle)
-                NativeApi.RESULT_HTTP2_CLIENT -> NativeApi.http2ClientRelease(ev.handle)
+    fun releaseUnclaimedRaw(resultKind: Long, errorHandle: Long, handle: Long) {
+        if (errorHandle != 0L) NativeApi.statusRelease(errorHandle)
+        if (handle != 0L) {
+            when (resultKind) {
+                NativeApi.RESULT_OPTIONAL_HANDLE -> NativeApi.chunkRelease(handle)
+                NativeApi.RESULT_STATUS_VALUE -> NativeApi.statusRelease(handle)
+                NativeApi.RESULT_SEMAPHORE_PERMIT -> NativeApi.semaphorePermitRelease(handle)
+                NativeApi.RESULT_HTTP2_CLIENT -> NativeApi.http2ClientRelease(handle)
             }
         }
     }
+
+    fun releaseUnclaimed(ev: CompletedEvent) =
+        releaseUnclaimedRaw(ev.resultKind, ev.errorHandle, ev.handle)
 
     /**
      * Bridges a pending native op handle to a [CompletableFuture] without blocking in JNI.
@@ -211,17 +226,18 @@ internal object NativeDispatcher {
             }
         }
 
-        waiters[token] = { ev ->
+        waiters[token] = OpWaiter { resultKind, errorHandle, scalarI64, handle, present ->
             try {
-                if (ev.errorHandle != 0L) {
-                    val code = NativeApi.statusCode(ev.errorHandle)
-                    val msg = NativeApi.statusMessage(ev.errorHandle)
-                    NativeApi.statusRelease(ev.errorHandle)
-                    if (ev.handle != 0L) {
-                        releaseUnclaimed(ev.copy(errorHandle = 0L))
+                if (errorHandle != 0L) {
+                    val code = NativeApi.statusCode(errorHandle)
+                    val msg = NativeApi.statusMessage(errorHandle)
+                    NativeApi.statusRelease(errorHandle)
+                    if (handle != 0L) {
+                        releaseUnclaimedRaw(resultKind, 0L, handle)
                     }
                     future.completeExceptionally(A11Exception(code, msg))
                 } else {
+                    val ev = CompletedEvent(resultKind, 0L, scalarI64, handle, present)
                     val value = decode(ev)
                     if (!future.complete(value)) {
                         releaseDecoded(value)
@@ -270,18 +286,19 @@ internal object NativeDispatcher {
         val token = nextToken.getAndIncrement()
         try {
             return suspendCancellableCoroutine { cont: CancellableContinuation<T> ->
-                waiters[token] = { ev ->
-                    if (ev.errorHandle != 0L) {
-                        val code = NativeApi.statusCode(ev.errorHandle)
-                        val msg = NativeApi.statusMessage(ev.errorHandle)
-                        NativeApi.statusRelease(ev.errorHandle)
-                        if (ev.handle != 0L) {
-                            releaseUnclaimed(ev.copy(errorHandle = 0L))
+                waiters[token] = OpWaiter { resultKind, errorHandle, scalarI64, handle, present ->
+                    if (errorHandle != 0L) {
+                        val code = NativeApi.statusCode(errorHandle)
+                        val msg = NativeApi.statusMessage(errorHandle)
+                        NativeApi.statusRelease(errorHandle)
+                        if (handle != 0L) {
+                            releaseUnclaimedRaw(resultKind, 0L, handle)
                         }
                         cont.resumeWithException(A11Exception(code, msg))
                     } else {
+                        val ev = CompletedEvent(resultKind, 0L, scalarI64, handle, present)
                         val value = decode(ev)
-                        cont.resume(value) { _ -> releaseDecoded(value) }
+                        cont.resume(value) { _, v, _ -> releaseDecoded(v) }
                     }
                 }
                 cont.invokeOnCancellation {
@@ -297,8 +314,144 @@ internal object NativeDispatcher {
         }
     }
 
+    private class VoidOpWaiter(
+        private val cont: CancellableContinuation<Unit>,
+        private val token: Long,
+        private val opHandle: Long,
+    ) : OpWaiter, (Throwable?) -> Unit {
+        override fun onComplete(
+            resultKind: Long,
+            errorHandle: Long,
+            scalarI64: Long,
+            handle: Long,
+            present: Boolean,
+        ) {
+            if (errorHandle != 0L) {
+                val code = NativeApi.statusCode(errorHandle)
+                val msg = NativeApi.statusMessage(errorHandle)
+                NativeApi.statusRelease(errorHandle)
+                if (handle != 0L) {
+                    releaseUnclaimedRaw(resultKind, 0L, handle)
+                }
+                cont.resumeWithException(A11Exception(code, msg))
+            } else {
+                cont.resumeWith(Result.success(Unit))
+            }
+        }
+
+        override fun invoke(cause: Throwable?) {
+            waiters.remove(token)
+            NativeApi.opCancel(opHandle)
+        }
+    }
+
     suspend fun awaitVoidOp(opHandle: Long) {
-        awaitOp(opHandle, decode = { Unit })
+        val token = nextToken.getAndIncrement()
+        try {
+            suspendCancellableCoroutine<Unit> { cont ->
+                val w = VoidOpWaiter(cont, token, opHandle)
+                waiters[token] = w
+                cont.invokeOnCancellation(w)
+                NativeApi.opObserve(opHandle, rawHandle, token, 0L)
+            }
+        } finally {
+            NativeApi.opRelease(opHandle)
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private class OptionalChunkWaiter(
+        private val cont: CancellableContinuation<Long>,
+        private val token: Long,
+        private val opHandle: Long,
+    ) : OpWaiter, (Throwable?) -> Unit {
+        override fun onComplete(
+            resultKind: Long,
+            errorHandle: Long,
+            scalarI64: Long,
+            handle: Long,
+            present: Boolean,
+        ) {
+            if (errorHandle != 0L) {
+                val code = NativeApi.statusCode(errorHandle)
+                val msg = NativeApi.statusMessage(errorHandle)
+                NativeApi.statusRelease(errorHandle)
+                if (handle != 0L) {
+                    releaseUnclaimedRaw(resultKind, 0L, handle)
+                }
+                cont.resumeWithException(A11Exception(code, msg))
+            } else {
+                val h = if (present) handle else 0L
+                cont.resume(h) { _, v, _ -> if (v != 0L) NativeApi.chunkRelease(v) }
+            }
+        }
+
+        override fun invoke(cause: Throwable?) {
+            waiters.remove(token)
+            NativeApi.opCancel(opHandle)
+        }
+    }
+
+    /** Awaits an optional chunk op and returns the raw chunk handle, or `0L` on EOF. */
+    suspend fun awaitOptionalChunkHandle(opHandle: Long): Long {
+        val token = nextToken.getAndIncrement()
+        try {
+            return suspendCancellableCoroutine { cont ->
+                val w = OptionalChunkWaiter(cont, token, opHandle)
+                waiters[token] = w
+                cont.invokeOnCancellation(w)
+                NativeApi.opObserve(opHandle, rawHandle, token, 0L)
+            }
+        } finally {
+            NativeApi.opRelease(opHandle)
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private class StatusHandleWaiter(
+        private val cont: CancellableContinuation<Long>,
+        private val token: Long,
+        private val opHandle: Long,
+    ) : OpWaiter, (Throwable?) -> Unit {
+        override fun onComplete(
+            resultKind: Long,
+            errorHandle: Long,
+            scalarI64: Long,
+            handle: Long,
+            present: Boolean,
+        ) {
+            if (errorHandle != 0L) {
+                val code = NativeApi.statusCode(errorHandle)
+                val msg = NativeApi.statusMessage(errorHandle)
+                NativeApi.statusRelease(errorHandle)
+                if (handle != 0L) {
+                    releaseUnclaimedRaw(resultKind, 0L, handle)
+                }
+                cont.resumeWithException(A11Exception(code, msg))
+            } else {
+                cont.resume(handle) { _, v, _ -> if (v != 0L) NativeApi.statusRelease(v) }
+            }
+        }
+
+        override fun invoke(cause: Throwable?) {
+            waiters.remove(token)
+            NativeApi.opCancel(opHandle)
+        }
+    }
+
+    /** Awaits a status-value op and returns the raw status handle (or `0L` for OK). */
+    suspend fun awaitStatusHandle(opHandle: Long): Long {
+        val token = nextToken.getAndIncrement()
+        try {
+            return suspendCancellableCoroutine { cont ->
+                val w = StatusHandleWaiter(cont, token, opHandle)
+                waiters[token] = w
+                cont.invokeOnCancellation(w)
+                NativeApi.opObserve(opHandle, rawHandle, token, 0L)
+            }
+        } finally {
+            NativeApi.opRelease(opHandle)
+        }
     }
 
     @OptIn(DelicateCoroutinesApi::class)
@@ -326,11 +479,7 @@ internal object NativeDispatcher {
                 code = StatusCode.INTERNAL.rawValue
                 msg = t.message ?: t.javaClass.simpleName
             } finally {
-                try {
-                    NativeApi.invocationComplete(invocationHandle, code, msg)
-                } finally {
-                    NativeApi.invocationRelease(invocationHandle)
-                }
+                NativeApi.invocationCompleteAndRelease(invocationHandle, code, msg)
             }
         }
     }

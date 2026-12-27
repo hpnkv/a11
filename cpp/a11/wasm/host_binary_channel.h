@@ -91,6 +91,12 @@ class HostChannelWireStream final : public net::ChannelWireStream,
 };
 
 void NotifyMainDrain();
+void SetInJsFastCall(bool active);
+
+struct JsFastCallScope {
+  JsFastCallScope() { SetInJsFastCall(true); }
+  ~JsFastCallScope() { SetInJsFastCall(false); }
+};
 
 }  // namespace a11::wasm
 

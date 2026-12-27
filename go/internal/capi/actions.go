@@ -15,15 +15,51 @@
 package capi
 
 /*
+#cgo noescape a11_go_action_registry_make_action
+#cgo nocallback a11_go_action_registry_make_action
+#cgo noescape a11_go_action_get_input
+#cgo nocallback a11_go_action_get_input
+#cgo noescape a11_go_action_get_output
+#cgo nocallback a11_go_action_get_output
+#cgo noescape a11_action_run
+#cgo nocallback a11_action_run
+#cgo noescape a11_go_action_call_try
+#cgo nocallback a11_go_action_call_try
+#cgo noescape a11_go_action_wait_for_dispatch_try
+#cgo nocallback a11_go_action_wait_for_dispatch_try
+#cgo noescape a11_go_action_wait_try
+#cgo nocallback a11_go_action_wait_try
+#cgo noescape a11_go_action_wait_for_cleanup_try
+#cgo nocallback a11_go_action_wait_for_cleanup_try
+#cgo noescape a11_action_destroy
+#cgo nocallback a11_action_destroy
 #include <stdlib.h>
 #include "bridge.h"
 */
 import "C"
 
 import (
+	"context"
 	"runtime"
+	"sync"
 	"unsafe"
 )
+
+var actionSlotPool = sync.Pool{
+	New: func() any {
+		return (*C.a11_action_t)(C.calloc(1, C.size_t(unsafe.Sizeof(C.a11_action_t{}))))
+	},
+}
+
+func allocAction() *C.a11_action_t {
+	return actionSlotPool.Get().(*C.a11_action_t)
+}
+
+func recycleAction(ptr *C.a11_action_t) {
+	if ptr != nil {
+		actionSlotPool.Put(ptr)
+	}
+}
 
 type PortSpec struct {
 	Name     string
@@ -159,14 +195,14 @@ func (r *ActionRegistry) MakeAction(name, actionID string, nodeMap *NodeMap, str
 		sessPtr = session.ptr
 	}
 
-	raw := (*C.a11_action_t)(C.calloc(1, C.size_t(unsafe.Sizeof(C.a11_action_t{}))))
+	raw := allocAction()
 	np, nl := strPtr(name)
 	ip, il := strPtr(actionID)
 	st := statusFromC(C.a11_go_action_registry_make_action(r.ptr, np, nl, ip, il, nmPtr, wsPtr, sessPtr, raw))
 	runtime.KeepAlive(name)
 	runtime.KeepAlive(actionID)
 	if !st.IsOK() {
-		C.free(unsafe.Pointer(raw))
+		recycleAction(raw)
 		return nil, st
 	}
 	return &Action{ptr: raw}, StatusData{Code: CodeOK}
@@ -223,7 +259,7 @@ func (a *Action) Input(portName string) (*AsyncNode, StatusData) {
 	st := statusFromC(C.a11_go_action_get_input(a.ptr, pp, pl, raw))
 	runtime.KeepAlive(portName)
 	if !st.IsOK() {
-		C.free(unsafe.Pointer(raw))
+		recycleAsyncNode(raw)
 		return nil, st
 	}
 	return &AsyncNode{ptr: raw}, StatusData{Code: CodeOK}
@@ -239,7 +275,7 @@ func (a *Action) Output(portName string) (*AsyncNode, StatusData) {
 	st := statusFromC(C.a11_go_action_get_output(a.ptr, pp, pl, raw))
 	runtime.KeepAlive(portName)
 	if !st.IsOK() {
-		C.free(unsafe.Pointer(raw))
+		recycleAsyncNode(raw)
 		return nil, st
 	}
 	return &AsyncNode{ptr: raw}, StatusData{Code: CodeOK}
@@ -253,6 +289,25 @@ func (a *Action) Run() StatusData {
 	return statusFromC(C.a11_action_run(a.ptr))
 }
 
+func (a *Action) CallTry(ctx context.Context) (*FutureUnit, StatusData) {
+	if !a.lease.acquire() {
+		return nil, closedStatus("action")
+	}
+	defer a.lease.release()
+	fut := allocFutureUnit()
+	var hasPending C.bool
+	shortWait, acquired := acquireDirectWait(ctx, shortWaitSliceNanos)
+	if acquired {
+		defer releaseDirectWait()
+	}
+	st := statusFromC(C.a11_go_action_call_try(a.ptr, C.int64_t(shortWait), fut, &hasPending))
+	if !bool(hasPending) {
+		recycleFutureUnit(fut)
+		return nil, st
+	}
+	return &FutureUnit{ptr: fut}, st
+}
+
 func (a *Action) Call() (*FutureUnit, StatusData) {
 	if !a.lease.acquire() {
 		return nil, closedStatus("action")
@@ -261,10 +316,30 @@ func (a *Action) Call() (*FutureUnit, StatusData) {
 	fut := allocFutureUnit()
 	st := statusFromC(C.a11_action_call(a.ptr, fut))
 	if !st.IsOK() {
-		C.free(unsafe.Pointer(fut))
+		recycleFutureUnit(fut)
 		return nil, st
 	}
 	return &FutureUnit{ptr: fut}, StatusData{Code: CodeOK}
+}
+
+func (a *Action) WaitForDispatchTry(ctx context.Context) (inner StatusData, pending *FutureStatus, outer StatusData) {
+	if !a.lease.acquire() {
+		return StatusData{}, nil, closedStatus("action")
+	}
+	defer a.lease.release()
+	fut := allocFutureStatus()
+	var cInner C.a11_status_t
+	var hasPending C.bool
+	shortWait, acquired := acquireDirectWait(ctx, shortWaitSliceNanos)
+	if acquired {
+		defer releaseDirectWait()
+	}
+	outerSt := statusFromC(C.a11_go_action_wait_for_dispatch_try(a.ptr, C.int64_t(shortWait), fut, &cInner, &hasPending))
+	if !bool(hasPending) {
+		recycleFutureStatus(fut)
+		return statusFromC(cInner), nil, outerSt
+	}
+	return StatusData{}, &FutureStatus{ptr: fut}, outerSt
 }
 
 func (a *Action) WaitForDispatch() (*FutureStatus, StatusData) {
@@ -275,10 +350,29 @@ func (a *Action) WaitForDispatch() (*FutureStatus, StatusData) {
 	fut := allocFutureStatus()
 	st := statusFromC(C.a11_action_wait_for_dispatch(a.ptr, fut))
 	if !st.IsOK() {
-		C.free(unsafe.Pointer(fut))
+		recycleFutureStatus(fut)
 		return nil, st
 	}
 	return &FutureStatus{ptr: fut}, StatusData{Code: CodeOK}
+}
+
+func (a *Action) WaitTry(ctx context.Context) (*FutureUnit, StatusData) {
+	if !a.lease.acquire() {
+		return nil, closedStatus("action")
+	}
+	defer a.lease.release()
+	fut := allocFutureUnit()
+	var hasPending C.bool
+	shortWait, acquired := acquireDirectWait(ctx, shortWaitSliceNanos)
+	if acquired {
+		defer releaseDirectWait()
+	}
+	st := statusFromC(C.a11_go_action_wait_try(a.ptr, C.int64_t(shortWait), fut, &hasPending))
+	if !bool(hasPending) {
+		recycleFutureUnit(fut)
+		return nil, st
+	}
+	return &FutureUnit{ptr: fut}, st
 }
 
 func (a *Action) Wait() (*FutureUnit, StatusData) {
@@ -289,10 +383,29 @@ func (a *Action) Wait() (*FutureUnit, StatusData) {
 	fut := allocFutureUnit()
 	st := statusFromC(C.a11_action_wait(a.ptr, fut))
 	if !st.IsOK() {
-		C.free(unsafe.Pointer(fut))
+		recycleFutureUnit(fut)
 		return nil, st
 	}
 	return &FutureUnit{ptr: fut}, StatusData{Code: CodeOK}
+}
+
+func (a *Action) WaitForCleanupTry(ctx context.Context) (*FutureUnit, StatusData) {
+	if !a.lease.acquire() {
+		return nil, closedStatus("action")
+	}
+	defer a.lease.release()
+	fut := allocFutureUnit()
+	var hasPending C.bool
+	shortWait, acquired := acquireDirectWait(ctx, shortWaitSliceNanos)
+	if acquired {
+		defer releaseDirectWait()
+	}
+	st := statusFromC(C.a11_go_action_wait_for_cleanup_try(a.ptr, C.int64_t(shortWait), fut, &hasPending))
+	if !bool(hasPending) {
+		recycleFutureUnit(fut)
+		return nil, st
+	}
+	return &FutureUnit{ptr: fut}, st
 }
 
 func (a *Action) WaitForCleanup() (*FutureUnit, StatusData) {
@@ -303,7 +416,7 @@ func (a *Action) WaitForCleanup() (*FutureUnit, StatusData) {
 	fut := allocFutureUnit()
 	st := statusFromC(C.a11_action_wait_for_cleanup(a.ptr, fut))
 	if !st.IsOK() {
-		C.free(unsafe.Pointer(fut))
+		recycleFutureUnit(fut)
 		return nil, st
 	}
 	return &FutureUnit{ptr: fut}, StatusData{Code: CodeOK}
@@ -321,7 +434,7 @@ func (a *Action) Close() {
 	a.lease.closeWith(func() {
 		if a.ptr != nil {
 			C.a11_action_destroy(a.ptr)
-			C.free(unsafe.Pointer(a.ptr))
+			recycleAction(a.ptr)
 			a.ptr = nil
 		}
 	})

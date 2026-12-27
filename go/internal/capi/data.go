@@ -15,6 +15,28 @@
 package capi
 
 /*
+#cgo noescape a11_go_chunk_init
+#cgo nocallback a11_go_chunk_init
+#cgo noescape a11_chunk_clone
+#cgo nocallback a11_chunk_clone
+#cgo noescape a11_go_chunk_data
+#cgo nocallback a11_go_chunk_data
+#cgo noescape a11_go_chunk_mimetype
+#cgo nocallback a11_go_chunk_mimetype
+#cgo noescape a11_chunk_destroy
+#cgo nocallback a11_chunk_destroy
+#cgo noescape a11_chunk_destroy_batch
+#cgo nocallback a11_chunk_destroy_batch
+#cgo noescape a11_future_optional_chunk_is_ready
+#cgo nocallback a11_future_optional_chunk_is_ready
+#cgo noescape a11_future_optional_chunk_try_take
+#cgo nocallback a11_future_optional_chunk_try_take
+#cgo noescape a11_future_optional_chunk_destroy
+#cgo nocallback a11_future_optional_chunk_destroy
+#cgo noescape a11_go_future_opt_chunk_take_and_destroy
+#cgo nocallback a11_go_future_opt_chunk_take_and_destroy
+#cgo noescape a11_go_arm_future_opt_chunk
+#cgo nocallback a11_go_arm_future_opt_chunk
 #include <stdlib.h>
 #include "bridge.h"
 */
@@ -532,6 +554,26 @@ type FutureOptChunk struct {
 	tok     uint64
 }
 
+func (f *FutureOptChunk) detachIfUnarmed() (*C.a11_future_optional_chunk_t, bool) {
+	f.armMu.Lock()
+	if f.readyCh != nil || f.tok != 0 {
+		f.armMu.Unlock()
+		return nil, false
+	}
+	f.lease.mu.Lock()
+	if f.lease.closed || f.ptr == nil {
+		f.lease.mu.Unlock()
+		f.armMu.Unlock()
+		return nil, false
+	}
+	ptr := f.ptr
+	f.ptr = nil
+	f.lease.closed = true
+	f.lease.mu.Unlock()
+	f.armMu.Unlock()
+	return ptr, true
+}
+
 func (f *FutureOptChunk) IsReady() bool {
 	if !f.lease.acquire() {
 		return false
@@ -570,25 +612,25 @@ func (f *FutureOptChunk) AwaitAndClose(ctx context.Context) (*Chunk, bool, Statu
 	if ctx.Err() != nil && !f.IsReady() {
 		return nil, false, contextStatus(ctx), false
 	}
-	if c, has, st, ok := f.tryTakeAndClose(); ok {
+	if c, has, st, ok := f.tryTakeAndClose(false); ok {
 		return c, has, st, true
 	}
 	ch := f.Done()
 	select {
 	case <-ch:
-		if c, has, st, ok := f.tryTakeAndClose(); ok {
+		if c, has, st, ok := f.tryTakeAndClose(true); ok {
 			return c, has, st, true
 		}
 		return nil, false, closedStatus("future"), true
 	case <-ctx.Done():
-		if c, has, st, ok := f.tryTakeAndClose(); ok {
+		if c, has, st, ok := f.tryTakeAndClose(false); ok {
 			return c, has, st, true
 		}
 		return nil, false, contextStatus(ctx), false
 	}
 }
 
-func (f *FutureOptChunk) tryTakeAndClose() (*Chunk, bool, StatusData, bool) {
+func (f *FutureOptChunk) tryTakeAndClose(waiterFired bool) (*Chunk, bool, StatusData, bool) {
 	var raw *C.a11_chunk_t
 	var cSt C.a11_status_t
 	var cHas C.bool
@@ -614,7 +656,7 @@ func (f *FutureOptChunk) tryTakeAndClose() (*Chunk, bool, StatusData, bool) {
 	tok := f.tok
 	f.tok = 0
 	f.armMu.Unlock()
-	if tok != 0 {
+	if tok != 0 && !waiterFired {
 		unregisterWaiter(tok)
 	}
 	resSt := statusFromC(cSt)

@@ -53,24 +53,25 @@ struct SendSpinGuard {
 };
 
 std::atomic<bool> g_fast_binary_channel{false};
-std::atomic<bool> g_has_pending_sends{false};
+alignas(4) std::atomic<std::int32_t> g_has_pending_sends{0};
+bool g_in_js_fast_call = false;
 std::atomic_flag g_send_queue_lock = ATOMIC_FLAG_INIT;
 std::vector<PendingSend> g_send_queue;
 std::string g_packed_sends;
 
 std::int32_t TakePendingSendsPacked() {
-  if (!g_has_pending_sends.load(std::memory_order_acquire)) {
+  if (g_has_pending_sends.load(std::memory_order_acquire) == 0) {
     return ReturnFastNotReady();
   }
   std::vector<PendingSend> batch;
   {
     SendSpinGuard guard(&g_send_queue_lock);
     if (g_send_queue.empty()) {
-      g_has_pending_sends.store(false, std::memory_order_release);
+      g_has_pending_sends.store(0, std::memory_order_release);
       return ReturnFastNotReady();
     }
     batch.swap(g_send_queue);
-    g_has_pending_sends.store(false, std::memory_order_release);
+    g_has_pending_sends.store(0, std::memory_order_release);
   }
   size_t total = 4;
   for (const auto& item : batch) {
@@ -206,10 +207,13 @@ absl::Status HostBinaryChannel::Send(std::string bytes) {
     {
       SendSpinGuard guard(&g_send_queue_lock);
       g_send_queue.push_back(PendingSend{id_, std::move(bytes)});
-      g_has_pending_sends.store(true, std::memory_order_release);
+      g_has_pending_sends.store(1, std::memory_order_release);
     }
-    NotifyMainDrain();
+    if (!on_main || !g_in_js_fast_call) {
+      NotifyMainDrain();
+    }
     if (!on_main) {
+      // Yield once so queued peer/sender fibers can fold adjacent frames.
       thread::SleepFor(absl::ZeroDuration());
     }
     return absl::OkStatus();
@@ -288,13 +292,13 @@ absl::Status HostBinaryChannel::Emit(std::string_view kind,
 }
 
 void HostBinaryChannel::EmitBinaryMessage(std::string packet) {
-  net::internal::BinaryChannelCallbacks callbacks;
+  std::function<void(std::string)> on_message;
   {
     thread::MutexLock lock(&mu_);
-    callbacks = callbacks_;
+    on_message = callbacks_.on_message;
   }
-  if (callbacks.on_message) {
-    callbacks.on_message(std::move(packet));
+  if (on_message) {
+    on_message(std::move(packet));
   }
 }
 
@@ -379,10 +383,18 @@ a11::Task HostChannelWireStream::Accept(net::OnMessage on_message,
                                    WrapOnDone(std::move(on_done)));
 }
 
+void SetInJsFastCall(bool active) {
+  g_in_js_fast_call = active;
+}
+
 }  // namespace a11::wasm
 
 extern "C" std::int32_t a11_wasm_channel_drain_sends() {
   return a11::wasm::TakePendingSendsPacked();
+}
+
+extern "C" std::int32_t* a11_wasm_has_pending_sends_ptr() {
+  return reinterpret_cast<std::int32_t*>(&a11::wasm::g_has_pending_sends);
 }
 
 extern "C" void a11_wasm_enable_fast_binary_channel(int enabled) {

@@ -218,31 +218,35 @@ public final class A11Semaphore: @unchecked Sendable {
 /// Direct handle to `a11::Future<a11::Unit>` with lock-free synchronous `tryGet()`.
 public final class A11FutureUnit: @unchecked Sendable {
   @usableFromInline
-  internal var raw: a11_future_unit_t
+  internal let rawPtr: UnsafeMutablePointer<a11_future_unit_t>
 
   @usableFromInline
   internal init(owned raw: a11_future_unit_t) {
-    self.raw = raw
+    let ptr = UnsafeMutablePointer<a11_future_unit_t>.allocate(capacity: 1)
+    ptr.initialize(to: raw)
+    self.rawPtr = ptr
   }
 
   deinit {
-    a11_future_unit_destroy(&raw)
+    a11_future_unit_destroy(rawPtr)
+    rawPtr.deinitialize(count: 1)
+    rawPtr.deallocate()
   }
 
   @inlinable
   @inline(__always)
-  public var isValid: Bool { a11_future_unit_valid(&raw) }
+  public var isValid: Bool { a11_future_unit_valid(rawPtr) }
 
   @inlinable
   @inline(__always)
-  public var isReady: Bool { a11_future_unit_is_ready(&raw) }
+  public var isReady: Bool { a11_future_unit_is_ready(rawPtr) }
 
   /// Polls completion synchronously without suspending or allocating a task frame.
   @inlinable
   @inline(__always)
   public func tryGet() -> A11Status? {
     var st = a11_status_t(_opaque: 0)
-    if !a11_future_unit_try_get(&raw, &st) {
+    if !a11_future_unit_try_get(rawPtr, &st) {
       return nil
     }
     return a11_status_is_ok(st) ? .ok : A11Status.consume(st)
@@ -254,7 +258,7 @@ public final class A11FutureUnit: @unchecked Sendable {
   @inline(__always)
   public func tryPoll() throws -> Bool {
     var st = a11_status_t(_opaque: 0)
-    if !a11_future_unit_try_get(&raw, &st) {
+    if !a11_future_unit_try_get(rawPtr, &st) {
       return false
     }
     try checkStatus(st)
@@ -264,12 +268,12 @@ public final class A11FutureUnit: @unchecked Sendable {
   @inlinable
   @inline(__always)
   public func cancel() throws {
-    try checkStatus(a11_future_unit_cancel(&raw))
+    try checkStatus(a11_future_unit_cancel(rawPtr))
   }
 
   public func value(cancelOnTaskCancel: Bool = false) async throws {
     var st = a11_status_t(_opaque: 0)
-    if a11_future_unit_try_get(&raw, &st) {
+    if a11_future_unit_try_get(rawPtr, &st) {
       try checkStatus(st)
       return
     }
@@ -280,35 +284,45 @@ public final class A11FutureUnit: @unchecked Sendable {
 /// Direct handle to `a11::SharedPromise<a11::Unit>`.
 public final class A11PromiseUnit: @unchecked Sendable {
   @usableFromInline
-  internal var raw = a11_promise_unit_t()
+  internal let rawPtr: UnsafeMutablePointer<a11_promise_unit_t>
 
   @inlinable
   @inline(__always)
   public init() throws {
-    try checkStatus(a11_promise_unit_init(&raw))
+    let ptr = UnsafeMutablePointer<a11_promise_unit_t>.allocate(capacity: 1)
+    let st = a11_promise_unit_init(ptr)
+    if !a11_status_is_ok(st) {
+      ptr.deallocate()
+      throw A11Status.consume(st)
+    }
+    self.rawPtr = ptr
   }
 
   @usableFromInline
   internal init(owned raw: a11_promise_unit_t) {
-    self.raw = raw
+    let ptr = UnsafeMutablePointer<a11_promise_unit_t>.allocate(capacity: 1)
+    ptr.initialize(to: raw)
+    self.rawPtr = ptr
   }
 
   deinit {
-    a11_promise_unit_destroy(&raw)
+    a11_promise_unit_destroy(rawPtr)
+    rawPtr.deinitialize(count: 1)
+    rawPtr.deallocate()
   }
 
   @inlinable
   @inline(__always)
   public func future() throws -> A11FutureUnit {
     var fut = a11_future_unit_t()
-    try checkStatus(a11_promise_unit_get_future(&raw, &fut))
+    try checkStatus(a11_promise_unit_get_future(rawPtr, &fut))
     return A11FutureUnit(owned: fut)
   }
 
   @inlinable
   @inline(__always)
   public func setOK() throws {
-    try checkStatus(a11_promise_unit_set_ok(&raw))
+    try checkStatus(a11_promise_unit_set_ok(rawPtr))
   }
 
   @inlinable
@@ -320,7 +334,7 @@ public final class A11PromiseUnit: @unchecked Sendable {
   @inlinable
   public func setStatus(_ status: A11Status) throws {
     try status.withOwnedCStatus { cStatus in
-      try checkStatus(a11_promise_unit_set_status(&raw, cStatus))
+      try checkStatus(a11_promise_unit_set_status(rawPtr, cStatus))
     }
   }
 
@@ -328,51 +342,59 @@ public final class A11PromiseUnit: @unchecked Sendable {
     var err: a11_status_t
     if let error, !error.isOK {
       err = error.withOwnedCStatus { cStatus in
-        a11_promise_unit_set_status(&raw, cStatus)
+        a11_promise_unit_set_status(rawPtr, cStatus)
       }
     } else {
-      err = a11_promise_unit_set_ok(&raw)
+      err = a11_promise_unit_set_ok(rawPtr)
     }
     if !a11_status_is_ok(err) {
       a11_status_destroy(&err)
     }
-    a11_promise_unit_destroy(&raw)
+    a11_promise_unit_destroy(rawPtr)
   }
 }
 
 /// One-shot broadcast notification (`a11::Notification`).
 public final class A11Notification: @unchecked Sendable {
   @usableFromInline
-  internal var raw = a11_notification_t()
+  internal let rawPtr: UnsafeMutablePointer<a11_notification_t>
 
   @inlinable
   @inline(__always)
   public init() throws {
-    try checkStatus(a11_notification_init(&raw))
+    let ptr = UnsafeMutablePointer<a11_notification_t>.allocate(capacity: 1)
+    let st = a11_notification_init(ptr)
+    if !a11_status_is_ok(st) {
+      ptr.deallocate()
+      throw A11Status.consume(st)
+    }
+    self.rawPtr = ptr
   }
 
   deinit {
-    a11_notification_destroy(&raw)
+    a11_notification_destroy(rawPtr)
+    rawPtr.deinitialize(count: 1)
+    rawPtr.deallocate()
   }
 
   @inlinable
   @inline(__always)
   @discardableResult
   public func notify() -> Bool {
-    a11_notification_notify(&raw)
+    a11_notification_notify(rawPtr)
   }
 
   @inlinable
   @inline(__always)
   public var hasBeenNotified: Bool {
-    a11_notification_has_been_notified(&raw)
+    a11_notification_has_been_notified(rawPtr)
   }
 
   /// Lock-free synchronous check returning `true` once notified.
   @inlinable
   @inline(__always)
   public func tryWait() -> Bool {
-    a11_notification_has_been_notified(&raw)
+    a11_notification_has_been_notified(rawPtr)
   }
 
   /// Waits until notified, `deadlineNanos` (Unix epoch nanoseconds, or `nil` for infinite),
@@ -388,10 +410,10 @@ public final class A11Notification: @unchecked Sendable {
     var fut = a11_future_unit_t()
     if let cancelSource {
       try withUnsafePointer(to: cancelSource.raw) { csPtr in
-        try checkStatus(a11_notification_wait(&raw, deadline, csPtr, &fut))
+        try checkStatus(a11_notification_wait(rawPtr, deadline, csPtr, &fut))
       }
     } else {
-      try checkStatus(a11_notification_wait(&raw, deadline, nil, &fut))
+      try checkStatus(a11_notification_wait(rawPtr, deadline, nil, &fut))
     }
     try await awaitFutureUnit(fut, cancelOnTaskCancel: true)
   }

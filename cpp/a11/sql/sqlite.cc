@@ -887,6 +887,10 @@ absl::Status SqliteConnection::Initialize() {
   if (options_.cache_size != 0) {
     ABSL_RETURN_IF_ERROR(Extension().SetCacheSize(options_.cache_size));
   }
+  if (options_.mmap_size > 0 && options_.path != ":memory:") {
+    ABSL_RETURN_IF_ERROR(ExecuteControlSql(
+        absl::StrCat("PRAGMA mmap_size = ", options_.mmap_size)));
+  }
 
   // Probe live capabilities from the opened SQLite instance.
   capabilities_ = BackendCapabilities::DefaultSqlite();
@@ -1089,6 +1093,20 @@ absl::Status SqliteConnection::ExecuteCachedControlStmt(
       }
     }
     return MapSqliteError(step_rc, "control step");
+  }
+}
+
+absl::Status SqliteConnection::BeginReadSnapshot() {
+  ABSL_RETURN_IF_ERROR(CheckOpen());
+  if (in_transaction()) {
+    return absl::OkStatus();
+  }
+  return ExecuteCachedControlStmt(&begin_deferred_stmt_, "BEGIN DEFERRED");
+}
+
+void SqliteConnection::EndReadSnapshot() {
+  if (db_ != nullptr && in_transaction()) {
+    (void)ExecuteCachedControlStmt(&rollback_stmt_, "ROLLBACK");
   }
 }
 
@@ -1731,6 +1749,386 @@ void SqliteConnection::UpdateHookTrampoline(
   auto* self = static_cast<SqliteConnection*>(arg);
   if (self != nullptr && self->hooks_.on_update) {
     self->hooks_.on_update(op, table_name != nullptr ? table_name : "", rowid);
+  }
+}
+
+// ---- SqlitePool::ReaderLease ----
+
+SqlitePool::ReaderLease::ReaderLease(
+    SqlitePool* absl_nonnull pool, size_t slot_idx,
+    SqliteConnection* absl_nonnull conn,
+    std::unique_lock<std::mutex> writer_fallback_lock)
+    : pool_(pool),
+      slot_idx_(slot_idx),
+      conn_(conn),
+      writer_fallback_lock_(std::move(writer_fallback_lock)) {}
+
+SqlitePool::ReaderLease::ReaderLease(ReaderLease&& other) noexcept
+    : pool_(std::exchange(other.pool_, nullptr)),
+      slot_idx_(std::exchange(other.slot_idx_, kWriterSlot)),
+      conn_(std::exchange(other.conn_, nullptr)),
+      writer_fallback_lock_(std::move(other.writer_fallback_lock_)) {}
+
+SqlitePool::ReaderLease& SqlitePool::ReaderLease::operator=(
+    ReaderLease&& other) noexcept {
+  if (this != &other) {
+    Release();
+    pool_ = std::exchange(other.pool_, nullptr);
+    slot_idx_ = std::exchange(other.slot_idx_, kWriterSlot);
+    conn_ = std::exchange(other.conn_, nullptr);
+    writer_fallback_lock_ = std::move(other.writer_fallback_lock_);
+  }
+  return *this;
+}
+
+void SqlitePool::ReaderLease::Release() noexcept {
+  if (pool_ != nullptr && slot_idx_ != kWriterSlot) {
+    pool_->ReleaseReaderSlot(slot_idx_);
+  }
+  if (writer_fallback_lock_.owns_lock()) {
+    writer_fallback_lock_.unlock();
+  }
+  pool_ = nullptr;
+  slot_idx_ = kWriterSlot;
+  conn_ = nullptr;
+}
+
+// ---- SqlitePool ----
+
+SqlitePool::SqlitePool(SqlitePoolOptions options)
+    : options_(std::move(options)) {
+  static std::atomic<size_t> g_pool_salt{0};
+  pool_salt_ = g_pool_salt.fetch_add(1, std::memory_order_relaxed);
+}
+
+SqlitePool::~SqlitePool() { Close(); }
+
+absl::Status SqlitePool::Initialize() {
+  if (options_.path.empty()) {
+    return absl::InvalidArgumentError(
+        "SqlitePool requires a non-empty database path");
+  }
+
+  SqliteOptions writer_opts;
+  writer_opts.path = options_.path;
+  writer_opts.read_only = false;
+  writer_opts.create_if_missing = options_.create_if_missing;
+  writer_opts.uri = options_.uri;
+  writer_opts.wal_mode = options_.wal_mode;
+  writer_opts.synchronous = options_.synchronous;
+  writer_opts.foreign_keys = options_.foreign_keys;
+  writer_opts.temp_store_memory = options_.temp_store_memory;
+  writer_opts.auto_vacuum_incremental = options_.auto_vacuum_incremental;
+  writer_opts.page_size = options_.page_size;
+  writer_opts.cache_size = options_.cache_size;
+  writer_opts.mmap_size = options_.mmap_size;
+  writer_opts.busy_retry_budget = options_.busy_timeout;
+  writer_opts.statement_cache_capacity = options_.statement_cache_capacity;
+  writer_opts.max_sql_length = options_.max_sql_length;
+  writer_opts.max_blob_length = options_.max_blob_length;
+  writer_opts.vfs_name = options_.vfs_name;
+  writer_opts.policy = options_.policy;
+  writer_opts.catalogue = options_.catalogue;
+  writer_opts.allow_explicit_raw_sql = options_.allow_explicit_raw_sql;
+
+  ABSL_ASSIGN_OR_RETURN(writer_, SqliteConnection::Factory::CreateUnique(writer_opts));
+  capabilities_ = writer_->Capabilities();
+
+  const bool is_private_memory = (options_.path == ":memory:");
+  if (!is_private_memory) {
+    const size_t hw =
+        static_cast<size_t>(std::thread::hardware_concurrency());
+    reader_count_ = options_.reader_pool_size > 0
+                        ? options_.reader_pool_size
+                        : std::max<size_t>(4, hw);
+    reader_slots_ = std::make_unique<ReaderSlot[]>(reader_count_);
+
+    SqliteOptions reader_opts = writer_opts;
+    reader_opts.read_only = true;
+    reader_opts.create_if_missing = false;
+    reader_opts.wal_mode = false;
+    reader_opts.auto_vacuum_incremental = false;
+    reader_opts.page_size = 0;
+
+    for (size_t i = 0; i < reader_count_; ++i) {
+      ABSL_ASSIGN_OR_RETURN(
+          reader_slots_[i].conn,
+          SqliteConnection::Factory::CreateUnique(reader_opts));
+    }
+  } else {
+    reader_count_ = 0;
+  }
+
+  closed_.store(false, std::memory_order_release);
+  return absl::OkStatus();
+}
+
+std::optional<size_t> SqlitePool::TryAcquireSlot(size_t start) noexcept {
+  for (size_t offset = 0; offset < reader_count_; ++offset) {
+    const size_t idx = (start + offset) % reader_count_;
+    if (!reader_slots_[idx].in_use.exchange(true, std::memory_order_seq_cst)) {
+      return idx;
+    }
+  }
+  return std::nullopt;
+}
+
+void SqlitePool::ReleaseReaderSlot(size_t slot_idx) noexcept {
+  reader_slots_[slot_idx].in_use.store(false, std::memory_order_seq_cst);
+  if (reader_waiters_.load(std::memory_order_seq_cst) > 0) {
+    const bool notify_all = closed_.load(std::memory_order_relaxed);
+    {
+      std::lock_guard<std::mutex> lk(wait_mu_);
+    }
+    if (notify_all) {
+      wait_cv_.notify_all();
+    } else {
+      wait_cv_.notify_one();
+    }
+  }
+}
+
+void SqlitePool::PrepareSlotSnapshot(ReaderSlot& slot) {
+  if (!options_.reuse_reader_snapshots || slot.conn == nullptr) {
+    return;
+  }
+  const uint64_t cur_epoch = write_epoch_.load(std::memory_order_acquire);
+  const bool stale =
+      !slot.snapshot_open || slot.observed_epoch != cur_epoch ||
+      (options_.snapshot_refresh_queries > 0 &&
+       slot.queries_in_snapshot >= options_.snapshot_refresh_queries);
+  if (stale) {
+    if (slot.snapshot_open) {
+      slot.conn->EndReadSnapshot();
+      slot.snapshot_open = false;
+    }
+    if (slot.conn->BeginReadSnapshot().ok()) {
+      slot.snapshot_open = true;
+      slot.observed_epoch = cur_epoch;
+      slot.queries_in_snapshot = 0;
+    }
+  }
+  ++slot.queries_in_snapshot;
+}
+
+void SqlitePool::ResetSlotSnapshot(ReaderSlot& slot) noexcept {
+  if (slot.snapshot_open && slot.conn != nullptr) {
+    slot.conn->EndReadSnapshot();
+    slot.snapshot_open = false;
+    slot.queries_in_snapshot = 0;
+  }
+}
+
+void SqlitePool::NotifyWriteCommitted() noexcept {
+  write_epoch_.fetch_add(1, std::memory_order_release);
+  if (!options_.reuse_reader_snapshots || reader_slots_ == nullptr) {
+    return;
+  }
+  // Periodically release cached snapshots on idle reader slots so WAL
+  // auto-checkpoints never stall behind long-idle readers.
+  if (++writes_since_sweep_ >= 64) {
+    writes_since_sweep_ = 0;
+    ReleaseIdleReaderSnapshots();
+  }
+}
+
+void SqlitePool::ReleaseIdleReaderSnapshots() {
+  if (reader_slots_ == nullptr || closed_.load(std::memory_order_acquire)) {
+    return;
+  }
+  for (size_t i = 0; i < reader_count_; ++i) {
+    if (!reader_slots_[i].in_use.exchange(true, std::memory_order_seq_cst)) {
+      if (!closed_.load(std::memory_order_seq_cst)) {
+        ResetSlotSnapshot(reader_slots_[i]);
+      }
+      ReleaseReaderSlot(i);
+    }
+  }
+}
+
+absl::StatusOr<SqlitePool::ReaderLease> SqlitePool::AcquireReaderLease(
+    bool prepare_snapshot) {
+  if (reader_count_ == 0) {
+    std::unique_lock<std::mutex> lk(writer_mu_);
+    if (closed_.load(std::memory_order_acquire) || writer_ == nullptr) {
+      return absl::FailedPreconditionError("SqlitePool is closed");
+    }
+    return ReaderLease(this, kWriterSlot, writer_.get(), std::move(lk));
+  }
+
+  // Per-thread affinity seed assigned once per thread lifetime (zero shared
+  // atomics on the hot checkout path).
+  static std::atomic<size_t> g_thread_slot_seed{0};
+  thread_local const size_t tl_seed =
+      g_thread_slot_seed.fetch_add(1, std::memory_order_relaxed);
+
+  const size_t start = (tl_seed + pool_salt_) % reader_count_;
+
+  auto finish_acquire = [&](size_t slot_idx) -> absl::StatusOr<ReaderLease> {
+    if (closed_.load(std::memory_order_seq_cst)) {
+      ReleaseReaderSlot(slot_idx);
+      return absl::FailedPreconditionError("SqlitePool is closed");
+    }
+    ReaderSlot& slot = reader_slots_[slot_idx];
+    if (prepare_snapshot) {
+      PrepareSlotSnapshot(slot);
+    } else if (slot.snapshot_open) {
+      ResetSlotSnapshot(slot);
+    }
+    return ReaderLease(this, slot_idx, slot.conn.get());
+  };
+
+  // Fast path: try home slot first (1 atomic exchange on thread's own cache
+  // line), then linear probe on rare collision.
+  if (auto slot = TryAcquireSlot(start); slot.has_value()) {
+    return finish_acquire(*slot);
+  }
+
+  // Slow path: all reader_count_ slots are currently in use; wait on condvar.
+  std::unique_lock<std::mutex> lk(wait_mu_);
+  reader_waiters_.fetch_add(1, std::memory_order_seq_cst);
+  absl::Cleanup dec_waiters = [&] {
+    reader_waiters_.fetch_sub(1, std::memory_order_seq_cst);
+  };
+  for (;;) {
+    if (closed_.load(std::memory_order_seq_cst)) {
+      return absl::FailedPreconditionError("SqlitePool is closed");
+    }
+    if (auto slot = TryAcquireSlot(start); slot.has_value()) {
+      return finish_acquire(*slot);
+    }
+    wait_cv_.wait(lk);
+  }
+}
+
+absl::StatusOr<ResultSet> SqlitePool::Query(const class Query& query,
+                                            const QueryOptions& options) {
+  ABSL_ASSIGN_OR_RETURN(auto lease, AcquireReaderLease(/*prepare_snapshot=*/true));
+  auto res = lease.conn().Query(query, options);
+  if (!res.ok() && lease.slot_idx_ != kWriterSlot) {
+    ResetSlotSnapshot(reader_slots_[lease.slot_idx_]);
+  }
+  return res;
+}
+
+absl::Status SqlitePool::QueryRows(const class Query& query, RowCallback on_row,
+                                   const QueryOptions& options) {
+  ABSL_ASSIGN_OR_RETURN(auto lease, AcquireReaderLease(/*prepare_snapshot=*/true));
+  absl::Status st = lease.conn().QueryRows(query, std::move(on_row), options);
+  if (!st.ok() && lease.slot_idx_ != kWriterSlot) {
+    ResetSlotSnapshot(reader_slots_[lease.slot_idx_]);
+  }
+  return st;
+}
+
+absl::StatusOr<Row> SqlitePool::QueryOne(const class Query& query,
+                                         const QueryOptions& options) {
+  ABSL_ASSIGN_OR_RETURN(auto lease, AcquireReaderLease(/*prepare_snapshot=*/true));
+  auto res = lease.conn().QueryOne(query, options);
+  if (!res.ok() && lease.slot_idx_ != kWriterSlot) {
+    ResetSlotSnapshot(reader_slots_[lease.slot_idx_]);
+  }
+  return res;
+}
+
+absl::StatusOr<std::optional<Row>> SqlitePool::QueryOptional(
+    const class Query& query, const QueryOptions& options) {
+  ABSL_ASSIGN_OR_RETURN(auto lease, AcquireReaderLease(/*prepare_snapshot=*/true));
+  auto res = lease.conn().QueryOptional(query, options);
+  if (!res.ok() && lease.slot_idx_ != kWriterSlot) {
+    ResetSlotSnapshot(reader_slots_[lease.slot_idx_]);
+  }
+  return res;
+}
+
+absl::StatusOr<int64_t> SqlitePool::Execute(const class Query& query,
+                                            const QueryOptions& options) {
+  std::lock_guard<std::mutex> lock(writer_mu_);
+  if (closed_.load(std::memory_order_acquire) || writer_ == nullptr) {
+    return absl::FailedPreconditionError("SqlitePool is closed");
+  }
+  auto res = writer_->Execute(query, options);
+  if (res.ok()) {
+    NotifyWriteCommitted();
+  }
+  return res;
+}
+
+absl::StatusOr<ResultSet> SqlitePool::WriteQuery(const class Query& query,
+                                                 const QueryOptions& options) {
+  std::lock_guard<std::mutex> lock(writer_mu_);
+  if (closed_.load(std::memory_order_acquire) || writer_ == nullptr) {
+    return absl::FailedPreconditionError("SqlitePool is closed");
+  }
+  auto res = writer_->Query(query, options);
+  if (res.ok()) {
+    NotifyWriteCommitted();
+  }
+  return res;
+}
+
+absl::Status SqlitePool::ApplyMigration(const MigrationOp& op,
+                                        const QueryOptions& options) {
+  std::lock_guard<std::mutex> lock(writer_mu_);
+  if (closed_.load(std::memory_order_acquire) || writer_ == nullptr) {
+    return absl::FailedPreconditionError("SqlitePool is closed");
+  }
+  absl::Status st = writer_->ApplyMigration(op, options);
+  if (st.ok()) {
+    NotifyWriteCommitted();
+  }
+  return st;
+}
+
+absl::Status SqlitePool::Ping() {
+  ABSL_ASSIGN_OR_RETURN(auto lease, AcquireReaderLease(/*prepare_snapshot=*/false));
+  return lease.conn().Ping();
+}
+
+void SqlitePool::Close() {
+  std::lock_guard<std::mutex> close_lock(close_mu_);
+  if (torn_down_) {
+    return;
+  }
+  torn_down_ = true;
+  closed_.store(true, std::memory_order_seq_cst);
+  {
+    std::lock_guard<std::mutex> wait_lock(wait_mu_);
+  }
+  wait_cv_.notify_all();
+
+  if (reader_slots_ != nullptr) {
+    // Permanently claim every reader slot before closing its connection so
+    // in-flight readers complete cleanly and no new reader can enter.
+    for (size_t i = 0; i < reader_count_; ++i) {
+      if (!reader_slots_[i].in_use.exchange(true, std::memory_order_seq_cst)) {
+        continue;
+      }
+      std::unique_lock<std::mutex> lk(wait_mu_);
+      reader_waiters_.fetch_add(1, std::memory_order_seq_cst);
+      absl::Cleanup dec = [&] {
+        reader_waiters_.fetch_sub(1, std::memory_order_seq_cst);
+      };
+      while (
+          reader_slots_[i].in_use.exchange(true, std::memory_order_seq_cst)) {
+        wait_cv_.wait(lk);
+      }
+    }
+    for (size_t i = 0; i < reader_count_; ++i) {
+      if (reader_slots_[i].conn != nullptr) {
+        ResetSlotSnapshot(reader_slots_[i]);
+        reader_slots_[i].conn->Close();
+        reader_slots_[i].conn.reset();
+      }
+    }
+  }
+
+  {
+    std::lock_guard<std::mutex> writer_lock(writer_mu_);
+    if (writer_ != nullptr) {
+      writer_->Close();
+      writer_.reset();
+    }
   }
 }
 

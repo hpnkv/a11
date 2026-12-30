@@ -12,18 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
+#include <absl/cleanup/cleanup.h>
 #include <absl/status/status.h>
+#include <absl/strings/str_cat.h>
 #include <absl/time/time.h>
 #include <gtest/gtest.h>
 
@@ -660,6 +665,259 @@ TEST(SqlSqliteTest, EndToEndCrudTypesExtensionsAndSavepoints) {
     ASSERT_TRUE(fts_rs.ok()) << fts_rs.status();
     ASSERT_EQ(fts_rs->size(), 1U);
     EXPECT_EQ(*(*fts_rs)[0].Get<std::string>(0), "Trusted SQL");
+  }
+}
+
+TEST(SqlSqliteTest, SqlitePoolConcurrentWalReadsWritesAndOversubscription) {
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / "a11_sqlite_pool_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+  absl::Cleanup cleanup_dir = [&] { std::filesystem::remove_all(tmp_dir); };
+
+  const std::string db_path = (tmp_dir / "pool.db").string();
+
+  SqlitePoolOptions opts;
+  opts.path = db_path;
+  opts.reader_pool_size = 8;
+  auto pool_or = SqlitePool::Factory::CreateUnique(opts);
+  ASSERT_TRUE(pool_or.ok()) << pool_or.status();
+  SqlitePool& pool = **pool_or;
+
+  EXPECT_EQ(pool.GetDialect(), Dialect::kSqlite);
+  EXPECT_TRUE(pool.is_open());
+  EXPECT_EQ(pool.reader_pool_size(), 8u);
+  ASSERT_TRUE(pool.Ping().ok());
+
+  // Verify WAL journal mode is active on the writer.
+  auto jmode = pool.WithWriter([](SqliteConnection& w) {
+    return w.Extension().QueryJournalMode();
+  });
+  ASSERT_TRUE(jmode.ok()) << jmode.status();
+  EXPECT_EQ(*jmode, "wal");
+
+  // Provision schema via ApplyMigration and seed 500 rows in WriteTransaction.
+  TableSchema kv_schema;
+  kv_schema.name = "kv";
+  kv_schema.columns = {
+      {.name = "k", .type = LogicalType::kInt64, .primary_key = true},
+      {.name = "v", .type = LogicalType::kText},
+      {.name = "counter", .type = LogicalType::kInt64},
+  };
+  ASSERT_TRUE(pool.ApplyMigration(kv_schema).ok());
+
+  auto seed_st = pool.WriteTransaction([](SqliteTransaction& tx) -> absl::Status {
+    auto ins_q = Format<"INSERT INTO kv (k, v, counter) VALUES ({}, {}, {})">(
+        int64_t{0}, std::string{}, int64_t{0});
+    ABSL_ASSIGN_OR_RETURN(auto stmt, tx.Prepare(*ins_q));
+    for (int64_t i = 0; i < 500; ++i) {
+      std::array<SqlValue, 3> params = {
+          SqlValue::Int64(i),
+          SqlValue::Text(absl::StrCat("val-", i)),
+          SqlValue::Int64(i * 10),
+      };
+      ABSL_RETURN_IF_ERROR(stmt->Execute(params).status());
+    }
+    return absl::OkStatus();
+  });
+  ASSERT_TRUE(seed_st.ok()) << seed_st;
+
+  // Verify WriteTransaction rolls back automatically on error.
+  auto rolled_back =
+      pool.WriteTransaction([](SqliteTransaction& tx) -> absl::Status {
+        ABSL_RETURN_IF_ERROR(
+            tx.Execute(*Format<"INSERT INTO kv (k, v, counter) VALUES ({}, {}, {})">(
+                           int64_t{9999}, std::string("temp"), int64_t{1}))
+                .status());
+        return absl::AbortedError("intentional rollback");
+      });
+  EXPECT_TRUE(absl::IsAborted(rolled_back));
+  auto absent = pool.QueryOptional(
+      *Format<"SELECT v FROM kv WHERE k = {}">(int64_t{9999}));
+  ASSERT_TRUE(absent.ok()) << absent.status();
+  EXPECT_FALSE(absent->has_value());
+
+  // Typed read helpers: QueryOne, QueryOptional, QueryScalar, QueryRows,
+  // WithReader, and error semantics.
+  auto one = pool.QueryOne(*Format<"SELECT v FROM kv WHERE k = {}">(int64_t{42}));
+  ASSERT_TRUE(one.ok()) << one.status();
+  EXPECT_EQ(*one->Get<std::string>(0), "val-42");
+
+  auto scalar = pool.QueryScalar<std::string>(
+      *Format<"SELECT v FROM kv WHERE k = {}">(int64_t{42}));
+  ASSERT_TRUE(scalar.ok()) << scalar.status();
+  EXPECT_EQ(*scalar, "val-42");
+
+  EXPECT_TRUE(absl::IsNotFound(
+      pool.QueryScalar<std::string>(
+              *Format<"SELECT v FROM kv WHERE k = {}">(int64_t{999999}))
+          .status()));
+  EXPECT_TRUE(absl::IsFailedPrecondition(
+      pool.QueryScalar<int64_t>("SELECT k FROM kv LIMIT 2"_sql).status()));
+
+  // Read-only readers must reject writes.
+  auto ro_write = pool.WithReader([](SqliteConnection& r) {
+    return r.Execute(*Format<"INSERT INTO kv (k, v, counter) VALUES ({}, {}, {})">(
+        int64_t{7777}, std::string("nope"), int64_t{0}));
+  });
+  EXPECT_FALSE(ro_write.ok());
+
+  // WriteQuery supports INSERT ... RETURNING on writer.
+  auto ret_rs = pool.WriteQuery(
+      *Format<"INSERT INTO kv (k, v, counter) VALUES ({}, {}, {}) RETURNING k">(
+          int64_t{500}, std::string("val-500"), int64_t{5000}));
+  ASSERT_TRUE(ret_rs.ok()) << ret_rs.status();
+  ASSERT_EQ(ret_rs->size(), 1u);
+  EXPECT_EQ(*(*ret_rs)[0].Get<int64_t>(0), 500);
+
+  // Strict read-your-own-writes even when reader snapshots are reused:
+  // prime the reader slot snapshot, commit a write, and immediately read back.
+  ASSERT_EQ(
+      *pool.QueryScalar<int64_t>(
+          *Format<"SELECT counter FROM kv WHERE k = {}">(int64_t{500})),
+      5000);
+  ASSERT_TRUE(
+      pool.Execute(*Format<"UPDATE kv SET counter = {} WHERE k = {}">(
+                       int64_t{5001}, int64_t{500}))
+          .ok());
+  EXPECT_EQ(
+      *pool.QueryScalar<int64_t>(
+          *Format<"SELECT counter FROM kv WHERE k = {}">(int64_t{500})),
+      5001);
+  ASSERT_TRUE(pool.WriteTransaction([](SqliteTransaction& tx) {
+    return tx
+        .Execute(*Format<"UPDATE kv SET counter = {} WHERE k = {}">(
+            int64_t{5002}, int64_t{500}))
+        .status();
+  }).ok());
+  EXPECT_EQ(
+      *pool.QueryScalar<int64_t>(
+          *Format<"SELECT counter FROM kv WHERE k = {}">(int64_t{500})),
+      5002);
+
+  // 8 concurrent reader threads + 1 concurrent writer thread in WAL mode.
+  std::atomic<bool> failed{false};
+  std::atomic<int64_t> total_reads{0};
+  std::atomic<bool> stop_writer{false};
+
+  std::thread writer_thread([&] {
+    int64_t iter = 0;
+    while (!stop_writer.load(std::memory_order_acquire) && iter < 100) {
+      auto st = pool.Execute(
+          *Format<"UPDATE kv SET counter = {} WHERE k = {}">(
+              iter, int64_t{500}));
+      if (!st.ok()) {
+        failed.store(true, std::memory_order_release);
+        return;
+      }
+      ++iter;
+    }
+  });
+
+  std::vector<std::thread> readers;
+  readers.reserve(8);
+  for (int t = 0; t < 8; ++t) {
+    readers.emplace_back([&, t] {
+      for (int i = 0; i < 400; ++i) {
+        const int64_t key = (t * 61 + i) % 500;
+        const std::string expected = absl::StrCat("val-", key);
+        if ((i & 3) == 0) {
+          auto s = pool.QueryScalar<std::string>(
+              *Format<"SELECT v FROM kv WHERE k = {}">(key));
+          if (!s.ok() || *s != expected) {
+            failed.store(true, std::memory_order_release);
+            return;
+          }
+        } else if ((i & 3) == 1) {
+          std::string got;
+          auto st = pool.QueryRows(
+              *Format<"SELECT v FROM kv WHERE k = {}">(key),
+              [&](const RowView& row) -> absl::Status {
+                auto v = row.RawTextView(0);
+                if (v.has_value()) {
+                  got.assign(v->data(), v->size());
+                }
+                return absl::OkStatus();
+              });
+          if (!st.ok() || got != expected) {
+            failed.store(true, std::memory_order_release);
+            return;
+          }
+        } else if ((i & 3) == 2) {
+          auto rs = pool.Query(*Format<"SELECT v FROM kv WHERE k = {}">(key));
+          if (!rs.ok() || rs->size() != 1u ||
+              *(*rs)[0].Get<std::string>(0) != expected) {
+            failed.store(true, std::memory_order_release);
+            return;
+          }
+        } else {
+          auto r = pool.WithReader([&](SqliteConnection& conn) {
+            return conn.QueryOne(*Format<"SELECT v FROM kv WHERE k = {}">(key));
+          });
+          if (!r.ok() || *r->Get<std::string>(0) != expected) {
+            failed.store(true, std::memory_order_release);
+            return;
+          }
+        }
+        total_reads.fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+  }
+  for (auto& th : readers) th.join();
+  stop_writer.store(true, std::memory_order_release);
+  writer_thread.join();
+
+  EXPECT_FALSE(failed.load(std::memory_order_acquire));
+  EXPECT_EQ(total_reads.load(std::memory_order_relaxed), 8 * 400);
+
+  // Oversubscription test: reader_pool_size = 2 with 8 concurrent threads
+  // exercises the slow-path condition variable wait/notify cleanly.
+  {
+    SqlitePoolOptions small_opts;
+    small_opts.path = db_path;
+    small_opts.reader_pool_size = 2;
+    auto small_pool = SqlitePool::Factory::CreateUnique(small_opts);
+    ASSERT_TRUE(small_pool.ok()) << small_pool.status();
+    std::atomic<bool> small_fail{false};
+    std::vector<std::thread> oversub;
+    for (int t = 0; t < 8; ++t) {
+      oversub.emplace_back([&, t] {
+        for (int i = 0; i < 150; ++i) {
+          const int64_t key = (t * 37 + i) % 500;
+          auto val = (*small_pool)->QueryScalar<std::string>(
+              *Format<"SELECT v FROM kv WHERE k = {}">(key));
+          if (!val.ok() || *val != absl::StrCat("val-", key)) {
+            small_fail.store(true, std::memory_order_release);
+            return;
+          }
+        }
+      });
+    }
+    for (auto& th : oversub) th.join();
+    EXPECT_FALSE(small_fail.load());
+    (*small_pool)->Close();
+  }
+
+  // Clean idempotent Close() and post-close error behavior.
+  pool.Close();
+  pool.Close();
+  EXPECT_FALSE(pool.is_open());
+  EXPECT_TRUE(absl::IsFailedPrecondition(pool.Query("SELECT 1"_sql).status()));
+  EXPECT_TRUE(absl::IsFailedPrecondition(pool.Execute("SELECT 1"_sql).status()));
+
+  // ":memory:" fallback mode (writer-only) works seamlessly.
+  {
+    SqlitePoolOptions mem_opts;
+    mem_opts.path = ":memory:";
+    auto mem_pool = SqlitePool::Factory::CreateUnique(mem_opts);
+    ASSERT_TRUE(mem_pool.ok()) << mem_pool.status();
+    EXPECT_EQ((*mem_pool)->reader_pool_size(), 0u);
+    ASSERT_TRUE((*mem_pool)->Execute("CREATE TABLE m (id INTEGER PRIMARY KEY)"_sql).ok());
+    ASSERT_TRUE((*mem_pool)->Execute(*Format<"INSERT INTO m (id) VALUES ({})">(int64_t{7})).ok());
+    auto got = (*mem_pool)->QueryScalar<int64_t>("SELECT id FROM m"_sql);
+    ASSERT_TRUE(got.ok()) << got.status();
+    EXPECT_EQ(*got, 7);
+    (*mem_pool)->Close();
   }
 }
 #endif

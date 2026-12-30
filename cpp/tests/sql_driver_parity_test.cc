@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -480,6 +481,190 @@ TEST(SqlDriverParityTest, PostgresRunsSharedContractAndExtensions) {
   ASSERT_TRUE(pool->Execute("DROP TABLE IF EXISTS parity_pg_copy"_sql).ok());
   ASSERT_TRUE(pool->Execute("DROP TABLE IF EXISTS parity_pg_ext"_sql).ok());
   pool->Close();
+}
+
+TEST(SqlDriverParityTest, PostgresPoolShardedConfigAndLifecycle) {
+  // 1. Explicit io_loops > 1 creates dedicated per-loop shards even when
+  //    use_shared_uv_loop is left at its default (true).
+  {
+    PostgresOptions opts;
+    opts.pool_size = 8;
+    opts.io_loops = 4;
+    PostgresPool pool(opts);
+    EXPECT_EQ(pool.shard_count(), 4u);
+    EXPECT_EQ(pool.pool_size(), 8u);
+
+    // Concurrent lock-free Capabilities() reads across threads.
+    std::vector<std::thread> cap_threads;
+    for (int t = 0; t < 4; ++t) {
+      cap_threads.emplace_back([&] {
+        for (int i = 0; i < 200; ++i) {
+          auto caps = pool.Capabilities();
+          EXPECT_EQ(caps.dialect, Dialect::kPostgres);
+        }
+      });
+    }
+    for (auto& th : cap_threads) th.join();
+
+    // Concurrent Close() across threads must be idempotent and race-free.
+    std::vector<std::thread> closers;
+    for (int t = 0; t < 4; ++t) {
+      closers.emplace_back([&] { pool.Close(); });
+    }
+    for (auto& th : closers) th.join();
+
+    EXPECT_TRUE(
+        absl::IsFailedPrecondition(pool.Query("SELECT 1"_sql).status()));
+    EXPECT_TRUE(
+        absl::IsFailedPrecondition(pool.Execute("SELECT 1"_sql).status()));
+    EXPECT_TRUE(absl::IsFailedPrecondition(pool.Ping()));
+  }
+
+  // 2. io_loops = 0 auto-scales to min(pool_size, hardware_concurrency).
+  {
+    PostgresOptions opts;
+    opts.pool_size = 6;
+    opts.io_loops = 0;
+    PostgresPool pool(opts);
+    const size_t hw =
+        std::max<size_t>(1, static_cast<size_t>(std::thread::hardware_concurrency()));
+    EXPECT_EQ(pool.shard_count(), std::min<size_t>(6, hw));
+    pool.Close();
+  }
+
+  // 3. io_loops > pool_size caps shards to pool_size.
+  {
+    PostgresOptions opts;
+    opts.pool_size = 3;
+    opts.io_loops = 16;
+    PostgresPool pool(opts);
+    EXPECT_EQ(pool.shard_count(), 3u);
+    pool.Close();
+  }
+
+  // 4. io_loops = 1 with use_shared_uv_loop = true uses 1 shard.
+  {
+    PostgresOptions opts;
+    opts.pool_size = 4;
+    opts.io_loops = 1;
+    opts.use_shared_uv_loop = true;
+    PostgresPool pool(opts);
+    EXPECT_EQ(pool.shard_count(), 1u);
+    pool.Close();
+  }
+}
+
+TEST(SqlDriverParityTest, PostgresPoolShardedConcurrencyAndTxPinning) {
+  auto base_opts = TestPostgresOptions();
+  if (!base_opts.has_value()) {
+    if (PostgresTestRequired()) {
+      FAIL() << "A11_TEST_POSTGRES_REQUIRED=1 but A11_TEST_POSTGRES_HOST/PORT "
+                "not set";
+    }
+    GTEST_SKIP() << "Set A11_TEST_POSTGRES_HOST/PORT to run live Postgres tests";
+  }
+
+  PostgresOptions opts = *base_opts;
+  opts.pool_size = 8;
+  opts.io_loops = 4;
+  PostgresPool pool(opts);
+  ASSERT_EQ(pool.shard_count(), 4u);
+  ASSERT_TRUE(pool.Ping().ok());
+  pool.Prewarm(8);
+
+  ASSERT_TRUE(pool.Execute("DROP TABLE IF EXISTS parity_pg_sharded"_sql).ok());
+  ASSERT_TRUE(
+      pool.Execute(
+              "CREATE TABLE parity_pg_sharded (id BIGINT PRIMARY KEY, worker INT NOT NULL)"_sql)
+          .ok());
+
+  // 8 concurrent threads exercising shard-affinity queries + prepared stmts.
+  auto prep = pool.Prepare(*Format<"SELECT {}::bigint + 1">(int64_t{0}));
+  ASSERT_TRUE(prep.ok()) << prep.status();
+
+  std::atomic<bool> failed{false};
+  std::vector<std::thread> workers;
+  workers.reserve(8);
+  for (int t = 0; t < 8; ++t) {
+    workers.emplace_back([&, t] {
+      for (int i = 0; i < 40; ++i) {
+        const int64_t val = t * 1000 + i;
+        if ((i & 1) == 0) {
+          auto rs = pool.Query(*Format<"SELECT {}::bigint * 3">(val));
+          if (!rs.ok() || rs->size() != 1u ||
+              *(*rs)[0].Get<int64_t>(0) != val * 3) {
+            failed.store(true, std::memory_order_release);
+            return;
+          }
+        } else {
+          std::array<SqlValue, 1> args = {SqlValue::Int64(val)};
+          auto rs = (*prep)->Query(args);
+          if (!rs.ok() || rs->size() != 1u ||
+              *(*rs)[0].Get<int64_t>(0) != val + 1) {
+            failed.store(true, std::memory_order_release);
+            return;
+          }
+        }
+      }
+    });
+  }
+  for (auto& th : workers) th.join();
+  EXPECT_FALSE(failed.load(std::memory_order_acquire));
+
+  // 4 concurrent threads running pinned transactions across shards.
+  std::vector<std::thread> tx_workers;
+  for (int t = 0; t < 4; ++t) {
+    tx_workers.emplace_back([&, t] {
+      for (int i = 0; i < 10; ++i) {
+        auto tx = pool.BeginPostgres();
+        if (!tx.ok()) {
+          failed.store(true, std::memory_order_release);
+          return;
+        }
+        const int64_t row_id = t * 100 + i;
+        if (!(*tx)
+                 ->Execute(*Format<
+                           "INSERT INTO parity_pg_sharded (id, worker) VALUES ({}, {})">(
+                     row_id, int64_t{t}))
+                 .ok()) {
+          failed.store(true, std::memory_order_release);
+          return;
+        }
+        if (!(*tx)->Savepoint("sp").ok() ||
+            !(*tx)
+                 ->Execute(*Format<
+                           "INSERT INTO parity_pg_sharded (id, worker) VALUES ({}, {})">(
+                     row_id + 10000, int64_t{t}))
+                 .ok() ||
+            !(*tx)->RollbackToSavepoint("sp").ok() ||
+            !(*tx)->ReleaseSavepoint("sp").ok() || !(*tx)->Commit().ok()) {
+          failed.store(true, std::memory_order_release);
+          return;
+        }
+      }
+    });
+  }
+  for (auto& th : tx_workers) th.join();
+  EXPECT_FALSE(failed.load(std::memory_order_acquire));
+
+  auto count_rs = pool.Query("SELECT COUNT(*) FROM parity_pg_sharded"_sql);
+  ASSERT_TRUE(count_rs.ok()) << count_rs.status();
+  EXPECT_EQ(*(*count_rs)[0].Get<int64_t>(0), 40);
+
+  // Single-thread 64x async fan-out burst spills cleanly across all 4 shards.
+  std::vector<a11::Future<ResultSet>> futs;
+  futs.reserve(64);
+  for (int64_t i = 0; i < 64; ++i) {
+    futs.push_back(pool.QueryAsync(*Format<"SELECT {}::bigint">(i)));
+  }
+  for (int64_t i = 0; i < 64; ++i) {
+    auto r = futs[static_cast<size_t>(i)].Await();
+    ASSERT_TRUE(r.ok()) << r.status();
+    EXPECT_EQ(*(*r)[0].Get<int64_t>(0), i);
+  }
+
+  ASSERT_TRUE(pool.Execute("DROP TABLE IF EXISTS parity_pg_sharded"_sql).ok());
+  pool.Close();
 }
 
 }  // namespace

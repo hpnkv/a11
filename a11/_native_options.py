@@ -17,26 +17,40 @@
 from __future__ import annotations
 
 import copy
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any, get_args
 
 from pydantic_core import core_schema
 
 from a11.status import Status, StatusCode, StatusException
 
+_REDACTED = "***"
+
 
 def install_native_options(
     cls: type,
     fields: Mapping[str, tuple[type | Any, Any]],
+    *,
+    secret_fields: Iterable[str] = (),
 ) -> type:
     """Add mapping validation/copy/schema conveniences to a bound struct."""
 
     if getattr(cls, "_a11_options_installed", False):
         return cls
 
+    secrets = frozenset(secret_fields) | frozenset(
+        getattr(cls, "secret_fields", ())
+    )
+    cls.secret_fields = secrets
+
     cls.__annotations__ = {
         name: annotation for name, (annotation, _default) in fields.items()
     }
+
+    def _redact(name: str, value: Any) -> Any:
+        if name in secrets and value not in (None, "", b""):
+            return _REDACTED
+        return value
 
     def model_validate(option_cls, value: Any, **_: Any):
         if isinstance(value, option_cls):
@@ -60,7 +74,7 @@ def install_native_options(
 
     def model_dump(self, **_: Any) -> dict[str, Any]:
         return {
-            name: getattr(self, name)
+            name: _redact(name, getattr(self, name))
             for name in fields
             if getattr(self, name) is not None
         }
@@ -71,7 +85,13 @@ def install_native_options(
         update: Mapping[str, Any] | None = None,
         deep: bool = False,
     ):
-        values = self.model_dump()
+        # Read raw native attributes directly so secret fields are preserved
+        # rather than replaced with redacted placeholders from model_dump().
+        values = {
+            name: getattr(self, name)
+            for name in fields
+            if getattr(self, name) is not None
+        }
         if deep:
             values = copy.deepcopy(values)
         if update:
@@ -122,7 +142,9 @@ def install_native_options(
         return option_cls.model_json_schema()
 
     def repr_options(self) -> str:
-        values = ", ".join(f"{name}={getattr(self, name)!r}" for name in fields)
+        values = ", ".join(
+            f"{name}={_redact(name, getattr(self, name))!r}" for name in fields
+        )
         return f"{cls.__name__}({values})"
 
     def equal_options(self, other: object) -> bool:
@@ -139,6 +161,7 @@ def install_native_options(
     cls.__copy__ = lambda self: self.model_copy()
     cls.__deepcopy__ = lambda self, _memo: self.model_copy(deep=True)
     cls.__repr__ = repr_options
+    cls.__str__ = repr_options
     cls.__eq__ = equal_options
     cls._a11_options_installed = True
     return cls

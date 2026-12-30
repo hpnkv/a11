@@ -2081,19 +2081,61 @@ absl::StatusOr<int64_t> PostgresConnection::ExecuteRaw(
 // ============================================================================
 
 struct PostgresPool::SharedCapabilities {
-  mutable thread::Mutex mu;
-  BackendCapabilities caps ABSL_GUARDED_BY(mu) =
-      BackendCapabilities::DefaultPostgres();
+  static constexpr size_t kCacheLineBytes = 128;
 
+  SharedCapabilities() {
+    static std::atomic<uint64_t> g_next_id{1};
+    id_ = g_next_id.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  // Lock-free hot path using per-thread cached snapshot keyed by (id_, version).
   BackendCapabilities Snapshot() const {
-    thread::MutexLock lock(&mu);
-    return caps;
+    const uint64_t v = version_.load(std::memory_order_acquire);
+    struct ThreadCache {
+      uint64_t id = 0;
+      uint64_t version = 0;
+      BackendCapabilities caps = BackendCapabilities::DefaultPostgres();
+    };
+    thread_local ThreadCache tl_cache;
+    if (tl_cache.id == id_ && tl_cache.version == v) {
+      return tl_cache.caps;
+    }
+    thread::MutexLock lock(&mu_);
+    tl_cache.id = id_;
+    tl_cache.version = version_.load(std::memory_order_acquire);
+    tl_cache.caps = caps_;
+    return tl_cache.caps;
   }
 
   void ApplyParameterStatus(std::string_view payload) {
-    thread::MutexLock lock(&mu);
-    UpdateCapabilitiesFromParameterStatus(&caps, payload);
+    // Fast pre-lock key filter: ignore the ~10 non-capability PG parameters
+    // (client_encoding, TimeZone, DateStyle, etc.) without taking any lock.
+    const size_t nul = payload.find('\0');
+    if (nul == std::string_view::npos) {
+      return;
+    }
+    const std::string_view key = payload.substr(0, nul);
+    if (key != "server_version" && key != "server_version_num" &&
+        key != "default_transaction_read_only") {
+      return;
+    }
+    thread::MutexLock lock(&mu_);
+    const std::string prev_ver = caps_.engine_version;
+    const int64_t prev_num = caps_.version_number;
+    const bool prev_ro = caps_.read_only;
+    UpdateCapabilitiesFromParameterStatus(&caps_, payload);
+    if (caps_.engine_version != prev_ver || caps_.version_number != prev_num ||
+        caps_.read_only != prev_ro) {
+      version_.fetch_add(1, std::memory_order_release);
+    }
   }
+
+ private:
+  uint64_t id_ = 0;
+  alignas(kCacheLineBytes) std::atomic<uint64_t> version_{1};
+  alignas(kCacheLineBytes) mutable thread::Mutex mu_;
+  BackendCapabilities caps_ ABSL_GUARDED_BY(mu_) =
+      BackendCapabilities::DefaultPostgres();
 };
 
 struct PostgresPool::WireParam {
@@ -2111,8 +2153,9 @@ struct PostgresPool::WireParam {
   }
 };
 
-struct PostgresPool::Engine
+struct alignas(128) PostgresPool::Engine
     : public std::enable_shared_from_this<PostgresPool::Engine> {
+  static constexpr size_t kCacheLineBytes = 128;
   struct StmtCacheKeyView {
     std::string_view sql{};
     std::span<const uint32_t> param_oids{};
@@ -2371,11 +2414,21 @@ struct PostgresPool::Engine
     if (options_.max_pipeline_depth == 0) {
       options_.max_pipeline_depth = 1;
     }
+    overload_threshold_ = std::max<size_t>(
+        16, options_.pool_size * options_.max_pipeline_depth);
     options_.ssl_mode = absl::AsciiStrToLower(options_.ssl_mode);
     Start();
   }
 
   ~Engine() { Close(); }
+
+  [[nodiscard]] bool IsOverloaded() const noexcept {
+    return overloaded_.load(std::memory_order_relaxed);
+  }
+
+  [[nodiscard]] bool IsClosed() const noexcept {
+    return closed_hint_.load(std::memory_order_relaxed);
+  }
 
   void Start() {
     if (options_.use_shared_uv_loop) {
@@ -2415,6 +2468,7 @@ struct PostgresPool::Engine
   }
 
   void Close() {
+    closed_hint_.store(true, std::memory_order_relaxed);
     if (options_.use_shared_uv_loop) {
       bool first_close = false;
       {
@@ -2441,18 +2495,29 @@ struct PostgresPool::Engine
       return;
     }
 
-    bool should_join = false;
+    std::thread to_join;
+    bool on_loop_thread = false;
     {
       thread::MutexLock lock(&queue_mu_);
       if (!closed_) {
         closed_ = true;
         incoming_.push_back(ShutdownCmd{});
+        wakeup_armed_ = true;
         uv_async_send(&wake_);
       }
-      should_join = thread_.joinable();
+      on_loop_thread =
+          thread_.joinable() && (std::this_thread::get_id() == thread_.get_id());
+      if (thread_.joinable() && !on_loop_thread) {
+        to_join = std::move(thread_);
+      }
     }
-    if (should_join && std::this_thread::get_id() != thread_.get_id()) {
-      thread_.join();
+    if (to_join.joinable()) {
+      to_join.join();
+    } else if (!on_loop_thread) {
+      thread::MutexLock lock(&start_mu_);
+      while (!shutdown_complete_) {
+        start_cv_.Wait(&start_mu_);
+      }
     }
   }
 
@@ -2472,22 +2537,32 @@ struct PostgresPool::Engine
       }
       return true;
     }
-    bool need_wake = false;
+    bool post_shared_wake = false;
     {
       thread::MutexLock lock(&queue_mu_);
       if (closed_) {
         return false;
       }
-      need_wake = incoming_.empty();
       incoming_.push_back(std::move(cmd));
-    }
-    if (need_wake) {
-      if (options_.use_shared_uv_loop) {
-        (void)a11::uv::UvExecutor::Instance().Post(
-            [this]() { DrainIncoming(); }, this);
-      } else {
-        uv_async_send(&wake_);
+      if (!overloaded_.load(std::memory_order_relaxed) &&
+          incoming_.size() >= overload_threshold_) {
+        overloaded_.store(true, std::memory_order_relaxed);
       }
+      // Coalesce wakeups strictly to the false -> true armed transition.
+      if (!wakeup_armed_) {
+        wakeup_armed_ = true;
+        if (options_.use_shared_uv_loop) {
+          post_shared_wake = true;
+        } else {
+          // Invoke uv_async_send under queue_mu_ so Close() cannot tear down
+          // `wake_` concurrently with a wakeup signal.
+          uv_async_send(&wake_);
+        }
+      }
+    }
+    if (post_shared_wake) {
+      (void)a11::uv::UvExecutor::Instance().Post(
+          [this]() { DrainIncoming(); }, this);
     }
     return true;
   }
@@ -2665,6 +2740,10 @@ struct PostgresPool::Engine
       shared_ssl_ctx_ = nullptr;
     }
     uv_loop_close(&owned_loop_);
+
+    thread::MutexLock lock(&start_mu_);
+    shutdown_complete_ = true;
+    start_cv_.SignalAll();
   }
 
   static void OnWake(uv_async_t* absl_nonnull handle) {
@@ -2992,17 +3071,20 @@ struct PostgresPool::Engine
   }
 
   void DrainIncoming() {
-    std::vector<Command> batch;
+    drain_buf_.clear();
     {
       thread::MutexLock lock(&queue_mu_);
-      batch.swap(incoming_);
+      drain_buf_.swap(incoming_);
+      wakeup_armed_ = false;
     }
-    for (Command& cmd : batch) {
+    for (Command& cmd : drain_buf_) {
       HandleCommandOnLoop(std::move(cmd));
       if (shutting_down_) {
+        drain_buf_.clear();
         return;
       }
     }
+    drain_buf_.clear();
     DispatchPending(/*defer_flush=*/false);
   }
 
@@ -4266,6 +4348,11 @@ struct PostgresPool::Engine
         FlushWrites(c);
       }
     }
+
+    const bool now_overloaded = pending_queries_.size() >= options_.pool_size;
+    if (overloaded_.load(std::memory_order_relaxed) != now_overloaded) {
+      overloaded_.store(now_overloaded, std::memory_order_relaxed);
+    }
   }
 
   void FailAndCloseConn(AsyncConn* absl_nonnull conn,
@@ -4343,22 +4430,33 @@ struct PostgresPool::Engine
     }
   }
 
+  // Cold configuration & lifecycle synchronization.
   PostgresOptions options_;
   std::shared_ptr<SharedCapabilities> shared_caps_;
+  size_t overload_threshold_ = 4;
 
   thread::Mutex start_mu_;
   thread::CondVar start_cv_;
   bool started_ ABSL_GUARDED_BY(start_mu_) = false;
   bool shutdown_complete_ ABSL_GUARDED_BY(start_mu_) = false;
-
-  thread::Mutex queue_mu_;
-  bool closed_ ABSL_GUARDED_BY(queue_mu_) = false;
-  std::vector<Command> incoming_ ABSL_GUARDED_BY(queue_mu_);
-
   std::thread thread_;
-  uv_loop_t owned_loop_{};
-  uv_loop_t* absl_nullable loop_ptr_ = nullptr;
+
+  // Read-mostly routing hints on an isolated cache line (stays Shared in L1
+  // under normal 1-to-1 shard-affinity traffic).
+  alignas(kCacheLineBytes) std::atomic<bool> overloaded_{false};
+  std::atomic<bool> closed_hint_{false};
+
+  // Producer-consumer submission queue on its own cache line.
+  alignas(kCacheLineBytes) thread::Mutex queue_mu_;
+  bool closed_ ABSL_GUARDED_BY(queue_mu_) = false;
+  bool wakeup_armed_ ABSL_GUARDED_BY(queue_mu_) = false;
+  std::vector<Command> incoming_ ABSL_GUARDED_BY(queue_mu_);
   uv_async_t wake_{};
+
+  // Loop-thread-only hot state on its own cache line (zero false sharing with
+  // producer threads).
+  alignas(kCacheLineBytes) uv_loop_t owned_loop_{};
+  uv_loop_t* absl_nullable loop_ptr_ = nullptr;
   uv_timer_t timer_{};
   uv_check_t check_{};
   bool timer_initialized_ = false;
@@ -4366,8 +4464,8 @@ struct PostgresPool::Engine
   bool check_active_ = false;
   size_t pending_close_handles_ = 0;
 
-  // Loop-thread-only state.
   bool shutting_down_ = false;
+  std::vector<Command> drain_buf_;
   absl::InlinedVector<AsyncConn* absl_nonnull, 16> deferred_flush_conns_;
   SSL_CTX* absl_nullable shared_ssl_ctx_ = nullptr;
   SSL_SESSION* absl_nullable cached_ssl_session_ = nullptr;
@@ -4840,15 +4938,24 @@ absl::Status PostgresTransaction::RollbackToSavepoint(std::string_view name) {
 PostgresPool::PostgresPool(PostgresOptions options)
     : options_(std::move(options)),
       shared_caps_(std::make_shared<SharedCapabilities>()) {
+  static std::atomic<size_t> g_pool_salt{0};
+  pool_salt_ = g_pool_salt.fetch_add(1, std::memory_order_relaxed);
+
   const size_t total_pool = std::max<size_t>(1, options_.pool_size);
+  size_t requested_loops = options_.io_loops;
+  if (requested_loops == 0) {
+    requested_loops = std::max<size_t>(
+        1, static_cast<size_t>(std::thread::hardware_concurrency()));
+  }
+  const bool dedicated_shards =
+      (requested_loops > 1) || !options_.use_shared_uv_loop;
   const size_t num_shards =
-      options_.use_shared_uv_loop
-          ? 1
-          : std::min<size_t>(total_pool,
-                             std::max<size_t>(1, options_.io_loops));
+      dedicated_shards ? std::min<size_t>(total_pool, requested_loops) : 1;
+
   shards_.reserve(num_shards);
   for (size_t i = 0; i < num_shards; ++i) {
     PostgresOptions shard_opts = options_;
+    shard_opts.use_shared_uv_loop = !dedicated_shards;
     const size_t base = total_pool / num_shards;
     const size_t extra = (i < (total_pool % num_shards)) ? 1 : 0;
     shard_opts.pool_size = std::max<size_t>(1, base + extra);
@@ -4873,10 +4980,31 @@ void PostgresPool::Close() {
 }
 
 size_t PostgresPool::PickShard() {
-  if (shards_.size() <= 1) {
+  const size_t n = shards_.size();
+  if (n <= 1) {
     return 0;
   }
-  return next_shard_.fetch_add(1, std::memory_order_relaxed) % shards_.size();
+  // Thread-local affinity seed assigned once per thread lifetime (zero shared
+  // atomics on the hot path). N concurrent threads hit N independent shards.
+  static std::atomic<size_t> g_thread_shard_seed{0};
+  thread_local const size_t tl_seed =
+      g_thread_shard_seed.fetch_add(1, std::memory_order_relaxed);
+  thread_local size_t tl_spill_cursor = 0;
+
+  const size_t home = (tl_seed + pool_salt_) % n;
+  if (!shards_[home]->IsOverloaded() && !shards_[home]->IsClosed()) {
+    return home;
+  }
+  for (size_t offset = 1; offset < n; ++offset) {
+    const size_t candidate = (home + offset) % n;
+    if (!shards_[candidate]->IsOverloaded() &&
+        !shards_[candidate]->IsClosed()) {
+      return candidate;
+    }
+  }
+  // All shards busy (e.g., single-thread async fan-out burst): distribute via
+  // thread-local cursor with zero cross-thread contention.
+  return (home + (++tl_spill_cursor)) % n;
 }
 
 void PostgresPool::Prewarm(size_t count) {

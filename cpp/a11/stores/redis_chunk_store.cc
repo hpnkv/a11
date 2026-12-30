@@ -15,11 +15,11 @@
 #include "a11/stores/redis_chunk_store.h"
 
 #include <algorithm>
-#include <array>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -31,23 +31,26 @@
 #include <vector>
 
 #include <absl/base/no_destructor.h>
+#include <absl/base/thread_annotations.h>
 #include <absl/container/flat_hash_set.h>
 #include <absl/status/status.h>
 #include <absl/status/status_macros.h>
 #include <absl/status/statusor.h>
 #include <absl/strings/match.h>
 #include <absl/strings/str_cat.h>
+#include <absl/time/clock.h>
 #include <absl/time/time.h>
-#include <openssl/sha.h>
 
-#include "a11/concurrency/executor.h"
 #include "a11/concurrency/future.h"
 #include "a11/data/msgpack.h"
 #include "a11/data/types.h"
 #include "a11/stores/internal/chunk_store_common.h"
 #include "a11/stores/redis_chunk_store_script.h"
 #include "redis/client.h"
+#include "redis/key.h"
 #include "redis/reply.h"
+#include "redis/script.h"
+#include "thread/boost_primitives.h"
 
 namespace a11::stores {
 namespace {
@@ -55,28 +58,14 @@ namespace {
 constexpr size_t kMaximumLuaNextBatch = 1024;
 constexpr std::string_view kTombstoneReference = "__tombstone__";
 
-const std::shared_ptr<const std::string>& SharedScriptText() {
-  static const absl::NoDestructor<std::shared_ptr<const std::string>> script(
-      std::make_shared<const std::string>(internal::kRedisChunkStoreScript));
+const redis::TrustedScript& ChunkStoreScript() {
+  static const absl::NoDestructor<redis::TrustedScript> script(
+      redis::TrustedScript::FromConstexprView<internal::kRedisChunkStoreScript>(
+          {.name = "a11_redis_chunk_store",
+           .replay_policy = redis::ReplayPolicy::kSafeBeforeExecution,
+           .read_only = false,
+           .expected_key_count = 6}));
   return *script;
-}
-
-std::string_view ScriptSha1() {
-  static const absl::NoDestructor<std::string> sha1([] {
-    std::array<unsigned char, SHA_DIGEST_LENGTH> digest{};
-    SHA1(reinterpret_cast<const unsigned char*>(
-             internal::kRedisChunkStoreScript.data()),
-         internal::kRedisChunkStoreScript.size(), digest.data());
-    static constexpr char kHex[] = "0123456789abcdef";
-    std::string hex;
-    hex.resize(digest.size() * 2);
-    for (size_t index = 0; index < digest.size(); ++index) {
-      hex[index * 2] = kHex[digest[index] >> 4U];
-      hex[index * 2 + 1] = kHex[digest[index] & 0x0fU];
-    }
-    return hex;
-  }());
-  return *sha1;
 }
 
 absl::Status ProtocolError(std::string_view message) {
@@ -338,6 +327,499 @@ absl::Status ExpectTag(const std::vector<redis::Reply>& values,
   return absl::OkStatus();
 }
 
+struct ReadState final : std::enable_shared_from_this<ReadState> {
+  ReadState(std::shared_ptr<redis::Client> client_in,
+            std::shared_ptr<const std::vector<std::string>> script_keys_in,
+            redis::Channel events_channel_in, std::string node_id_in,
+            bool by_arrival_order_in, std::uint64_t value_in,
+            absl::Time deadline_in)
+      : client(std::move(client_in)),
+        script_keys(std::move(script_keys_in)),
+        events_channel(std::move(events_channel_in)),
+        node_id(std::move(node_id_in)),
+        by_arrival_order(by_arrival_order_in),
+        value(value_in),
+        kind_text(by_arrival_order_in ? "arrival" : "sequence"),
+        value_text(std::to_string(value_in)),
+        deadline(deadline_in) {}
+
+  const std::shared_ptr<redis::Client> client;
+  const std::shared_ptr<const std::vector<std::string>> script_keys;
+  const redis::Channel events_channel;
+  const std::string node_id;
+  const bool by_arrival_order;
+  const std::uint64_t value;
+  const std::string kind_text;
+  const std::string value_text;
+  const absl::Time deadline;
+
+  a11::SharedPromise<data::NodeFragment> promise;
+
+  thread::Mutex mu;
+  bool cancelled ABSL_GUARDED_BY(mu) = false;
+  bool finished ABSL_GUARDED_BY(mu) = false;
+  std::function<void()> cancel_active ABSL_GUARDED_BY(mu);
+  std::shared_ptr<redis::Subscription> subscription;
+
+  a11::Future<data::NodeFragment> Start() {
+    a11::Future<data::NodeFragment> future = promise.future();
+    std::weak_ptr<ReadState> weak_self = weak_from_this();
+    promise
+        .SetCancellationCallback([weak_self]() {
+          if (const std::shared_ptr<ReadState> self = weak_self.lock()) {
+            self->RequestCancel();
+          }
+        })
+        .IgnoreError();
+    AttemptLookup();
+    return future;
+  }
+
+  void RequestCancel() {
+    std::function<void()> to_cancel;
+    {
+      thread::MutexLock lock(&mu);
+      cancelled = true;
+      if (finished) {
+        return;
+      }
+      to_cancel = std::move(cancel_active);
+    }
+    if (to_cancel) {
+      to_cancel();
+    }
+  }
+
+  bool IsCancelled() {
+    thread::MutexLock lock(&mu);
+    return cancelled;
+  }
+
+  template <typename T>
+  void TrackActive(const a11::Future<T>& active) {
+    bool cancel_now = false;
+    {
+      thread::MutexLock lock(&mu);
+      if (finished) {
+        return;
+      }
+      if (cancelled) {
+        cancel_now = true;
+        cancel_active = {};
+      } else {
+        cancel_active = [active]() { active.Cancel().IgnoreError(); };
+      }
+    }
+    if (cancel_now) {
+      active.Cancel().IgnoreError();
+    }
+  }
+
+  void ClearActive() {
+    thread::MutexLock lock(&mu);
+    cancel_active = {};
+  }
+
+  void Finish(absl::StatusOr<data::NodeFragment> result) {
+    {
+      thread::MutexLock lock(&mu);
+      if (finished) {
+        return;
+      }
+      finished = true;
+      cancel_active = {};
+    }
+    subscription.reset();
+    promise.SetResult(std::move(result)).IgnoreError();
+  }
+
+  void AttemptLookup() {
+    if (IsCancelled()) {
+      Finish(absl::CancelledError("RedisChunkStore read cancelled"));
+      return;
+    }
+    const std::uint64_t generation =
+        subscription == nullptr ? 0 : subscription->generation();
+    const std::uint64_t reconnect_epoch =
+        subscription == nullptr ? 0 : subscription->reconnect_epoch();
+    a11::Future<redis::Reply> future = client->ExecuteScript(
+        ChunkStoreScript(), *script_keys,
+        {"lookup", node_id, kind_text, value_text}, deadline);
+    TrackActive(future);
+    future.OnReady([self = shared_from_this(), generation, reconnect_epoch](
+                       const absl::StatusOr<redis::Reply>& reply) {
+      self->OnLookupReady(reply, generation, reconnect_epoch);
+    });
+  }
+
+  void OnLookupReady(const absl::StatusOr<redis::Reply>& reply,
+                     std::uint64_t generation, std::uint64_t reconnect_epoch) {
+    ClearActive();
+    if (!reply.ok()) {
+      Finish(reply.status());
+      return;
+    }
+    absl::StatusOr<const std::vector<redis::Reply>*> elements =
+        ResultElements(*reply);
+    if (!elements.ok()) {
+      Finish(elements.status());
+      return;
+    }
+    absl::StatusOr<std::string_view> tag = StringAt(**elements, 0);
+    if (!tag.ok()) {
+      Finish(tag.status());
+      return;
+    }
+    if (*tag == "item") {
+      Finish(ParseItemReply(**elements, node_id));
+      return;
+    }
+    if (*tag == "closed") {
+      if (absl::Status ok = ExpectTag(**elements, "closed", 2); !ok.ok()) {
+        Finish(std::move(ok));
+        return;
+      }
+      absl::StatusOr<std::string_view> encoded = StringAt(**elements, 1);
+      if (!encoded.ok()) {
+        Finish(encoded.status());
+        return;
+      }
+      absl::StatusOr<absl::Status> terminal = DecodeStoredStatus(*encoded);
+      if (!terminal.ok()) {
+        Finish(terminal.status());
+        return;
+      }
+      if (!terminal->ok()) {
+        Finish(*terminal);
+        return;
+      }
+      Finish(absl::NotFoundError(
+          by_arrival_order
+              ? absl::StrCat("Chunk store closed without arrival order ", value)
+              : absl::StrCat("Chunk store closed without seq ", value)));
+      return;
+    }
+    if (*tag != "wait" || (*elements)->size() != 4) {
+      Finish(ProtocolError("lookup returned an unexpected disposition"));
+      return;
+    }
+    absl::StatusOr<std::string_view> revision = StringAt(**elements, 1);
+    if (!revision.ok()) {
+      Finish(revision.status());
+      return;
+    }
+    if (absl::StatusOr<std::uint64_t> parsed_revision =
+            ParseUnsigned<std::uint64_t>(*revision, "metadata revision");
+        !parsed_revision.ok()) {
+      Finish(parsed_revision.status());
+      return;
+    }
+    absl::StatusOr<std::string_view> echoed_kind = StringAt(**elements, 2);
+    if (!echoed_kind.ok()) {
+      Finish(echoed_kind.status());
+      return;
+    }
+    absl::StatusOr<std::string_view> echoed_value = StringAt(**elements, 3);
+    if (!echoed_value.ok()) {
+      Finish(echoed_value.status());
+      return;
+    }
+    if (*echoed_kind != kind_text || *echoed_value != value_text) {
+      Finish(ProtocolError("lookup wait reply does not match its request"));
+      return;
+    }
+    if (IsCancelled()) {
+      Finish(absl::CancelledError("RedisChunkStore read cancelled"));
+      return;
+    }
+    if (subscription == nullptr) {
+      a11::Future<std::shared_ptr<redis::Subscription>> sub_future =
+          client->Subscribe(events_channel, deadline);
+      TrackActive(sub_future);
+      sub_future.OnReady(
+          [self = shared_from_this()](
+              const absl::StatusOr<std::shared_ptr<redis::Subscription>>&
+                  subscribed) {
+            self->ClearActive();
+            if (!subscribed.ok()) {
+              self->Finish(subscribed.status());
+              return;
+            }
+            self->subscription = *subscribed;
+            // Re-read after the subscription acknowledgement. A mutation that
+            // happened before this listener existed is then visible without
+            // depending on a notification it could not have observed.
+            self->AttemptLookup();
+          });
+      return;
+    }
+    // Re-read immediately if a Pub/Sub notification or reconnect gap occurred
+    // while the lookup RPC was in flight.
+    if (subscription->generation() != generation ||
+        subscription->reconnect_epoch() != reconnect_epoch) {
+      AttemptLookup();
+      return;
+    }
+    a11::Future<std::uint64_t> wait_future =
+        subscription->Wait(generation, deadline);
+    TrackActive(wait_future);
+    wait_future.OnReady([self = shared_from_this()](
+                            const absl::StatusOr<std::uint64_t>& changed) {
+      self->ClearActive();
+      if (!changed.ok()) {
+        self->Finish(changed.status());
+        return;
+      }
+      self->AttemptLookup();
+    });
+  }
+};
+
+struct NextState final : std::enable_shared_from_this<NextState> {
+  NextState(std::shared_ptr<redis::Client> client_in,
+            std::shared_ptr<const std::vector<std::string>> script_keys_in,
+            redis::Channel events_channel_in, std::string node_id_in,
+            absl::Time deadline_in, size_t limit_in)
+      : client(std::move(client_in)),
+        script_keys(std::move(script_keys_in)),
+        events_channel(std::move(events_channel_in)),
+        node_id(std::move(node_id_in)),
+        deadline(deadline_in),
+        limit(limit_in) {
+    fragments.reserve(std::min(limit, kMaximumLuaNextBatch) + 1);
+  }
+
+  const std::shared_ptr<redis::Client> client;
+  const std::shared_ptr<const std::vector<std::string>> script_keys;
+  const redis::Channel events_channel;
+  const std::string node_id;
+  const absl::Time deadline;
+  const size_t limit;
+
+  a11::SharedPromise<std::vector<std::optional<data::NodeFragment>>> promise;
+
+  thread::Mutex mu;
+  bool cancelled ABSL_GUARDED_BY(mu) = false;
+  bool finished ABSL_GUARDED_BY(mu) = false;
+  std::function<void()> cancel_active ABSL_GUARDED_BY(mu);
+  std::shared_ptr<redis::Subscription> subscription;
+  std::vector<std::optional<data::NodeFragment>> fragments;
+
+  a11::Future<std::vector<std::optional<data::NodeFragment>>> Start() {
+    a11::Future<std::vector<std::optional<data::NodeFragment>>> future =
+        promise.future();
+    std::weak_ptr<NextState> weak_self = weak_from_this();
+    promise
+        .SetCancellationCallback([weak_self]() {
+          if (const std::shared_ptr<NextState> self = weak_self.lock()) {
+            self->RequestCancel();
+          }
+        })
+        .IgnoreError();
+    AttemptNext();
+    return future;
+  }
+
+  void RequestCancel() {
+    std::function<void()> to_cancel;
+    {
+      thread::MutexLock lock(&mu);
+      cancelled = true;
+      if (finished) {
+        return;
+      }
+      to_cancel = std::move(cancel_active);
+    }
+    if (to_cancel) {
+      to_cancel();
+    }
+  }
+
+  bool IsCancelled() {
+    thread::MutexLock lock(&mu);
+    return cancelled;
+  }
+
+  template <typename T>
+  void TrackActive(const a11::Future<T>& active) {
+    bool cancel_now = false;
+    {
+      thread::MutexLock lock(&mu);
+      if (finished) {
+        return;
+      }
+      if (cancelled) {
+        cancel_now = true;
+        cancel_active = {};
+      } else {
+        cancel_active = [active]() { active.Cancel().IgnoreError(); };
+      }
+    }
+    if (cancel_now) {
+      active.Cancel().IgnoreError();
+    }
+  }
+
+  void ClearActive() {
+    thread::MutexLock lock(&mu);
+    cancel_active = {};
+  }
+
+  void Finish(
+      absl::StatusOr<std::vector<std::optional<data::NodeFragment>>> result) {
+    {
+      thread::MutexLock lock(&mu);
+      if (finished) {
+        return;
+      }
+      finished = true;
+      cancel_active = {};
+    }
+    subscription.reset();
+    promise.SetResult(std::move(result)).IgnoreError();
+  }
+
+  void FinishPartialOrStatus(absl::Status status) {
+    if (!fragments.empty()) {
+      Finish(std::move(fragments));
+      return;
+    }
+    Finish(std::move(status));
+  }
+
+  void AttemptNext() {
+    if (fragments.size() >= limit) {
+      Finish(std::move(fragments));
+      return;
+    }
+    if (IsCancelled()) {
+      FinishPartialOrStatus(
+          absl::CancelledError("RedisChunkStore Next cancelled"));
+      return;
+    }
+    const std::uint64_t generation =
+        subscription == nullptr ? 0 : subscription->generation();
+    const std::uint64_t reconnect_epoch =
+        subscription == nullptr ? 0 : subscription->reconnect_epoch();
+    const size_t remaining = limit - fragments.size();
+    const size_t page_limit = std::min(remaining, kMaximumLuaNextBatch);
+    a11::Future<redis::Reply> future = client->ExecuteScript(
+        ChunkStoreScript(), *script_keys,
+        {"next", node_id, std::to_string(page_limit)}, deadline);
+    TrackActive(future);
+    future.OnReady([self = shared_from_this(), generation, reconnect_epoch](
+                       const absl::StatusOr<redis::Reply>& reply) {
+      self->OnNextReady(reply, generation, reconnect_epoch);
+    });
+  }
+
+  void OnNextReady(const absl::StatusOr<redis::Reply>& reply,
+                   std::uint64_t generation, std::uint64_t reconnect_epoch) {
+    ClearActive();
+    if (!reply.ok()) {
+      FinishPartialOrStatus(reply.status());
+      return;
+    }
+    absl::StatusOr<const std::vector<redis::Reply>*> elements =
+        ResultElements(*reply);
+    if (!elements.ok()) {
+      Finish(elements.status());
+      return;
+    }
+    absl::StatusOr<NextPage> page = ParseNextReply(**elements, node_id);
+    if (!page.ok()) {
+      Finish(page.status());
+      return;
+    }
+    for (std::optional<data::NodeFragment>& fragment : page->fragments) {
+      fragments.push_back(std::move(fragment));
+    }
+
+    if (page->disposition == NextDisposition::kReady) {
+      if (page->fragments.empty()) {
+        Finish(ProtocolError("ready next reply returned no fragments"));
+        return;
+      }
+      if (fragments.size() >= limit) {
+        Finish(std::move(fragments));
+        return;
+      }
+      // Continue paginating across kMaximumLuaNextBatch pages until `limit`
+      // is satisfied, end-of-stream/close is observed, or deadline/cancel hits.
+      if (IsCancelled() ||
+          (deadline != absl::InfiniteFuture() && absl::Now() >= deadline)) {
+        Finish(std::move(fragments));
+        return;
+      }
+      AttemptNext();
+      return;
+    }
+    if (page->disposition == NextDisposition::kEnd) {
+      fragments.emplace_back(std::nullopt);
+      Finish(std::move(fragments));
+      return;
+    }
+    if (page->disposition == NextDisposition::kClosed) {
+      if (!page->terminal_status.has_value()) {
+        Finish(ProtocolError("closed next reply has no status"));
+        return;
+      }
+      if (page->terminal_status->ok()) {
+        fragments.emplace_back(std::nullopt);
+        Finish(std::move(fragments));
+        return;
+      }
+      FinishPartialOrStatus(*page->terminal_status);
+      return;
+    }
+
+    if (IsCancelled()) {
+      FinishPartialOrStatus(
+          absl::CancelledError("RedisChunkStore Next cancelled"));
+      return;
+    }
+    if (subscription == nullptr) {
+      a11::Future<std::shared_ptr<redis::Subscription>> sub_future =
+          client->Subscribe(events_channel, deadline);
+      TrackActive(sub_future);
+      sub_future.OnReady(
+          [self = shared_from_this()](
+              const absl::StatusOr<std::shared_ptr<redis::Subscription>>&
+                  subscribed) {
+            self->ClearActive();
+            if (!subscribed.ok()) {
+              self->FinishPartialOrStatus(subscribed.status());
+              return;
+            }
+            self->subscription = *subscribed;
+            // Re-run the atomic claim after acknowledgement so a write or
+            // close racing subscription setup cannot be missed.
+            self->AttemptNext();
+          });
+      return;
+    }
+    // Re-read immediately if a Pub/Sub notification or reconnect gap occurred
+    // while the next RPC was in flight.
+    if (subscription->generation() != generation ||
+        subscription->reconnect_epoch() != reconnect_epoch) {
+      AttemptNext();
+      return;
+    }
+    a11::Future<std::uint64_t> wait_future =
+        subscription->Wait(generation, deadline);
+    TrackActive(wait_future);
+    wait_future.OnReady([self = shared_from_this()](
+                            const absl::StatusOr<std::uint64_t>& changed) {
+      self->ClearActive();
+      if (!changed.ok()) {
+        self->FinishPartialOrStatus(changed.status());
+        return;
+      }
+      self->AttemptNext();
+    });
+  }
+};
+
 using internal::EnvironmentValue;
 using internal::ParseEnvironmentSize;
 
@@ -385,19 +867,34 @@ absl::StatusOr<std::shared_ptr<RedisChunkStore>> RedisChunkStore::CreateShared(
   }
   ABSL_RETURN_IF_ERROR(options.Validate());
 
-  const std::string base =
-      absl::StrCat(options.key_prefix, "{chunk-store:", node_id, "}");
+  ABSL_ASSIGN_OR_RETURN(redis::Namespace key_namespace,
+                        redis::Namespace::Create(options.key_prefix));
+  ABSL_ASSIGN_OR_RETURN(
+      redis::HashTag hash_tag,
+      redis::HashTag::Create(absl::StrCat("chunk-store:", node_id)));
+  ABSL_ASSIGN_OR_RETURN(redis::Key metadata_key,
+                        key_namespace.MakeTaggedKey(hash_tag, "metadata"));
+  ABSL_ASSIGN_OR_RETURN(redis::Key stream_key,
+                        key_namespace.MakeTaggedKey(hash_tag, "stream"));
+  ABSL_ASSIGN_OR_RETURN(redis::Key sequence_index_key,
+                        key_namespace.MakeTaggedKey(hash_tag, "sequences"));
+  ABSL_ASSIGN_OR_RETURN(redis::Key arrival_index_key,
+                        key_namespace.MakeTaggedKey(hash_tag, "arrivals"));
+  ABSL_ASSIGN_OR_RETURN(redis::Key blobs_key,
+                        key_namespace.MakeTaggedKey(hash_tag, "blobs"));
+  ABSL_ASSIGN_OR_RETURN(redis::Channel events_channel,
+                        key_namespace.MakeTaggedChannel(hash_tag, "events"));
   RedisChunkStoreKeys keys{
-      .metadata = absl::StrCat(base, ":metadata"),
-      .stream = absl::StrCat(base, ":stream"),
-      .sequence_index = absl::StrCat(base, ":sequences"),
-      .arrival_index = absl::StrCat(base, ":arrivals"),
-      .blobs = absl::StrCat(base, ":blobs"),
-      .events = absl::StrCat(base, ":events"),
+      .metadata = metadata_key.str(),
+      .stream = stream_key.str(),
+      .sequence_index = sequence_index_key.str(),
+      .arrival_index = arrival_index_key.str(),
+      .blobs = blobs_key.str(),
+      .events = events_channel.str(),
   };
   return a11::Factory<RedisChunkStore>::CreateShared<InitMode::kConstruct>(
       std::move(node_id), std::move(client), std::move(options),
-      std::move(keys));
+      std::move(keys), std::move(events_channel));
 }
 
 absl::StatusOr<std::shared_ptr<RedisChunkStore>> RedisChunkStore::CreateShared(
@@ -418,84 +915,10 @@ absl::StatusOr<std::shared_ptr<RedisChunkStore>> RedisChunkStore::CreateShared(
 a11::Future<data::NodeFragment> RedisChunkStore::Read(ReadKind kind,
                                                       std::uint64_t value,
                                                       absl::Time deadline) {
-  const std::shared_ptr<redis::Client> client = client_;
-  const std::shared_ptr<const std::vector<std::string>> script_keys =
-      script_keys_;
-  const std::string node_id = node_id_;
-  return a11::Submit<data::NodeFragment>(
-      [client, script_keys, node_id, kind, value,
-       deadline]() -> absl::StatusOr<data::NodeFragment> {
-        std::shared_ptr<redis::Subscription> subscription;
-        const std::string kind_text =
-            kind == ReadKind::kSequence ? "sequence" : "arrival";
-        const std::string value_text = std::to_string(value);
-
-        while (true) {
-          const std::uint64_t generation =
-              subscription == nullptr ? 0 : subscription->generation();
-          ABSL_ASSIGN_OR_RETURN(
-              redis::Reply reply,
-              client
-                  ->EvalShaWithFallback(
-                      ScriptSha1(), SharedScriptText(), *script_keys,
-                      {"lookup", node_id, kind_text, value_text}, deadline)
-                  .Await());
-          ABSL_ASSIGN_OR_RETURN(const std::vector<redis::Reply>* elements,
-                                ResultElements(reply));
-          ABSL_ASSIGN_OR_RETURN(std::string_view tag, StringAt(*elements, 0));
-          if (tag == "item") {
-            return ParseItemReply(*elements, node_id);
-          }
-          if (tag == "closed") {
-            ABSL_RETURN_IF_ERROR(ExpectTag(*elements, "closed", 2));
-            ABSL_ASSIGN_OR_RETURN(std::string_view encoded,
-                                  StringAt(*elements, 1));
-            ABSL_ASSIGN_OR_RETURN(absl::Status terminal,
-                                  DecodeStoredStatus(encoded));
-            if (!terminal.ok()) {
-              return terminal;
-            }
-            return absl::NotFoundError(
-                kind == ReadKind::kSequence
-                    ? absl::StrCat("Chunk store closed without seq ", value)
-                    : absl::StrCat("Chunk store closed without arrival order ",
-                                   value));
-          }
-          if (tag != "wait" || elements->size() != 4) {
-            return ProtocolError("lookup returned an unexpected disposition");
-          }
-          ABSL_ASSIGN_OR_RETURN(std::string_view revision,
-                                StringAt(*elements, 1));
-          absl::StatusOr<std::uint64_t> parsed_revision =
-              ParseUnsigned<std::uint64_t>(revision, "metadata revision");
-          if (!parsed_revision.ok()) {
-            return parsed_revision.status();
-          }
-          ABSL_ASSIGN_OR_RETURN(std::string_view echoed_kind,
-                                StringAt(*elements, 2));
-          ABSL_ASSIGN_OR_RETURN(std::string_view echoed_value,
-                                StringAt(*elements, 3));
-          if (echoed_kind != kind_text || echoed_value != value_text) {
-            return ProtocolError(
-                "lookup wait reply does not match its request");
-          }
-          if (subscription == nullptr) {
-            ABSL_ASSIGN_OR_RETURN(
-                std::shared_ptr<redis::Subscription> subscribed,
-                client->Subscribe((*script_keys)[5], deadline).Await());
-            subscription = std::move(subscribed);
-            // Re-read after the subscription acknowledgement. A mutation that
-            // happened before this listener existed is then visible without
-            // depending on a notification it could not have observed.
-            continue;
-          }
-          absl::StatusOr<std::uint64_t> changed =
-              subscription->Wait(generation, deadline).Await();
-          if (!changed.ok()) {
-            return changed.status();
-          }
-        }
-      });
+  auto state = std::make_shared<ReadState>(
+      client_, script_keys_, events_channel_, node_id_,
+      kind == ReadKind::kArrivalOrder, value, deadline);
+  return state->Start();
 }
 
 a11::Future<data::NodeFragment> RedisChunkStore::Get(std::uint32_t seq,
@@ -514,87 +937,9 @@ RedisChunkStore::Next(absl::Time deadline, size_t limit) {
     return a11::FailedFuture<std::vector<std::optional<data::NodeFragment>>>(
         absl::InvalidArgumentError("limit must be positive"));
   }
-  const std::shared_ptr<redis::Client> client = client_;
-  const std::shared_ptr<const std::vector<std::string>> script_keys =
-      script_keys_;
-  const std::string node_id = node_id_;
-  return a11::Submit<std::vector<std::optional<data::NodeFragment>>>(
-      [client, script_keys, node_id, deadline, limit]()
-          -> absl::StatusOr<std::vector<std::optional<data::NodeFragment>>> {
-        std::shared_ptr<redis::Subscription> subscription;
-        std::vector<std::optional<data::NodeFragment>> fragments;
-        fragments.reserve(std::min(limit, kMaximumLuaNextBatch) + 1);
-
-        while (true) {
-          const std::uint64_t generation =
-              subscription == nullptr ? 0 : subscription->generation();
-          const size_t remaining = limit - fragments.size();
-          const size_t page_limit = std::min(remaining, kMaximumLuaNextBatch);
-          absl::StatusOr<redis::Reply> reply =
-              client
-                  ->EvalShaWithFallback(
-                      ScriptSha1(), SharedScriptText(), *script_keys,
-                      {"next", node_id, std::to_string(page_limit)}, deadline)
-                  .Await();
-          if (!reply.ok()) {
-            if (!fragments.empty()) {
-              return fragments;
-            }
-            return reply.status();
-          }
-          ABSL_ASSIGN_OR_RETURN(const std::vector<redis::Reply>* elements,
-                                ResultElements(*reply));
-          ABSL_ASSIGN_OR_RETURN(NextPage page,
-                                ParseNextReply(*elements, node_id));
-          for (std::optional<data::NodeFragment>& fragment : page.fragments) {
-            fragments.push_back(std::move(fragment));
-          }
-
-          if (page.disposition == NextDisposition::kReady) {
-            return fragments;
-          }
-          if (page.disposition == NextDisposition::kEnd) {
-            fragments.emplace_back(std::nullopt);
-            return fragments;
-          }
-          if (page.disposition == NextDisposition::kClosed) {
-            if (!page.terminal_status.has_value()) {
-              return ProtocolError("closed next reply has no status");
-            }
-            if (page.terminal_status->ok()) {
-              fragments.emplace_back(std::nullopt);
-              return fragments;
-            }
-            if (!fragments.empty()) {
-              return fragments;
-            }
-            return *page.terminal_status;
-          }
-
-          if (subscription == nullptr) {
-            absl::StatusOr<std::shared_ptr<redis::Subscription>> subscribed =
-                client->Subscribe((*script_keys)[5], deadline).Await();
-            if (!subscribed.ok()) {
-              if (!fragments.empty()) {
-                return fragments;
-              }
-              return subscribed.status();
-            }
-            subscription = std::move(*subscribed);
-            // Re-run the atomic claim after acknowledgement so a write or
-            // close racing subscription setup cannot be missed.
-            continue;
-          }
-          absl::StatusOr<std::uint64_t> changed =
-              subscription->Wait(generation, deadline).Await();
-          if (!changed.ok()) {
-            if (!fragments.empty()) {
-              return fragments;
-            }
-            return changed.status();
-          }
-        }
-      });
+  auto state = std::make_shared<NextState>(
+      client_, script_keys_, events_channel_, node_id_, deadline, limit);
+  return state->Start();
 }
 
 a11::Future<std::uint32_t> RedisChunkStore::Put(data::NodeFragment fragment) {
@@ -607,92 +952,98 @@ a11::Future<std::uint32_t> RedisChunkStore::Put(data::NodeFragment fragment) {
 
 a11::Future<std::vector<std::uint32_t>> RedisChunkStore::PutMany(
     std::vector<data::NodeFragment> fragments) {
-  const std::shared_ptr<redis::Client> client = client_;
-  const std::shared_ptr<const std::vector<std::string>> script_keys =
-      script_keys_;
-  const RedisChunkStoreOptions options = options_;
-  const std::string node_id = node_id_;
-  return a11::Submit<std::vector<std::uint32_t>>(
-      [client, script_keys, options, node_id,
-       fragments = std::move(
-           fragments)]() mutable -> absl::StatusOr<std::vector<std::uint32_t>> {
-        constexpr size_t kArgumentsPerFragment = 5;
-        constexpr size_t kCommandOverhead = 16;
-        const auto maximum_arguments =
-            static_cast<size_t>(std::numeric_limits<int>::max());
-        if (fragments.size() >
-            (maximum_arguments - kCommandOverhead) / kArgumentsPerFragment) {
-          return absl::ResourceExhaustedError(
-              "Redis PutMany contains too many fragments");
+  constexpr size_t kArgumentsPerFragment = 5;
+  constexpr size_t kCommandOverhead = 16;
+  const auto maximum_arguments =
+      static_cast<size_t>(std::numeric_limits<int>::max());
+  if (fragments.size() >
+      (maximum_arguments - kCommandOverhead) / kArgumentsPerFragment) {
+    return a11::FailedFuture<std::vector<std::uint32_t>>(
+        absl::ResourceExhaustedError(
+            "Redis PutMany contains too many fragments"));
+  }
+
+  bool any_explicit = false;
+  bool all_explicit = true;
+  absl::flat_hash_set<std::uint32_t> explicit_sequences;
+  std::vector<std::string> arguments;
+  arguments.reserve(3 + fragments.size() * kArgumentsPerFragment);
+  arguments.emplace_back("put");
+  arguments.push_back(node_id_);
+  arguments.push_back(std::to_string(fragments.size()));
+
+  for (const data::NodeFragment& fragment : fragments) {
+    if (absl::Status valid = fragment.Validate(); !valid.ok()) {
+      return a11::FailedFuture<std::vector<std::uint32_t>>(std::move(valid));
+    }
+    any_explicit = any_explicit || fragment.seq.has_value();
+    all_explicit = all_explicit && fragment.seq.has_value();
+    if (fragment.seq.has_value() &&
+        !explicit_sequences.insert(*fragment.seq).second) {
+      return a11::FailedFuture<std::vector<std::uint32_t>>(
+          absl::InvalidArgumentError(absl::StrCat(
+              "Explicit seq ", *fragment.seq, " occurs more than once")));
+    }
+  }
+  if (any_explicit != all_explicit) {
+    return a11::FailedFuture<std::vector<std::uint32_t>>(
+        absl::InvalidArgumentError(
+            "Sequence numbers must be set on every fragment or none"));
+  }
+
+  for (const data::NodeFragment& fragment : fragments) {
+    if (const auto* reference = std::get_if<data::NodeRef>(&fragment.data)) {
+      absl::StatusOr<data::Bytes> encoded = reference->ToMsgpack();
+      if (!encoded.ok()) {
+        return a11::FailedFuture<std::vector<std::uint32_t>>(encoded.status());
+      }
+      arguments.push_back(fragment.seq.has_value()
+                              ? std::to_string(*fragment.seq)
+                              : std::string());
+      arguments.emplace_back(fragment.continued ? "0" : "1");
+      arguments.emplace_back("node_ref");
+      arguments.push_back(std::move(*encoded));
+      arguments.emplace_back();
+      continue;
+    }
+    const auto& chunk = std::get<data::Chunk>(fragment.data);
+    absl::StatusOr<data::Bytes> encoded = chunk.ToMsgpack();
+    if (!encoded.ok()) {
+      return a11::FailedFuture<std::vector<std::uint32_t>>(encoded.status());
+    }
+    data::Chunk tombstone{
+        .metadata = chunk.metadata,
+        .ref = std::string(kTombstoneReference),
+        .data = {},
+    };
+    absl::StatusOr<data::Bytes> encoded_tombstone = tombstone.ToMsgpack();
+    if (!encoded_tombstone.ok()) {
+      return a11::FailedFuture<std::vector<std::uint32_t>>(
+          encoded_tombstone.status());
+    }
+
+    arguments.push_back(fragment.seq.has_value() ? std::to_string(*fragment.seq)
+                                                 : std::string());
+    arguments.emplace_back(fragment.continued ? "0" : "1");
+    arguments.emplace_back(
+        chunk.data.size() > options_.inline_data_threshold ? "redis"
+                                                           : "inline");
+    arguments.push_back(std::move(*encoded));
+    arguments.push_back(std::move(*encoded_tombstone));
+  }
+
+  const size_t expected_count = fragments.size();
+  return a11::Then(
+      client_->ExecuteScript(ChunkStoreScript(), *script_keys_,
+                             std::move(arguments)),
+      [expected_count](const absl::StatusOr<redis::Reply>& reply)
+          -> absl::StatusOr<std::vector<std::uint32_t>> {
+        if (!reply.ok()) {
+          return reply.status();
         }
-
-        bool any_explicit = false;
-        bool all_explicit = true;
-        absl::flat_hash_set<std::uint32_t> explicit_sequences;
-        std::vector<std::string> arguments;
-        arguments.reserve(3 + fragments.size() * kArgumentsPerFragment);
-        arguments.emplace_back("put");
-        arguments.push_back(node_id);
-        arguments.push_back(std::to_string(fragments.size()));
-
-        for (const data::NodeFragment& fragment : fragments) {
-          ABSL_RETURN_IF_ERROR(fragment.Validate());
-          any_explicit = any_explicit || fragment.seq.has_value();
-          all_explicit = all_explicit && fragment.seq.has_value();
-          if (fragment.seq.has_value() &&
-              !explicit_sequences.insert(*fragment.seq).second) {
-            return absl::InvalidArgumentError(absl::StrCat(
-                "Explicit seq ", *fragment.seq, " occurs more than once"));
-          }
-        }
-        if (any_explicit != all_explicit) {
-          return absl::InvalidArgumentError(
-              "Sequence numbers must be set on every fragment or none");
-        }
-
-        for (const data::NodeFragment& fragment : fragments) {
-          if (const auto* reference =
-                  std::get_if<data::NodeRef>(&fragment.data)) {
-            ABSL_ASSIGN_OR_RETURN(data::Bytes encoded, reference->ToMsgpack());
-            arguments.push_back(fragment.seq.has_value()
-                                    ? std::to_string(*fragment.seq)
-                                    : std::string());
-            arguments.emplace_back(fragment.continued ? "0" : "1");
-            arguments.emplace_back("node_ref");
-            arguments.push_back(std::move(encoded));
-            arguments.emplace_back();
-            continue;
-          }
-          const auto& chunk = std::get<data::Chunk>(fragment.data);
-          ABSL_ASSIGN_OR_RETURN(data::Bytes encoded, chunk.ToMsgpack());
-          data::Chunk tombstone{
-              .metadata = chunk.metadata,
-              .ref = std::string(kTombstoneReference),
-              .data = {},
-          };
-          ABSL_ASSIGN_OR_RETURN(data::Bytes encoded_tombstone,
-                                tombstone.ToMsgpack());
-
-          arguments.push_back(fragment.seq.has_value()
-                                  ? std::to_string(*fragment.seq)
-                                  : std::string());
-          arguments.emplace_back(fragment.continued ? "0" : "1");
-          arguments.emplace_back(
-              chunk.data.size() > options.inline_data_threshold ? "redis"
-                                                                : "inline");
-          arguments.push_back(std::move(encoded));
-          arguments.push_back(std::move(encoded_tombstone));
-        }
-
-        ABSL_ASSIGN_OR_RETURN(
-            redis::Reply reply,
-            client
-                ->EvalShaWithFallback(ScriptSha1(), SharedScriptText(),
-                                      *script_keys, std::move(arguments))
-                .Await());
         ABSL_ASSIGN_OR_RETURN(const std::vector<redis::Reply>* elements,
-                              ResultElements(reply));
-        if (elements->size() != fragments.size() + 1) {
+                              ResultElements(*reply));
+        if (elements->size() != expected_count + 1) {
           return ProtocolError("put reply has the wrong sequence count");
         }
         ABSL_ASSIGN_OR_RETURN(std::string_view tag, StringAt(*elements, 0));
@@ -700,7 +1051,7 @@ a11::Future<std::vector<std::uint32_t>> RedisChunkStore::PutMany(
           return ProtocolError(absl::StrCat("expected put reply, got ", tag));
         }
         std::vector<std::uint32_t> assigned;
-        assigned.reserve(fragments.size());
+        assigned.reserve(expected_count);
         for (size_t index = 1; index < elements->size(); ++index) {
           ABSL_ASSIGN_OR_RETURN(std::string_view value,
                                 StringAt(*elements, index));
@@ -714,44 +1065,34 @@ a11::Future<std::vector<std::uint32_t>> RedisChunkStore::PutMany(
 }
 
 a11::Future<data::NodeFragment> RedisChunkStore::ClearData(std::uint32_t seq) {
-  const std::shared_ptr<redis::Client> client = client_;
-  const std::shared_ptr<const std::vector<std::string>> script_keys =
-      script_keys_;
-  const std::string node_id = node_id_;
-  return a11::Submit<data::NodeFragment>(
-      [client, script_keys, node_id,
-       seq]() -> absl::StatusOr<data::NodeFragment> {
-        ABSL_ASSIGN_OR_RETURN(
-            redis::Reply reply,
-            client
-                ->EvalShaWithFallback(ScriptSha1(), SharedScriptText(),
-                                      *script_keys,
-                                      {"clear", node_id, std::to_string(seq)})
-                .Await());
+  std::string node_id = node_id_;
+  return a11::Then(
+      client_->ExecuteScript(ChunkStoreScript(), *script_keys_,
+                             {"clear", node_id_, std::to_string(seq)}),
+      [node_id = std::move(node_id)](const absl::StatusOr<redis::Reply>& reply)
+          -> absl::StatusOr<data::NodeFragment> {
+        if (!reply.ok()) {
+          return reply.status();
+        }
         ABSL_ASSIGN_OR_RETURN(const std::vector<redis::Reply>* elements,
-                              ResultElements(reply));
+                              ResultElements(*reply));
         return ParseItemReply(*elements, node_id);
       });
 }
 
 a11::Future<std::uint32_t> RedisChunkStore::GetSeqForArrivalOrder(
     std::uint64_t arrival_order) {
-  const std::shared_ptr<redis::Client> client = client_;
-  const std::shared_ptr<const std::vector<std::string>> script_keys =
-      script_keys_;
-  const std::string node_id = node_id_;
-  return a11::Submit<std::uint32_t>(
-      [client, script_keys, node_id,
-       arrival_order]() -> absl::StatusOr<std::uint32_t> {
-        ABSL_ASSIGN_OR_RETURN(
-            redis::Reply reply,
-            client
-                ->EvalShaWithFallback(
-                    ScriptSha1(), SharedScriptText(), *script_keys,
-                    {"arrival_seq", node_id, std::to_string(arrival_order)})
-                .Await());
+  return a11::Then(
+      client_->ExecuteScript(
+          ChunkStoreScript(), *script_keys_,
+          {"arrival_seq", node_id_, std::to_string(arrival_order)}),
+      [](const absl::StatusOr<redis::Reply>& reply)
+          -> absl::StatusOr<std::uint32_t> {
+        if (!reply.ok()) {
+          return reply.status();
+        }
         ABSL_ASSIGN_OR_RETURN(const std::vector<redis::Reply>* elements,
-                              ResultElements(reply));
+                              ResultElements(*reply));
         ABSL_RETURN_IF_ERROR(ExpectTag(*elements, "value", 2));
         ABSL_ASSIGN_OR_RETURN(std::string_view value, StringAt(*elements, 1));
         return ParseUnsigned<std::uint32_t>(value, "arrival sequence");
@@ -759,21 +1100,16 @@ a11::Future<std::uint32_t> RedisChunkStore::GetSeqForArrivalOrder(
 }
 
 a11::Future<std::optional<std::uint32_t>> RedisChunkStore::GetFinalSeq() {
-  const std::shared_ptr<redis::Client> client = client_;
-  const std::shared_ptr<const std::vector<std::string>> script_keys =
-      script_keys_;
-  const std::string node_id = node_id_;
-  return a11::Submit<std::optional<std::uint32_t>>(
-      [client, script_keys,
-       node_id]() -> absl::StatusOr<std::optional<std::uint32_t>> {
-        ABSL_ASSIGN_OR_RETURN(
-            redis::Reply reply,
-            client
-                ->EvalShaWithFallback(ScriptSha1(), SharedScriptText(),
-                                      *script_keys, {"final", node_id})
-                .Await());
+  return a11::Then(
+      client_->ExecuteScript(ChunkStoreScript(), *script_keys_,
+                             {"final", node_id_}),
+      [](const absl::StatusOr<redis::Reply>& reply)
+          -> absl::StatusOr<std::optional<std::uint32_t>> {
+        if (!reply.ok()) {
+          return reply.status();
+        }
         ABSL_ASSIGN_OR_RETURN(const std::vector<redis::Reply>* elements,
-                              ResultElements(reply));
+                              ResultElements(*reply));
         ABSL_RETURN_IF_ERROR(ExpectTag(*elements, "optional", 2));
         ABSL_ASSIGN_OR_RETURN(std::string_view value, StringAt(*elements, 1));
         return ParseOptionalSequence(value, "final sequence");
@@ -782,70 +1118,55 @@ a11::Future<std::optional<std::uint32_t>> RedisChunkStore::GetFinalSeq() {
 
 a11::Future<absl::Status> RedisChunkStore::CloseWritesWithStatus(
     absl::Status status, bool return_status_if_already_closed) {
-  const std::shared_ptr<redis::Client> client = client_;
-  const std::shared_ptr<const std::vector<std::string>> script_keys =
-      script_keys_;
-  const std::string node_id = node_id_;
-  return a11::Submit<absl::Status>([client, script_keys, node_id,
-                                    status = std::move(status),
-                                    return_status_if_already_closed]() mutable
-                                       -> absl::StatusOr<absl::Status> {
-    absl::StatusOr<std::string> encoded = data::PackStatus(status);
-    if (!encoded.ok()) {
-      absl::StatusOr<absl::Status> result;
-      result.AssignStatus(encoded.status());
-      return result;
-    }
-    absl::StatusOr<redis::Reply> reply =
-        client
-            ->EvalShaWithFallback(ScriptSha1(), SharedScriptText(),
-                                  *script_keys,
-                                  {"close", node_id, std::move(*encoded),
-                                   return_status_if_already_closed ? "1" : "0"})
-            .Await();
-    if (!reply.ok()) {
-      absl::StatusOr<absl::Status> result;
-      result.AssignStatus(reply.status());
-      return result;
-    }
-    absl::StatusOr<const std::vector<redis::Reply>*> elements =
-        ResultElements(*reply);
-    if (!elements.ok()) {
-      absl::StatusOr<absl::Status> result;
-      result.AssignStatus(elements.status());
-      return result;
-    }
-    absl::Status expected = ExpectTag(**elements, "status", 2);
-    if (!expected.ok()) {
-      absl::StatusOr<absl::Status> result;
-      result.AssignStatus(std::move(expected));
-      return result;
-    }
-    absl::StatusOr<std::string_view> stored = StringAt(**elements, 1);
-    if (!stored.ok()) {
-      absl::StatusOr<absl::Status> result;
-      result.AssignStatus(stored.status());
-      return result;
-    }
-    return DecodeStoredStatus(*stored);
-  });
+  absl::StatusOr<std::string> encoded = data::PackStatus(status);
+  if (!encoded.ok()) {
+    return a11::FailedFuture<absl::Status>(encoded.status());
+  }
+  return a11::Then(
+      client_->ExecuteScript(
+          ChunkStoreScript(), *script_keys_,
+          {"close", node_id_, std::move(*encoded),
+           return_status_if_already_closed ? "1" : "0"}),
+      [](const absl::StatusOr<redis::Reply>& reply)
+          -> absl::StatusOr<absl::Status> {
+        if (!reply.ok()) {
+          absl::StatusOr<absl::Status> result;
+          result.AssignStatus(reply.status());
+          return result;
+        }
+        absl::StatusOr<const std::vector<redis::Reply>*> elements =
+            ResultElements(*reply);
+        if (!elements.ok()) {
+          absl::StatusOr<absl::Status> result;
+          result.AssignStatus(elements.status());
+          return result;
+        }
+        absl::Status expected = ExpectTag(**elements, "status", 2);
+        if (!expected.ok()) {
+          absl::StatusOr<absl::Status> result;
+          result.AssignStatus(std::move(expected));
+          return result;
+        }
+        absl::StatusOr<std::string_view> stored = StringAt(**elements, 1);
+        if (!stored.ok()) {
+          absl::StatusOr<absl::Status> result;
+          result.AssignStatus(stored.status());
+          return result;
+        }
+        return DecodeStoredStatus(*stored);
+      });
 }
 
 a11::Future<size_t> RedisChunkStore::Size() {
-  const std::shared_ptr<redis::Client> client = client_;
-  const std::shared_ptr<const std::vector<std::string>> script_keys =
-      script_keys_;
-  const std::string node_id = node_id_;
-  return a11::Submit<size_t>(
-      [client, script_keys, node_id]() -> absl::StatusOr<size_t> {
-        ABSL_ASSIGN_OR_RETURN(
-            redis::Reply reply,
-            client
-                ->EvalShaWithFallback(ScriptSha1(), SharedScriptText(),
-                                      *script_keys, {"size", node_id})
-                .Await());
+  return a11::Then(
+      client_->ExecuteScript(ChunkStoreScript(), *script_keys_,
+                             {"size", node_id_}),
+      [](const absl::StatusOr<redis::Reply>& reply) -> absl::StatusOr<size_t> {
+        if (!reply.ok()) {
+          return reply.status();
+        }
         ABSL_ASSIGN_OR_RETURN(const std::vector<redis::Reply>* elements,
-                              ResultElements(reply));
+                              ResultElements(*reply));
         ABSL_RETURN_IF_ERROR(ExpectTag(*elements, "value", 2));
         ABSL_ASSIGN_OR_RETURN(std::string_view value, StringAt(*elements, 1));
         return ParseUnsigned<size_t>(value, "chunk store size");
@@ -857,97 +1178,100 @@ absl::StatusOr<std::string> RedisChunkStore::GetId() const {
 }
 
 a11::Task RedisChunkStore::Initialize() {
-  const std::shared_ptr<redis::Client> client = client_;
-  const std::shared_ptr<const std::vector<std::string>> script_keys =
-      script_keys_;
-  const std::string node_id = node_id_;
-  return a11::Submit<a11::Unit>(
-      [client, script_keys, node_id]() -> absl::StatusOr<a11::Unit> {
-        ABSL_ASSIGN_OR_RETURN(
-            redis::Reply reply,
-            client
-                ->EvalShaWithFallback(ScriptSha1(), SharedScriptText(),
-                                      *script_keys, {"initialize", node_id})
-                .Await());
+  return a11::Then(
+      client_->ExecuteScript(ChunkStoreScript(), *script_keys_,
+                             {"initialize", node_id_}),
+      [](const absl::StatusOr<redis::Reply>& reply)
+          -> absl::StatusOr<a11::Unit> {
+        if (!reply.ok()) {
+          return reply.status();
+        }
         ABSL_ASSIGN_OR_RETURN(const std::vector<redis::Reply>* elements,
-                              ResultElements(reply));
+                              ResultElements(*reply));
         ABSL_RETURN_IF_ERROR(ExpectTag(*elements, "ok", 1));
         return a11::Unit{};
       });
 }
 
 a11::Future<RedisChunkStoreMetadata> RedisChunkStore::GetMetadata() {
-  const std::shared_ptr<redis::Client> client = client_;
-  const std::shared_ptr<const std::vector<std::string>> script_keys =
-      script_keys_;
-  const std::string node_id = node_id_;
-  return a11::Submit<
-      RedisChunkStoreMetadata>([client, script_keys, node_id]()
-                                   -> absl::StatusOr<RedisChunkStoreMetadata> {
-    ABSL_ASSIGN_OR_RETURN(
-        redis::Reply reply,
-        client
-            ->EvalShaWithFallback(ScriptSha1(), SharedScriptText(),
-                                  *script_keys, {"metadata", node_id})
-            .Await());
-    ABSL_ASSIGN_OR_RETURN(const std::vector<redis::Reply>* elements,
-                          ResultElements(reply));
-    ABSL_RETURN_IF_ERROR(ExpectTag(*elements, "metadata", 10));
+  std::string node_id = node_id_;
+  return a11::Then(
+      client_->ExecuteScript(ChunkStoreScript(), *script_keys_,
+                             {"metadata", node_id_}),
+      [node_id = std::move(node_id)](const absl::StatusOr<redis::Reply>& reply)
+          -> absl::StatusOr<RedisChunkStoreMetadata> {
+        if (!reply.ok()) {
+          return reply.status();
+        }
+        ABSL_ASSIGN_OR_RETURN(const std::vector<redis::Reply>* elements,
+                              ResultElements(*reply));
+        ABSL_RETURN_IF_ERROR(ExpectTag(*elements, "metadata", 10));
 
-    ABSL_ASSIGN_OR_RETURN(std::string_view id, StringAt(*elements, 1));
-    ABSL_ASSIGN_OR_RETURN(std::string_view closed_text, StringAt(*elements, 2));
-    ABSL_ASSIGN_OR_RETURN(std::string_view status_text, StringAt(*elements, 3));
-    ABSL_ASSIGN_OR_RETURN(std::string_view final_text, StringAt(*elements, 4));
-    ABSL_ASSIGN_OR_RETURN(std::string_view size_text, StringAt(*elements, 5));
-    ABSL_ASSIGN_OR_RETURN(std::string_view put_text, StringAt(*elements, 6));
-    ABSL_ASSIGN_OR_RETURN(std::string_view cursor_text, StringAt(*elements, 7));
-    ABSL_ASSIGN_OR_RETURN(std::string_view max_text, StringAt(*elements, 8));
-    ABSL_ASSIGN_OR_RETURN(std::string_view revision_text,
-                          StringAt(*elements, 9));
-    if (id != node_id) {
-      return ProtocolError("metadata belongs to a different node");
-    }
-    if (closed_text != "0" && closed_text != "1") {
-      return ProtocolError("metadata closed flag is not boolean");
-    }
+        ABSL_ASSIGN_OR_RETURN(std::string_view id, StringAt(*elements, 1));
+        ABSL_ASSIGN_OR_RETURN(std::string_view closed_text,
+                              StringAt(*elements, 2));
+        ABSL_ASSIGN_OR_RETURN(std::string_view status_text,
+                              StringAt(*elements, 3));
+        ABSL_ASSIGN_OR_RETURN(std::string_view final_text,
+                              StringAt(*elements, 4));
+        ABSL_ASSIGN_OR_RETURN(std::string_view size_text,
+                              StringAt(*elements, 5));
+        ABSL_ASSIGN_OR_RETURN(std::string_view put_text,
+                              StringAt(*elements, 6));
+        ABSL_ASSIGN_OR_RETURN(std::string_view cursor_text,
+                              StringAt(*elements, 7));
+        ABSL_ASSIGN_OR_RETURN(std::string_view max_text,
+                              StringAt(*elements, 8));
+        ABSL_ASSIGN_OR_RETURN(std::string_view revision_text,
+                              StringAt(*elements, 9));
+        if (id != node_id) {
+          return ProtocolError("metadata belongs to a different node");
+        }
+        if (closed_text != "0" && closed_text != "1") {
+          return ProtocolError("metadata closed flag is not boolean");
+        }
 
-    ABSL_ASSIGN_OR_RETURN(std::optional<std::uint32_t> final_seq,
-                          ParseOptionalSequence(final_text, "final sequence"));
-    ABSL_ASSIGN_OR_RETURN(size_t size,
-                          ParseUnsigned<size_t>(size_text, "chunk store size"));
-    ABSL_ASSIGN_OR_RETURN(std::uint64_t put_count,
-                          ParseUnsigned<std::uint64_t>(put_text, "put count"));
-    ABSL_ASSIGN_OR_RETURN(
-        std::uint64_t next_cursor,
-        ParseUnsigned<std::uint64_t>(cursor_text, "next cursor"));
-    ABSL_ASSIGN_OR_RETURN(std::optional<std::uint32_t> max_seq,
-                          ParseOptionalSequence(max_text, "maximum sequence"));
-    ABSL_ASSIGN_OR_RETURN(
-        std::uint64_t revision,
-        ParseUnsigned<std::uint64_t>(revision_text, "metadata revision"));
+        ABSL_ASSIGN_OR_RETURN(
+            std::optional<std::uint32_t> final_seq,
+            ParseOptionalSequence(final_text, "final sequence"));
+        ABSL_ASSIGN_OR_RETURN(
+            size_t size,
+            ParseUnsigned<size_t>(size_text, "chunk store size"));
+        ABSL_ASSIGN_OR_RETURN(
+            std::uint64_t put_count,
+            ParseUnsigned<std::uint64_t>(put_text, "put count"));
+        ABSL_ASSIGN_OR_RETURN(
+            std::uint64_t next_cursor,
+            ParseUnsigned<std::uint64_t>(cursor_text, "next cursor"));
+        ABSL_ASSIGN_OR_RETURN(
+            std::optional<std::uint32_t> max_seq,
+            ParseOptionalSequence(max_text, "maximum sequence"));
+        ABSL_ASSIGN_OR_RETURN(
+            std::uint64_t revision,
+            ParseUnsigned<std::uint64_t>(revision_text, "metadata revision"));
 
-    std::optional<absl::Status> terminal;
-    const bool closed = closed_text == "1";
-    if (closed) {
-      ABSL_ASSIGN_OR_RETURN(absl::Status decoded,
-                            DecodeStoredStatus(status_text));
-      terminal = std::move(decoded);
-    } else if (!status_text.empty()) {
-      return ProtocolError("open metadata unexpectedly contains a status");
-    }
+        std::optional<absl::Status> terminal;
+        const bool closed = closed_text == "1";
+        if (closed) {
+          ABSL_ASSIGN_OR_RETURN(absl::Status decoded,
+                                DecodeStoredStatus(status_text));
+          terminal = std::move(decoded);
+        } else if (!status_text.empty()) {
+          return ProtocolError("open metadata unexpectedly contains a status");
+        }
 
-    return RedisChunkStoreMetadata{
-        .id = std::string(id),
-        .closed = closed,
-        .status = std::move(terminal),
-        .final_seq = final_seq,
-        .size = size,
-        .total_chunks_put = put_count,
-        .next_cursor = next_cursor,
-        .max_seq = max_seq,
-        .revision = revision,
-    };
-  });
+        return RedisChunkStoreMetadata{
+            .id = std::string(id),
+            .closed = closed,
+            .status = std::move(terminal),
+            .final_seq = final_seq,
+            .size = size,
+            .total_chunks_put = put_count,
+            .next_cursor = next_cursor,
+            .max_seq = max_seq,
+            .revision = revision,
+        };
+      });
 }
 
 a11::Future<std::optional<absl::Status>> RedisChunkStore::GetWriteStatus() {

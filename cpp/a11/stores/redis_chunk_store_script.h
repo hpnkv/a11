@@ -105,27 +105,40 @@ if not check_type(blobs_key, 'hash') then
 end
 
 local meta_exists = redis.call('EXISTS', meta_key) == 1
+local metadata_id = node_id
 local metadata_closed = false
+local metadata_closed_text = '0'
+local metadata_status = ''
 local metadata_size = 0
+local metadata_size_text = '0'
 local metadata_put_count = 0
+local metadata_put_count_text = '0'
 local metadata_next_cursor = 0
+local metadata_next_cursor_text = '0'
 local metadata_revision = 0
+local metadata_revision_text = '0'
 local metadata_final_seq = nil
+local metadata_final_seq_text = ''
 local metadata_max_seq = nil
+local metadata_max_seq_text = ''
 if not meta_exists then
   if redis.call('EXISTS', stream_key, seq_key, arrival_key, blobs_key) ~= 0 then
     return failure('DATA_LOSS', 'Chunk data exists without store metadata')
   end
 else
-  local stored_id = redis.call('HGET', meta_key, 'id')
-  local schema = redis.call('HGET', meta_key, 'schema')
-  local closed = redis.call('HGET', meta_key, 'closed')
-  local size = redis.call('HGET', meta_key, 'size')
-  local put_count = redis.call('HGET', meta_key, 'put_count')
-  local next_cursor = redis.call('HGET', meta_key, 'next_cursor')
-  local revision = redis.call('HGET', meta_key, 'revision')
-  local final_seq = redis.call('HGET', meta_key, 'final_seq')
-  local max_seq = redis.call('HGET', meta_key, 'max_seq')
+  local meta_fields = redis.call('HMGET', meta_key,
+    'id', 'schema', 'closed', 'size', 'put_count',
+    'next_cursor', 'revision', 'final_seq', 'max_seq', 'status')
+  local stored_id = meta_fields[1]
+  local schema = meta_fields[2]
+  local closed = meta_fields[3]
+  local size = meta_fields[4]
+  local put_count = meta_fields[5]
+  local next_cursor = meta_fields[6]
+  local revision = meta_fields[7]
+  local final_seq = meta_fields[8]
+  local max_seq = meta_fields[9]
+  local stored_status = meta_fields[10]
   metadata_size = canonical_uint(size, max_count_value, '4294967296')
   metadata_put_count = canonical_uint(
     put_count, max_count_value, '4294967296')
@@ -152,7 +165,6 @@ else
     return failure('DATA_LOSS', 'Chunk store key belongs to a different node')
   end
   metadata_closed = closed == '1'
-  local stored_status = redis.call('HGET', meta_key, 'status')
   if metadata_closed and not stored_status then
     return failure('DATA_LOSS', 'Closed chunk store has no terminal status')
   end
@@ -180,6 +192,15 @@ else
   if redis.call('XLEN', stream_key) ~= expected_stream_size then
     return failure('DATA_LOSS', 'Chunk store stream cardinality is inconsistent')
   end
+  metadata_id = stored_id
+  metadata_closed_text = closed
+  metadata_status = metadata_closed and stored_status or ''
+  metadata_size_text = size
+  metadata_put_count_text = put_count
+  metadata_next_cursor_text = next_cursor
+  metadata_revision_text = revision
+  metadata_final_seq_text = final_seq or ''
+  metadata_max_seq_text = max_seq or ''
 end
 
 local function ensure_meta()
@@ -194,13 +215,6 @@ local function ensure_meta()
       'revision', '0')
     meta_exists = true
   end
-end
-
-local function revision()
-  if not meta_exists then
-    return '0'
-  end
-  return redis.call('HGET', meta_key, 'revision') or '0'
 end
 
 local function publish_change()
@@ -255,78 +269,79 @@ local function can_append_stream_entry()
   return string.sub(stream_id, 1, separator - 1) ~= '18446744073709551615'
 end
 
--- Returns state, payload-or-ref, stream id, arrival, and storage. Every
--- payload is an encoded Chunk. Tombstones retain a separately prepared,
--- data-free encoding so ClearData can preserve metadata atomically without
--- teaching Lua A11's MessagePack schema.
+-- Returns state, payload-or-ref, stream id, arrival, storage, and prepared
+-- tombstone. Every payload is an encoded Chunk. Tombstones retain a separately
+-- prepared, data-free encoding so ClearData can preserve metadata atomically
+-- without teaching Lua A11's MessagePack schema.
 local function load_chunk(seq)
   local stream_id = redis.call('HGET', seq_key, tostring(seq))
   if not stream_id then
-    return 'missing', '', '', '', ''
+    return 'missing', '', '', '', '', nil
   end
   local entry = redis.call('XRANGE', stream_key, stream_id, stream_id, 'COUNT', 1)
   local fields = field_map(entry)
   if not fields then
     return 'data_loss', 'Sequence index references a missing stream entry',
-      stream_id, '', ''
+      stream_id, '', '', nil
   end
   if fields['v'] ~= '1' or fields['kind'] ~= 'chunk' or
       fields['seq'] ~= tostring(seq) or not fields['arrival'] then
-    return 'data_loss', 'Stream entry metadata is corrupt', stream_id, '', ''
+    return 'data_loss', 'Stream entry metadata is corrupt', stream_id, '', '',
+      nil
   end
   local arrival = canonical_uint(
     fields['arrival'], max_seq_value, '4294967295')
   if arrival == nil or
       redis.call('HGET', arrival_key, fields['arrival']) ~= tostring(seq) then
     return 'data_loss', 'Stream entry arrival index is corrupt', stream_id,
-      fields['arrival'], ''
+      fields['arrival'], '', nil
   end
   local storage = fields['storage']
   if storage == 'inline' or storage == 'node_ref' then
     if fields['payload'] == nil then
       return 'data_loss', 'Inline stream entry has no payload', stream_id,
-        fields['arrival'], storage
+        fields['arrival'], storage, nil
     end
-    return 'item', fields['payload'], stream_id, fields['arrival'], storage
+    return 'item', fields['payload'], stream_id, fields['arrival'], storage,
+      fields['tombstone']
   end
   if storage == 'redis' then
     if fields['ref'] ~= tostring(seq) then
       return 'data_loss', 'Redis stream entry has no blob reference', stream_id,
-        fields['arrival'], storage
+        fields['arrival'], storage, nil
     end
     local payload = redis.call('HGET', blobs_key, fields['ref'])
     if payload == false then
       return 'data_loss', 'Redis stream entry references a missing blob',
-        stream_id, fields['arrival'], storage
+        stream_id, fields['arrival'], storage, nil
     end
-    return 'item', payload, stream_id, fields['arrival'], storage
+    return 'item', payload, stream_id, fields['arrival'], storage,
+      fields['tombstone']
   end
   if storage == 'tombstone' then
     if fields['payload'] == nil then
       return 'data_loss', 'Tombstone stream entry has no payload', stream_id,
-        fields['arrival'], storage
+        fields['arrival'], storage, nil
     end
-    return 'item', fields['payload'], stream_id, fields['arrival'], storage
+    return 'item', fields['payload'], stream_id, fields['arrival'], storage,
+      fields['tombstone']
   end
   if storage == 's3' then
-    return 's3', fields['ref'] or '', stream_id, fields['arrival'], storage
+    return 's3', fields['ref'] or '', stream_id, fields['arrival'], storage, nil
   end
   return 'data_loss', 'Stream entry has an unknown storage kind', stream_id,
-    fields['arrival'], storage or ''
+    fields['arrival'], storage or '', nil
 end
 
 local function final_seq()
-  if not meta_exists then
-    return ''
-  end
-  return redis.call('HGET', meta_key, 'final_seq') or ''
+  return metadata_final_seq_text
 end
 
 local function missing_result(kind, value)
-  if meta_exists and redis.call('HGET', meta_key, 'closed') == '1' then
-    return {'closed', redis.call('HGET', meta_key, 'status')}
+  if metadata_closed then
+    return {'closed', metadata_status}
   end
-  return {'wait', revision(), kind, tostring(value)}
+  return {'wait', metadata_revision_text, kind, tostring(value)}
 end
 
 if operation == 'initialize' then
@@ -569,9 +584,9 @@ if operation == 'next' then
       break
     end
     if final and cursor > final then
-      if redis.call('HGET', meta_key, 'closed') == '1' then
+      if metadata_closed then
         disposition = 'closed'
-        detail = redis.call('HGET', meta_key, 'status')
+        detail = metadata_status
       else
         disposition = 'end'
       end
@@ -583,9 +598,9 @@ if operation == 'next' then
     end
     local state, value_or_error, _, _, storage = load_chunk(cursor)
     if state == 'missing' then
-      if redis.call('HGET', meta_key, 'closed') == '1' then
+      if metadata_closed then
         disposition = 'closed'
-        detail = redis.call('HGET', meta_key, 'status')
+        detail = metadata_status
       else
         disposition = 'wait'
       end
@@ -628,7 +643,8 @@ if operation == 'clear' then
   if seq == nil then
     return failure('INVALID_ARGUMENT', 'Invalid sequence to clear')
   end
-  local state, value_or_error, stream_id, arrival, storage = load_chunk(seq)
+  local state, value_or_error, stream_id, arrival, storage, tombstone =
+    load_chunk(seq)
   if state == 'missing' then
     return failure('NOT_FOUND', 'No fragment with seq ' .. seq_text .. ' exists')
   end
@@ -645,10 +661,7 @@ if operation == 'clear' then
   if storage == 'node_ref' then
     return failure('UNIMPLEMENTED', 'Cannot clear a node-reference fragment')
   end
-  local entry = redis.call('XRANGE', stream_key, stream_id, stream_id,
-    'COUNT', 1)
-  local fields = field_map(entry)
-  if not fields or fields['tombstone'] == nil then
+  if tombstone == nil then
     return failure('DATA_LOSS',
       'Stream entry has no prepared tombstone payload')
   end
@@ -659,7 +672,6 @@ if operation == 'clear' then
   if not can_append_stream_entry() then
     return failure('RESOURCE_EXHAUSTED', 'Redis Stream ID space is exhausted')
   end
-  local tombstone = fields['tombstone']
   -- Append first: XADD is the only remaining command that can reject valid
   -- arguments because of stream-ID state. No old payload has been removed if
   -- that happens.
@@ -707,10 +719,7 @@ if operation == 'size' then
   if #ARGV ~= 2 then
     return failure('INVALID_ARGUMENT', 'Invalid size arguments')
   end
-  if not meta_exists then
-    return {'value', '0'}
-  end
-  return {'value', redis.call('HGET', meta_key, 'size')}
+  return {'value', metadata_size_text}
 end
 
 if operation == 'close' then
@@ -725,7 +734,7 @@ if operation == 'close' then
   end
   if metadata_closed then
     if return_existing == '1' then
-      return {'status', redis.call('HGET', meta_key, 'status')}
+      return {'status', metadata_status}
     end
     return failure('FAILED_PRECONDITION',
       'Chunk store is already closed for writes')
@@ -753,20 +762,16 @@ if operation == 'metadata' then
   if #ARGV ~= 2 then
     return failure('INVALID_ARGUMENT', 'Invalid metadata arguments')
   end
-  if not meta_exists then
-    return {'metadata', node_id, '0', '', '', '0', '0', '0', '', '0'}
-  end
-  local closed = redis.call('HGET', meta_key, 'closed')
   return {'metadata',
-    redis.call('HGET', meta_key, 'id'),
-    closed,
-    closed == '1' and redis.call('HGET', meta_key, 'status') or '',
-    redis.call('HGET', meta_key, 'final_seq') or '',
-    redis.call('HGET', meta_key, 'size'),
-    redis.call('HGET', meta_key, 'put_count'),
-    redis.call('HGET', meta_key, 'next_cursor'),
-    redis.call('HGET', meta_key, 'max_seq') or '',
-    redis.call('HGET', meta_key, 'revision')}
+    metadata_id,
+    metadata_closed_text,
+    metadata_status,
+    metadata_final_seq_text,
+    metadata_size_text,
+    metadata_put_count_text,
+    metadata_next_cursor_text,
+    metadata_max_seq_text,
+    metadata_revision_text}
 end
 
 return failure('INVALID_ARGUMENT', 'Unknown chunk store operation')

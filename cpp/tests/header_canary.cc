@@ -105,6 +105,7 @@
 #endif
 #include "a11/stores/chunk_store.h"
 #include "a11/stores/local_chunk_store.h"
+#include "redis/redis.h"
 #include "a11/time.h"
 #include "a11/utf8.h"
 #include "a11/uuid.h"

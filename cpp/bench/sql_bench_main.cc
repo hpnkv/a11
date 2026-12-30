@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -24,6 +25,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <absl/strings/numbers.h>
@@ -34,6 +36,11 @@
 #include "a11/sql/sqlite.h"
 #include "a11/stores/sqlite_chunk_store.h"
 #ifdef A11_BENCH_POSTGRES
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #include "a11/sql/postgres.h"
 #endif
 
@@ -98,6 +105,248 @@ void PrintRow(const char* name, int iters, const Stats& s) {
               "(%10.0f ops/s)\n",
               name, iters, s.mean_us, s.p50_us, s.p95_us, s.ops_per_sec);
 }
+
+template <typename Fn>
+double MeasureConcurrentThroughput(int num_threads, int ops_per_thread,
+                                   Fn&& fn) {
+  std::atomic<int> ready{0};
+  std::atomic<bool> go{false};
+  std::vector<std::thread> threads;
+  threads.reserve(static_cast<size_t>(num_threads));
+  for (int t = 0; t < num_threads; ++t) {
+    threads.emplace_back([&, t] {
+      // Warmup 200 ops per thread so caches & TLS seeds are hot.
+      for (int w = 0; w < 200; ++w) {
+        fn(t, w);
+      }
+      ready.fetch_add(1, std::memory_order_release);
+      while (!go.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      for (int i = 0; i < ops_per_thread; ++i) {
+        fn(t, i);
+      }
+    });
+  }
+  while (ready.load(std::memory_order_acquire) < num_threads) {
+    std::this_thread::yield();
+  }
+  const auto t0 = Clock::now();
+  go.store(true, std::memory_order_release);
+  for (auto& th : threads) {
+    th.join();
+  }
+  const double elapsed_sec =
+      std::chrono::duration<double>(Clock::now() - t0).count();
+  return static_cast<double>(num_threads) *
+         static_cast<double>(ops_per_thread) / std::max(elapsed_sec, 1e-9);
+}
+
+void PrintScalingRow(const char* name, int threads, double ops_per_sec,
+                     double base_1t_ops) {
+  const double scale =
+      base_1t_ops > 0.0 ? (ops_per_sec / base_1t_ops) : 1.0;
+  std::printf("%-48s %2dT  %10.0f ops/s   (scaling: %5.2fx)\n", name, threads,
+              ops_per_sec, scale);
+}
+
+#ifdef A11_BENCH_POSTGRES
+// Minimal multi-threaded in-process PGWire v3 loopback server (1 worker thread
+// per accepted connection, matching PostgreSQL's backend-per-connection model)
+// so we can measure true client-side PostgresPool io_loops scaling on native
+// loopback without Docker Desktop VM proxy contention.
+class LoopbackPgServer {
+ public:
+  LoopbackPgServer() = default;
+  ~LoopbackPgServer() { Stop(); }
+
+  uint16_t Start() {
+    listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (listen_fd_ < 0) return 0;
+    int one = 1;
+    (void)::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) !=
+            0 ||
+        ::listen(listen_fd_, 128) != 0) {
+      ::close(listen_fd_);
+      listen_fd_ = -1;
+      return 0;
+    }
+    socklen_t len = sizeof(addr);
+    if (::getsockname(listen_fd_, reinterpret_cast<sockaddr*>(&addr), &len) !=
+        0) {
+      ::close(listen_fd_);
+      listen_fd_ = -1;
+      return 0;
+    }
+    const uint16_t port = ntohs(addr.sin_port);
+    accept_thread_ = std::thread([this] { AcceptLoop(); });
+    return port;
+  }
+
+  void Stop() {
+    if (stopped_.exchange(true, std::memory_order_acq_rel)) return;
+    if (listen_fd_ >= 0) {
+      ::shutdown(listen_fd_, SHUT_RDWR);
+      ::close(listen_fd_);
+      listen_fd_ = -1;
+    }
+    if (accept_thread_.joinable()) accept_thread_.join();
+    for (auto& w : workers_) {
+      if (w.joinable()) w.join();
+    }
+    workers_.clear();
+  }
+
+ private:
+  static bool RecvExact(int fd, char* dst, size_t n) {
+    size_t got = 0;
+    while (got < n) {
+      const ssize_t r = ::recv(fd, dst + got, n - got, 0);
+      if (r <= 0) return false;
+      got += static_cast<size_t>(r);
+    }
+    return true;
+  }
+
+  static bool SendAll(int fd, const char* data, size_t n) {
+    size_t off = 0;
+    while (off < n) {
+      const ssize_t w = ::send(fd, data + off, n - off, 0);
+      if (w <= 0) return false;
+      off += static_cast<size_t>(w);
+    }
+    return true;
+  }
+
+  static uint32_t ReadBe32(const char* p) {
+    return (static_cast<uint32_t>(static_cast<uint8_t>(p[0])) << 24) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(p[1])) << 16) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(p[2])) << 8) |
+           static_cast<uint32_t>(static_cast<uint8_t>(p[3]));
+  }
+
+  static void ServeConn(int fd) {
+    int one = 1;
+    (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    // Startup packet: 4-byte length including itself.
+    char hdr[4];
+    if (!RecvExact(fd, hdr, 4)) {
+      ::close(fd);
+      return;
+    }
+    const uint32_t startup_len = ReadBe32(hdr);
+    if (startup_len < 4 || startup_len > 65536) {
+      ::close(fd);
+      return;
+    }
+    std::string discard(startup_len - 4, '\0');
+    if (!RecvExact(fd, discard.data(), discard.size())) {
+      ::close(fd);
+      return;
+    }
+    // Reply: AuthenticationOk ('R', len=8, 0) + ReadyForQuery ('Z', len=5, 'I').
+    static constexpr char kAuthOk[] = {
+        'R', 0, 0, 0, 8, 0, 0, 0, 0,
+        'Z', 0, 0, 0, 5, 'I',
+    };
+    if (!SendAll(fd, kAuthOk, sizeof(kAuthOk))) {
+      ::close(fd);
+      return;
+    }
+    // Pre-encoded PGWire v3 responses:
+    // RowDescription: 1 col "v" (text OID 25)
+    static constexpr char kRowDesc[] = {
+        'T', 0, 0, 0, 26, 0, 1, 'v', 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 25, '\xff', '\xff', '\xff', '\xff', '\xff',
+        '\xff', 0, 0,
+    };
+    // ParseComplete ('1') + ParameterDescription ('t', 0 params) + RowDesc
+    static constexpr char kParseComplete[] = {'1', 0, 0, 0, 4};
+    static constexpr char kBindComplete[] = {'2', 0, 0, 0, 4};
+    // DataRow: 1 col "val-42" (6 bytes) + CommandComplete "SELECT 1\0"
+    static constexpr char kDataAndCmd[] = {
+        'D', 0, 0, 0, 16, 0, 1, 0, 0, 0, 6, 'v', 'a', 'l', '-', '4', '2',
+        'C', 0, 0, 0, 13, 'S', 'E', 'L', 'E', 'C', 'T', ' ', '1', 0,
+    };
+    static constexpr char kReady[] = {'Z', 0, 0, 0, 5, 'I'};
+
+    std::string in_buf;
+    in_buf.reserve(65536);
+    std::string out_buf;
+    out_buf.reserve(65536);
+    char tmp[16384];
+    size_t pos = 0;
+    for (;;) {
+      while (in_buf.size() - pos >= 5) {
+        const char type = in_buf[pos];
+        const uint32_t len = ReadBe32(in_buf.data() + pos + 1);
+        if (len < 4 || in_buf.size() - pos < 1 + static_cast<size_t>(len)) {
+          break;
+        }
+        pos += 1 + static_cast<size_t>(len);
+        if (type == 'X') {
+          ::close(fd);
+          return;
+        } else if (type == 'P') {
+          out_buf.append(kParseComplete, sizeof(kParseComplete));
+        } else if (type == 'D') {
+          out_buf.append(kRowDesc, sizeof(kRowDesc));
+        } else if (type == 'B') {
+          out_buf.append(kBindComplete, sizeof(kBindComplete));
+        } else if (type == 'E') {
+          out_buf.append(kDataAndCmd, sizeof(kDataAndCmd));
+        } else if (type == 'Q') {
+          out_buf.append(kRowDesc, sizeof(kRowDesc));
+          out_buf.append(kDataAndCmd, sizeof(kDataAndCmd));
+          out_buf.append(kReady, sizeof(kReady));
+        } else if (type == 'S') {
+          out_buf.append(kReady, sizeof(kReady));
+        }
+      }
+      if (pos > 0) {
+        if (pos == in_buf.size()) {
+          in_buf.clear();
+          pos = 0;
+        } else if (pos >= 32768) {
+          in_buf.erase(0, pos);
+          pos = 0;
+        }
+      }
+      if (!out_buf.empty()) {
+        if (!SendAll(fd, out_buf.data(), out_buf.size())) {
+          break;
+        }
+        out_buf.clear();
+      }
+      const ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
+      if (r <= 0) break;
+      in_buf.append(tmp, static_cast<size_t>(r));
+    }
+    ::close(fd);
+  }
+
+  void AcceptLoop() {
+    while (!stopped_.load(std::memory_order_acquire)) {
+      const int cfd = ::accept(listen_fd_, nullptr, nullptr);
+      if (cfd < 0) {
+        if (stopped_.load(std::memory_order_acquire)) break;
+        continue;
+      }
+      workers_.emplace_back([cfd] { ServeConn(cfd); });
+    }
+  }
+
+  int listen_fd_ = -1;
+  std::atomic<bool> stopped_{false};
+  std::thread accept_thread_;
+  std::vector<std::thread> workers_;
+};
+#endif
 
 void RunRelationalWorkload(const char* label, a11::sql::Database& db, int rows,
                            int iters, volatile size_t* sink) {
@@ -392,6 +641,120 @@ int main() {
   }
   std::filesystem::remove_all(tmp_dir);
 
+  // ---- 2b. SqlitePool WAL Concurrent Read Scaling (1, 2, 4, 8 threads) ----
+  {
+    std::printf(
+        "\n=== 2b. SQLite SqlitePool WAL Concurrency Scaling (1/2/4/8T) ===\n");
+    const auto pool_dir =
+        std::filesystem::temp_directory_path() / "a11_sql_bench_wal_pool";
+    std::filesystem::remove_all(pool_dir);
+    std::filesystem::create_directories(pool_dir);
+
+    SqlitePoolOptions popts;
+    popts.path = (pool_dir / "wal_bench.db").string();
+    popts.reader_pool_size = 8;
+    auto spool = SqlitePool::Factory::CreateUnique(popts);
+    if (spool.ok()) {
+      (void)(*spool)->Execute(
+          "CREATE TABLE kv (k INTEGER PRIMARY KEY, v TEXT NOT NULL, score REAL NOT NULL)"_sql);
+      (void)(*spool)->WriteTransaction([](SqliteTransaction& tx) -> absl::Status {
+        auto ins = tx.Prepare(
+            *Format<"INSERT INTO kv (k, v, score) VALUES ({}, {}, {})">(
+                int64_t{0}, std::string{}, double{0.0}));
+        if (!ins.ok()) return ins.status();
+        for (int i = 0; i < 1000; ++i) {
+          std::array<SqlValue, 3> args = {
+              SqlValue::Int64(i), SqlValue::Text(absl::StrCat("val-", i)),
+              SqlValue::Double(static_cast<double>(i) * 0.5)};
+          auto st = (*ins)->Execute(args);
+          if (!st.ok()) return st.status();
+        }
+        return absl::OkStatus();
+      });
+
+      constexpr int kThreadCounts[] = {1, 2, 4, 8};
+      constexpr int kOpsPerThread = 100000;
+
+      double base_stream = 0.0;
+      for (int nt : kThreadCounts) {
+        const double ops = MeasureConcurrentThroughput(
+            nt, kOpsPerThread, [&](int tid, int iter) {
+              const int64_t key = (tid * 131 + iter) % 1000;
+              size_t local = 0;
+              (void)(*spool)->QueryRows(
+                  *Format<"SELECT v FROM kv WHERE k = {}">(key),
+                  [&](const RowView& row) {
+                    local += row.RawTextView(0)->size();
+                    return absl::OkStatus();
+                  });
+              if (local == 0) std::abort();
+            });
+        if (nt == 1) base_stream = ops;
+        PrintScalingRow("sqlite_pool: point select (QueryRows)", nt, ops,
+                        base_stream);
+      }
+
+      double base_scalar = 0.0;
+      for (int nt : kThreadCounts) {
+        const double ops = MeasureConcurrentThroughput(
+            nt, kOpsPerThread, [&](int tid, int iter) {
+              const int64_t key = (tid * 131 + iter) % 1000;
+              auto s = (*spool)->QueryScalar<std::string>(
+                  *Format<"SELECT v FROM kv WHERE k = {}">(key));
+              if (!s.ok() || s->empty()) std::abort();
+            });
+        if (nt == 1) base_scalar = ops;
+        PrintScalingRow("sqlite_pool: point select (QueryScalar)", nt, ops,
+                        base_scalar);
+      }
+
+      double base_query = 0.0;
+      for (int nt : kThreadCounts) {
+        const double ops = MeasureConcurrentThroughput(
+            nt, kOpsPerThread, [&](int tid, int iter) {
+              const int64_t key = (tid * 131 + iter) % 1000;
+              auto rs = (*spool)->Query(
+                  *Format<"SELECT k, v, score FROM kv WHERE k = {}">(key));
+              if (!rs.ok() || rs->empty()) std::abort();
+            });
+        if (nt == 1) base_query = ops;
+        PrintScalingRow("sqlite_pool: 3-col lookup (ResultSet)", nt, ops,
+                        base_query);
+      }
+
+      double base_batch_tx = 0.0;
+      for (int nt : kThreadCounts) {
+        const double ops = MeasureConcurrentThroughput(
+            nt, 2000, [&](int tid, int iter) {
+              auto st = (*spool)->WithReader([&](SqliteConnection& conn) -> absl::Status {
+                TxOptions ro_tx;
+                ro_tx.read_only = true;
+                ro_tx.sqlite_mode = TxOptions::SqliteMode::kDeferred;
+                ABSL_ASSIGN_OR_RETURN(auto tx, conn.BeginSqlite(ro_tx));
+                for (int j = 0; j < 50; ++j) {
+                  const int64_t key = (tid * 131 + iter * 50 + j) % 1000;
+                  ABSL_RETURN_IF_ERROR(tx->QueryRows(
+                      *Format<"SELECT v FROM kv WHERE k = {}">(key),
+                      [&](const RowView& row) {
+                        if (row.RawTextView(0)->empty()) std::abort();
+                        return absl::OkStatus();
+                      }));
+                }
+                return tx->Commit();
+              });
+              if (!st.ok()) std::abort();
+            });
+        const double qps = ops * 50.0;
+        if (nt == 1) base_batch_tx = qps;
+        PrintScalingRow("sqlite_pool: WithReader 50-query read tx", nt, qps,
+                        base_batch_tx);
+      }
+
+      (*spool)->Close();
+    }
+    std::filesystem::remove_all(pool_dir);
+  }
+
 #ifdef A11_BENCH_POSTGRES
   if (const char* port_env = std::getenv("A11_TEST_POSTGRES_PORT")) {
     int port = 5432;
@@ -492,9 +855,187 @@ int main() {
                    sink += (*rs)[0].Get<OwnedBlob>(0)->bytes.size();
                  }));
         RunRelationalWorkload("postgres", pool, 500, 300, &sink);
+
+        // ---- 3b. PostgreSQL Sharded io_loops Concurrency Scaling (1/2/4/8T) ----
+        std::printf(
+            "\n=== 3b. PostgreSQL Sharded PostgresPool Scaling (1/2/4/8T) ===\n");
+        constexpr int kPgThreads[] = {1, 2, 4, 8};
+        constexpr int kPgOpsPerThread = 1000;
+
+        // Sharded pool: io_loops = 8, pool_size = 16 (2 conns/shard).
+        PostgresOptions sharded_opts = pg_opts;
+        sharded_opts.pool_size = 16;
+        sharded_opts.io_loops = 8;
+        PostgresPool sharded_pool(sharded_opts);
+        if (sharded_pool.Ping().ok()) {
+          sharded_pool.Prewarm(16);
+          // Warm up connections across all shards.
+          {
+            std::vector<a11::Future<ResultSet>> warm;
+            warm.reserve(32);
+            for (int w = 0; w < 32; ++w) {
+              warm.push_back(sharded_pool.QueryAsync("SELECT 1"_sql));
+            }
+            for (auto& f : warm) (void)f.Await();
+          }
+
+          double base_pg_1t = 0.0;
+          for (int nt : kPgThreads) {
+            const double ops = MeasureConcurrentThroughput(
+                nt, kPgOpsPerThread, [&](int tid, int iter) {
+                  const int64_t key = (tid * 131 + iter) % 1000;
+                  auto rs = sharded_pool.Query(
+                      *Format<"SELECT v FROM bench_pg_kv WHERE k = {}">(key));
+                  if (!rs.ok() || rs->empty()) std::abort();
+                });
+            if (nt == 1) base_pg_1t = ops;
+            PrintScalingRow("pg_pool(io_loops=8): point select", nt, ops,
+                            base_pg_1t);
+          }
+
+          // Compare 8T with 16x pipelined async fan-out per batch across shards.
+          double base_pg_pipe_1t = 0.0;
+          for (int nt : kPgThreads) {
+            const double batch_ops = MeasureConcurrentThroughput(
+                nt, 120, [&](int tid, int iter) {
+                  std::vector<a11::Future<ResultSet>> futs;
+                  futs.reserve(16);
+                  for (int j = 0; j < 16; ++j) {
+                    const int64_t key = (tid * 131 + iter * 16 + j) % 1000;
+                    futs.push_back(sharded_pool.QueryAsync(
+                        *Format<"SELECT v FROM bench_pg_kv WHERE k = {}">(
+                            key)));
+                  }
+                  for (auto& f : futs) {
+                    auto r = f.Await();
+                    if (!r.ok() || r->empty()) std::abort();
+                  }
+                });
+            const double qps = batch_ops * 16.0;
+            if (nt == 1) base_pg_pipe_1t = qps;
+            PrintScalingRow("pg_pool(io_loops=8): 16x pipelined queries", nt,
+                            qps, base_pg_pipe_1t);
+          }
+          sharded_pool.Close();
+        }
+
         (void)pool.Execute("DROP TABLE IF EXISTS bench_pg_kv"_sql);
         pool.Close();
       }
+    }
+  } else {
+    std::printf(
+        "\n=== 3b. PostgreSQL Sharded Pool In-Process Overhead (1/2/4/8T) ===\n");
+    PostgresOptions pg_opts;
+    pg_opts.pool_size = 16;
+    pg_opts.io_loops = 8;
+    PostgresPool sharded_pool(pg_opts);
+    constexpr int kPgThreads[] = {1, 2, 4, 8};
+    double base_caps = 0.0;
+    for (int nt : kPgThreads) {
+      const double ops = MeasureConcurrentThroughput(
+          nt, 50000, [&](int, int) {
+            auto c = sharded_pool.Capabilities();
+            if (c.dialect != Dialect::kPostgres) std::abort();
+          });
+      if (nt == 1) base_caps = ops;
+      PrintScalingRow("pg_pool(io_loops=8): Capabilities() snapshot", nt, ops,
+                      base_caps);
+    }
+    sharded_pool.Close();
+  }
+
+  // ---- 3c. Native Loopback PGWire v3 Scaling: io_loops=1 vs io_loops=8 ----
+  {
+    LoopbackPgServer srv;
+    const uint16_t port = srv.Start();
+    if (port != 0) {
+      std::printf(
+          "\n=== 3c. PostgresPool Native Loopback PGWire v3 Scaling (1/2/4/8T) ===\n");
+      PostgresOptions lb_base;
+      lb_base.host = "127.0.0.1";
+      lb_base.port = port;
+      lb_base.user = "bench";
+      lb_base.database = "bench";
+      lb_base.ssl_mode = "disable";
+      lb_base.pool_size = 16;
+
+      constexpr int kPgThreads[] = {1, 2, 4, 8};
+
+      // Single-loop baseline (io_loops = 1).
+      {
+        PostgresOptions o1 = lb_base;
+        o1.io_loops = 1;
+        o1.use_shared_uv_loop = false;
+        PostgresPool p1(o1);
+        p1.Prewarm(16);
+        double base_1l = 0.0;
+        for (int nt : kPgThreads) {
+          const double batch_ops = MeasureConcurrentThroughput(
+              nt, 400, [&](int tid, int iter) {
+                std::vector<a11::Future<ResultSet>> futs;
+                futs.reserve(16);
+                for (int j = 0; j < 16; ++j) {
+                  futs.push_back(p1.QueryAsync(
+                      *Format<"SELECT v FROM kv WHERE k = {}">(
+                          int64_t{(tid * 131 + iter * 16 + j) % 1000})));
+                }
+                for (auto& f : futs) {
+                  auto r = f.Await();
+                  if (!r.ok() || r->empty()) std::abort();
+                }
+              });
+          const double qps = batch_ops * 16.0;
+          if (nt == 1) base_1l = qps;
+          PrintScalingRow("pg_loopback(io_loops=1): 16x pipelined", nt, qps,
+                          base_1l);
+        }
+        p1.Close();
+      }
+
+      // Sharded 8-loop pool (io_loops = 8, 2 conns/shard).
+      {
+        PostgresOptions o8 = lb_base;
+        o8.io_loops = 8;
+        PostgresPool p8(o8);
+        p8.Prewarm(16);
+        double base_8l_sync = 0.0;
+        for (int nt : kPgThreads) {
+          const double ops = MeasureConcurrentThroughput(
+              nt, 1500, [&](int tid, int iter) {
+                auto rs = p8.Query(*Format<"SELECT v FROM kv WHERE k = {}">(
+                    int64_t{(tid * 131 + iter) % 1000}));
+                if (!rs.ok() || rs->empty()) std::abort();
+              });
+          if (nt == 1) base_8l_sync = ops;
+          PrintScalingRow("pg_loopback(io_loops=8): sync point select", nt, ops,
+                          base_8l_sync);
+        }
+
+        double base_8l_pipe = 0.0;
+        for (int nt : kPgThreads) {
+          const double batch_ops = MeasureConcurrentThroughput(
+              nt, 400, [&](int tid, int iter) {
+                std::vector<a11::Future<ResultSet>> futs;
+                futs.reserve(16);
+                for (int j = 0; j < 16; ++j) {
+                  futs.push_back(p8.QueryAsync(
+                      *Format<"SELECT v FROM kv WHERE k = {}">(
+                          int64_t{(tid * 131 + iter * 16 + j) % 1000})));
+                }
+                for (auto& f : futs) {
+                  auto r = f.Await();
+                  if (!r.ok() || r->empty()) std::abort();
+                }
+              });
+          const double qps = batch_ops * 16.0;
+          if (nt == 1) base_8l_pipe = qps;
+          PrintScalingRow("pg_loopback(io_loops=8): 16x pipelined", nt, qps,
+                          base_8l_pipe);
+        }
+        p8.Close();
+      }
+      srv.Stop();
     }
   }
 #endif

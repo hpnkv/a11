@@ -75,18 +75,26 @@ data class A11AbiInfo(
     fun hasFeature(flag: Long): Boolean = (features and flag) != 0L
 
     companion object {
-        const val FEATURE_HTTP: Long = 1L shl 0
-        const val FEATURE_WEBRTC: Long = 1L shl 1
-        const val FEATURE_SQLITE: Long = 1L shl 2
-        const val FEATURE_REDIS: Long = 1L shl 3
-        const val FEATURE_AUDIO: Long = 1L shl 4
-        const val FEATURE_FLOW_ACTIONS: Long = 1L shl 5
-        const val FEATURE_SEARCH: Long = 1L shl 6
-        const val FEATURE_SEARCH_GIT: Long = 1L shl 7
-        const val FEATURE_SHM: Long = 1L shl 8
-        const val FEATURE_ZSTD: Long = 1L shl 9
+        const val FEATURE_NONE: Long = 0L
+        const val FEATURE_FOUNDATIONS: Long = 1L shl 0
+        const val FEATURE_SEARCH: Long = 1L shl 1
+        const val FEATURE_SEARCH_GIT: Long = 1L shl 2
+        const val FEATURE_RUNTIME: Long = 1L shl 3
+        const val FEATURE_SQLITE: Long = 1L shl 4
+        const val FEATURE_REDIS: Long = 1L shl 5
+        const val FEATURE_HTTP: Long = 1L shl 6
+        const val FEATURE_WEBRTC: Long = 1L shl 7
+        const val FEATURE_AUDIO: Long = 1L shl 8
+        const val FEATURE_FLOW_ACTIONS: Long = 1L shl 9
         const val FEATURE_OTLP_HTTP: Long = 1L shl 10
-        const val FEATURE_ANDROID_16K_PAGES: Long = 1L shl 14
+        const val FEATURE_PROCESS_LOCAL: Long = 1L shl 11
+        const val FEATURE_IO_SHM: Long = 1L shl 12
+        const val FEATURE_SHM_WIRE_STREAM: Long = 1L shl 13
+        const val FEATURE_ZSTD: Long = 1L shl 14
+        const val FEATURE_SEARCH_ACTIONS: Long = 1L shl 15
+
+        /** Compatibility alias for [FEATURE_IO_SHM]. */
+        const val FEATURE_SHM: Long = FEATURE_IO_SHM
 
         fun current(): A11AbiInfo {
             NativeApi.ensureLoaded()

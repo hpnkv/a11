@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -32,6 +33,8 @@
 
 #include "a11/data/types.h"
 #include "redis/client.h"
+#include "redis/command.h"
+#include "redis/key.h"
 #include "redis/reply.h"
 #include "tests/redis_test_environment.h"
 
@@ -54,11 +57,11 @@ data::NodeFragment Fragment(std::optional<std::uint32_t> seq,
 
 absl::Status DeleteStore(const std::shared_ptr<redis::Client>& client,
                          const RedisChunkStoreKeys& keys) {
-  std::vector<std::string> command{"DEL"};
+  std::vector<redis::Key> del_keys;
   for (std::string key : keys.ScriptKeys()) {
-    command.push_back(std::move(key));
+    del_keys.emplace_back(std::move(key));
   }
-  return client->Command(std::move(command)).Await().status();
+  return client->Execute(redis::Del(del_keys)).Await().status();
 }
 
 TEST(RedisChunkStoreTest, ImplementsOrderingAtomicityAndMetadata) {
@@ -268,7 +271,11 @@ TEST(RedisChunkStoreTest, MetadataRemainsReadableWhenChunkDataIsMissing) {
   auto store =
       *RedisChunkStore::CreateShared("redis-metadata", client, options);
   ASSERT_TRUE(store->Put(Fragment(0, "payload", true)).Await().ok());
-  ASSERT_TRUE(client->Command({"HDEL", store->keys().blobs, "0"}).Await().ok());
+  ASSERT_TRUE(client
+                  ->Execute(redis::HDel(redis::HashKey<>(store->keys().blobs),
+                                        std::string("0")))
+                  .Await()
+                  .ok());
 
   absl::StatusOr<RedisChunkStoreMetadata> metadata =
       store->GetMetadata().Await();
@@ -292,27 +299,32 @@ TEST(RedisChunkStoreTest, ReservesS3ReferencesWithoutPretendingToReadThem) {
   auto store = *RedisChunkStore::CreateShared("redis-s3", client, options);
   ASSERT_TRUE(store->Put(Fragment(0, "placeholder")).Await().ok());
 
-  absl::StatusOr<redis::Reply> old_id =
-      client->Command({"HGET", store->keys().sequence_index, "0"}).Await();
-  ASSERT_TRUE(old_id.ok()) << old_id.status();
-  absl::StatusOr<std::string> old_id_text = old_id->AsString();
-  ASSERT_TRUE(old_id_text.ok()) << old_id_text.status();
-  absl::StatusOr<redis::Reply> new_id =
+  absl::StatusOr<std::optional<std::string>> old_id =
       client
-          ->Command({"XADD", store->keys().stream, "*", "v", "1", "kind",
-                     "chunk", "seq", "0", "arrival", "0", "storage", "s3",
-                     "ref", "s3://bucket/object"})
+          ->Execute(redis::HGet(redis::HashKey<>(store->keys().sequence_index),
+                                std::string("0")))
           .Await();
-  ASSERT_TRUE(new_id.ok()) << new_id.status();
-  absl::StatusOr<std::string> new_id_text = new_id->AsString();
+  ASSERT_TRUE(old_id.ok()) << old_id.status();
+  ASSERT_TRUE(old_id->has_value());
+  std::string old_id_text = std::move(**old_id);
+  const std::vector<std::pair<std::string, std::string>> s3_fields = {
+      {"v", "1"},      {"kind", "chunk"}, {"seq", "0"},
+      {"arrival", "0"}, {"storage", "s3"}, {"ref", "s3://bucket/object"},
+  };
+  absl::StatusOr<std::string> new_id_text =
+      client
+          ->Execute(
+              redis::XAdd(redis::StreamKey(store->keys().stream), s3_fields))
+          .Await();
   ASSERT_TRUE(new_id_text.ok()) << new_id_text.status();
-  ASSERT_TRUE(client
-                  ->Command({"HSET", store->keys().sequence_index, "0",
-                             std::move(*new_id_text)})
-                  .Await()
-                  .ok());
   ASSERT_TRUE(
-      client->Command({"XDEL", store->keys().stream, std::move(*old_id_text)})
+      client
+          ->Execute(redis::HSet(redis::HashKey<>(store->keys().sequence_index),
+                                std::string("0"), std::move(*new_id_text)))
+          .Await()
+          .ok());
+  ASSERT_TRUE(
+      client->Command({"XDEL", store->keys().stream, std::move(old_id_text)})
           .Await()
           .ok());
 
@@ -338,19 +350,22 @@ TEST(RedisChunkStoreTest, RejectsCorruptMetadataBeforeWritingAnything) {
       "a11:test:" + std::to_string(absl::ToUnixNanos(absl::Now())) + ":";
   auto store = *RedisChunkStore::CreateShared("redis-corrupt", client, options);
   ASSERT_TRUE(store->Initialize().Await().ok());
-  ASSERT_TRUE(client->Command({"HSET", store->keys().metadata, "size", "-1"})
+  ASSERT_TRUE(client
+                  ->Execute(redis::HSet(redis::HashKey<>(store->keys().metadata),
+                                        std::string("size"), std::string("-1")))
                   .Await()
                   .ok());
 
   EXPECT_TRUE(absl::IsDataLoss(
       store->Put(Fragment(0, "must-not-land")).Await().status()));
-  absl::StatusOr<redis::Reply> stream_size =
-      client->Command({"XLEN", store->keys().stream}).Await();
+  absl::StatusOr<std::int64_t> stream_size =
+      client->Execute(redis::XLen(redis::StreamKey(store->keys().stream)))
+          .Await();
   absl::StatusOr<redis::Reply> index_size =
       client->Command({"HLEN", store->keys().sequence_index}).Await();
   ASSERT_TRUE(stream_size.ok()) << stream_size.status();
   ASSERT_TRUE(index_size.ok()) << index_size.status();
-  EXPECT_EQ(*stream_size->AsInteger(), 0);
+  EXPECT_EQ(*stream_size, 0);
   EXPECT_EQ(*index_size->AsInteger(), 0);
 
   ASSERT_TRUE(DeleteStore(client, store->keys()).ok());
@@ -369,24 +384,32 @@ TEST(RedisChunkStoreTest, PreflightsRevisionAndStreamIdExhaustion) {
   auto revision_store =
       *RedisChunkStore::CreateShared("redis-revision", client, options);
   ASSERT_TRUE(revision_store->Initialize().Await().ok());
-  ASSERT_TRUE(client
-                  ->Command({"HSET", revision_store->keys().metadata,
-                             "revision", "8589934593"})
-                  .Await()
-                  .ok());
+  ASSERT_TRUE(
+      client
+          ->Execute(
+              redis::HSet(redis::HashKey<>(revision_store->keys().metadata),
+                          std::string("revision"), std::string("8589934593")))
+          .Await()
+          .ok());
   EXPECT_TRUE(absl::IsResourceExhausted(
       revision_store->CloseWritesWithStatus(absl::OkStatus(), false)
           .Await()
           .status()));
-  absl::StatusOr<redis::Reply> closed =
-      client->Command({"HGET", revision_store->keys().metadata, "closed"})
+  absl::StatusOr<std::optional<std::string>> closed =
+      client
+          ->Execute(
+              redis::HGet(redis::HashKey<>(revision_store->keys().metadata),
+                          std::string("closed")))
           .Await();
-  absl::StatusOr<redis::Reply> revision_stream_size =
-      client->Command({"XLEN", revision_store->keys().stream}).Await();
+  absl::StatusOr<std::int64_t> revision_stream_size =
+      client
+          ->Execute(redis::XLen(redis::StreamKey(revision_store->keys().stream)))
+          .Await();
   ASSERT_TRUE(closed.ok()) << closed.status();
+  ASSERT_TRUE(closed->has_value());
   ASSERT_TRUE(revision_stream_size.ok()) << revision_stream_size.status();
-  EXPECT_EQ(*closed->AsString(), "0");
-  EXPECT_EQ(*revision_stream_size->AsInteger(), 0);
+  EXPECT_EQ(**closed, "0");
+  EXPECT_EQ(*revision_stream_size, 0);
   ASSERT_TRUE(DeleteStore(client, revision_store->keys()).ok());
 
   options.key_prefix += "stream:";
@@ -468,11 +491,11 @@ TEST(RedisChunkStoreTest, ConcurrentBatchesAndCloseCommitWholeBatches) {
     ASSERT_TRUE(seq.ok()) << seq.status();
     EXPECT_NE(assigned.find(*seq), assigned.end());
   }
-  absl::StatusOr<redis::Reply> stream_size =
-      client->Command({"XLEN", store->keys().stream}).Await();
+  absl::StatusOr<std::int64_t> stream_size =
+      client->Execute(redis::XLen(redis::StreamKey(store->keys().stream)))
+          .Await();
   ASSERT_TRUE(stream_size.ok()) << stream_size.status();
-  EXPECT_EQ(*stream_size->AsInteger(),
-            static_cast<std::int64_t>(successful_chunks + 1));
+  EXPECT_EQ(*stream_size, static_cast<std::int64_t>(successful_chunks + 1));
 
   ASSERT_TRUE(DeleteStore(client, store->keys()).ok());
 }
@@ -500,6 +523,205 @@ TEST(RedisChunkStoreTest, CancellingAWaitDoesNotConsumeFutureData) {
   EXPECT_EQ(std::get<data::Chunk>(stored->data).data, "available");
 
   ASSERT_TRUE(DeleteStore(client, store->keys()).ok());
+}
+
+TEST(RedisChunkStoreTest, StoreWaitExceedsCommandTimeoutWithoutPrematureExpiry) {
+  absl::StatusOr<std::shared_ptr<redis::Client>> connected =
+      a11::testing::ConnectRedisForTest("a11-redis-chunk-store-long-wait",
+                                        absl::Milliseconds(300));
+  if (!connected.ok()) {
+    GTEST_SKIP() << "Redis is unavailable: " << connected.status();
+  }
+  const std::shared_ptr<redis::Client>& client = *connected;
+  const std::string base_prefix =
+      "a11:test:longwait:" + std::to_string(absl::ToUnixNanos(absl::Now())) +
+      ":";
+
+  // 1. Late Close(ABORTED) well past command_timeout (300ms).
+  {
+    RedisChunkStoreOptions options;
+    options.key_prefix = base_prefix + "close:";
+    auto store = *RedisChunkStore::CreateShared("wait-close", client, options);
+    a11::Future<data::NodeFragment> waiting =
+        store->Get(0, absl::Now() + absl::Milliseconds(2500));
+    absl::SleepFor(absl::Milliseconds(650));
+    EXPECT_FALSE(waiting.IsReady());
+    absl::StatusOr<absl::Status> closed =
+        store->CloseWritesWithStatus(absl::AbortedError("late abort"), false)
+            .Await();
+    ASSERT_TRUE(closed.ok()) << closed.status();
+    EXPECT_EQ(closed->code(), absl::StatusCode::kAborted);
+
+    absl::StatusOr<data::NodeFragment> result =
+        waiting.Await(absl::Now() + absl::Seconds(2));
+    EXPECT_EQ(result.status().code(), absl::StatusCode::kAborted)
+        << result.status();
+    ASSERT_TRUE(DeleteStore(client, store->keys()).ok());
+  }
+
+  // 2. Late Put well past command_timeout with multiple concurrent waiters
+  //    (Get, GetByArrivalOrder, and Next).
+  {
+    RedisChunkStoreOptions options;
+    options.key_prefix = base_prefix + "put:";
+    auto store = *RedisChunkStore::CreateShared("wait-put", client, options);
+    const absl::Time deadline = absl::Now() + absl::Milliseconds(2500);
+    a11::Future<data::NodeFragment> get_waiter_a = store->Get(0, deadline);
+    a11::Future<data::NodeFragment> get_waiter_b = store->Get(0, deadline);
+    a11::Future<data::NodeFragment> arrival_waiter =
+        store->GetByArrivalOrder(0, deadline);
+    a11::Future<std::vector<std::optional<data::NodeFragment>>> next_waiter =
+        store->Next(deadline, 1);
+
+    absl::SleepFor(absl::Milliseconds(650));
+    EXPECT_FALSE(get_waiter_a.IsReady());
+    EXPECT_FALSE(get_waiter_b.IsReady());
+    EXPECT_FALSE(arrival_waiter.IsReady());
+    EXPECT_FALSE(next_waiter.IsReady());
+
+    ASSERT_TRUE(store->Put(Fragment(0, "late-payload", true)).Await().ok());
+
+    auto res_a = get_waiter_a.Await(absl::Now() + absl::Seconds(2));
+    auto res_b = get_waiter_b.Await(absl::Now() + absl::Seconds(2));
+    auto res_arrival = arrival_waiter.Await(absl::Now() + absl::Seconds(2));
+    auto res_next = next_waiter.Await(absl::Now() + absl::Seconds(2));
+    ASSERT_TRUE(res_a.ok()) << res_a.status();
+    ASSERT_TRUE(res_b.ok()) << res_b.status();
+    ASSERT_TRUE(res_arrival.ok()) << res_arrival.status();
+    ASSERT_TRUE(res_next.ok()) << res_next.status();
+    EXPECT_EQ(std::get<data::Chunk>(res_a->data).data, "late-payload");
+    EXPECT_EQ(std::get<data::Chunk>(res_b->data).data, "late-payload");
+    EXPECT_EQ(std::get<data::Chunk>(res_arrival->data).data, "late-payload");
+    ASSERT_EQ(res_next->size(), 2);
+    ASSERT_TRUE((*res_next)[0].has_value());
+    EXPECT_EQ(std::get<data::Chunk>((*res_next)[0]->data).data, "late-payload");
+    EXPECT_FALSE((*res_next)[1].has_value());
+    ASSERT_TRUE(DeleteStore(client, store->keys()).ok());
+  }
+
+  // 3. Caller cancel after exceeding command_timeout resolves with CANCELLED.
+  {
+    RedisChunkStoreOptions options;
+    options.key_prefix = base_prefix + "cancel:";
+    auto store = *RedisChunkStore::CreateShared("wait-cancel", client, options);
+    const absl::Time deadline = absl::Now() + absl::Milliseconds(2500);
+    a11::Future<data::NodeFragment> get_waiter = store->Get(0, deadline);
+    a11::Future<std::vector<std::optional<data::NodeFragment>>> next_waiter =
+        store->Next(deadline, 1);
+
+    absl::SleepFor(absl::Milliseconds(450));
+    EXPECT_FALSE(get_waiter.IsReady());
+    EXPECT_FALSE(next_waiter.IsReady());
+
+    ASSERT_TRUE(get_waiter.Cancel().ok());
+    ASSERT_TRUE(next_waiter.Cancel().ok());
+    EXPECT_TRUE(
+        absl::IsCancelled(get_waiter.Await(absl::Now() + absl::Seconds(2))
+                              .status()));
+    EXPECT_TRUE(
+        absl::IsCancelled(next_waiter.Await(absl::Now() + absl::Seconds(2))
+                              .status()));
+    ASSERT_TRUE(DeleteStore(client, store->keys()).ok());
+  }
+}
+
+TEST(RedisChunkStoreTest, NextPaginatesBeyond1024ChunksWithoutTruncation) {
+  absl::StatusOr<std::shared_ptr<redis::Client>> connected = ConnectForTest();
+  if (!connected.ok()) {
+    GTEST_SKIP() << "Redis is unavailable: " << connected.status();
+  }
+  const std::shared_ptr<redis::Client>& client = *connected;
+  const std::string base_prefix =
+      "a11:test:next1100:" + std::to_string(absl::ToUnixNanos(absl::Now())) +
+      ":";
+  constexpr size_t kTotalChunks = 1100;
+
+  // 1. Exact limit > 1024 on an open stream returns all 1100 chunks in order.
+  {
+    RedisChunkStoreOptions options;
+    options.key_prefix = base_prefix + "open:";
+    auto store = *RedisChunkStore::CreateShared("next-open", client, options);
+    std::vector<data::NodeFragment> batch;
+    batch.reserve(kTotalChunks);
+    for (size_t i = 0; i < kTotalChunks; ++i) {
+      batch.push_back(Fragment(static_cast<std::uint32_t>(i),
+                               "c" + std::to_string(i), /*final=*/false));
+    }
+    ASSERT_TRUE(store->PutMany(std::move(batch)).Await().ok());
+
+    absl::StatusOr<std::vector<std::optional<data::NodeFragment>>> read =
+        store->Next(absl::Now() + absl::Seconds(5), kTotalChunks).Await();
+    ASSERT_TRUE(read.ok()) << read.status();
+    ASSERT_EQ(read->size(), kTotalChunks);
+    for (size_t i = 0; i < kTotalChunks; ++i) {
+      ASSERT_TRUE((*read)[i].has_value()) << "index " << i;
+      EXPECT_EQ((*read)[i]->seq, static_cast<std::uint32_t>(i));
+      EXPECT_EQ(std::get<data::Chunk>((*read)[i]->data).data,
+                "c" + std::to_string(i));
+    }
+    ASSERT_TRUE(DeleteStore(client, store->keys()).ok());
+  }
+
+  // 2. Unbounded limit on a finalized 1100-chunk stream returns all 1100
+  //    chunks plus the trailing nullopt sentinel.
+  {
+    RedisChunkStoreOptions options;
+    options.key_prefix = base_prefix + "final:";
+    auto store = *RedisChunkStore::CreateShared("next-final", client, options);
+    std::vector<data::NodeFragment> batch;
+    batch.reserve(kTotalChunks);
+    for (size_t i = 0; i < kTotalChunks; ++i) {
+      batch.push_back(Fragment(static_cast<std::uint32_t>(i),
+                               "f" + std::to_string(i),
+                               /*final=*/i + 1 == kTotalChunks));
+    }
+    ASSERT_TRUE(store->PutMany(std::move(batch)).Await().ok());
+
+    absl::StatusOr<std::vector<std::optional<data::NodeFragment>>> read =
+        store
+            ->Next(absl::Now() + absl::Seconds(5),
+                   std::numeric_limits<size_t>::max())
+            .Await();
+    ASSERT_TRUE(read.ok()) << read.status();
+    ASSERT_EQ(read->size(), kTotalChunks + 1);
+    for (size_t i = 0; i < kTotalChunks; ++i) {
+      ASSERT_TRUE((*read)[i].has_value()) << "index " << i;
+      EXPECT_EQ((*read)[i]->seq, static_cast<std::uint32_t>(i));
+      EXPECT_EQ(std::get<data::Chunk>((*read)[i]->data).data,
+                "f" + std::to_string(i));
+    }
+    EXPECT_FALSE((*read)[kTotalChunks].has_value());
+    ASSERT_TRUE(DeleteStore(client, store->keys()).ok());
+  }
+}
+
+TEST(RedisChunkStoreTest, KeysPreserveWireFormatAndShareClusterSlot) {
+  absl::StatusOr<std::shared_ptr<redis::Client>> connected = ConnectForTest();
+  if (!connected.ok()) {
+    GTEST_SKIP() << "Redis is unavailable: " << connected.status();
+  }
+  RedisChunkStoreOptions options;
+  options.key_prefix = "custom:prefix:";
+  auto created =
+      RedisChunkStore::CreateShared("node-slot-42", *connected, options);
+  ASSERT_TRUE(created.ok()) << created.status();
+  const std::shared_ptr<RedisChunkStore>& store = *created;
+
+  const std::string expected_base = "custom:prefix:{chunk-store:node-slot-42}";
+  EXPECT_EQ(store->keys().metadata, expected_base + ":metadata");
+  EXPECT_EQ(store->keys().stream, expected_base + ":stream");
+  EXPECT_EQ(store->keys().sequence_index, expected_base + ":sequences");
+  EXPECT_EQ(store->keys().arrival_index, expected_base + ":arrivals");
+  EXPECT_EQ(store->keys().blobs, expected_base + ":blobs");
+  EXPECT_EQ(store->keys().events, expected_base + ":events");
+  EXPECT_EQ(store->events_channel().str(), store->keys().events);
+
+  const std::uint16_t expected_slot =
+      redis::KeySlot("{chunk-store:node-slot-42}");
+  EXPECT_EQ(store->events_channel().slot(), expected_slot);
+  for (const std::string& key : store->keys().ScriptKeys()) {
+    EXPECT_EQ(redis::KeySlot(key), expected_slot) << "key: " << key;
+  }
 }
 
 }  // namespace

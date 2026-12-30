@@ -98,3 +98,11 @@ if(A11_BUILD_SQLITE)
     target_compile_definitions(a11_sql_bench PRIVATE A11_BENCH_POSTGRES=1)
   endif()
 endif()
+
+if(A11_BUILD_REDIS)
+  add_executable(a11_redis_bench redis_bench_main.cc)
+  target_link_libraries(a11_redis_bench PRIVATE a11::redis a11::stores
+      a11::concurrency a11::data hiredis::hiredis a11::allocator
+      absl::strings absl::time a11::warnings)
+  target_include_directories(a11_redis_bench PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
+endif()

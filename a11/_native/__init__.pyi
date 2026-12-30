@@ -153,15 +153,36 @@ __all__: list[str] = [
     "OTEL_TRACESTATE_HEADER",
     "ParsedUrl",
     "Port",
+    "RedisApprovedScriptRegistry",
+    "RedisBlockingLease",
     "RedisChunkStore",
     "RedisChunkStoreKeys",
     "RedisChunkStoreMetadata",
     "RedisChunkStoreOptions",
     "RedisClient",
+    "RedisClientMetrics",
     "RedisClientOptions",
+    "RedisDispatchState",
+    "RedisDistributedLease",
+    "RedisDistributedSemaphore",
+    "RedisExecResult",
+    "RedisGcraRateLimiter",
+    "RedisHashTag",
+    "RedisIdempotencyOutcome",
+    "RedisIdempotencyStatus",
+    "RedisIdempotencyStore",
+    "RedisLeaseToken",
+    "RedisNamespace",
+    "RedisPipeline",
+    "RedisRateLimitDecision",
+    "RedisReplayPolicy",
     "RedisReply",
     "RedisReplyType",
+    "RedisScriptProvenance",
+    "RedisSetResult",
     "RedisSubscription",
+    "RedisTransaction",
+    "RedisTrustedScript",
     "SESSION_MAX_SINGLE_MESSAGE_SIZE",
     "SESSION_STATUS_HEADER",
     "SQLiteChunkStore",
@@ -256,6 +277,7 @@ __all__: list[str] = [
     "is_half_close_message",
     "is_status_chunk",
     "is_textual_log_mimetype",
+    "key_slot",
     "list_audio_devices",
     "llm_context_compact_json",
     "llm_context_encode",
@@ -273,6 +295,7 @@ __all__: list[str] = [
     "obs_shutdown",
     "obs_start_span",
     "parse_url",
+    "redis_dispatch_state",
     "register_audio_actions",
     "register_http_actions",
     "registry_to_json",
@@ -2311,6 +2334,7 @@ class AudioCaptureEvent:
 
     __hash__: None = None  # pyright: ignore[reportIncompatibleMethodOverride]
     _a11_options_installed: typing.ClassVar[bool] = True
+    secret_fields: typing.ClassVar[frozenset]
     @staticmethod
     def __get_pydantic_core_schema__(option_cls, _source_type, _handler): ...
     @staticmethod
@@ -2342,6 +2366,7 @@ class AudioCaptureEvent:
         """
 
     def __repr__(self) -> str: ...
+    def __str__(self) -> str: ...
     def model_copy(
         self,
         *,
@@ -2375,6 +2400,7 @@ class AudioControlEvent:
 
     __hash__: None = None  # pyright: ignore[reportIncompatibleMethodOverride]
     _a11_options_installed: typing.ClassVar[bool] = True
+    secret_fields: typing.ClassVar[frozenset]
     @staticmethod
     def __get_pydantic_core_schema__(option_cls, _source_type, _handler): ...
     @staticmethod
@@ -2400,6 +2426,7 @@ class AudioControlEvent:
         """
 
     def __repr__(self) -> str: ...
+    def __str__(self) -> str: ...
     def model_copy(
         self,
         *,
@@ -2561,6 +2588,7 @@ class AudioInputOptions:
 
     __hash__: None = None  # pyright: ignore[reportIncompatibleMethodOverride]
     _a11_options_installed: typing.ClassVar[bool] = True
+    secret_fields: typing.ClassVar[frozenset]
     @staticmethod
     def __get_pydantic_core_schema__(option_cls, _source_type, _handler): ...
     @staticmethod
@@ -2589,6 +2617,7 @@ class AudioInputOptions:
         """
 
     def __repr__(self) -> str: ...
+    def __str__(self) -> str: ...
     def model_copy(
         self,
         *,
@@ -3375,6 +3404,7 @@ class ChunkStoreReader:
 
 class ChunkStoreReaderOptions:
     _a11_options_installed: typing.ClassVar[bool] = True
+    secret_fields: typing.ClassVar[frozenset]
     @staticmethod
     def __get_pydantic_core_schema__(option_cls, _source_type, _handler): ...
     @staticmethod
@@ -3406,6 +3436,7 @@ class ChunkStoreReaderOptions:
         """
 
     def __repr__(self) -> str: ...
+    def __str__(self) -> str: ...
     def model_copy(
         self,
         *,
@@ -3646,6 +3677,7 @@ class ChunkStoreWriter:
 
 class ChunkStoreWriterOptions:
     _a11_options_installed: typing.ClassVar[bool] = True
+    secret_fields: typing.ClassVar[frozenset]
     @staticmethod
     def __get_pydantic_core_schema__(option_cls, _source_type, _handler): ...
     @staticmethod
@@ -3671,6 +3703,7 @@ class ChunkStoreWriterOptions:
         """
 
     def __repr__(self) -> str: ...
+    def __str__(self) -> str: ...
     def model_copy(
         self,
         *,
@@ -5619,6 +5652,67 @@ class Port:
     @name.setter
     def name(self, arg0: str) -> None: ...
 
+class RedisApprovedScriptRegistry:
+    """
+    Sealable registry of host-approved Redis Lua scripts.
+    """
+
+    def __init__(self) -> None:
+        """
+        Create an empty unsealed script registry.
+        """
+
+    def lookup(self, name: str) -> RedisTrustedScript:
+        """
+        Look up a previously registered TrustedScript by name.
+        """
+
+    def register(
+        self,
+        name: str,
+        source: str,
+        replay_policy: RedisReplayPolicy = ...,
+        read_only: bool = False,
+        expected_key_count: (
+            typing.SupportsInt | typing.SupportsIndex | None
+        ) = None,
+    ) -> None:
+        """
+        Register an approved Lua script before sealing.
+        """
+
+    def seal(self) -> None:
+        """
+        Seal the registry so further runtime registrations fail.
+        """
+
+    @property
+    def sealed(self) -> bool:
+        """
+        Whether the registry has been sealed.
+        """
+
+class RedisBlockingLease:
+    """
+    Exclusive lease over a dedicated connection for blocking commands.
+    """
+
+    async def __aenter__(self) -> typing.Self: ...
+    async def __aexit__(self, exc_type, exc, traceback) -> None: ...
+    async def command(
+        self,
+        parts: typing.Sequence[str | bytes | bytearray | memoryview],
+        deadline: Time | None = None,
+    ) -> RedisReply:
+        """
+        Execute one blocking command on this dedicated connection.
+        """
+
+    def release(self) -> None:
+        """
+        Asynchronously release the dedicated blocking connection.
+        """
+
 class RedisChunkStore(ChunkStore):
     """
     A persistent, multi-process ChunkStore backed by Redis Streams.
@@ -5866,6 +5960,7 @@ class RedisChunkStoreOptions:
 
     __hash__: None = None  # pyright: ignore[reportIncompatibleMethodOverride]
     _a11_options_installed: typing.ClassVar[bool] = True
+    secret_fields: typing.ClassVar[frozenset]
     @staticmethod
     def __get_pydantic_core_schema__(option_cls, _source_type, _handler): ...
     @staticmethod
@@ -5895,6 +5990,7 @@ class RedisChunkStoreOptions:
         """
 
     def __repr__(self) -> str: ...
+    def __str__(self) -> str: ...
     def model_copy(
         self,
         *,
@@ -5927,7 +6023,7 @@ class RedisChunkStoreOptions:
 
 class RedisClient:
     """
-    An asynchronous, binary-safe hiredis/libuv client using A11 futures.
+    An asynchronous, hardened hiredis/libuv client using A11 futures.
     """
 
     @staticmethod
@@ -5950,6 +6046,27 @@ class RedisClient:
         by C++, rather than creating a second Python configuration model.
         """
 
+    async def acquire_blocking(
+        self, deadline: Time | None = None
+    ) -> RedisBlockingLease:
+        """
+        Lease a dedicated connection for blocking commands.
+        """
+
+    async def begin_transaction(
+        self, deadline: Time | None = None
+    ) -> RedisTransaction:
+        """
+        Lease a dedicated connection for `WATCH`/`MULTI`/`EXEC`.
+        """
+
+    def blocking_lease(
+        self, deadline: Time | None = None
+    ) -> typing.AsyncContextManager[RedisBlockingLease]:
+        """
+        Async context manager leasing a dedicated blocking connection.
+        """
+
     def close(self) -> None:
         """
         Begin an idempotent asynchronous disconnect.
@@ -5961,7 +6078,22 @@ class RedisClient:
         deadline: Time | None = None,
     ) -> RedisReply:
         """
-        Execute one binary-safe Redis command.
+        Execute one binary-safe Redis command subject to safety policy.
+        """
+
+    async def delete(
+        self,
+        keys: (
+            str
+            | bytes
+            | bytearray
+            | memoryview
+            | typing.Sequence[str | bytes | bytearray | memoryview]
+        ),
+        deadline: Time | None = None,
+    ) -> int:
+        """
+        Execute `DEL` for one key or a sequence of keys.
         """
 
     async def eval(
@@ -5977,16 +6109,274 @@ class RedisClient:
         Execute Lua with every cluster-sensitive key declared.
         """
 
+    async def eval_sha(
+        self,
+        sha1: str | bytes,
+        keys: typing.Sequence[str | bytes],
+        arguments: typing.Sequence[
+            str | bytes | bytearray | memoryview
+        ] = tuple(),
+        deadline: Time | None = None,
+    ) -> RedisReply:
+        """
+        Execute a cached Lua script by its SHA-1 digest.
+        """
+
+    async def eval_sha_with_fallback(
+        self,
+        script: RedisTrustedScript | str | bytes,
+        keys: typing.Sequence[str | bytes],
+        arguments: typing.Sequence[
+            str | bytes | bytearray | memoryview
+        ] = tuple(),
+        deadline: Time | None = None,
+    ) -> RedisReply:
+        """
+        Execute via EVALSHA with automatic NOSCRIPT -> EVAL fallback.
+        """
+
+    async def execute_pipeline(
+        self, pipeline: RedisPipeline, deadline: Time | None = None
+    ) -> list[RedisReply | Status]:
+        """
+        Flush a pipeline and return one `RedisReply` or `Status` per item.
+        """
+
+    async def execute_script(
+        self,
+        script: RedisTrustedScript,
+        keys: typing.Sequence[str | bytes],
+        arguments: typing.Sequence[
+            str | bytes | bytearray | memoryview
+        ] = tuple(),
+        deadline: Time | None = None,
+    ) -> RedisReply:
+        """
+        Execute a `RedisTrustedScript` with automatic NOSCRIPT fallback.
+        """
+
+    async def explicit_unsafe_command(
+        self,
+        parts: typing.Sequence[str | bytes | bytearray | memoryview],
+        deadline: Time | None = None,
+        target_slot: int | None = None,
+    ) -> RedisReply:
+        """
+        Execute an unrecognized/module command when explicitly enabled.
+        """
+
+    async def get(
+        self,
+        key: str | bytes | bytearray | memoryview,
+        deadline: Time | None = None,
+    ) -> bytes | None:
+        """
+        Execute `GET key`, returning bytes or ``None`` when missing.
+        """
+
+    async def hget(
+        self,
+        key: str | bytes | bytearray | memoryview,
+        field: str | bytes | bytearray | memoryview,
+        deadline: Time | None = None,
+    ) -> bytes | None:
+        """
+        Execute `HGET key field`, returning bytes or ``None``.
+        """
+
+    async def hset(
+        self,
+        key: str | bytes | bytearray | memoryview,
+        field: str | bytes | bytearray | memoryview,
+        value: str | bytes | bytearray | memoryview,
+        deadline: Time | None = None,
+    ) -> int:
+        """
+        Execute `HSET key field value`.
+        """
+
+    async def incr(
+        self,
+        key: str | bytes | bytearray | memoryview,
+        delta: int = 1,
+        deadline: Time | None = None,
+    ) -> int:
+        """
+        Alias for `increment`.
+        """
+
+    async def increment(
+        self,
+        key: str | bytes | bytearray | memoryview,
+        delta: int = 1,
+        deadline: Time | None = None,
+    ) -> int:
+        """
+        Execute `INCRBY key delta`.
+        """
+
+    async def lpush(
+        self,
+        key: str | bytes | bytearray | memoryview,
+        value: str | bytes | bytearray | memoryview,
+        deadline: Time | None = None,
+    ) -> int:
+        """
+        Execute `LPUSH key value`.
+        """
+
+    def metrics(self) -> RedisClientMetrics:
+        """
+        Return a bounded-cardinality diagnostic metrics snapshot.
+        """
+
+    async def ping(self, deadline: Time | None = None) -> str:
+        """
+        Execute `PING`.
+        """
+
+    def pipeline(self) -> RedisPipeline:
+        """
+        Create a new empty `RedisPipeline` batch.
+        """
+
+    async def psubscribe(
+        self,
+        pattern: str | bytes,
+        on_message: typing.Callable[[bytes], typing.Any] | Time | None = None,
+        deadline: Time | None = None,
+    ) -> RedisSubscription:
+        """
+        Subscribe to a glob pattern via `PSUBSCRIBE`.
+        """
+
+    async def publish(
+        self,
+        channel: str | bytes | bytearray | memoryview,
+        payload: str | bytes | bytearray | memoryview,
+        deadline: Time | None = None,
+    ) -> int:
+        """
+        Execute `PUBLISH channel payload`.
+        """
+
     async def ready(self) -> None:
         """
         Wait until command and Pub/Sub connections are initialized.
         """
 
+    async def rpush(
+        self,
+        key: str | bytes | bytearray | memoryview,
+        value: str | bytes | bytearray | memoryview,
+        deadline: Time | None = None,
+    ) -> int:
+        """
+        Execute `RPUSH key value`.
+        """
+
+    async def sadd(
+        self,
+        key: str | bytes | bytearray | memoryview,
+        member: (
+            str
+            | bytes
+            | bytearray
+            | memoryview
+            | typing.Sequence[str | bytes | bytearray | memoryview]
+        ),
+        deadline: Time | None = None,
+    ) -> int:
+        """
+        Execute `SADD key member(s)`.
+        """
+
+    async def set(
+        self,
+        key: str | bytes | bytearray | memoryview,
+        value: str | bytes | bytearray | memoryview,
+        *,
+        ttl: Duration | None = None,
+        expire_at: Time | None = None,
+        nx: bool = False,
+        xx: bool = False,
+        keep_ttl: bool = False,
+        get_old: bool = False,
+        deadline: Time | None = None,
+    ) -> RedisSetResult:
+        """
+        Execute `SET key value` with optional expiry and NX/XX flags.
+        """
+
+    async def smembers(
+        self,
+        key: str | bytes | bytearray | memoryview,
+        deadline: Time | None = None,
+    ) -> list[bytes]:
+        """
+        Execute `SMEMBERS key`.
+        """
+
     async def subscribe(
-        self, channel: str, deadline: Time | None = None
+        self,
+        channel: str | bytes,
+        on_message: typing.Callable[[bytes], typing.Any] | Time | None = None,
+        deadline: Time | None = None,
     ) -> RedisSubscription:
         """
-        Subscribe and wait for Redis's acknowledgement.
+        Subscribe to a literal channel and wait for acknowledgement.
+        """
+
+    def transaction(
+        self, deadline: Time | None = None
+    ) -> typing.AsyncContextManager[RedisTransaction]:
+        """
+        Async context manager leasing a dedicated transaction connection.
+        """
+
+    async def xadd(
+        self,
+        key: str | bytes | bytearray | memoryview,
+        fields: (
+            collections.abc.Mapping[
+                str | bytes | bytearray | memoryview,
+                str | bytes | bytearray | memoryview,
+            ]
+            | typing.Sequence[
+                tuple[
+                    str | bytes | bytearray | memoryview,
+                    str | bytes | bytearray | memoryview,
+                ]
+            ]
+        ),
+        entry_id: str = "*",
+        max_len: int | None = None,
+        deadline: Time | None = None,
+    ) -> str:
+        """
+        Execute `XADD key [MAXLEN ~ n] entry_id field value ...`.
+        """
+
+    async def zadd(
+        self,
+        key: str | bytes | bytearray | memoryview,
+        score: float,
+        member: str | bytes | bytearray | memoryview,
+        deadline: Time | None = None,
+    ) -> int:
+        """
+        Execute `ZADD key score member`.
+        """
+
+    async def zrange(
+        self,
+        key: str | bytes | bytearray | memoryview,
+        start: int,
+        stop: int,
+        deadline: Time | None = None,
+    ) -> list[bytes]:
+        """
+        Execute `ZRANGE key start stop`.
         """
 
     @property
@@ -5995,13 +6385,63 @@ class RedisClient:
         A copy of the client's connection options.
         """
 
+class RedisClientMetrics:
+    """
+    Bounded-cardinality diagnostic counters for one RedisClient.
+    """
+
+    def __repr__(self) -> str: ...
+    @property
+    def active_blocking_connections(self) -> int: ...
+    @property
+    def active_command_connections(self) -> int: ...
+    @property
+    def active_transaction_connections(self) -> int: ...
+    @property
+    def admitted_commands(self) -> int: ...
+    @property
+    def cluster_redirects(self) -> int: ...
+    @property
+    def completed_commands(self) -> int: ...
+    @property
+    def dispatched_commands(self) -> int: ...
+    @property
+    def failed_commands(self) -> int: ...
+    @property
+    def pending_bytes(self) -> int: ...
+    @property
+    def pending_commands(self) -> int: ...
+    @property
+    def pubsub_gaps(self) -> int: ...
+    @property
+    def reconnects(self) -> int: ...
+    @property
+    def rejected_overload(self) -> int: ...
+    @property
+    def rejected_policy(self) -> int: ...
+    @property
+    def retries(self) -> int: ...
+    @property
+    def script_misses(self) -> int: ...
+    @property
+    def timeouts_connect(self) -> int: ...
+    @property
+    def timeouts_inflight(self) -> int: ...
+    @property
+    def timeouts_queue(self) -> int: ...
+    @property
+    def timeouts_subscribe(self) -> int: ...
+    @property
+    def unknown_outcomes(self) -> int: ...
+
 class RedisClientOptions:
     """
-    Connection and timeout policy for Redis.
+    Connection, TLS, pooling, cluster, resource bound, and timeout policy for Redis.
     """
 
     __hash__: None = None  # pyright: ignore[reportIncompatibleMethodOverride]
     _a11_options_installed: typing.ClassVar[bool] = True
+    secret_fields: typing.ClassVar[frozenset]
     @staticmethod
     def __get_pydantic_core_schema__(option_cls, _source_type, _handler): ...
     @staticmethod
@@ -6009,13 +6449,13 @@ class RedisClientOptions:
     @staticmethod
     def from_environment() -> RedisClientOptions:
         """
-        Read A11_REDIS_URL or the individual A11_REDIS_* variables.
+        Read A11_REDIS_URL and/or the individual A11_REDIS_* variables.
         """
 
     @staticmethod
     def from_url(url: str) -> RedisClientOptions:
         """
-        Parse a `redis://[user:password@]host[:port][/database]` URL.
+        Parse a `redis://` or `rediss://` URL without exposing passwords in errors.
         """
 
     @staticmethod
@@ -6035,14 +6475,47 @@ class RedisClientOptions:
         password: str = "",
         database: typing.SupportsInt | typing.SupportsIndex = 0,
         client_name: str = "a11",
+        tls: bool = False,
+        tls_verify_peer: bool = True,
+        tls_ca_file: str = "",
+        tls_ca_path: str = "",
+        tls_client_cert_file: str = "",
+        tls_client_key_file: str = "",
+        tls_server_name: str = "",
         connect_timeout: typing.Any | None = None,
         command_timeout: typing.Any | None = None,
+        auto_reconnect: bool = True,
+        reconnect_initial_delay: typing.Any | None = None,
+        reconnect_max_delay: typing.Any | None = None,
+        resp3: bool = False,
+        enable_cluster: bool = False,
+        max_redirects: typing.SupportsInt | typing.SupportsIndex = 5,
+        pool_size: typing.SupportsInt | typing.SupportsIndex = 1,
+        io_threads: typing.SupportsInt | typing.SupportsIndex = 1,
+        max_blocking_connections: typing.SupportsInt | typing.SupportsIndex = 8,
+        max_transaction_connections: (
+            typing.SupportsInt | typing.SupportsIndex
+        ) = 16,
+        max_pending_commands: typing.SupportsInt | typing.SupportsIndex = 16384,
+        max_pending_bytes: typing.SupportsInt | typing.SupportsIndex = 67108864,
+        max_reply_bytes: typing.SupportsInt | typing.SupportsIndex = 67108864,
+        max_pipeline_size: typing.SupportsInt | typing.SupportsIndex = 4096,
+        max_pending_subscription_callbacks: (
+            typing.SupportsInt | typing.SupportsIndex
+        ) = 4096,
+        allow_unsafe_raw_commands: bool = False,
     ) -> None:
         """
         Construct validated Redis connection options.
         """
 
     def __repr__(self) -> str: ...
+    def __str__(self) -> str: ...
+    def debug_string(self) -> str:
+        """
+        Return a secret-redacted diagnostic representation.
+        """
+
     def model_copy(
         self,
         *,
@@ -6054,6 +6527,22 @@ class RedisClientOptions:
         """
         Raise if these connection options are invalid.
         """
+
+    @property
+    def allow_unsafe_raw_commands(self) -> bool:
+        """
+        Permit explicit_unsafe_command() for unrecognized/module commands.
+        """
+    @allow_unsafe_raw_commands.setter
+    def allow_unsafe_raw_commands(self, arg0: bool) -> None: ...
+
+    @property
+    def auto_reconnect(self) -> bool:
+        """
+        Automatically reconnect dropped connections.
+        """
+    @auto_reconnect.setter
+    def auto_reconnect(self, arg0: bool) -> None: ...
 
     @property
     def client_name(self) -> str:
@@ -6090,12 +6579,110 @@ class RedisClientOptions:
     ) -> None: ...
 
     @property
+    def enable_cluster(self) -> bool:
+        """
+        Enable Redis Cluster slot routing and MOVED/ASK handling.
+        """
+    @enable_cluster.setter
+    def enable_cluster(self, arg0: bool) -> None: ...
+
+    @property
     def host(self) -> str:
         """
         Redis host name or IP address.
         """
     @host.setter
     def host(self, arg0: str) -> None: ...
+
+    @property
+    def io_threads(self) -> int:
+        """
+        Number of sharded libuv I/O loops for Redis traffic.
+        """
+    @io_threads.setter
+    def io_threads(
+        self, arg0: typing.SupportsInt | typing.SupportsIndex
+    ) -> None: ...
+
+    @property
+    def max_blocking_connections(self) -> int:
+        """
+        Maximum concurrent leased blocking connections.
+        """
+    @max_blocking_connections.setter
+    def max_blocking_connections(
+        self, arg0: typing.SupportsInt | typing.SupportsIndex
+    ) -> None: ...
+
+    @property
+    def max_pending_bytes(self) -> int:
+        """
+        Admission bound on total pending outbound command bytes.
+        """
+    @max_pending_bytes.setter
+    def max_pending_bytes(
+        self, arg0: typing.SupportsInt | typing.SupportsIndex
+    ) -> None: ...
+
+    @property
+    def max_pending_commands(self) -> int:
+        """
+        Admission bound on queued + in-flight commands.
+        """
+    @max_pending_commands.setter
+    def max_pending_commands(
+        self, arg0: typing.SupportsInt | typing.SupportsIndex
+    ) -> None: ...
+
+    @property
+    def max_pending_subscription_callbacks(self) -> int:
+        """
+        Maximum queued Pub/Sub message callbacks before drop.
+        """
+    @max_pending_subscription_callbacks.setter
+    def max_pending_subscription_callbacks(
+        self, arg0: typing.SupportsInt | typing.SupportsIndex
+    ) -> None: ...
+
+    @property
+    def max_pipeline_size(self) -> int:
+        """
+        Maximum commands permitted in one pipeline submission.
+        """
+    @max_pipeline_size.setter
+    def max_pipeline_size(
+        self, arg0: typing.SupportsInt | typing.SupportsIndex
+    ) -> None: ...
+
+    @property
+    def max_redirects(self) -> int:
+        """
+        Maximum Cluster MOVED/ASK redirects per command.
+        """
+    @max_redirects.setter
+    def max_redirects(
+        self, arg0: typing.SupportsInt | typing.SupportsIndex
+    ) -> None: ...
+
+    @property
+    def max_reply_bytes(self) -> int:
+        """
+        Maximum byte budget accepted for a single RESP reply.
+        """
+    @max_reply_bytes.setter
+    def max_reply_bytes(
+        self, arg0: typing.SupportsInt | typing.SupportsIndex
+    ) -> None: ...
+
+    @property
+    def max_transaction_connections(self) -> int:
+        """
+        Maximum concurrent leased transaction connections.
+        """
+    @max_transaction_connections.setter
+    def max_transaction_connections(
+        self, arg0: typing.SupportsInt | typing.SupportsIndex
+    ) -> None: ...
 
     @property
     def password(self) -> str:
@@ -6106,6 +6693,16 @@ class RedisClientOptions:
     def password(self, arg0: str) -> None: ...
 
     @property
+    def pool_size(self) -> int:
+        """
+        Number of multiplexed command connections.
+        """
+    @pool_size.setter
+    def pool_size(
+        self, arg0: typing.SupportsInt | typing.SupportsIndex
+    ) -> None: ...
+
+    @property
     def port(self) -> int:
         """
         Redis TCP port.
@@ -6114,12 +6711,573 @@ class RedisClientOptions:
     def port(self, arg0: typing.SupportsInt | typing.SupportsIndex) -> None: ...
 
     @property
+    def reconnect_initial_delay(self) -> Duration:
+        """
+        Initial backoff delay before reconnecting.
+        """
+    @reconnect_initial_delay.setter
+    def reconnect_initial_delay(self, arg1: typing.Any) -> None: ...
+
+    @property
+    def reconnect_max_delay(self) -> Duration:
+        """
+        Maximum exponential backoff delay before reconnecting.
+        """
+    @reconnect_max_delay.setter
+    def reconnect_max_delay(self, arg1: typing.Any) -> None: ...
+
+    @property
+    def resp3(self) -> bool:
+        """
+        Negotiate RESP3 via HELLO 3 on connection setup.
+        """
+    @resp3.setter
+    def resp3(self, arg0: bool) -> None: ...
+
+    @property
+    def tls(self) -> bool:
+        """
+        Enable native TLS (never downgraded to plaintext).
+        """
+    @tls.setter
+    def tls(self, arg0: bool) -> None: ...
+
+    @property
+    def tls_ca_file(self) -> str:
+        """
+        Path to PEM CA bundle file for TLS verification.
+        """
+    @tls_ca_file.setter
+    def tls_ca_file(self, arg0: str) -> None: ...
+
+    @property
+    def tls_ca_path(self) -> str:
+        """
+        Path to OpenSSL CA directory for TLS verification.
+        """
+    @tls_ca_path.setter
+    def tls_ca_path(self, arg0: str) -> None: ...
+
+    @property
+    def tls_client_cert_file(self) -> str:
+        """
+        Path to client certificate PEM file for mTLS.
+        """
+    @tls_client_cert_file.setter
+    def tls_client_cert_file(self, arg0: str) -> None: ...
+
+    @property
+    def tls_client_key_file(self) -> str:
+        """
+        Path to client private key PEM file for mTLS.
+        """
+    @tls_client_key_file.setter
+    def tls_client_key_file(self, arg0: str) -> None: ...
+
+    @property
+    def tls_server_name(self) -> str:
+        """
+        Optional SNI/SAN override for TLS verification.
+        """
+    @tls_server_name.setter
+    def tls_server_name(self, arg0: str) -> None: ...
+
+    @property
+    def tls_verify_peer(self) -> bool:
+        """
+        Verify server certificate chain and hostname/IP SAN.
+        """
+    @tls_verify_peer.setter
+    def tls_verify_peer(self, arg0: bool) -> None: ...
+
+    @property
     def username(self) -> str:
         """
         ACL username, if authentication is enabled.
         """
     @username.setter
     def username(self, arg0: str) -> None: ...
+
+class RedisDispatchState:
+    """
+    Transport-level dispatch disposition attached to Redis outcomes.
+
+    Members:
+
+      NOT_SUBMITTED
+
+      REJECTED_BEFORE_EXECUTION
+
+      SUBMITTED_OUTCOME_UNKNOWN
+
+      COMPLETED
+    """
+
+    COMPLETED: typing.ClassVar[RedisDispatchState]
+    NOT_SUBMITTED: typing.ClassVar[RedisDispatchState]
+    REJECTED_BEFORE_EXECUTION: typing.ClassVar[RedisDispatchState]
+    SUBMITTED_OUTCOME_UNKNOWN: typing.ClassVar[RedisDispatchState]
+    __members__: typing.ClassVar[dict[str, RedisDispatchState]]
+    def __eq__(self, other: object) -> bool: ...
+    def __getstate__(self) -> int: ...
+    def __hash__(self) -> int: ...
+    def __index__(self) -> int: ...
+    def __init__(
+        self, value: typing.SupportsInt | typing.SupportsIndex
+    ) -> None: ...
+    def __int__(self) -> int: ...
+    def __ne__(self, other: object) -> bool: ...
+    def __repr__(self) -> str: ...
+    def __setstate__(
+        self, state: typing.SupportsInt | typing.SupportsIndex
+    ) -> None: ...
+    def __str__(self) -> str: ...
+    @property
+    def name(self) -> str: ...
+    @property
+    def value(self) -> int: ...
+
+class RedisDistributedLease:
+    """
+    Atomic owner-checked distributed lease with monotonic fencing tokens.
+    """
+
+    def __init__(
+        self, client: RedisClient, lock_key: typing.Any, fence_key: typing.Any
+    ) -> None:
+        """
+        Create a fenced distributed lease over lock_key and fence_key.
+        """
+
+    async def release(
+        self, token: RedisLeaseToken, deadline: Time | None = None
+    ) -> bool:
+        """
+        Owner-checked lease release.
+        """
+
+    async def renew(
+        self,
+        token: RedisLeaseToken,
+        ttl: Duration,
+        deadline: Time | None = None,
+    ) -> bool:
+        """
+        Owner-checked lease renewal.
+        """
+
+    async def try_acquire(
+        self, owner_id: str, ttl: Duration, deadline: Time | None = None
+    ) -> RedisLeaseToken | None:
+        """
+        Attempt atomic acquisition; returns `RedisLeaseToken` or ``None``.
+        """
+
+class RedisDistributedSemaphore:
+    """
+    Bounded owner-checked distributed semaphore backed by a Redis sorted set.
+    """
+
+    def __init__(
+        self,
+        client: RedisClient,
+        key: typing.Any,
+        capacity: typing.SupportsInt | typing.SupportsIndex,
+    ) -> None:
+        """
+        Create a bounded distributed semaphore.
+        """
+
+    async def release(
+        self, permit_id: str, deadline: Time | None = None
+    ) -> bool:
+        """
+        Release a held permit.
+        """
+
+    async def renew(
+        self, permit_id: str, ttl: Duration, deadline: Time | None = None
+    ) -> bool:
+        """
+        Renew an active permit.
+        """
+
+    async def try_acquire(
+        self, permit_id: str, ttl: Duration, deadline: Time | None = None
+    ) -> bool:
+        """
+        Attempt atomic permit acquisition.
+        """
+
+class RedisExecResult:
+    """
+    Outcome of Transaction.exec() distinguishing WATCH abort vs per-command results.
+    """
+
+    def __repr__(self) -> str: ...
+    @property
+    def aborted(self) -> bool:
+        """
+        True when EXEC returned nil (e.g. WATCHed key modified).
+        """
+
+    @property
+    def ok(self) -> bool:
+        """
+        True when EXEC succeeded and every queued command returned OK.
+        """
+
+    @property
+    def results(self) -> list[RedisReply | Status]:
+        """
+        Per-queued-command RedisReply or Status (populated when not aborted).
+        """
+
+class RedisGcraRateLimiter:
+    """
+    Atomic GCRA rate limiter using Redis server TIME.
+    """
+
+    def __init__(self, client: RedisClient) -> None:
+        """
+        Create a GCRA rate limiter over a shared RedisClient.
+        """
+
+    async def check(
+        self,
+        key: str | bytes | bytearray | memoryview,
+        rate_per_sec: float,
+        burst: int,
+        cost: int = 1,
+        deadline: Time | None = None,
+    ) -> RedisRateLimitDecision:
+        """
+        Check and consume `cost` tokens against the GCRA bucket.
+        """
+
+class RedisHashTag:
+    """
+    Validated Redis Cluster hash tag forbidding embedded braces.
+    """
+
+    __hash__: None = None  # pyright: ignore[reportIncompatibleMethodOverride]
+    @staticmethod
+    def create(tag: str) -> RedisHashTag:
+        """
+        Create a validated hash tag.
+        """
+
+    def __eq__(self, arg0: object) -> bool: ...
+    def __init__(self, tag: str) -> None:
+        """
+        Create a validated hash tag.
+        """
+
+    def __repr__(self) -> str: ...
+    def __str__(self) -> str: ...
+    def bracketed(self) -> str:
+        """
+        Return `{tag}` formatted for Redis Cluster slot co-location.
+        """
+
+    @property
+    def value(self) -> str:
+        """
+        The unbracketed tag string.
+        """
+
+class RedisIdempotencyOutcome:
+    """
+    Outcome of IdempotencyStore.try_claim().
+    """
+
+    def __repr__(self) -> str: ...
+    @property
+    def result_payload(self) -> bytes:
+        """
+        Cached result payload bytes when status == COMPLETED.
+        """
+
+    @property
+    def status(self) -> RedisIdempotencyStatus:
+        """
+        Claim state (CLAIMED, IN_PROGRESS, COMPLETED, CONFLICT).
+        """
+
+class RedisIdempotencyStatus:
+    """
+    State returned by IdempotencyStore.try_claim().
+
+    Members:
+
+      CLAIMED
+
+      IN_PROGRESS
+
+      COMPLETED
+
+      CONFLICT
+    """
+
+    CLAIMED: typing.ClassVar[RedisIdempotencyStatus]
+    COMPLETED: typing.ClassVar[RedisIdempotencyStatus]
+    CONFLICT: typing.ClassVar[RedisIdempotencyStatus]
+    IN_PROGRESS: typing.ClassVar[RedisIdempotencyStatus]
+    __members__: typing.ClassVar[dict[str, RedisIdempotencyStatus]]
+    def __eq__(self, other: object) -> bool: ...
+    def __getstate__(self) -> int: ...
+    def __hash__(self) -> int: ...
+    def __index__(self) -> int: ...
+    def __init__(
+        self, value: typing.SupportsInt | typing.SupportsIndex
+    ) -> None: ...
+    def __int__(self) -> int: ...
+    def __ne__(self, other: object) -> bool: ...
+    def __repr__(self) -> str: ...
+    def __setstate__(
+        self, state: typing.SupportsInt | typing.SupportsIndex
+    ) -> None: ...
+    def __str__(self) -> str: ...
+    @property
+    def name(self) -> str: ...
+    @property
+    def value(self) -> int: ...
+
+class RedisIdempotencyStore:
+    """
+    Atomic claim/complete/conflict-detection idempotency store with TTL retention.
+    """
+
+    def __init__(self, client: RedisClient, namespace: typing.Any) -> None:
+        """
+        Create an idempotency store under a validated namespace.
+        """
+
+    async def complete(
+        self,
+        operation_id: str,
+        fingerprint: str | bytes | bytearray | memoryview,
+        result_payload: str | bytes | bytearray | memoryview,
+        retention_ttl: Duration,
+        deadline: Time | None = None,
+    ) -> bool:
+        """
+        Record a completed result for the retention window.
+        """
+
+    async def release_claim(
+        self,
+        operation_id: str,
+        fingerprint: str | bytes | bytearray | memoryview,
+        deadline: Time | None = None,
+    ) -> bool:
+        """
+        Release an in-progress claim on transient failure.
+        """
+
+    async def try_claim(
+        self,
+        operation_id: str,
+        fingerprint: str | bytes | bytearray | memoryview,
+        in_progress_ttl: Duration,
+        deadline: Time | None = None,
+    ) -> RedisIdempotencyOutcome:
+        """
+        Atomically claim an operation ID or inspect its current state.
+        """
+
+class RedisLeaseToken:
+    """
+    Fenced ownership token returned by DistributedLease.try_acquire().
+    """
+
+    def __repr__(self) -> str: ...
+    @property
+    def fencing_token(self) -> int:
+        """
+        Monotonic fencing token incremented on each acquisition.
+        """
+
+    @property
+    def owner_id(self) -> str:
+        """
+        Identifier of the lease holder.
+        """
+
+class RedisNamespace:
+    """
+    Controlled namespace for composing Redis keys and channels without accidental hash-tag overrides.
+    """
+
+    @staticmethod
+    def create(prefix: str) -> RedisNamespace:
+        """
+        Create a validated Redis namespace.
+        """
+
+    def __init__(self, prefix: str) -> None:
+        """
+        Create a validated Redis namespace.
+        """
+
+    def __repr__(self) -> str: ...
+    def child(self, segment: str, separator: str = ":") -> RedisNamespace:
+        """
+        Create a child namespace `<prefix><segment><separator>`.
+        """
+
+    def make_channel(self, name: str) -> str:
+        """
+        Build a literal Pub/Sub channel under this namespace.
+        """
+
+    def make_key(self, segments: typing.Any, separator: str = ":") -> str:
+        """
+        Build a key under this namespace, rejecting braces in segments.
+        """
+
+    def make_tagged_channel(
+        self, tag: typing.Any, suffix: str = "", separator: str = ":"
+    ) -> str:
+        """
+        Build a hash-tagged Pub/Sub channel under this namespace.
+        """
+
+    def make_tagged_key(
+        self, tag: typing.Any, suffix: str = "", separator: str = ":"
+    ) -> str:
+        """
+        Build `<prefix>{<tag>}<separator><suffix>` guaranteeing cluster slot co-location.
+        """
+
+    @property
+    def prefix(self) -> str:
+        """
+        The validated namespace prefix.
+        """
+
+class RedisPipeline:
+    """
+    Explicit batch of non-blocking commands flushed in one loop submission.
+    """
+
+    def __init__(self) -> None:
+        """
+        Create an empty command pipeline.
+        """
+
+    def __len__(self) -> int: ...
+    def add_command(self, parts: typing.Any) -> RedisPipeline:
+        """
+        Append one raw binary-safe command to the pipeline.
+        """
+
+    def add_del(self, keys: typing.Any) -> RedisPipeline:
+        """
+        Append a DEL command for one key or a sequence of keys.
+        """
+
+    def add_get(self, key: typing.Any) -> RedisPipeline:
+        """
+        Append a GET command to the pipeline.
+        """
+
+    def add_script(
+        self,
+        script: RedisTrustedScript,
+        keys: typing.Any,
+        arguments: typing.Any = (),
+    ) -> RedisPipeline:
+        """
+        Append a TrustedScript invocation to the pipeline.
+        """
+
+    def add_set(
+        self,
+        key: typing.Any,
+        value: typing.Any,
+        ttl: typing.Any | None = None,
+        expire_at: typing.Any | None = None,
+        nx: bool = False,
+        xx: bool = False,
+        keep_ttl: bool = False,
+        get_old: bool = False,
+    ) -> RedisPipeline:
+        """
+        Append a SET command to the pipeline.
+        """
+
+    @property
+    def empty(self) -> bool:
+        """
+        Whether the pipeline contains zero commands.
+        """
+
+    @property
+    def size(self) -> int:
+        """
+        Number of queued commands in this pipeline.
+        """
+
+class RedisRateLimitDecision:
+    """
+    Outcome of a GCRA distributed rate-limit check.
+    """
+
+    def __repr__(self) -> str: ...
+    @property
+    def allowed(self) -> bool:
+        """
+        Whether the request is permitted.
+        """
+
+    @property
+    def remaining(self) -> int:
+        """
+        Estimated remaining burst capacity.
+        """
+
+    @property
+    def retry_after(self) -> Duration:
+        """
+        Recommended delay before retrying when not allowed.
+        """
+
+class RedisReplayPolicy:
+    """
+    Conservative replay policy for Redis commands and Lua scripts.
+
+    Members:
+
+      NEVER
+
+      SAFE_BEFORE_EXECUTION
+
+      IDEMPOTENT
+    """
+
+    IDEMPOTENT: typing.ClassVar[RedisReplayPolicy]
+    NEVER: typing.ClassVar[RedisReplayPolicy]
+    SAFE_BEFORE_EXECUTION: typing.ClassVar[RedisReplayPolicy]
+    __members__: typing.ClassVar[dict[str, RedisReplayPolicy]]
+    def __eq__(self, other: object) -> bool: ...
+    def __getstate__(self) -> int: ...
+    def __hash__(self) -> int: ...
+    def __index__(self) -> int: ...
+    def __init__(
+        self, value: typing.SupportsInt | typing.SupportsIndex
+    ) -> None: ...
+    def __int__(self) -> int: ...
+    def __ne__(self, other: object) -> bool: ...
+    def __repr__(self) -> str: ...
+    def __setstate__(
+        self, state: typing.SupportsInt | typing.SupportsIndex
+    ) -> None: ...
+    def __str__(self) -> str: ...
+    @property
+    def name(self) -> str: ...
+    @property
+    def value(self) -> int: ...
 
 class RedisReply:
     """
@@ -6151,6 +7309,11 @@ class RedisReply:
         Return aggregate children; maps alternate key and value entries.
         """
 
+    def as_error(self) -> str:
+        """
+        Return the error message, raising for another RESP kind.
+        """
+
     def as_float(self) -> float:
         """
         Return the double payload, raising for another RESP kind.
@@ -6164,6 +7327,17 @@ class RedisReply:
     def debug_string(self) -> str:
         """
         Return a diagnostic representation of the RESP value.
+        """
+
+    def error_as_status(self) -> Status:
+        """
+        Convert a nested ERROR reply into its mapped Status.
+        """
+
+    @property
+    def is_error(self) -> bool:
+        """
+        Whether this is a nested RESP error value.
         """
 
     @property
@@ -6199,11 +7373,14 @@ class RedisReplyType:
       MAP
 
       SET
+
+      ERROR
     """
 
     ARRAY: typing.ClassVar[RedisReplyType]
     BOOLEAN: typing.ClassVar[RedisReplyType]
     DOUBLE: typing.ClassVar[RedisReplyType]
+    ERROR: typing.ClassVar[RedisReplyType]
     INTEGER: typing.ClassVar[RedisReplyType]
     MAP: typing.ClassVar[RedisReplyType]
     NULL: typing.ClassVar[RedisReplyType]
@@ -6229,26 +7406,217 @@ class RedisReplyType:
     @property
     def value(self) -> int: ...
 
+class RedisScriptProvenance:
+    """
+    Origin classification for a trusted Redis Lua script.
+
+    Members:
+
+      COMPILE_TIME
+
+      APPROVED_REGISTRY
+    """
+
+    APPROVED_REGISTRY: typing.ClassVar[RedisScriptProvenance]
+    COMPILE_TIME: typing.ClassVar[RedisScriptProvenance]
+    __members__: typing.ClassVar[dict[str, RedisScriptProvenance]]
+    def __eq__(self, other: object) -> bool: ...
+    def __getstate__(self) -> int: ...
+    def __hash__(self) -> int: ...
+    def __index__(self) -> int: ...
+    def __init__(
+        self, value: typing.SupportsInt | typing.SupportsIndex
+    ) -> None: ...
+    def __int__(self) -> int: ...
+    def __ne__(self, other: object) -> bool: ...
+    def __repr__(self) -> str: ...
+    def __setstate__(
+        self, state: typing.SupportsInt | typing.SupportsIndex
+    ) -> None: ...
+    def __str__(self) -> str: ...
+    @property
+    def name(self) -> str: ...
+    @property
+    def value(self) -> int: ...
+
+class RedisSetResult:
+    """
+    Structured outcome of Redis SET (distinguishes applied vs conditional skip).
+    """
+
+    def __bool__(self) -> bool: ...
+    def __repr__(self) -> str: ...
+    @property
+    def applied(self) -> bool:
+        """
+        Whether Redis applied the SET operation.
+        """
+
+    @property
+    def previous_value(self) -> bytes | None:
+        """
+        Previous value returned when get_old=True, otherwise None.
+        """
+
 class RedisSubscription:
     """
-    A non-buffering broadcast subscription for invalidation events.
+    A broadcast Pub/Sub subscription with generation waits and reconnect gap tracking.
     """
 
     async def wait(self, after: int, deadline: Time | None = None) -> int:
         """
-        Wait until a message advances the generation beyond ``after``.
+        Wait until a message or reconnect gap advances generation.
         """
 
     @property
     def channel(self) -> str:
         """
-        The subscribed Redis channel.
+        The subscribed Redis channel or pattern.
         """
 
     @property
     def generation(self) -> int:
         """
         The current broadcast generation.
+        """
+
+    @property
+    def is_pattern(self) -> bool:
+        """
+        Whether this is a PSUBSCRIBE pattern.
+        """
+
+    @property
+    def reconnect_epoch(self) -> int:
+        """
+        Monotonic counter incremented when Pub/Sub reconnects after a gap.
+        """
+
+class RedisTransaction:
+    """
+    Exclusive lease over a dedicated connection for WATCH/MULTI/EXEC.
+    """
+
+    async def __aenter__(self) -> typing.Self: ...
+    async def __aexit__(self, exc_type, exc, traceback) -> None: ...
+    async def command(
+        self,
+        parts: typing.Sequence[str | bytes | bytearray | memoryview],
+        deadline: Time | None = None,
+    ) -> RedisReply:
+        """
+        Execute an ordinary read/command on this pinned connection.
+        """
+
+    async def discard(self, deadline: Time | None = None) -> None:
+        """
+        Execute `DISCARD` to abort an active `MULTI` block.
+        """
+
+    async def exec(self, deadline: Time | None = None) -> RedisExecResult:
+        """
+        Execute `EXEC` and return structured per-command outcomes.
+        """
+
+    async def multi(self, deadline: Time | None = None) -> None:
+        """
+        Begin a `MULTI` block on this pinned connection.
+        """
+
+    async def queue(
+        self,
+        parts: typing.Sequence[str | bytes | bytearray | memoryview],
+        deadline: Time | None = None,
+    ) -> None:
+        """
+        Queue one command inside an active `MULTI` block.
+        """
+
+    def release(self) -> None:
+        """
+        Asynchronously release the pinned connection back to the pool.
+        """
+
+    async def unwatch(self, deadline: Time | None = None) -> None:
+        """
+        Execute `UNWATCH` before `multi()`.
+        """
+
+    async def watch(
+        self,
+        keys: (
+            str
+            | bytes
+            | bytearray
+            | memoryview
+            | typing.Sequence[str | bytes | bytearray | memoryview]
+        ),
+        deadline: Time | None = None,
+    ) -> None:
+        """
+        Execute `WATCH` on one key or a sequence of keys before `multi()`.
+        """
+
+class RedisTrustedScript:
+    """
+    Immutable trusted Lua script descriptor with precomputed SHA-1 cache digest.
+    """
+
+    @staticmethod
+    def from_source(
+        source: str,
+        name: str = "",
+        replay_policy: RedisReplayPolicy = ...,
+        read_only: bool = False,
+        expected_key_count: (
+            typing.SupportsInt | typing.SupportsIndex | None
+        ) = None,
+    ) -> RedisTrustedScript:
+        """
+        Create an immutable script descriptor from vetted Lua source.
+        """
+
+    def __repr__(self) -> str: ...
+    @property
+    def expected_key_count(self) -> int | None:
+        """
+        Optional fixed key count validated before send.
+        """
+
+    @property
+    def name(self) -> str:
+        """
+        Observability name of this script.
+        """
+
+    @property
+    def provenance(self) -> RedisScriptProvenance:
+        """
+        Provenance classification of this script.
+        """
+
+    @property
+    def read_only(self) -> bool:
+        """
+        Whether the script is declared read-only.
+        """
+
+    @property
+    def replay_policy(self) -> RedisReplayPolicy:
+        """
+        Configured replay policy.
+        """
+
+    @property
+    def sha1(self) -> str:
+        """
+        Precomputed 40-hex-character Redis SHA-1 digest.
+        """
+
+    @property
+    def source(self) -> str:
+        """
+        Immutable Lua source used for NOSCRIPT fallback.
         """
 
 class SQLiteChunkStore(ChunkStore):
@@ -6538,6 +7906,7 @@ class SQLiteChunkStoreOptions:
 
     __hash__: None = None  # pyright: ignore[reportIncompatibleMethodOverride]
     _a11_options_installed: typing.ClassVar[bool] = True
+    secret_fields: typing.ClassVar[frozenset]
     @staticmethod
     def __get_pydantic_core_schema__(option_cls, _source_type, _handler): ...
     @staticmethod
@@ -6570,6 +7939,7 @@ class SQLiteChunkStoreOptions:
         """
 
     def __repr__(self) -> str: ...
+    def __str__(self) -> str: ...
     def model_copy(
         self,
         *,
@@ -6874,6 +8244,7 @@ class Service:
 
 class ServiceOptions:
     _a11_options_installed: typing.ClassVar[bool] = True
+    secret_fields: typing.ClassVar[frozenset]
     @staticmethod
     def __get_pydantic_core_schema__(option_cls, _source_type, _handler): ...
     @staticmethod
@@ -6900,6 +8271,7 @@ class ServiceOptions:
         """
 
     def __repr__(self) -> str: ...
+    def __str__(self) -> str: ...
     def model_copy(
         self,
         *,
@@ -7195,6 +8567,7 @@ class Session:
 
 class SessionOptions:
     _a11_options_installed: typing.ClassVar[bool] = True
+    secret_fields: typing.ClassVar[frozenset]
     @staticmethod
     def __get_pydantic_core_schema__(option_cls, _source_type, _handler): ...
     @staticmethod
@@ -7226,6 +8599,7 @@ class SessionOptions:
         """
 
     def __repr__(self) -> str: ...
+    def __str__(self) -> str: ...
     def model_copy(
         self,
         *,
@@ -7699,6 +9073,7 @@ class SpeechRecognizerOptions:
     """
 
     _a11_options_installed: typing.ClassVar[bool] = True
+    secret_fields: typing.ClassVar[frozenset]
     @staticmethod
     def __get_pydantic_core_schema__(option_cls, _source_type, _handler): ...
     @staticmethod
@@ -7742,6 +9117,7 @@ class SpeechRecognizerOptions:
         """
 
     def __repr__(self) -> str: ...
+    def __str__(self) -> str: ...
     def model_copy(
         self,
         *,
@@ -8474,6 +9850,7 @@ class TranscriptionEvent:
 
     __hash__: None = None  # pyright: ignore[reportIncompatibleMethodOverride]
     _a11_options_installed: typing.ClassVar[bool] = True
+    secret_fields: typing.ClassVar[frozenset]
     @staticmethod
     def __get_pydantic_core_schema__(option_cls, _source_type, _handler): ...
     @staticmethod
@@ -8501,6 +9878,7 @@ class TranscriptionEvent:
         """
 
     def __repr__(self) -> str: ...
+    def __str__(self) -> str: ...
     def model_copy(
         self,
         *,
@@ -9580,6 +10958,7 @@ class WireStream:
 
 class WireStreamOptions:
     _a11_options_installed: typing.ClassVar[bool] = True
+    secret_fields: typing.ClassVar[frozenset]
     @staticmethod
     def __get_pydantic_core_schema__(option_cls, _source_type, _handler): ...
     @staticmethod
@@ -9606,6 +10985,7 @@ class WireStreamOptions:
         """
 
     def __repr__(self) -> str: ...
+    def __str__(self) -> str: ...
     def model_copy(
         self,
         *,
@@ -10874,6 +12254,11 @@ def is_textual_log_mimetype(mimetype: str) -> bool:
     Whether a log payload of this media type reads as text (text/* and JSON) rather than as bytes.
     """
 
+def key_slot(key: typing.Any) -> int:
+    """
+    Compute the Redis Cluster CRC16 hash slot (0..16383) honoring {hashtag}.
+    """
+
 def list_audio_devices() -> list[AudioDeviceInfo]:
     """
     Return metadata for every audio device, in index order.
@@ -10986,6 +12371,13 @@ def obs_start_span(
 def parse_url(url: str) -> ParsedUrl:
     """
     Parse an absolute http/https/ws/wss URL, raising on a malformed one.
+    """
+
+def redis_dispatch_state(
+    status_or_error: typing.Any,
+) -> RedisDispatchState | None:
+    """
+    Inspect the transport dispatch disposition attached to a Status or StatusException.
     """
 
 def register_audio_actions(registry: ActionRegistry | None) -> None:

@@ -151,6 +151,12 @@ struct PostgresOptions {
   int io_timeout_ms = 10000;
   size_t pool_size = 6;
   size_t max_pipeline_depth = 16;
+  // Number of independent libuv event-loop shards:
+  // - 0: auto-scale to min(pool_size, hardware_concurrency) dedicated shards.
+  // - >1: min(pool_size, io_loops) independent dedicated event-loop shards
+  //       (automatically runs dedicated per-shard loops regardless of
+  //       `use_shared_uv_loop`).
+  // - 1: single loop honoring `use_shared_uv_loop`.
   size_t io_loops = 1;
   bool use_shared_uv_loop = true;
   size_t statement_cache_capacity = 256;
@@ -494,6 +500,9 @@ class PostgresPool final : public Database {
   // traffic bursts do not pay TLS + SCRAM-SHA-256 handshake latency.
   void Prewarm(size_t count = 4);
 
+  [[nodiscard]] size_t shard_count() const noexcept { return shards_.size(); }
+  [[nodiscard]] size_t pool_size() const noexcept { return options_.pool_size; }
+
   [[nodiscard]] PostgresExtension Extension() {
     return PostgresExtension(this);
   }
@@ -528,7 +537,7 @@ class PostgresPool final : public Database {
   std::shared_ptr<std::atomic<bool>> alive_ =
       std::make_shared<std::atomic<bool>>(true);
   std::vector<std::shared_ptr<Engine>> shards_;
-  std::atomic<size_t> next_shard_{0};
+  size_t pool_salt_ = 0;
 };
 
 }  // namespace a11::sql

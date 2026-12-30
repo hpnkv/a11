@@ -291,3 +291,46 @@ def test_store_options_use_native_options_protocol():
         options.model_json_schema()["properties"]["key_prefix"]["type"]
         == "string"
     )
+
+
+@pytest.mark.asyncio
+async def test_wait_exceeding_command_timeout_receives_close_status():
+    configured_url = os.environ.get("A11_TEST_REDIS_URL")
+    options = (
+        RedisClientOptions.from_url(configured_url)
+        if configured_url
+        else RedisClientOptions()
+    )
+    options.connect_timeout = timing.Duration.milliseconds(500)
+    options.command_timeout = timing.Duration.milliseconds(300)
+    client = RedisClient(options)
+    try:
+        await client.ready()
+    except StatusException as error:
+        client.close()
+        if configured_url:
+            raise
+        pytest.skip(f"Redis is unavailable: {error}")
+
+    try:
+        async with _store(client) as store:
+            waiter = asyncio.create_task(
+                store.get(
+                    0,
+                    deadline=timing.now() + timing.Duration.milliseconds(2500),
+                )
+            )
+            await asyncio.sleep(0.65)
+            assert not waiter.done()
+
+            terminal = Status(
+                code=StatusCode.ABORTED,
+                message="closed after exceeding command_timeout",
+            )
+            await store.close_writes_with_status(terminal)
+            with pytest.raises(StatusException) as raised:
+                await waiter
+            assert raised.value.status.code is StatusCode.ABORTED
+            assert raised.value.status == terminal
+    finally:
+        client.close()

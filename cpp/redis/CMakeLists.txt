@@ -14,5 +14,7 @@
 
 set(A11_REDIS_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/client.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/command.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/primitives.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/reply.cc
     PARENT_SCOPE)

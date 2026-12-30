@@ -38,6 +38,7 @@
 #include "a11/factory.h"
 #include "a11/stores/chunk_store.h"
 #include "redis/client.h"
+#include "redis/key.h"
 
 namespace a11::stores {
 
@@ -171,14 +172,21 @@ class RedisChunkStore final : public ChunkStore,
   /// Return the sharding-safe key set owned by this node.
   [[nodiscard]] const RedisChunkStoreKeys& keys() const { return keys_; }
 
+  /// Return the typed Pub/Sub invalidation channel owned by this node.
+  [[nodiscard]] const redis::Channel& events_channel() const {
+    return events_channel_;
+  }
+
  private:
   RedisChunkStore(InitTag<InitMode::kConstruct>, std::string node_id,
                   std::shared_ptr<redis::Client> client,
-                  RedisChunkStoreOptions options, RedisChunkStoreKeys keys)
+                  RedisChunkStoreOptions options, RedisChunkStoreKeys keys,
+                  redis::Channel events_channel)
       : node_id_(std::move(node_id)),
         client_(std::move(client)),
         options_(std::move(options)),
         keys_(std::move(keys)),
+        events_channel_(std::move(events_channel)),
         script_keys_(std::make_shared<const std::vector<std::string>>(
             keys_.ScriptKeys())) {}
 
@@ -195,6 +203,7 @@ class RedisChunkStore final : public ChunkStore,
   const std::shared_ptr<redis::Client> client_;
   const RedisChunkStoreOptions options_;
   const RedisChunkStoreKeys keys_;
+  const redis::Channel events_channel_;
   const std::shared_ptr<const std::vector<std::string>> script_keys_;
 };
 

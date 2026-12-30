@@ -448,6 +448,15 @@ def configure(
         metavar="SECONDS",
         help="Claim lifetime to ask for; the exchange decides the maximum.",
     )
+    hosted.add_argument(
+        "--hosted-retry",
+        action="store_true",
+        help=(
+            "Keep retrying when the exchange is temporarily unreachable at"
+            " start-up instead of exiting immediately. Intended for"
+            " long-running services."
+        ),
+    )
 
     mcp = parser.add_argument_group(
         "mcp",
@@ -714,7 +723,9 @@ async def _hosted_endpoint(args: argparse.Namespace):
         organization=getattr(args, "organization", ""),
     )
     try:
-        await endpoint.start()
+        await endpoint.start(
+            retry_transient=getattr(args, "hosted_retry", False)
+        )
     except StatusException as exc:
         await client.aclose()
         what = (
@@ -723,6 +734,9 @@ async def _hosted_endpoint(args: argparse.Namespace):
             else "be assigned an identity to host"
         )
         raise ServeError(f"Could not {what}: {exc.status.message}") from exc
+    except BaseException:
+        await client.aclose()
+        raise
     return client, endpoint
 
 

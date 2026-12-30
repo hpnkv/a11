@@ -785,3 +785,313 @@ async def test_a_stop_ends_the_wait_rather_than_running_it_out():
     endpoint._stopped.set()
 
     await asyncio.wait_for(waiting, timeout=1)
+
+
+# --- Redeployment & outage resilience ----------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_dropped_socket_reconnects_promptly_without_waiting_out_renew_poll(
+    monkeypatch,
+):
+    """A relay or proxy restart must reconnect in ~1s, not wait 30s.
+
+    Also verifies that an already-disconnected socket skips the voluntary
+    disconnect settle delay.
+    """
+    from a11.client import hosting
+
+    monkeypatch.setattr(hosting, "RENEW_POLL_SECONDS", 30.0)
+    monkeypatch.setattr(hosting, "CONNECTION_POLL_SECONDS", 0.02)
+    monkeypatch.setattr(hosting, "DISCONNECT_SETTLE_SECONDS", 5.0)
+    endpoint = _hosting_endpoint(_HealthExchange(online=True))
+    reconnected = asyncio.Event()
+
+    async def connect() -> None:
+        endpoint._transport = _FakeTransport()
+        endpoint._connected.set()
+        reconnected.set()
+        endpoint._stopped.set()
+
+    endpoint._connect = connect
+
+    task = asyncio.create_task(endpoint._maintain())
+    await asyncio.sleep(0.03)
+    # Simulate server closing the signalling WebSocket during a redeploy.
+    endpoint._transport.close()
+
+    await asyncio.wait_for(task, timeout=1.0)
+    assert reconnected.is_set()
+    assert endpoint.fatal is None
+
+
+@pytest.mark.asyncio
+async def test_an_expired_claim_on_renew_reacquires_and_reconnects(monkeypatch):
+    """An expired claim (outage or host sleep) re-claims instead of dying."""
+    from a11.client import hosting
+    from a11.client.exchange import Claim
+
+    monkeypatch.setattr(hosting, "RENEW_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(hosting, "CONNECTION_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(hosting, "DISCONNECT_SETTLE_SECONDS", 0.0)
+
+    class _ReclaimExchange(_HealthExchange):
+        def __init__(self) -> None:
+            super().__init__(online=True)
+            self.claimed: list[str] = []
+
+        async def renew(self, identity, token, *, ttl_seconds=None):
+            raise Status(
+                code=StatusCode.FAILED_PRECONDITION,
+                message=(
+                    f"The hosting claim on '{identity}' is expired. Renew or"
+                    " take a new claim."
+                ),
+                details=[{"state": "expired"}],
+            ).to_exception()
+
+        async def claim(self, identity, *, holder="", ttl_seconds=None):
+            self.claimed.append(identity)
+            return Claim(
+                identity=identity,
+                token="fresh-token",
+                expires_at="2099-01-01T00:00:00+00:00",
+                renew_after="2099-01-01T00:00:00+00:00",
+                signalling_url="wss://signal.example/ws",
+                ice_servers=[],
+            )
+
+    client = _ReclaimExchange()
+    endpoint = hosting.HostedEndpoint(client, "demoserver")
+    endpoint.claim = Claim(
+        identity="demoserver",
+        token="old-token",
+        expires_at="2020-01-01T00:00:00+00:00",
+        renew_after="2020-01-01T00:00:00+00:00",
+        signalling_url="wss://signal.example/ws",
+        ice_servers=[],
+    )
+    endpoint._transport = _FakeTransport()
+    endpoint._connected.set()
+
+    connected_tokens: list[str] = []
+
+    async def connect() -> None:
+        connected_tokens.append(endpoint.claim.token)
+        endpoint._transport = _FakeTransport()
+        endpoint._connected.set()
+        endpoint._stopped.set()
+
+    endpoint._connect = connect
+
+    await asyncio.wait_for(endpoint._maintain(), timeout=2.0)
+
+    assert client.claimed == ["demoserver"]
+    assert connected_tokens == ["fresh-token"]
+    assert endpoint.fatal is None
+
+
+@pytest.mark.parametrize("state", ["superseded", "released"])
+@pytest.mark.asyncio
+async def test_a_superseded_or_released_claim_still_stops_hosting(
+    state, monkeypatch
+):
+    """Another host taking the identity (or an explicit release) is final."""
+    from a11.client import hosting
+    from a11.client.exchange import Claim
+
+    monkeypatch.setattr(hosting, "RENEW_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(hosting, "CONNECTION_POLL_SECONDS", 0.01)
+
+    class _TakenExchange(_HealthExchange):
+        def __init__(self) -> None:
+            super().__init__(online=True)
+            self.claimed = 0
+
+        async def renew(self, identity, token, *, ttl_seconds=None):
+            raise Status(
+                code=StatusCode.FAILED_PRECONDITION,
+                message=f"The hosting claim on '{identity}' is {state}.",
+                details=[{"state": state}],
+            ).to_exception()
+
+        async def claim(self, identity, *, holder="", ttl_seconds=None):
+            self.claimed += 1
+            raise AssertionError("must not steal back a superseded/released claim")
+
+    client = _TakenExchange()
+    endpoint = hosting.HostedEndpoint(client, "demoserver")
+    endpoint.claim = Claim(
+        identity="demoserver",
+        token="old-token",
+        expires_at="2099-01-01T00:00:00+00:00",
+        renew_after="2020-01-01T00:00:00+00:00",
+        signalling_url="wss://signal.example/ws",
+        ice_servers=[],
+    )
+    endpoint._transport = _FakeTransport()
+    endpoint._connected.set()
+
+    await asyncio.wait_for(endpoint._maintain(), timeout=2.0)
+
+    assert endpoint._stopped.is_set()
+    assert endpoint.fatal is not None
+    assert endpoint.fatal.code == StatusCode.FAILED_PRECONDITION
+    assert client.claimed == 0
+
+
+@pytest.mark.asyncio
+async def test_stale_claim_rejected_on_reconnect_reacquires_and_recovers(
+    monkeypatch,
+):
+    """A 403/412 from signalling for a stale claim triggers reclaim, not death."""
+    from a11.client import hosting
+    from a11.client.exchange import Claim
+
+    monkeypatch.setattr(hosting, "RENEW_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(hosting, "CONNECTION_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(hosting, "MIN_RECONNECT_BACKOFF", 0.01)
+    monkeypatch.setattr(hosting, "MAX_RECONNECT_BACKOFF", 0.01)
+
+    class _FreshClaimExchange(_HealthExchange):
+        def __init__(self) -> None:
+            super().__init__(online=True)
+            self.claimed = 0
+
+        async def claim(self, identity, *, holder="", ttl_seconds=None):
+            self.claimed += 1
+            return Claim(
+                identity=identity,
+                token=f"fresh-{self.claimed}",
+                expires_at="2099-01-01T00:00:00+00:00",
+                renew_after="2099-01-01T00:00:00+00:00",
+                signalling_url="wss://signal.example/ws",
+                ice_servers=[],
+            )
+
+    client = _FreshClaimExchange()
+    endpoint = hosting.HostedEndpoint(client, "demoserver")
+    endpoint.claim = Claim(
+        identity="demoserver",
+        token="stale-token",
+        expires_at="2099-01-01T00:00:00+00:00",
+        renew_after="2099-01-01T00:00:00+00:00",
+        signalling_url="wss://signal.example/ws",
+        ice_servers=[],
+    )
+    endpoint._transport = None  # disconnected
+
+    attempts: list[str] = []
+
+    async def connect() -> None:
+        attempts.append(endpoint.claim.token)
+        if endpoint.claim.token == "stale-token":
+            raise Status(
+                code=StatusCode.PERMISSION_DENIED,
+                message="That hosting claim does not entitle you to 'demoserver'.",
+            ).to_exception()
+        endpoint._transport = _FakeTransport()
+        endpoint._connected.set()
+        endpoint._stopped.set()
+
+    endpoint._connect = connect
+
+    await asyncio.wait_for(endpoint._maintain(), timeout=2.0)
+
+    assert attempts == ["stale-token", "fresh-1"]
+    assert client.claimed == 1
+    assert endpoint.fatal is None
+
+
+@pytest.mark.asyncio
+async def test_start_retries_transient_exchange_outages_when_requested(
+    monkeypatch,
+):
+    """Long-running daemons survive an exchange redeploy during boot."""
+    from a11.client import hosting
+    from a11.client.exchange import Claim
+    from a11.status import StatusException
+
+    monkeypatch.setattr(hosting, "MIN_RECONNECT_BACKOFF", 0.01)
+    monkeypatch.setattr(hosting, "MAX_RECONNECT_BACKOFF", 0.02)
+
+    class _FlakyExchange:
+        def __init__(self) -> None:
+            self.claim_attempts = 0
+
+        async def claim(self, identity, *, holder="", ttl_seconds=None):
+            self.claim_attempts += 1
+            if self.claim_attempts < 3:
+                raise Status(
+                    code=StatusCode.UNAVAILABLE,
+                    message="exchange rolling out",
+                ).to_exception()
+            return Claim(
+                identity=identity,
+                token="ok-token",
+                expires_at="2099-01-01T00:00:00+00:00",
+                renew_after="2099-01-01T00:00:00+00:00",
+                signalling_url="wss://signal.example/ws",
+                ice_servers=[],
+            )
+
+    # Default start() still fails fast.
+    fast_client = _FlakyExchange()
+    fast_endpoint = hosting.HostedEndpoint(fast_client, "demoserver")
+    with pytest.raises(StatusException) as exc_info:
+        await fast_endpoint.start()
+    assert exc_info.value.status.code == StatusCode.UNAVAILABLE
+    assert fast_client.claim_attempts == 1
+
+    # retry_transient=True rides out transient failures and connects cleanly.
+    client = _FlakyExchange()
+    endpoint = hosting.HostedEndpoint(client, "demoserver")
+    connect_attempts = 0
+
+    async def flaky_connect() -> None:
+        nonlocal connect_attempts
+        connect_attempts += 1
+        if connect_attempts == 1:
+            raise Status(
+                code=StatusCode.DEADLINE_EXCEEDED,
+                message="relay restarting",
+            ).to_exception()
+        endpoint._transport = _FakeTransport()
+        endpoint._connected.set()
+
+    endpoint._connect = flaky_connect
+
+    await asyncio.wait_for(endpoint.start(retry_transient=True), timeout=2.0)
+    try:
+        assert client.claim_attempts == 3
+        assert connect_attempts == 2
+        assert endpoint.connected
+    finally:
+        endpoint._stopped.set()
+        if endpoint._maintainer is not None:
+            endpoint._maintainer.cancel()
+
+
+@pytest.mark.asyncio
+async def test_start_with_retry_still_fails_fast_on_bad_credentials():
+    """Never spin forever when the API key is revoked."""
+    from a11.client import hosting
+    from a11.status import StatusException
+
+    class _RevokedExchange:
+        def __init__(self) -> None:
+            self.attempts = 0
+
+        async def claim(self, identity, *, holder="", ttl_seconds=None):
+            self.attempts += 1
+            raise Status(
+                code=StatusCode.UNAUTHENTICATED,
+                message="revoked key",
+            ).to_exception()
+
+    client = _RevokedExchange()
+    endpoint = hosting.HostedEndpoint(client, "demoserver")
+    with pytest.raises(StatusException) as exc_info:
+        await endpoint.start(retry_transient=True)
+    assert exc_info.value.status.code == StatusCode.UNAUTHENTICATED
+    assert client.attempts == 1

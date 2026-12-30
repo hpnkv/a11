@@ -40,6 +40,11 @@ MIN_RECONNECT_BACKOFF = 1.0
 MAX_RECONNECT_BACKOFF = 30.0
 #: Time for a closed signalling socket's departure to reach the exchange.
 DISCONNECT_SETTLE_SECONDS = 1.0
+#: How often the maintenance loop checks whether the signalling socket is still
+#: connected while waiting for the next renewal/health pass. Keeps reconnect
+#: latency near one second after a relay or proxy restart without increasing
+#: HTTP traffic to the exchange.
+CONNECTION_POLL_SECONDS = 1.0
 #: Renewal is scheduled from the claim's own `renew_after`; this bounds how
 #: long the loop sleeps between checks so a clock change cannot strand it.
 RENEW_POLL_SECONDS = 30.0
@@ -51,17 +56,46 @@ HEALTH_CHECK_SECONDS = 60.0
 #: expiry it exists to stay ahead of.
 REBIND_MARGIN_SECONDS = 120.0
 
-#: Failures a retry cannot mend, so hosting stops instead of looping.
-#:
-#: `FAILED_PRECONDITION` is the claim: superseded, released or expired.
-#: `UNAUTHENTICATED` and `PERMISSION_DENIED` are the credential: a key that has
-#: been revoked or narrowed answers the same way for ever, and a host that
-#: retries it stays online-looking and unreachable until a person reads the log.
-_HOPELESS = frozenset({
-    StatusCode.FAILED_PRECONDITION,
+#: Credential failures a retry cannot mend: a revoked or narrowed key answers
+#: the same way forever, so hosting stops instead of looping.
+_FATAL_CREDENTIALS = frozenset({
     StatusCode.UNAUTHENTICATED,
     StatusCode.PERMISSION_DENIED,
 })
+
+#: Failures a retry cannot mend, so hosting stops instead of looping.
+#:
+#: `FAILED_PRECONDITION` is the claim: superseded or released means another
+#: host or owner ended this claim; an *expired* claim (for example after a
+#: transient exchange outage or host sleep) can be re-acquired transparently.
+#: `UNAUTHENTICATED` and `PERMISSION_DENIED` are the credential itself.
+_HOPELESS = _FATAL_CREDENTIALS | frozenset({
+    StatusCode.FAILED_PRECONDITION,
+})
+
+#: Exchange errors worth retrying during initial start-up when `retry_transient`
+#: is enabled (for example, when a daemon boots mid-rollout).
+_TRANSIENT_STARTUP = frozenset({
+    StatusCode.UNAVAILABLE,
+    StatusCode.DEADLINE_EXCEEDED,
+    StatusCode.RESOURCE_EXHAUSTED,
+    StatusCode.ABORTED,
+    StatusCode.INTERNAL,
+})
+
+
+def _claim_state(status: Status) -> str:
+    """Return the exchange's claim state ('expired', 'superseded', 'released')."""
+    for detail in status.details or ():
+        if isinstance(detail, dict):
+            state = detail.get("state")
+            if isinstance(state, str) and state:
+                return state.lower()
+    lowered = status.message.lower()
+    for state in ("superseded", "released", "expired"):
+        if state in lowered:
+            return state
+    return ""
 
 
 def _turn_server(url: str, username: str, password: str) -> "net.TurnServer":
@@ -241,39 +275,74 @@ class HostedEndpoint:
     async def __aexit__(self, exc_type, exc, traceback) -> None:
         await self.aclose()
 
-    async def start(self) -> None:
+    async def start(self, *, retry_transient: bool = False) -> None:
         """Take the claim, connect, and keep both alive.
 
         With no identity asked for, the claim is taken on a scoped one the
         exchange assigns -- and the name it granted is adopted here before
         anything else uses it.
 
+        When ``retry_transient`` is True, transient exchange or signalling
+        outages (such as ``UNAVAILABLE`` or ``DEADLINE_EXCEEDED`` during a
+        deployment) are retried with exponential backoff until the endpoint
+        connects or is stopped. Credential and configuration errors still fail
+        immediately.
+
         Raises:
             StatusException: whatever the exchange said, when the first claim
-                or the first connection fails. A host that cannot start should
-                fail loudly rather than retry forever behind a healthy-looking
-                process.
+                or the first connection fails (or immediately on non-transient
+                errors when ``retry_transient`` is True).
         """
-        if self.identity:
-            self.claim = await self._client.claim(
-                self.identity, holder=self._holder, ttl_seconds=self._ttl
-            )
-        else:
-            self.claim = await self._client.claim_scoped(
-                organization=self._organization,
-                holder=self._holder,
-                ttl_seconds=self._ttl,
-            )
-            self.identity = self.claim.identity
-            if not self.identity:
-                raise Status(
-                    code=StatusCode.INTERNAL,
-                    message=(
-                        "The exchange granted a claim without naming the"
-                        " identity it is on, so there is nothing to host."
-                    ),
-                ).to_exception()
-            logging.info("the exchange assigned the identity %s", self.identity)
+        backoff = MIN_RECONNECT_BACKOFF
+        while True:
+            try:
+                await self._start_once()
+                return
+            except StatusException as exc:
+                if (
+                    not retry_transient
+                    or exc.status.code not in _TRANSIENT_STARTUP
+                    or self._stopped.is_set()
+                ):
+                    raise
+                logging.warning(
+                    "exchange unavailable while starting %s (%s); retrying in"
+                    " %.0fs",
+                    self.identity or "hosted endpoint",
+                    exc.status.message,
+                    backoff,
+                )
+                await self._relinquish()
+                await self._wait(backoff)
+                if self._stopped.is_set():
+                    raise
+                backoff = min(backoff * 2, MAX_RECONNECT_BACKOFF)
+
+    async def _start_once(self) -> None:
+        """Acquire a claim if needed, connect signalling, and start maintenance."""
+        if self.claim is None or self._claim_is_expired():
+            if self.identity:
+                self.claim = await self._client.claim(
+                    self.identity, holder=self._holder, ttl_seconds=self._ttl
+                )
+            else:
+                self.claim = await self._client.claim_scoped(
+                    organization=self._organization,
+                    holder=self._holder,
+                    ttl_seconds=self._ttl,
+                )
+                self.identity = self.claim.identity
+                if not self.identity:
+                    raise Status(
+                        code=StatusCode.INTERNAL,
+                        message=(
+                            "The exchange granted a claim without naming the"
+                            " identity it is on, so there is nothing to host."
+                        ),
+                    ).to_exception()
+                logging.info(
+                    "the exchange assigned the identity %s", self.identity
+                )
         await self._connect()
         self._maintainer = asyncio.create_task(self._maintain())
 
@@ -357,51 +426,127 @@ class HostedEndpoint:
         """Renew the claim before it lapses; reconnect when the socket goes."""
         backoff = MIN_RECONNECT_BACKOFF
         while not self._stopped.is_set():
-            # `_stopped` wakes shutdown promptly; disconnected sockets use
-            # their reconnect backoff between attempts.
-            await self._wait(
-                backoff if not self.connected else RENEW_POLL_SECONDS
-            )
+            # `_stopped` wakes shutdown promptly; connected sockets check
+            # liveness every CONNECTION_POLL_SECONDS so relay/proxy restarts
+            # reconnect quickly instead of waiting out the renewal interval.
+            if self.connected:
+                await self._wait_connected(RENEW_POLL_SECONDS)
+            else:
+                await self._wait(backoff)
             if self._stopped.is_set():
                 return
 
+            need_reconnect = False
             try:
                 await self._renew_if_due()
             except StatusException as exc:
-                if exc.status.code in _HOPELESS:
-                    # Two different endings, both final. FAILED_PRECONDITION is
-                    # superseded, released or expired: somebody else is this
-                    # identity now, and pretending otherwise would have two
-                    # processes claiming to be one agent. UNAUTHENTICATED and
-                    # PERMISSION_DENIED are the credential itself: retrying a
-                    # revoked key produces the same 401 every thirty seconds
-                    # for as long as the process lives, while presence, the
-                    # listener and the log all go on saying "hosting".
+                code = exc.status.code
+                if code in _FATAL_CREDENTIALS:
+                    # UNAUTHENTICATED and PERMISSION_DENIED are the credential
+                    # itself: retrying a revoked key produces the same 401
+                    # forever while presence, listener and logs say "hosting".
                     await self._give_up(exc.status)
                     return
-                logging.warning(
-                    "could not renew the claim on %s: %s",
-                    self.identity,
-                    exc.status.message,
-                )
+                if code == StatusCode.FAILED_PRECONDITION:
+                    if _claim_state(exc.status) == "expired":
+                        # The claim elapsed (for example during an exchange
+                        # outage or host sleep) without anyone superseding it.
+                        # Take a fresh claim and reconnect with the new token.
+                        logging.warning(
+                            "the claim on %s expired; taking a fresh claim",
+                            self.identity,
+                        )
+                        try:
+                            await self._reclaim()
+                            need_reconnect = True
+                        except StatusException as reclaim_exc:
+                            if reclaim_exc.status.code in _FATAL_CREDENTIALS:
+                                await self._give_up(reclaim_exc.status)
+                                return
+                            logging.warning(
+                                "could not re-acquire the claim on %s: %s",
+                                self.identity,
+                                reclaim_exc.status.message,
+                            )
+                    else:
+                        # Superseded or released: somebody else owns this
+                        # identity now; do not fight them for it.
+                        await self._give_up(exc.status)
+                        return
+                else:
+                    logging.warning(
+                        "could not renew the claim on %s: %s",
+                        self.identity,
+                        exc.status.message,
+                    )
 
             try:
                 await self._rebind_if_lapsing()
             except Exception:  # noqa: BLE001 - a hook may raise anything
                 logging.exception("could not rebind %s", self.identity)
 
-            if self.connected and await self._registration_holds():
+            if (
+                not need_reconnect
+                and self.connected
+                and await self._registration_holds()
+            ):
                 backoff = MIN_RECONNECT_BACKOFF
                 continue
 
             self._connected.clear()
             logging.info(
-                "signalling for %s dropped; reconnecting", self.identity
+                "signalling for %s %s; reconnecting",
+                self.identity,
+                "needs fresh claim" if need_reconnect else "dropped",
             )
             try:
+                if self.claim is not None and self._claim_is_expired():
+                    await self._reclaim()
                 if not await self._replace_transport():
                     return
                 backoff = MIN_RECONNECT_BACKOFF
+            except StatusException as exc:
+                code = exc.status.code
+                if code == StatusCode.UNAUTHENTICATED:
+                    await self._give_up(exc.status)
+                    return
+                if code == StatusCode.FAILED_PRECONDITION:
+                    if _claim_state(exc.status) != "expired":
+                        await self._give_up(exc.status)
+                        return
+                    try:
+                        await self._reclaim()
+                    except StatusException as reclaim_exc:
+                        if reclaim_exc.status.code in _FATAL_CREDENTIALS:
+                            await self._give_up(reclaim_exc.status)
+                            return
+                        logging.warning(
+                            "could not re-acquire the claim on %s: %s",
+                            self.identity,
+                            reclaim_exc.status.message,
+                        )
+                elif code == StatusCode.PERMISSION_DENIED and self.claim is not None:
+                    # Signalling rejects unknown/stale claim tokens with 403.
+                    # Re-acquiring distinguishes a stale claim (recovers) from
+                    # a revoked or unauthorized API key (fails immediately).
+                    try:
+                        await self._reclaim()
+                    except StatusException as reclaim_exc:
+                        if reclaim_exc.status.code in _FATAL_CREDENTIALS:
+                            await self._give_up(reclaim_exc.status)
+                            return
+                        logging.warning(
+                            "could not re-acquire the claim on %s: %s",
+                            self.identity,
+                            reclaim_exc.status.message,
+                        )
+                else:
+                    logging.warning(
+                        "could not re-register %s: %s",
+                        self.identity,
+                        exc.status.message,
+                    )
+                backoff = min(backoff * 2, MAX_RECONNECT_BACKOFF)
             except Exception as exc:  # noqa: BLE001 - a transport may raise anything
                 logging.warning(
                     "could not re-register %s: %s", self.identity, exc
@@ -412,6 +557,37 @@ class HostedEndpoint:
         """Sleep, unless hosting stops first."""
         with contextlib.suppress(asyncio.TimeoutError):
             await asyncio.wait_for(self._stopped.wait(), timeout=seconds)
+
+    async def _wait_connected(self, seconds: float) -> None:
+        """Sleep up to ``seconds`` while connected, waking fast on drop."""
+        deadline = time.monotonic() + seconds
+        while not self._stopped.is_set() and self.connected:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            await self._wait(min(remaining, CONNECTION_POLL_SECONDS))
+
+    def _claim_is_expired(self) -> bool:
+        """Whether the held claim has passed its own expiry timestamp."""
+        if self.claim is None:
+            return True
+        expires = _parse_time(getattr(self.claim, "expires_at", ""))
+        if expires is None:
+            return False
+        now = datetime.datetime.now(expires.tzinfo)
+        return now >= expires
+
+    async def _reclaim(self) -> Claim:
+        """Take a fresh claim on the current identity."""
+        self.claim = await self._client.claim(
+            self.identity, holder=self._holder, ttl_seconds=self._ttl
+        )
+        logging.info(
+            "re-acquired the claim on %s until %s",
+            self.identity,
+            self.claim.expires_at,
+        )
+        return self.claim
 
     async def _registration_holds(self) -> bool:
         """Check whether the exchange still lists this identity as hosted.
@@ -481,10 +657,12 @@ class HostedEndpoint:
 
         Departure reaches the exchange asynchronously. Waiting after a live
         transport closes prevents its departure from removing or refusing the
-        replacement registration.
+        replacement registration. When the server already closed the socket,
+        reconnection proceeds without the extra settle delay.
         """
+        was_connected = self.connected
         had_transport = await self._relinquish()
-        if had_transport:
+        if had_transport and was_connected:
             await self._wait(DISCONNECT_SETTLE_SECONDS)
         if self._stopped.is_set():
             return False
@@ -582,6 +760,7 @@ class HostedEndpoint:
 
 
 __all__ = [
+    "CONNECTION_POLL_SECONDS",
     "CONNECT_TIMEOUT",
     "DISCONNECT_SETTLE_SECONDS",
     "HEALTH_CHECK_SECONDS",

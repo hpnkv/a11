@@ -484,6 +484,13 @@ def test_hosted_takes_a_name_or_asks_for_one() -> None:
     )
     assert parser.parse_args(["m", "--hosted"]).hosted == HOSTED_ANY
     assert parser.parse_args(["m"]).hosted is None
+    assert parser.parse_args(["m", "--hosted", "agent"]).hosted_retry is False
+    assert (
+        parser.parse_args(
+            ["m", "--hosted", "agent", "--hosted-retry"]
+        ).hosted_retry
+        is True
+    )
 
 
 def test_the_assigned_identity_is_what_gets_reported() -> None:

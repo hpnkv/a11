@@ -41,6 +41,7 @@
 #include "a11/net/compressing_wire_stream.h"
 #include "a11/net/describe_endpoint.h"
 #include "a11/net/in_process_wire_stream.h"
+#include "a11/net/quic_tunnel.h"
 #include "a11/net/tcp_wire_stream.h"
 #include "a11/net/udp_wire_stream.h"
 #include "a11/net/websocket_wire_stream.h"
@@ -1167,6 +1168,137 @@ Examples:
       "Wrap an existing WireStream with transparent zstd or gzip compression.",
       py::arg("inner"), py::arg("algorithm") = "auto",
       py::arg("streaming") = true);
+
+  py::class_<net::QuicTunnelClientOptions>(module, "QuicTunnelClientOptions")
+      .def(py::init<>(),
+           "Construct default QUIC reverse-tunnel client options.")
+      .def_readwrite("tls", &net::QuicTunnelClientOptions::tls,
+                     "TLS verification and root CA options.")
+      .def_readwrite("max_concurrent_streams",
+                     &net::QuicTunnelClientOptions::max_concurrent_streams,
+                     "Maximum concurrent server-initiated caller streams.")
+      .def_readwrite("max_frame_size",
+                     &net::QuicTunnelClientOptions::max_frame_size,
+                     "Maximum frame size in bytes.")
+      .def_readwrite("stream_options",
+                     &net::QuicTunnelClientOptions::stream_options,
+                     "WireStream options for accepted caller streams.")
+      .def_property(
+          "headers",
+          [](const net::QuicTunnelClientOptions& options) -> PyHeaderPairs {
+            return HeaderPairsToPython(options.headers);
+          },
+          [](net::QuicTunnelClientOptions& options,
+             const PyHeadersLike& value) {
+            net::HttpHeaders headers = ValueOrThrow(
+                HeaderPairsFromPython(value, "QUIC tunnel headers"));
+            ThrowIfNotOk(net::ValidateHttpHeaders(headers));
+            options.headers = std::move(headers);
+          },
+          "Authentication headers presented on control stream 0.")
+      .def_property(
+          "connect_timeout",
+          [](const net::QuicTunnelClientOptions& options) -> NativeDuration {
+            return NativeDuration(options.connect_timeout);
+          },
+          [](net::QuicTunnelClientOptions& options,
+             const NativeDuration& duration) {
+            options.connect_timeout = duration.value();
+          },
+          "Timeout for establishing and authenticating the QUIC tunnel.")
+      .def_property(
+          "idle_timeout",
+          [](const net::QuicTunnelClientOptions& options) -> NativeDuration {
+            return NativeDuration(options.idle_timeout);
+          },
+          [](net::QuicTunnelClientOptions& options,
+             const NativeDuration& duration) {
+            options.idle_timeout = duration.value();
+          },
+          "QUIC idle timeout.")
+      .def_property(
+          "keepalive_interval",
+          [](const net::QuicTunnelClientOptions& options) -> NativeDuration {
+            return NativeDuration(options.keepalive_interval);
+          },
+          [](net::QuicTunnelClientOptions& options,
+             const NativeDuration& duration) {
+            options.keepalive_interval = duration.value();
+          },
+          "Interval between keepalive pings on control stream 0.")
+      .def_property(
+          "deadline",
+          [](const net::QuicTunnelClientOptions& options) -> NativeTime {
+            return NativeTime(options.deadline);
+          },
+          [](net::QuicTunnelClientOptions& options,
+             const py::typing::Optional<NativeTime>& deadline) {
+            options.deadline = ValueOrThrow(TimeFromPython(deadline));
+          },
+          "Absolute connect deadline.");
+
+  py::classh<net::QuicTunnelClient>(module, "QuicTunnelClient")
+      .def_static(
+          "connect",
+          [](std::string url, std::string identity, const py::object& on_stream,
+             net::QuicTunnelClientOptions options) {
+            net::OnQuicTunnelStream cb;
+            if (!on_stream.is_none()) {
+              absl::StatusOr<std::shared_ptr<AsyncPythonCallback>> wrapped =
+                  AsyncPythonCallback::Create(on_stream);
+              if (!wrapped.ok()) {
+                ThrowStatus(wrapped.status());
+              }
+              cb = [callback = std::move(*wrapped)](
+                       const std::shared_ptr<net::WireStream>& stream) {
+                return callback->Call(stream);
+              };
+            }
+            return FutureToPython(WithoutGil([&] {
+              return net::QuicTunnelClient::Connect(
+                  std::move(url), std::move(identity), std::move(cb),
+                  std::move(options));
+            }));
+          },
+          "Connect a QUIC reverse tunnel to a relay server and register under "
+          "identity.",
+          py::arg("url"), py::arg("identity"),
+          py::arg("on_stream") = py::none(),
+          py::arg("options") = net::QuicTunnelClientOptions{})
+      .def(
+          "close",
+          [](net::QuicTunnelClient& self) {
+            CallWithoutGil([&self] { return self.Close(); });
+          },
+          "Close the QUIC tunnel connection.")
+      .def(
+          "set_on_stream",
+          [](net::QuicTunnelClient& self, const py::object& on_stream) {
+            absl::StatusOr<std::shared_ptr<AsyncPythonCallback>> wrapped =
+                AsyncPythonCallback::Create(on_stream);
+            if (!wrapped.ok()) {
+              ThrowStatus(wrapped.status());
+            }
+            CallWithoutGil([&] {
+              return self.SetOnStream(
+                  [callback = std::move(*wrapped)](
+                      const std::shared_ptr<net::WireStream>& stream) {
+                    return callback->Call(stream);
+                  });
+            });
+          },
+          "Install or replace the callback for incoming caller streams.",
+          py::arg("on_stream"))
+      .def_property_readonly("identity", &net::QuicTunnelClient::identity,
+                             "Hosted identity registered on this tunnel.")
+      .def("connected", &net::QuicTunnelClient::connected,
+           "Whether the QUIC tunnel is currently connected and admitted.")
+      .def(
+          "get_status",
+          [](const net::QuicTunnelClient& self) {
+            return StatusToPython(self.GetStatus());
+          },
+          "Current status of the QUIC tunnel connection.");
 }
 
 }  // namespace a11::python

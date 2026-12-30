@@ -1095,3 +1095,125 @@ async def test_start_with_retry_still_fails_fast_on_bad_credentials():
         await endpoint.start(retry_transient=True)
     assert exc_info.value.status.code == StatusCode.UNAUTHENTICATED
     assert client.attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_quic_tunnel_connects_alongside_webrtc_and_closes_on_relinquish(
+    monkeypatch,
+):
+    """When the claim advertises a tunnel_url, HostedEndpoint opens and cleans it up."""
+    from a11.client import hosting
+    from a11.client.exchange import Claim
+
+    calls: list[dict] = []
+
+    class _FakeTunnel:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def connected(self) -> bool:
+            return not self.closed
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakeOpts:
+        def __init__(self) -> None:
+            self.connect_timeout = None
+            self.headers = None
+
+    class _FakeTunnelClient:
+        @staticmethod
+        async def connect(url, identity, on_stream, options):
+            t = _FakeTunnel()
+            calls.append({
+                "url": url,
+                "identity": identity,
+                "on_stream": on_stream,
+                "headers": options.headers,
+                "tunnel": t,
+            })
+            return t
+
+    monkeypatch.setattr(
+        hosting.net, "QuicTunnelClient", _FakeTunnelClient, raising=False
+    )
+    monkeypatch.setattr(
+        hosting.net, "QuicTunnelClientOptions", _FakeOpts, raising=False
+    )
+
+    class _StubClient:
+        api_key = "secret-key"
+
+    endpoint = hosting.HostedEndpoint(_StubClient(), "demoserver")
+    endpoint.claim = Claim(
+        identity="demoserver",
+        token="claim-tok",
+        expires_at="2099-01-01T00:00:00+00:00",
+        renew_after="2099-01-01T00:00:00+00:00",
+        signalling_url="wss://a11.services/ice",
+        ice_servers=[],
+        tunnel_url="quic://tunnel.a11.services:30433",
+    )
+
+    async def on_stream(stream) -> None:
+        del stream
+
+    endpoint.on_tunnel_stream = on_stream
+    await endpoint.ensure_tunnel()
+
+    assert endpoint.tunnel_connected
+    assert len(calls) == 1
+    assert calls[0]["url"] == "quic://tunnel.a11.services:30433"
+    assert calls[0]["identity"] == "demoserver"
+    assert calls[0]["headers"]["x-a11-claim"] == "claim-tok"
+
+    await endpoint._relinquish()
+    assert not endpoint.tunnel_connected
+    assert calls[0]["tunnel"].closed
+
+
+@pytest.mark.asyncio
+async def test_quic_tunnel_failure_falls_back_gracefully_to_webrtc(monkeypatch):
+    """A UDP-blocked network must never stop WebRTC hosting from working."""
+    from a11.client import hosting
+    from a11.client.exchange import Claim
+
+    class _FakeOpts:
+        def __init__(self) -> None:
+            self.connect_timeout = None
+            self.headers = None
+
+    class _FailingTunnelClient:
+        @staticmethod
+        async def connect(url, identity, on_stream, options):
+            raise RuntimeError("UDP blocked")
+
+    monkeypatch.setattr(
+        hosting.net, "QuicTunnelClient", _FailingTunnelClient, raising=False
+    )
+    monkeypatch.setattr(
+        hosting.net, "QuicTunnelClientOptions", _FakeOpts, raising=False
+    )
+
+    class _StubClient:
+        api_key = "secret-key"
+
+    endpoint = hosting.HostedEndpoint(_StubClient(), "demoserver")
+    endpoint.claim = Claim(
+        identity="demoserver",
+        token="claim-tok",
+        expires_at="2099-01-01T00:00:00+00:00",
+        renew_after="2099-01-01T00:00:00+00:00",
+        signalling_url="wss://a11.services/ice",
+        ice_servers=[],
+        tunnel_url="quic://tunnel.a11.services:30433",
+    )
+
+    async def on_stream(stream) -> None:
+        del stream
+
+    endpoint.on_tunnel_stream = on_stream
+    await endpoint.ensure_tunnel()
+    assert not endpoint.tunnel_connected
+    assert endpoint.fatal is None

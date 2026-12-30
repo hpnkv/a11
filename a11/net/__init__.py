@@ -20,6 +20,8 @@ from .http_sse_wire_stream import *  # noqa: F403
 from .in_process_wire_stream import *  # noqa: F403
 from a11 import _native
 
+if hasattr(_native, "QuicTunnelClient"):
+    from .quic_tunnel import *  # noqa: F403
 if hasattr(_native, "WebRtcWireStream"):
     from .signalling import *  # noqa: F403
     from .webrtc_wire_stream import *  # noqa: F403

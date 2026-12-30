@@ -214,6 +214,8 @@ class HostedEndpoint:
 
         self.claim: Claim | None = None
         self._transport: Any | None = None
+        self._tunnel: Any | None = None
+        self._tunnel_url = ""
         self._maintainer: asyncio.Task | None = None
         self._stopped = asyncio.Event()
         #: Raised by `wait_connected` when the endpoint gives up entirely.
@@ -222,6 +224,9 @@ class HostedEndpoint:
         #: Called with the new transport whenever one is established, so a
         #: service can rebind its listener.
         self.on_transport: Any = None
+        #: Optional async callback (`service.accept`) for incoming relayed
+        #: streams delivered over the QUIC reverse tunnel alongside WebRTC.
+        self.on_tunnel_stream: Any = None
         #: Awaited, with no arguments, before the current transport is dropped:
         #: stop the listener bound to it. Pairs with `on_transport`, which
         #: builds the replacement. A host that sets neither stops being
@@ -242,6 +247,58 @@ class HostedEndpoint:
     def connected(self) -> bool:
         """Whether this endpoint is currently registered for signalling."""
         return self._transport is not None and self._transport.connected()
+
+    @property
+    def tunnel_connected(self) -> bool:
+        """Whether the optional QUIC reverse tunnel is currently connected."""
+        tunnel = getattr(self, "_tunnel", None)
+        return tunnel is not None and tunnel.connected()
+
+    async def ensure_tunnel(self) -> None:
+        """Connect the optional QUIC reverse tunnel if advertised by the claim.
+
+        Best-effort: if the host's network blocks outbound UDP or the native
+        build lacks QUIC tunnel support, WebRTC hosting continues unaffected.
+        """
+        if self._stopped.is_set() or self.claim is None:
+            return
+        on_stream = getattr(self, "on_tunnel_stream", None)
+        if on_stream is None or not hasattr(net, "QuicTunnelClient"):
+            return
+        url = getattr(self, "_tunnel_url", "") or getattr(
+            self.claim, "tunnel_url", ""
+        )
+        if not url:
+            return
+        if self.tunnel_connected:
+            return
+        self._close_tunnel()
+        options = net.QuicTunnelClientOptions()
+        options.connect_timeout = timing.Duration.seconds(5)
+        options.headers = {
+            "authorization": f"Bearer {self._client.api_key}",
+            "x-a11-claim": self.claim.token,
+        }
+        try:
+            self._tunnel = await net.QuicTunnelClient.connect(
+                url, self.identity, on_stream, options
+            )
+            logging.info("QUIC reverse tunnel active for %s via %s", self.identity, url)
+        except Exception as exc:  # noqa: BLE001 - fallback to WebRTC cleanly
+            self._tunnel = None
+            logging.warning(
+                "QUIC reverse tunnel unavailable for %s (%s); continuing over"
+                " WebRTC",
+                self.identity,
+                exc,
+            )
+
+    def _close_tunnel(self) -> None:
+        tunnel = getattr(self, "_tunnel", None)
+        self._tunnel = None
+        if tunnel is not None:
+            with contextlib.suppress(Exception):
+                tunnel.close()
 
     def credentials_expire_at(self) -> float | None:
         """When the claim's relay credentials lapse, or None without any.
@@ -421,6 +478,7 @@ class HostedEndpoint:
         logging.info("hosting %s through %s", self.identity, url)
         if self.on_transport is not None:
             await self.on_transport(transport)
+        await self.ensure_tunnel()
 
     async def _maintain(self) -> None:
         """Renew the claim before it lapses; reconnect when the socket goes."""
@@ -490,6 +548,13 @@ class HostedEndpoint:
                 and self.connected
                 and await self._registration_holds()
             ):
+                if (
+                    getattr(self, "on_tunnel_stream", None) is not None
+                    and self.claim is not None
+                    and getattr(self.claim, "tunnel_url", "")
+                    and not self.tunnel_connected
+                ):
+                    await self.ensure_tunnel()
                 backoff = MIN_RECONNECT_BACKOFF
                 continue
 
@@ -688,6 +753,7 @@ class HostedEndpoint:
         if transport is not None:
             with contextlib.suppress(Exception):
                 transport.close()
+        self._close_tunnel()
         self._connected.clear()
         return transport is not None
 

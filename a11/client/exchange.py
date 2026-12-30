@@ -48,6 +48,7 @@ class Claim:
     ice_servers: list[dict]
     relay_ws_url: str = ""
     relay_sse_url: str = ""
+    tunnel_url: str = ""
 
     @staticmethod
     def from_response(payload: dict) -> "Claim":
@@ -61,6 +62,7 @@ class Claim:
             ice_servers=list(payload.get("ice_servers", [])),
             relay_ws_url=payload.get("relay_ws_url", ""),
             relay_sse_url=payload.get("relay_sse_url", ""),
+            tunnel_url=payload.get("tunnel_url", ""),
         )
 
 

@@ -38,6 +38,7 @@ set(A11_NET_HTTP_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/internal/http1_codec.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/internal/http1_connection.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/internal/http2_websocket_channel.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/quic_tunnel.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/tcp_wire_stream.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/udp_wire_stream.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/websocket_wire_stream.cc

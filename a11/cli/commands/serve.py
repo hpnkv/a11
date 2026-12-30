@@ -670,6 +670,7 @@ def _follow_the_claim(
 
     endpoint.on_drop_listener = drop_listener
     endpoint.on_transport = on_transport
+    endpoint.on_tunnel_stream = service.accept
 
 
 async def _signalling_client(
@@ -932,6 +933,7 @@ async def serve(args: argparse.Namespace) -> int:
                 live = dict(zip(listeners, started))
                 if endpoint is not None:
                     _follow_the_claim(endpoint, service, live)
+                    await endpoint.ensure_tunnel()
                 urls = _endpoint_urls(
                     args, live, endpoint.identity if endpoint else ""
                 )

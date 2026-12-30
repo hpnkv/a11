@@ -129,7 +129,8 @@ target_link_libraries(
   a11_core_test PRIVATE a11::concurrency a11::data a11::net a11::nodes
                         a11::stores a11::actions a11::service a11::obs
                         GTest::gtest_main a11::warnings a11::allocator
-                        nlohmann_json::nlohmann_json a11::uv ZLIB::ZLIB)
+                        nlohmann_json::nlohmann_json a11::uv ZLIB::ZLIB
+                        OpenSSL::Crypto)
 if(A11_ZSTD_TARGET)
   target_link_libraries(a11_core_test PRIVATE ${A11_ZSTD_TARGET})
 endif()

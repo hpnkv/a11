@@ -28,6 +28,8 @@ class Http3Server {
  public:
   virtual ~Http3Server() = default;
   virtual void Stop() = 0;
+  virtual absl::Status ReloadTls(std::string cert_file,
+                                 std::string key_file) = 0;
   [[nodiscard]] virtual std::uint16_t port() const = 0;
 };
 

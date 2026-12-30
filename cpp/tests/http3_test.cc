@@ -13,7 +13,9 @@
 // limitations under the License.
 
 #include <atomic>
+#include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <thread>
 
 #include <absl/cleanup/cleanup.h>
@@ -21,6 +23,10 @@
 #include <absl/strings/numbers.h>
 #include <absl/time/clock.h>
 #include <gtest/gtest.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
 
 #include "a11/concurrency/executor.h"
 #include "a11/net/http.h"
@@ -938,5 +944,243 @@ INSTANTIATE_TEST_SUITE_P(
 // Streamed delivery over HTTP/1.1, where the body is a chunked one and the
 // connect request already owns its connection -- so the upload has to get one
 // of its own.
+bool WriteSelfSignedCertAndKey(const std::filesystem::path& cert_path,
+                               const std::filesystem::path& key_path,
+                               long serial_number, const char* common_name) {
+  std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> pkey(
+      EVP_EC_gen("P-256"), &EVP_PKEY_free);
+  if (pkey == nullptr) {
+    return false;
+  }
+  std::unique_ptr<X509, decltype(&X509_free)> x509(X509_new(), &X509_free);
+  if (x509 == nullptr) {
+    return false;
+  }
+  if (X509_set_version(x509.get(), 2) != 1 ||
+      ASN1_INTEGER_set(X509_get_serialNumber(x509.get()), serial_number) != 1 ||
+      X509_gmtime_adj(X509_getm_notBefore(x509.get()), -60) == nullptr ||
+      X509_gmtime_adj(X509_getm_notAfter(x509.get()), 3600) == nullptr ||
+      X509_set_pubkey(x509.get(), pkey.get()) != 1) {
+    return false;
+  }
+  X509_NAME* name = X509_get_subject_name(x509.get());
+  if (name == nullptr ||
+      X509_NAME_add_entry_by_txt(
+          name, "CN", MBSTRING_ASC,
+          reinterpret_cast<const unsigned char*>(common_name), -1, -1, 0) !=
+          1 ||
+      X509_set_issuer_name(x509.get(), name) != 1) {
+    return false;
+  }
+  X509V3_CTX ctx;
+  X509V3_set_ctx_nodb(&ctx);
+  X509V3_set_ctx(&ctx, x509.get(), x509.get(), nullptr, nullptr, 0);
+  auto add_ext = [&](int nid, const char* value) -> bool {
+    std::unique_ptr<X509_EXTENSION, decltype(&X509_EXTENSION_free)> ext(
+        X509V3_EXT_conf_nid(nullptr, &ctx, nid, value), &X509_EXTENSION_free);
+    return ext != nullptr && X509_add_ext(x509.get(), ext.get(), -1) == 1;
+  };
+  if (!add_ext(NID_basic_constraints, "critical,CA:TRUE") ||
+      !add_ext(NID_subject_alt_name, "DNS:localhost,IP:127.0.0.1")) {
+    return false;
+  }
+  if (X509_sign(x509.get(), pkey.get(), EVP_sha256()) == 0) {
+    return false;
+  }
+
+  std::unique_ptr<FILE, decltype(&std::fclose)> cert_fp(
+      std::fopen(cert_path.string().c_str(), "wb"), &std::fclose);
+  std::unique_ptr<FILE, decltype(&std::fclose)> key_fp(
+      std::fopen(key_path.string().c_str(), "wb"), &std::fclose);
+  if (cert_fp == nullptr || key_fp == nullptr) {
+    return false;
+  }
+  return PEM_write_X509(cert_fp.get(), x509.get()) == 1 &&
+         PEM_write_PrivateKey(key_fp.get(), pkey.get(), nullptr, nullptr, 0,
+                              nullptr, nullptr) == 1;
+}
+
+TEST(Http3Test, ReloadTlsSwapsCertificatesLiveForHttp2AndHttp3) {
+  std::error_code ec;
+  const std::filesystem::path tmp_dir =
+      std::filesystem::temp_directory_path(ec) /
+      ("a11_tls_reload_test_" +
+       std::to_string(absl::ToUnixNanos(absl::Now())));
+  ASSERT_FALSE(ec);
+  ASSERT_TRUE(std::filesystem::create_directories(tmp_dir, ec)) << ec.message();
+  const absl::Cleanup remove_tmp = [&] {
+    std::error_code rm_ec;
+    std::filesystem::remove_all(tmp_dir, rm_ec);
+  };
+
+  const std::filesystem::path cert_a = tmp_dir / "cert_a.pem";
+  const std::filesystem::path key_a = tmp_dir / "key_a.pem";
+  const std::filesystem::path cert_b = tmp_dir / "cert_b.pem";
+  const std::filesystem::path key_b = tmp_dir / "key_b.pem";
+  const std::filesystem::path corrupt = tmp_dir / "corrupt.pem";
+
+  ASSERT_TRUE(WriteSelfSignedCertAndKey(cert_a, key_a, 1001, "cert-a"));
+  ASSERT_TRUE(WriteSelfSignedCertAndKey(cert_b, key_b, 2002, "cert-b"));
+  {
+    std::ofstream out(corrupt, std::ios::binary);
+    out << "-----BEGIN CERTIFICATE-----\nnot-valid-pem\n";
+  }
+
+  Http2Options server_opts;
+  server_opts.enable_h2 = true;
+  server_opts.enable_h3 = true;
+  server_opts.enable_http1 = true;
+  server_opts.io_threads = 2;
+  server_opts.tls.enabled = true;
+  server_opts.tls.certificate_pem_file = cert_a.string();
+  server_opts.tls.key_pem_file = key_a.string();
+
+  auto server = HttpServer::Create(
+      "127.0.0.1", 0,
+      [](HttpRequest request, std::shared_ptr<HttpResponseWriter> response) {
+        auto status = response->SendResponse(200, {}, "ok:" + request.path);
+        return status.ok() ? ReadyTask() : FailedTask(status);
+      },
+      server_opts);
+  ASSERT_TRUE(server.ok()) << server.status();
+  const absl::Cleanup stop_server = [&] {
+    (*server)->Stop().IgnoreError();
+  };
+  const std::uint16_t port = (*server)->port();
+
+  auto make_client_opts = [](const std::filesystem::path& ca_path,
+                             bool use_h3) {
+    Http2Options opts;
+    opts.tls.enabled = true;
+    opts.tls.verify_peer = true;
+    opts.tls.ca_certificate_pem_file = ca_path.string();
+    opts.enable_h2 = !use_h3;
+    opts.enable_h3 = use_h3;
+    opts.enable_http1 = false;
+    opts.client_allow_downgrade = false;
+    opts.client_preference = use_h3
+                                 ? Http2Options::ProtocolPreference::kHttp3
+                                 : Http2Options::ProtocolPreference::kHttp2;
+    opts.http3_connect_timeout = absl::Seconds(3);
+    opts.deadline = absl::Now() + absl::Seconds(10);
+    return opts;
+  };
+
+  // Before reload: both H2 and H3 succeed with cert A and reject cert B.
+  auto h2_a = HttpClient::Connect("127.0.0.1", port,
+                                  make_client_opts(cert_a, /*use_h3=*/false))
+                  .Await(absl::Now() + absl::Seconds(10));
+  ASSERT_TRUE(h2_a.ok()) << h2_a.status();
+  EXPECT_EQ((*h2_a)->protocol(), "h2");
+  auto r_h2_a = (*h2_a)->Request("GET", "/h2-before").Await();
+  ASSERT_TRUE(r_h2_a.ok()) << r_h2_a.status();
+  EXPECT_EQ(r_h2_a->body, "ok:/h2-before");
+
+  auto h3_a = HttpClient::Connect("127.0.0.1", port,
+                                  make_client_opts(cert_a, /*use_h3=*/true))
+                  .Await(absl::Now() + absl::Seconds(10));
+  ASSERT_TRUE(h3_a.ok()) << h3_a.status();
+  EXPECT_EQ((*h3_a)->protocol(), "h3");
+  auto r_h3_a = (*h3_a)->Request("GET", "/h3-before").Await();
+  ASSERT_TRUE(r_h3_a.ok()) << r_h3_a.status();
+  EXPECT_EQ(r_h3_a->body, "ok:/h3-before");
+
+  const absl::Cleanup close_existing = [&] {
+    (*h2_a)->Close().IgnoreError();
+    (*h3_a)->Close().IgnoreError();
+  };
+
+  EXPECT_FALSE(HttpClient::Connect("127.0.0.1", port,
+                                   make_client_opts(cert_b, /*use_h3=*/false))
+                   .Await(absl::Now() + absl::Seconds(5))
+                   .ok());
+  EXPECT_FALSE(HttpClient::Connect("127.0.0.1", port,
+                                   make_client_opts(cert_b, /*use_h3=*/true))
+                   .Await(absl::Now() + absl::Seconds(5))
+                   .ok());
+
+  // Live reload to cert B while existing H2 and H3 connections stay open.
+  ASSERT_TRUE((*server)->ReloadTls(cert_b.string(), key_b.string()).ok());
+
+  // Existing open connections keep working cleanly.
+  auto r_h2_still_open = (*h2_a)->Request("GET", "/h2-existing").Await();
+  ASSERT_TRUE(r_h2_still_open.ok()) << r_h2_still_open.status();
+  EXPECT_EQ(r_h2_still_open->body, "ok:/h2-existing");
+
+  auto r_h3_still_open = (*h3_a)->Request("GET", "/h3-existing").Await();
+  ASSERT_TRUE(r_h3_still_open.ok()) << r_h3_still_open.status();
+  EXPECT_EQ(r_h3_still_open->body, "ok:/h3-existing");
+
+  // New H2 and H3 connections succeed with cert B.
+  for (int i = 0; i < 4; ++i) {
+    auto h2_b = HttpClient::Connect("127.0.0.1", port,
+                                    make_client_opts(cert_b, /*use_h3=*/false))
+                    .Await(absl::Now() + absl::Seconds(10));
+    ASSERT_TRUE(h2_b.ok()) << "H2 iter " << i << ": " << h2_b.status();
+    EXPECT_EQ((*h2_b)->protocol(), "h2");
+    auto resp = (*h2_b)->Request("GET", "/h2-after").Await();
+    ASSERT_TRUE(resp.ok()) << resp.status();
+    EXPECT_EQ(resp->body, "ok:/h2-after");
+    (*h2_b)->Close().IgnoreError();
+  }
+
+  auto h3_b = HttpClient::Connect("127.0.0.1", port,
+                                  make_client_opts(cert_b, /*use_h3=*/true))
+                  .Await(absl::Now() + absl::Seconds(10));
+  ASSERT_TRUE(h3_b.ok()) << h3_b.status();
+  EXPECT_EQ((*h3_b)->protocol(), "h3");
+  auto r_h3_b = (*h3_b)->Request("GET", "/h3-after").Await();
+  ASSERT_TRUE(r_h3_b.ok()) << r_h3_b.status();
+  EXPECT_EQ(r_h3_b->body, "ok:/h3-after");
+  (*h3_b)->Close().IgnoreError();
+
+  // New H2 and H3 connections trusting only cert A now fail verification.
+  EXPECT_FALSE(HttpClient::Connect("127.0.0.1", port,
+                                   make_client_opts(cert_a, /*use_h3=*/false))
+                   .Await(absl::Now() + absl::Seconds(5))
+                   .ok());
+  EXPECT_FALSE(HttpClient::Connect("127.0.0.1", port,
+                                   make_client_opts(cert_a, /*use_h3=*/true))
+                   .Await(absl::Now() + absl::Seconds(5))
+                   .ok());
+
+  // Bad reloads (mismatched key, missing file, corrupt PEM) fail cleanly
+  // without disrupting cert B serving.
+  EXPECT_FALSE((*server)->ReloadTls(cert_a.string(), key_b.string()).ok());
+  EXPECT_FALSE((*server)
+                   ->ReloadTls((tmp_dir / "missing.pem").string(),
+                               key_b.string())
+                   .ok());
+  EXPECT_FALSE((*server)->ReloadTls(corrupt.string(), key_b.string()).ok());
+
+  auto h2_after_bad =
+      HttpClient::Connect("127.0.0.1", port,
+                          make_client_opts(cert_b, /*use_h3=*/false))
+          .Await(absl::Now() + absl::Seconds(10));
+  ASSERT_TRUE(h2_after_bad.ok()) << h2_after_bad.status();
+  EXPECT_TRUE((*h2_after_bad)->Request("GET", "/still-b").Await().ok());
+  (*h2_after_bad)->Close().IgnoreError();
+
+  auto h3_after_bad =
+      HttpClient::Connect("127.0.0.1", port,
+                          make_client_opts(cert_b, /*use_h3=*/true))
+          .Await(absl::Now() + absl::Seconds(10));
+  ASSERT_TRUE(h3_after_bad.ok()) << h3_after_bad.status();
+  EXPECT_TRUE((*h3_after_bad)->Request("GET", "/still-b-h3").Await().ok());
+  (*h3_after_bad)->Close().IgnoreError();
+
+  // Cleartext server rejects ReloadTls cleanly.
+  auto plain_server = HttpServer::Create(
+      "127.0.0.1", 0,
+      [](HttpRequest, std::shared_ptr<HttpResponseWriter> response) {
+        auto status = response->SendResponse(200, {}, "plain");
+        return status.ok() ? ReadyTask() : FailedTask(status);
+      });
+  ASSERT_TRUE(plain_server.ok()) << plain_server.status();
+  EXPECT_TRUE(absl::IsFailedPrecondition(
+      (*plain_server)->ReloadTls(cert_b.string(), key_b.string())));
+  (*plain_server)->Stop().IgnoreError();
+}
+
 }  // namespace
 }  // namespace a11::net

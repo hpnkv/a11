@@ -518,6 +518,16 @@ class Http2Server : public std::enable_shared_from_this<Http2Server> {
 
   /** Stops the server and releases its resources. */
   absl::Status Stop();
+  /**
+   * @brief Atomically reloads the server's TLS certificate and private key.
+   *
+   * Builds and validates the new TLS context(s) (both TCP/TLS and QUIC/HTTP3
+   * when enabled) before swapping so an invalid or mismatched cert/key leaves
+   * the currently serving certificate intact. Existing connections continue
+   * uninterrupted while all subsequent TLS and QUIC handshakes present the new
+   * certificate.
+   */
+  absl::Status ReloadTls(std::string cert_file, std::string key_file);
   /** @return The port listened on, resolved even for an ephemeral 0. */
   [[nodiscard]] std::uint16_t port() const;
   /** @return The address the server is bound to. */

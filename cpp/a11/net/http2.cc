@@ -2892,6 +2892,11 @@ struct Http2Server::State final : public Http2Server,
     return running;
   }
 
+  [[nodiscard]] SslContext CurrentTlsContext() const {
+    thread::MutexLock lock(&mu);
+    return tls_context;
+  }
+
   void ReleaseSlot(size_t slot) {
     thread::MutexLock lock(&mu);
     if (slot < slots.size() && slots[slot].active_connections > 0) {
@@ -2982,7 +2987,7 @@ struct Http2Server::State final : public Http2Server,
   const std::uint16_t requested_port;
   const Http2RequestHandler handler;
   const Http2Options options;
-  const SslContext tls_context;
+  SslContext tls_context ABSL_GUARDED_BY(mu);
   std::uint16_t port ABSL_GUARDED_BY(mu) = 0;
   bool running ABSL_GUARDED_BY(mu) = false;
   bool stopping ABSL_GUARDED_BY(mu) = false;
@@ -3198,7 +3203,7 @@ absl::Status Http2Server::State::Initialize() {
           register_connection(
               CreateServerConnection(
                   /*http1=*/false, accepted_client, active->handler,
-                  active->options, active->tls_context,
+                  active->options, active->CurrentTlsContext(),
                   make_remove(std::move(slot_lease)), std::move(prebuffered),
                   loop_ref),
               accepted_client.get());
@@ -3222,7 +3227,7 @@ absl::Status Http2Server::State::Initialize() {
           register_connection(
               CreateServerConnection(
                   /*http1=*/false, accepted_client, active->handler,
-                  active->options, active->tls_context,
+                  active->options, active->CurrentTlsContext(),
                   make_remove(std::move(slot_lease)), std::move(prebuffered),
                   LoopRef{}),
               accepted_client.get());
@@ -3275,7 +3280,7 @@ absl::Status Http2Server::State::Initialize() {
                     register_connection(
                         CreateServerConnection(
                             /*http1=*/false, worker_tcp, live->handler,
-                            live->options, live->tls_context,
+                            live->options, live->CurrentTlsContext(),
                             make_remove(std::move(slot_lease)),
                             std::move(prebuffered), loop_ref),
                         worker_tcp.get());
@@ -3289,14 +3294,14 @@ absl::Status Http2Server::State::Initialize() {
         register_connection(
             CreateServerConnection(
                 /*http1=*/false, accepted_client, active->handler,
-                active->options, active->tls_context,
+                active->options, active->CurrentTlsContext(),
                 make_remove(std::move(slot_lease)), std::move(prebuffered),
                 LoopRef{}),
             accepted_client.get());
 #endif
       };
 
-      const bool tls = server->tls_context != nullptr;
+      const bool tls = server->options.tls.enabled;
       const bool allow_h2c = server->options.enable_h2c;
       const bool allow_http1 = server->options.enable_http1;
 
@@ -3309,7 +3314,8 @@ absl::Status Http2Server::State::Initialize() {
         if (tls_http1) {
           register_connection(
               CreateServerConnection(/*http1=*/true, client, server->handler,
-                                     server->options, server->tls_context,
+                                     server->options,
+                                     server->CurrentTlsContext(),
                                      make_remove(/*slot_lease=*/nullptr), {}),
               client.get());
         } else {
@@ -3324,7 +3330,7 @@ absl::Status Http2Server::State::Initialize() {
       if (allow_http1 && !allow_h2c) {
         register_connection(
             CreateServerConnection(/*http1=*/true, client, server->handler,
-                                   server->options, server->tls_context,
+                                   server->options, SslContext{},
                                    make_remove(/*slot_lease=*/nullptr), {}),
             client.get());
         return;
@@ -3395,7 +3401,7 @@ absl::Status Http2Server::State::Initialize() {
                     register_connection(
                         CreateServerConnection(
                             /*http1=*/true, tcp_handle, live->handler,
-                            live->options, live->tls_context,
+                            live->options, SslContext{},
                             make_remove(/*slot_lease=*/nullptr),
                             std::move(prebuffered)),
                         tcp_handle.get());
@@ -3539,6 +3545,58 @@ absl::Status Http2Server::Stop() {
     state()->stop_cv.SignalAll();
   }
   return listener_status;
+}
+
+absl::Status Http2Server::ReloadTls(std::string cert_file,
+                                    std::string key_file) {
+  if (!state()->options.tls.enabled) {
+    return absl::FailedPreconditionError(
+        "Cannot reload TLS certificates on a non-TLS HTTP server");
+  }
+  if (cert_file.empty() || key_file.empty()) {
+    return absl::InvalidArgumentError(
+        "TLS certificate and key files must both be specified");
+  }
+  std::shared_ptr<internal::Http3Server> quic;
+  {
+    thread::MutexLock lock(&state()->mu);
+    if (!state()->running) {
+      return absl::FailedPreconditionError("HTTP/2 server is not running");
+    }
+    quic = state()->quic;
+  }
+
+  // Build and validate the replacement TCP/TLS context before touching either
+  // TCP/TLS or QUIC/HTTP3 state so invalid or mismatched files never disrupt
+  // serving.
+  Http2TlsOptions updated_tls = state()->options.tls;
+  updated_tls.certificate_pem_file = cert_file;
+  updated_tls.key_pem_file = key_file;
+  SslContext new_tls_context;
+  if (state()->options.enable_h2 || state()->options.enable_http1) {
+    ABSL_ASSIGN_OR_RETURN(
+        new_tls_context,
+        CreateTlsContext(updated_tls, /*server=*/true,
+                         ProtocolPolicy::FromOptions(state()->options)));
+  }
+
+  if (quic != nullptr) {
+    ABSL_RETURN_IF_ERROR(
+        quic->ReloadTls(std::move(cert_file), std::move(key_file)));
+  }
+
+  SslContext previous_tls_context;
+  {
+    thread::MutexLock lock(&state()->mu);
+    if (!state()->running) {
+      return absl::FailedPreconditionError("HTTP/2 server is not running");
+    }
+    if (new_tls_context != nullptr) {
+      previous_tls_context = std::move(state()->tls_context);
+      state()->tls_context = std::move(new_tls_context);
+    }
+  }
+  return absl::OkStatus();
 }
 
 std::uint16_t Http2Server::port() const {

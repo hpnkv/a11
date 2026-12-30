@@ -1838,6 +1838,33 @@ class QuicServer final : public Http3Server,
     socket->Close();
   }
 
+  absl::Status ReloadTls(std::string cert_file, std::string key_file) override {
+    if (cert_file.empty() || key_file.empty()) {
+      return absl::InvalidArgumentError(
+          "QUIC TLS reload requires both certificate and private key files");
+    }
+    Http2TlsOptions updated_tls = options.tls;
+    updated_tls.enabled = true;
+    updated_tls.certificate_pem_file = std::move(cert_file);
+    updated_tls.key_pem_file = std::move(key_file);
+    ABSL_ASSIGN_OR_RETURN(SslContext new_context,
+                          CreateQuicTlsContext(updated_tls, /*server=*/true));
+    SslContext previous_context;
+    std::shared_ptr<QuicServer> self = shared_from_this();
+    absl::Status swap_status = RunStatusOnUv(
+        [self = std::move(self), new_context = std::move(new_context),
+         &previous_context]() mutable -> absl::Status {
+          if (self->socket == nullptr || self->socket->closing) {
+            return absl::FailedPreconditionError("HTTP/3 server is stopped");
+          }
+          previous_context = std::move(self->context);
+          self->context = std::move(new_context);
+          return absl::OkStatus();
+        },
+        this);
+    return swap_status;
+  }
+
   void Receive(const uint8_t* data, size_t size, const sockaddr* peer) {
     ngtcp2_version_cid packet{};
     if (ngtcp2_pkt_decode_version_cid(&packet, data, size, kCidLength) != 0) {

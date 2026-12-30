@@ -43,9 +43,9 @@ watch:
 theme:
   name: material
   custom_dir: overrides
-  font:
-    text: Noto Sans
-    code: JetBrains Mono
+  # Fonts are self-hosted under docs/assets/fonts/ (see assets/typography.css)
+  # to eliminate the render-blocking external fonts.googleapis.com request.
+  font: false
   logo: assets/a11-mark-header.svg
   favicon: assets/a11-mark.svg
   palette:
@@ -64,6 +64,8 @@ theme:
         icon: material/weather-sunny
         name: Switch to light mode
   features:
+    - navigation.instant
+    - navigation.instant.prefetch
     - navigation.tracking
     - navigation.sections
     - navigation.tabs

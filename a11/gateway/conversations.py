@@ -17,12 +17,12 @@ import contextlib
 from pydantic_core import to_json
 import os
 import pathlib
-import sqlite3
 import sys
 from typing import Any, Iterator, Sequence
 
 from absl import logging
 
+from a11 import sql
 from a11 import timing
 from a11.data.serialization import get_global_serialization_registry
 from a11.data.types import Chunk
@@ -97,7 +97,7 @@ def make_title(interaction: llm.Interaction) -> str:
 
 
 class ConversationIndex:
-    """The conversation list: a derived ``sqlite3`` table beside the nodes.
+    """The conversation list: a derived SQLite table beside the nodes.
 
     Connections are opened per call. The queries are single-row and the write
     rate is one upsert per chat turn, so there is nothing to pool, and a
@@ -108,54 +108,61 @@ class ConversationIndex:
     def __init__(self, path: pathlib.Path) -> None:
         self._path = path
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        with self._open() as db:
-            # WAL so a second IDE instance reading the list never blocks the one
-            # recording a turn.
-            db.execute("PRAGMA journal_mode=WAL")
+        with self._open() as tx:
             # Keep `project` in the schema for future scoped queries.
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS conversations (
-                    id         TEXT PRIMARY KEY,
-                    title      TEXT NOT NULL,
-                    started_at INTEGER NOT NULL,
-                    updated_at INTEGER NOT NULL,
-                    project    TEXT NOT NULL DEFAULT ''
-                )
-                """)
+            tx.execute(sql.format("""
+                    CREATE TABLE IF NOT EXISTS conversations (
+                        id         TEXT PRIMARY KEY,
+                        title      TEXT NOT NULL,
+                        started_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL,
+                        project    TEXT NOT NULL DEFAULT ''
+                    )
+                    """))
 
     @contextlib.contextmanager
-    def _open(self) -> Iterator[sqlite3.Connection]:
-        db = sqlite3.connect(self._path, timeout=5.0)
-        db.row_factory = sqlite3.Row
-        try:
-            with db:  # commits on clean exit, rolls back on exception
-                yield db
-        finally:
-            db.close()
+    def _open(self) -> Iterator[sql.Transaction]:
+        # WAL so a second IDE instance reading the list never blocks the one
+        # recording a turn.
+        with sql.SqliteConnection(
+            self._path,
+            wal_mode=True,
+            busy_retry_budget_seconds=5.0,
+        ) as db:
+            with db.transaction(mode=sql.SqliteTxMode.DEFERRED) as tx:
+                yield tx
 
     def upsert(
         self, conversation_id: str, title: str, when_millis: int
     ) -> None:
         """Record or refresh one conversation, keeping its start time."""
-        with self._open() as db:
-            db.execute(
-                """
-                INSERT INTO conversations (id, title, started_at, updated_at)
-                VALUES (?, ?, ?, ?)
-                    ON CONFLICT(id) DO UPDATE SET
-                    title = excluded.title,
-                                           updated_at = excluded.updated_at
-                """,
-                (conversation_id, title, when_millis, when_millis),
+        with self._open() as tx:
+            tx.execute(
+                sql.format(
+                    """
+                    INSERT INTO conversations
+                        (id, title, started_at, updated_at)
+                    VALUES ({}, {}, {}, {})
+                        ON CONFLICT(id) DO UPDATE SET
+                        title = excluded.title,
+                        updated_at = excluded.updated_at
+                    """,
+                    conversation_id,
+                    title,
+                    when_millis,
+                    when_millis,
+                )
             )
 
     def list(self) -> list[dict[str, Any]]:
         """Every conversation, most recently active first."""
-        with self._open() as db:
-            rows = db.execute(
-                "SELECT id, title, started_at FROM conversations"
-                " ORDER BY updated_at DESC"
-            ).fetchall()
+        with self._open() as tx:
+            rows = tx.query(
+                sql.format(
+                    "SELECT id, title, started_at FROM conversations"
+                    " ORDER BY updated_at DESC"
+                )
+            )
         return [
             {
                 "id": row["id"],

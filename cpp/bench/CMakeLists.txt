@@ -88,3 +88,13 @@ if(A11_BUILD_HTTP)
   target_link_libraries(a11_http3_wire_bench PRIVATE a11::net a11::allocator
       absl::log absl::strings absl::time)
 endif()
+
+if(A11_BUILD_SQLITE)
+  add_executable(a11_sql_bench sql_bench_main.cc)
+  target_link_libraries(a11_sql_bench PRIVATE a11::sql a11::sql_sqlite a11::sqlite3 a11::stores
+      a11::allocator absl::strings a11::warnings)
+  if(A11_BUILD_POSTGRES)
+    target_link_libraries(a11_sql_bench PRIVATE a11::sql_postgres)
+    target_compile_definitions(a11_sql_bench PRIVATE A11_BENCH_POSTGRES=1)
+  endif()
+endif()

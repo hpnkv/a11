@@ -47,6 +47,7 @@ void BindRedis(pybind11::module_& module);
 void BindAudio(pybind11::module_& module);
 #endif
 void BindStores(pybind11::module_& module);
+void BindSql(pybind11::module_& module);
 void BindNet(pybind11::module_& module);
 void BindHttp(pybind11::module_& module);
 void BindWebRtc(pybind11::module_& module);

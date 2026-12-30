@@ -45,6 +45,7 @@ OnRecognitionDone = collections.abc.Callable[
     [], collections.abc.Awaitable[None]
 ]
 from . import flow
+from . import sql
 
 __all__: list[str] = [
     "ACCEPT",
@@ -291,6 +292,7 @@ __all__: list[str] = [
     "set_min_log_level",
     "set_stderr_threshold",
     "set_vlog_level",
+    "sql",
     "status_code_from_http",
     "status_code_from_websocket",
     "status_code_to_http",

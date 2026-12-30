@@ -179,6 +179,7 @@ PYBIND11_MODULE(_native, module) {
   a11::python::BindWebRtc(module);
 #endif
   a11::python::BindStores(module);
+  a11::python::BindSql(module);
   a11::python::BindNodes(module);
   // Session is registered before Action because Action accepts a Session in
   // its constructor. ActionRegistry is registered by BindActions below; all

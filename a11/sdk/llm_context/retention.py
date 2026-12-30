@@ -20,13 +20,13 @@ import asyncio
 import hashlib
 import json
 import os
-import sqlite3
 import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
 import a11
+from a11 import sql
 from a11.status import Status, StatusCode
 from a11.stores.sqlite_chunk_store import SQLiteChunkStoreFactory
 
@@ -130,71 +130,119 @@ class RetainedContentStore:
             with _initialization_lock(initialization):
                 self.factory = SQLiteChunkStoreFactory(self.root / "nodes")
         self.index = self.root / "context-index.sqlite"
-        with self._connect() as db:
-            db.execute("BEGIN IMMEDIATE")
+        with self._connect(immediate=True) as db:
             db.execute(
-                "CREATE TABLE IF NOT EXISTS content (ref TEXT PRIMARY KEY,"
-                " scope TEXT NOT NULL, bytes INTEGER NOT NULL, digest TEXT NOT"
-                " NULL, expires REAL NOT NULL, ready INTEGER NOT NULL)"
+                sql.format(
+                    "CREATE TABLE IF NOT EXISTS content (ref TEXT PRIMARY KEY,"
+                    " scope TEXT NOT NULL, bytes INTEGER NOT NULL, digest TEXT"
+                    " NOT NULL, expires REAL NOT NULL, ready INTEGER NOT NULL)"
+                )
             )
             db.execute(
-                "CREATE TABLE IF NOT EXISTS views (scope TEXT PRIMARY KEY,"
-                " revision INTEGER NOT NULL, ref TEXT NOT NULL, digest TEXT NOT"
-                " NULL, operation TEXT NOT NULL)"
+                sql.format(
+                    "CREATE TABLE IF NOT EXISTS views (scope TEXT PRIMARY KEY,"
+                    " revision INTEGER NOT NULL, ref TEXT NOT NULL, digest TEXT"
+                    " NOT NULL, operation TEXT NOT NULL)"
+                )
             )
             db.execute(
-                "CREATE TABLE IF NOT EXISTS operations (scope TEXT NOT NULL,"
-                " operation TEXT NOT NULL, digest TEXT NOT NULL, ref TEXT,"
-                " revision INTEGER, expires REAL NOT NULL,"
-                " PRIMARY KEY(scope,operation))"
+                sql.format(
+                    "CREATE TABLE IF NOT EXISTS operations (scope TEXT NOT"
+                    " NULL, operation TEXT NOT NULL, digest TEXT NOT NULL, ref"
+                    " TEXT, revision INTEGER, expires REAL NOT NULL,"
+                    " PRIMARY KEY(scope,operation))"
+                )
             )
 
             db.execute(
-                "CREATE TABLE IF NOT EXISTS heads (scope TEXT PRIMARY KEY,"
-                " revision INTEGER NOT NULL)"
+                sql.format(
+                    "CREATE TABLE IF NOT EXISTS heads (scope TEXT PRIMARY KEY,"
+                    " revision INTEGER NOT NULL)"
+                )
             )
             db.execute(
-                "INSERT OR IGNORE INTO heads SELECT scope,revision FROM views"
+                sql.format(
+                    "INSERT OR IGNORE INTO heads SELECT scope,revision FROM"
+                    " views"
+                )
             )
             columns = {
-                row[1] for row in db.execute("PRAGMA table_info(operations)")
+                row[1]
+                for row in db.query(sql.format("PRAGMA table_info(operations)"))
             }
-            for name, declaration in (
-                ("state", "TEXT NOT NULL DEFAULT 'pending'"),
-                ("token", "TEXT NOT NULL DEFAULT ''"),
-                ("expected_revision", "INTEGER NOT NULL DEFAULT 0"),
-                ("evidence", "TEXT NOT NULL DEFAULT ''"),
+            for col_schema in (
+                sql.relational.ColumnSchema(
+                    "state",
+                    sql.relational.LogicalType.TEXT,
+                    nullable=False,
+                    default_value="pending",
+                ),
+                sql.relational.ColumnSchema(
+                    "token",
+                    sql.relational.LogicalType.TEXT,
+                    nullable=False,
+                    default_value="",
+                ),
+                sql.relational.ColumnSchema(
+                    "expected_revision",
+                    sql.relational.LogicalType.INT64,
+                    nullable=False,
+                    default_value=0,
+                ),
+                sql.relational.ColumnSchema(
+                    "evidence",
+                    sql.relational.LogicalType.TEXT,
+                    nullable=False,
+                    default_value="",
+                ),
             ):
-                if name not in columns:
-                    db.execute(
-                        f"ALTER TABLE operations ADD COLUMN {name}"
-                        f" {declaration}"
+                if col_schema.name not in columns:
+                    db.apply_migration(
+                        sql.relational.AddColumn("operations", col_schema)
                     )
             db.execute(
-                "UPDATE operations SET state='committed' WHERE ref IS NOT NULL"
-                " AND state='pending'"
+                sql.format(
+                    "UPDATE operations SET state='committed' WHERE ref IS NOT"
+                    " NULL AND state='pending'"
+                )
             )
             content_columns = {
-                row[1] for row in db.execute("PRAGMA table_info(content)")
+                row[1]
+                for row in db.query(sql.format("PRAGMA table_info(content)"))
             }
             if "created" not in content_columns:
-                db.execute(
-                    "ALTER TABLE content ADD COLUMN created REAL NOT NULL"
-                    " DEFAULT 0"
+                db.apply_migration(
+                    sql.relational.AddColumn(
+                        "content",
+                        sql.relational.ColumnSchema(
+                            "created",
+                            sql.relational.LogicalType.DOUBLE,
+                            nullable=False,
+                            default_value=0.0,
+                        ),
+                    )
                 )
             db.execute(
-                "CREATE TABLE IF NOT EXISTS links (parent TEXT NOT NULL, child"
-                " TEXT NOT NULL, PRIMARY KEY(parent,child))"
+                sql.format(
+                    "CREATE TABLE IF NOT EXISTS links (parent TEXT NOT NULL,"
+                    " child TEXT NOT NULL, PRIMARY KEY(parent,child))"
+                )
             )
 
     @contextmanager
-    def _connect(self):
-        db = sqlite3.connect(self.index, timeout=5)
-        try:
-            with db:
-                yield db
-        finally:
-            db.close()
+    def _connect(self, *, immediate: bool = False):
+        with sql.SqliteConnection(
+            self.index,
+            wal_mode=True,
+            busy_retry_budget_seconds=5.0,
+        ) as db:
+            mode = (
+                sql.SqliteTxMode.IMMEDIATE
+                if immediate
+                else sql.SqliteTxMode.DEFERRED
+            )
+            with db.transaction(mode=mode) as tx:
+                yield tx
 
     def _scope(self, scope: dict) -> str:
         if scope.get("owner") != self.owner or not scope.get("conversation"):
@@ -226,11 +274,13 @@ class RetainedContentStore:
         digest = hashlib.sha256(data).hexdigest()
 
         def reserve():
-            with self._connect() as db:
-                db.execute("BEGIN IMMEDIATE")
-                total, count = db.execute(
-                    "SELECT COALESCE(SUM(bytes),0),COUNT(*) FROM content"
-                ).fetchone()
+            with self._connect(immediate=True) as db:
+                totals = db.query_one(
+                    sql.format(
+                        "SELECT COALESCE(SUM(bytes),0),COUNT(*) FROM content"
+                    )
+                )
+                total, count = totals[0], totals[1]
                 if (
                     total + len(data) > self.max_bytes
                     or count >= self.max_records
@@ -240,10 +290,17 @@ class RetainedContentStore:
                         message="Context retention quota exhausted",
                     ).to_exception()
                 db.execute(
-                    "INSERT INTO"
-                    " content(ref,scope,bytes,digest,expires,ready,created)"
-                    " VALUES (?,?,?,?,?,0,?)",
-                    (ref, key, len(data), digest, expires, time.time()),
+                    sql.format(
+                        "INSERT INTO"
+                        " content(ref,scope,bytes,digest,expires,ready,created)"
+                        " VALUES ({},{},{},{},{},0,{})",
+                        ref,
+                        key,
+                        len(data),
+                        digest,
+                        expires,
+                        time.time(),
+                    )
                 )
 
         await asyncio.to_thread(reserve)
@@ -263,9 +320,12 @@ class RetainedContentStore:
             def publish():
                 with self._connect() as db:
                     updated = db.execute(
-                        "UPDATE content SET ready=1 WHERE ref=? AND ready=0",
-                        (ref,),
-                    ).rowcount
+                        sql.format(
+                            "UPDATE content SET ready=1 WHERE ref={} AND"
+                            " ready=0",
+                            ref,
+                        )
+                    )
                     if updated != 1:
                         raise Status(
                             code=StatusCode.ABORTED,
@@ -327,11 +387,13 @@ class RetainedContentStore:
 
         def lookup():
             with self._connect() as db:
-                return db.execute(
-                    "SELECT scope,expires,ready,digest FROM content WHERE"
-                    " ref=?",
-                    (ref,),
-                ).fetchone()
+                return db.query_optional(
+                    sql.format(
+                        "SELECT scope,expires,ready,digest FROM content WHERE"
+                        " ref={}",
+                        ref,
+                    )
+                )
 
         row = await asyncio.to_thread(lookup)
         if not row or row[0] != key or reference.get("owner") != self.owner:
@@ -387,11 +449,17 @@ class RetainedContentStore:
         def mark():
             with self._connect() as db:
                 db.execute(
-                    "UPDATE content SET ready=-1,expires=? WHERE ref=? AND NOT"
-                    " EXISTS(SELECT 1 FROM views WHERE ref=?) AND NOT"
-                    " EXISTS(SELECT 1 FROM operations WHERE ref=?) AND NOT"
-                    " EXISTS(SELECT 1 FROM links WHERE child=?)",
-                    (time.time(), reference, reference, reference, reference),
+                    sql.format(
+                        "UPDATE content SET ready=-1,expires={} WHERE ref={}"
+                        " AND NOT EXISTS(SELECT 1 FROM views WHERE ref={}) AND"
+                        " NOT EXISTS(SELECT 1 FROM operations WHERE ref={}) AND"
+                        " NOT EXISTS(SELECT 1 FROM links WHERE child={})",
+                        time.time(),
+                        reference,
+                        reference,
+                        reference,
+                        reference,
+                    )
                 )
 
         await asyncio.to_thread(mark)
@@ -451,13 +519,15 @@ class RetainedContentStore:
         ref = await self.retain(encoded, scope, mimetype="application/json")
 
         def commit():
-            with self._connect() as db:
-                db.execute("BEGIN IMMEDIATE")
-                op = db.execute(
-                    "SELECT digest,ref,revision,state,token,expires FROM"
-                    " operations WHERE scope=? AND operation=?",
-                    (key, operation_id),
-                ).fetchone()
+            with self._connect(immediate=True) as db:
+                op = db.query_optional(
+                    sql.format(
+                        "SELECT digest,ref,revision,state,token,expires FROM"
+                        " operations WHERE scope={} AND operation={}",
+                        key,
+                        operation_id,
+                    )
+                )
                 if op is not None:
                     if op[0] != source_digest:
                         raise Status(
@@ -468,11 +538,14 @@ class RetainedContentStore:
                             ),
                         ).to_exception()
                     if op[3] == "committed" and op[5] > time.time():
-                        existing = db.execute(
-                            "SELECT digest FROM content WHERE ref=? AND scope=?"
-                            " AND ready=1",
-                            (op[1], key),
-                        ).fetchone()
+                        existing = db.query_optional(
+                            sql.format(
+                                "SELECT digest FROM content WHERE ref={} AND"
+                                " scope={} AND ready=1",
+                                op[1],
+                                key,
+                            )
+                        )
                         if (
                             existing is None
                             or existing[0] != ref["source_digest"]
@@ -501,9 +574,9 @@ class RetainedContentStore:
                         code=StatusCode.ABORTED,
                         message="Context operation claim is unavailable",
                     ).to_exception()
-                head = db.execute(
-                    "SELECT revision FROM heads WHERE scope=?", (key,)
-                ).fetchone()
+                head = db.query_optional(
+                    sql.format("SELECT revision FROM heads WHERE scope={}", key)
+                )
                 current = head[0] if head else 0
                 if current != expected_revision:
                     raise Status(
@@ -511,26 +584,29 @@ class RetainedContentStore:
                         message="Context view revision conflict",
                     ).to_exception()
                 db.execute(
-                    "INSERT OR REPLACE INTO heads VALUES (?,?)",
-                    (key, current + 1),
+                    sql.format(
+                        "INSERT OR REPLACE INTO heads VALUES ({},{})",
+                        key,
+                        current + 1,
+                    )
                 )
                 db.execute(
-                    "INSERT OR REPLACE INTO views VALUES (?,?,?,?,?)",
-                    (
+                    sql.format(
+                        "INSERT OR REPLACE INTO views VALUES ({},{},{},{},{})",
                         key,
                         current + 1,
                         ref["reference"],
                         source_digest,
                         operation_id,
-                    ),
+                    )
                 )
                 if op is None:
                     db.execute(
-                        "INSERT INTO"
-                        " operations(scope,operation,digest,ref,revision,"
-                        "expires,state,token,expected_revision)"
-                        " VALUES (?,?,?,?,?,?,'committed','',?)",
-                        (
+                        sql.format(
+                            "INSERT INTO"
+                            " operations(scope,operation,digest,ref,revision,"
+                            "expires,state,token,expected_revision)"
+                            " VALUES ({},{},{},{},{},{},'committed','',{})",
                             key,
                             operation_id,
                             source_digest,
@@ -538,20 +614,20 @@ class RetainedContentStore:
                             current + 1,
                             ref["expires_at"],
                             current,
-                        ),
+                        )
                     )
                 else:
                     db.execute(
-                        "UPDATE operations SET"
-                        " ref=?,revision=?,state='committed',expires=? WHERE"
-                        " scope=? AND operation=?",
-                        (
+                        sql.format(
+                            "UPDATE operations SET"
+                            " ref={},revision={},state='committed',expires={}"
+                            " WHERE scope={} AND operation={}",
                             ref["reference"],
                             current + 1,
                             ref["expires_at"],
                             key,
                             operation_id,
-                        ),
+                        )
                     )
                 source = view.get("source")
                 if (
@@ -559,22 +635,31 @@ class RetainedContentStore:
                     and source.get("owner") == self.owner
                 ):
                     source_ref = source.get("reference")
-                    found = db.execute(
-                        "SELECT scope,ready FROM content WHERE ref=?",
-                        (source_ref,),
-                    ).fetchone()
+                    found = db.query_optional(
+                        sql.format(
+                            "SELECT scope,ready FROM content WHERE ref={}",
+                            source_ref,
+                        )
+                    )
                     if found is None or found[0] != key or found[1] != 1:
                         raise Status(
                             code=StatusCode.NOT_FOUND,
                             message="View source is unavailable in this scope",
                         ).to_exception()
                     db.execute(
-                        "INSERT OR IGNORE INTO links VALUES (?,?)",
-                        (ref["reference"], source_ref),
+                        sql.format(
+                            "INSERT OR IGNORE INTO links VALUES ({},{})",
+                            ref["reference"],
+                            source_ref,
+                        )
                     )
                     db.execute(
-                        "UPDATE content SET expires=MAX(expires,?) WHERE ref=?",
-                        (ref["expires_at"], source_ref),
+                        sql.format(
+                            "UPDATE content SET expires=MAX(expires,{}) WHERE"
+                            " ref={}",
+                            ref["expires_at"],
+                            source_ref,
+                        )
                     )
                 return {"revision": current + 1, "reference": ref["reference"]}
 
@@ -614,24 +699,31 @@ class RetainedContentStore:
         now = time.time()
 
         def select():
-            with self._connect() as db:
-                db.execute("BEGIN IMMEDIATE")
+            with self._connect(immediate=True) as db:
                 db.execute(
-                    "UPDATE operations SET state='expired',token=? WHERE"
-                    " expires<=? AND state='pending'",
-                    (uuid.uuid4().hex, now),
+                    sql.format(
+                        "UPDATE operations SET state='expired',token={} WHERE"
+                        " expires<={} AND state='pending'",
+                        uuid.uuid4().hex,
+                        now,
+                    )
                 )
                 refs = [
                     r[0]
-                    for r in db.execute(
-                        "SELECT ref FROM content WHERE expires<=? OR ready=-1"
-                        " OR (ready=0 AND created<=?)",
-                        (now, now - pending_grace_seconds),
+                    for r in db.query(
+                        sql.format(
+                            "SELECT ref FROM content WHERE expires<={} OR"
+                            " ready=-1 OR (ready=0 AND created<={})",
+                            now,
+                            now - pending_grace_seconds,
+                        )
                     )
                 ]
                 for ref in refs:
                     db.execute(
-                        "UPDATE content SET ready=-1 WHERE ref=?", (ref,)
+                        sql.format(
+                            "UPDATE content SET ready=-1 WHERE ref={}", ref
+                        )
                     )
                 return refs
 
@@ -640,22 +732,30 @@ class RetainedContentStore:
             await self.factory.open(ref).clear_data(0)
 
         def remove():
-            with self._connect() as db:
-                db.execute("BEGIN IMMEDIATE")
+            with self._connect(immediate=True) as db:
                 for ref in refs:
-                    db.execute("DELETE FROM views WHERE ref=?", (ref,))
                     db.execute(
-                        "DELETE FROM links WHERE parent=? OR child=?",
-                        (ref, ref),
+                        sql.format("DELETE FROM views WHERE ref={}", ref)
                     )
                     db.execute(
-                        "DELETE FROM content WHERE ref=? AND ready=-1", (ref,)
+                        sql.format(
+                            "DELETE FROM links WHERE parent={} OR child={}",
+                            ref,
+                            ref,
+                        )
+                    )
+                    db.execute(
+                        sql.format(
+                            "DELETE FROM content WHERE ref={} AND ready=-1", ref
+                        )
                     )
                 count = db.execute(
-                    "DELETE FROM operations WHERE expires<=? AND"
-                    " state!='pending'",
-                    (now - pending_grace_seconds,),
-                ).rowcount
+                    sql.format(
+                        "DELETE FROM operations WHERE expires<={} AND"
+                        " state!='pending'",
+                        now - pending_grace_seconds,
+                    )
+                )
                 return count
 
         return {
@@ -674,11 +774,13 @@ class RetainedContentStore:
 
         def lookup():
             with self._connect() as db:
-                return db.execute(
-                    "SELECT revision,ref,digest,operation FROM views WHERE"
-                    " scope=?",
-                    (key,),
-                ).fetchone()
+                return db.query_optional(
+                    sql.format(
+                        "SELECT revision,ref,digest,operation FROM views WHERE"
+                        " scope={}",
+                        key,
+                    )
+                )
 
         row = await asyncio.to_thread(lookup)
         if row is None:
@@ -699,13 +801,16 @@ class RetainedContentStore:
 
         def lookup():
             with self._connect() as db:
-                return db.execute(
-                    "SELECT"
-                    " digest,ref,revision,expires,state,token,"
-                    "expected_revision,evidence"
-                    " FROM operations WHERE scope=? AND operation=?",
-                    (key, operation_id),
-                ).fetchone()
+                return db.query_optional(
+                    sql.format(
+                        "SELECT"
+                        " digest,ref,revision,expires,state,token,"
+                        "expected_revision,evidence"
+                        " FROM operations WHERE scope={} AND operation={}",
+                        key,
+                        operation_id,
+                    )
+                )
 
         row = await asyncio.to_thread(lookup)
         if row is None:
@@ -754,13 +859,15 @@ class RetainedContentStore:
             ).to_exception()
 
         def claim():
-            with self._connect() as db:
-                db.execute("BEGIN IMMEDIATE")
-                row = db.execute(
-                    "SELECT digest,ref,revision,expires,state,token FROM"
-                    " operations WHERE scope=? AND operation=?",
-                    (key, operation_id),
-                ).fetchone()
+            with self._connect(immediate=True) as db:
+                row = db.query_optional(
+                    sql.format(
+                        "SELECT digest,ref,revision,expires,state,token FROM"
+                        " operations WHERE scope={} AND operation={}",
+                        key,
+                        operation_id,
+                    )
+                )
                 if row:
                     if row[0] != source_digest:
                         raise Status(
@@ -785,16 +892,18 @@ class RetainedContentStore:
                                 " before retry"
                             ),
                         ).to_exception()
-                head = db.execute(
-                    "SELECT revision FROM heads WHERE scope=?", (key,)
-                ).fetchone()
+                head = db.query_optional(
+                    sql.format("SELECT revision FROM heads WHERE scope={}", key)
+                )
                 if (head[0] if head else 0) != expected_revision:
                     raise Status(
                         code=StatusCode.ABORTED,
                         message="Context view revision conflict",
                     ).to_exception()
                 if (
-                    db.execute("SELECT COUNT(*) FROM operations").fetchone()[0]
+                    db.query_one(sql.format("SELECT COUNT(*) FROM operations"))[
+                        0
+                    ]
                     >= self.max_records
                     and row is None
                 ):
@@ -803,18 +912,18 @@ class RetainedContentStore:
                         message="Context operation quota exhausted",
                     ).to_exception()
                 db.execute(
-                    "INSERT OR REPLACE INTO"
-                    " operations(scope,operation,digest,expires,state,token,"
-                    "expected_revision)"
-                    " VALUES (?,?,?,?,'pending',?,?)",
-                    (
+                    sql.format(
+                        "INSERT OR REPLACE INTO"
+                        " operations(scope,operation,digest,expires,state,"
+                        "token,expected_revision)"
+                        " VALUES ({},{},{},{},'pending',{},{})",
                         key,
                         operation_id,
                         source_digest,
                         time.time() + self.ttl_seconds,
                         claim_token or uuid.uuid4().hex,
                         expected_revision,
-                    ),
+                    )
                 )
                 return None
 
@@ -862,13 +971,15 @@ class RetainedContentStore:
             ).to_exception()
 
         def reconcile():
-            with self._connect() as db:
-                db.execute("BEGIN IMMEDIATE")
-                row = db.execute(
-                    "SELECT state,token FROM operations WHERE scope=? AND"
-                    " operation=?",
-                    (key, operation_id),
-                ).fetchone()
+            with self._connect(immediate=True) as db:
+                row = db.query_optional(
+                    sql.format(
+                        "SELECT state,token FROM operations WHERE scope={} AND"
+                        " operation={}",
+                        key,
+                        operation_id,
+                    )
+                )
                 if row is None:
                     raise Status(
                         code=StatusCode.NOT_FOUND,
@@ -885,15 +996,15 @@ class RetainedContentStore:
                 if row[0] == "committed" or disposition == "inspect":
                     return
                 db.execute(
-                    "UPDATE operations SET state=?,token=?,evidence=? WHERE"
-                    " scope=? AND operation=?",
-                    (
+                    sql.format(
+                        "UPDATE operations SET state={},token={},evidence={}"
+                        " WHERE scope={} AND operation={}",
                         "released" if disposition == "retry" else "abandoned",
                         uuid.uuid4().hex,
                         evidence,
                         key,
                         operation_id,
-                    ),
+                    )
                 )
 
         await asyncio.to_thread(reconcile)

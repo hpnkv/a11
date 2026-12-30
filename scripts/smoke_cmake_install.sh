@@ -65,6 +65,27 @@ configure_consumer -B "${work}/core" -DA11_SMOKE_COMPONENTS=core \
   -DCMAKE_DISABLE_FIND_PACKAGE_LibDataChannel=TRUE
 cmake --build "${work}/core"
 ctest --test-dir "${work}/core" --output-on-failure
+configure_consumer -B "${work}/sql-sqlite" -DA11_SMOKE_COMPONENTS=sql_sqlite \
+  -DCMAKE_DISABLE_FIND_PACKAGE_Boost=TRUE \
+  -DCMAKE_DISABLE_FIND_PACKAGE_re2=TRUE \
+  -DCMAKE_DISABLE_FIND_PACKAGE_uvw=TRUE \
+  -DCMAKE_DISABLE_FIND_PACKAGE_OpenSSL=TRUE \
+  -DCMAKE_DISABLE_FIND_PACKAGE_CURL=TRUE \
+  -DCMAKE_DISABLE_FIND_PACKAGE_opentelemetry-cpp=TRUE \
+  -DCMAKE_DISABLE_FIND_PACKAGE_portaudio=TRUE \
+  -DCMAKE_DISABLE_FIND_PACKAGE_whisper=TRUE \
+  -DCMAKE_DISABLE_FIND_PACKAGE_LibDataChannel=TRUE
+cmake --build "${work}/sql-sqlite"
+ctest --test-dir "${work}/sql-sqlite" --output-on-failure
+configure_consumer -B "${work}/sql-postgres" -DA11_SMOKE_COMPONENTS=sql_postgres \
+  -DCMAKE_DISABLE_FIND_PACKAGE_re2=TRUE \
+  -DCMAKE_DISABLE_FIND_PACKAGE_CURL=TRUE \
+  -DCMAKE_DISABLE_FIND_PACKAGE_opentelemetry-cpp=TRUE \
+  -DCMAKE_DISABLE_FIND_PACKAGE_portaudio=TRUE \
+  -DCMAKE_DISABLE_FIND_PACKAGE_whisper=TRUE \
+  -DCMAKE_DISABLE_FIND_PACKAGE_LibDataChannel=TRUE
+cmake --build "${work}/sql-postgres"
+ctest --test-dir "${work}/sql-postgres" --output-on-failure
 if configure_consumer -B "${work}/missing" \
     -DA11_SMOKE_COMPONENTS=unavailable >"${work}/missing.log" 2>&1; then
   cat "${work}/missing.log"

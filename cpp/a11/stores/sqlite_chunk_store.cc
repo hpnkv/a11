@@ -15,6 +15,7 @@
 #include "a11/stores/sqlite_chunk_store.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -35,12 +36,13 @@
 #include <absl/strings/str_cat.h>
 #include <absl/time/clock.h>
 #include <absl/time/time.h>
-#include <sqlite3.h>
 
 #include "a11/concurrency/executor.h"
 #include "a11/concurrency/future.h"
 #include "a11/data/msgpack.h"
 #include "a11/data/types.h"
+#include "a11/sql/sql.h"
+#include "a11/sql/sqlite.h"
 #include "a11/stores/internal/chunk_store_common.h"
 #include "a11/stores/internal/sqlite_database.h"
 #include "a11/utf8.h"
@@ -74,75 +76,16 @@ constexpr std::int64_t kMaxSqliteInteger =
     std::numeric_limits<std::int64_t>::max();
 
 /** Every fragment column, in the order the row decoder expects. */
-constexpr std::string_view kFragmentColumns =
+constexpr a11::sql::FixedString kFragmentColumnsLiteral =
     "seq, arrival_order, tombstone, storage, timestamp, timestamp_explicit, "
     "mimetype, data, ref, metadata, node_ref_id, node_ref_offset, "
     "node_ref_length";
 
-absl::Status StepDone(sqlite3_stmt* statement, std::string_view what) {
-  const int code = sqlite3_step(statement);
-  absl::Status status;
-  if (code != SQLITE_DONE) {
-    sqlite3* handle = sqlite3_db_handle(statement);
-    status = absl::InternalError(absl::StrCat(
-        what, ": ", sqlite3_errmsg(handle), " (sqlite ", code, ")"));
-  }
-  sqlite3_reset(statement);
-  sqlite3_clear_bindings(statement);
-  return status;
-}
+constexpr a11::sql::TrustedSql kFragmentColumns =
+    a11::sql::TrustedSql::From<kFragmentColumnsLiteral>();
 
-absl::Status BindStatus(sqlite3_stmt* statement, int code) {
-  if (code == SQLITE_OK) {
-    return absl::OkStatus();
-  }
-  if (code == SQLITE_TOOBIG) {
-    return absl::OutOfRangeError("SQLite value exceeds the configured limit");
-  }
-  return absl::InternalError(sqlite3_errmsg(sqlite3_db_handle(statement)));
-}
-
-// Callers ensure `value` outlives `sqlite3_step` and every cached statement is
-// cleared via `sqlite3_clear_bindings` in `StepDone`, `Prepare`, and
-// `SqliteConnection::ResetAll`.
-absl::Status BindText(sqlite3_stmt* statement, int index,
-                      std::string_view value) {
-  return BindStatus(
-      statement,
-      sqlite3_bind_text64(statement, index, value.empty() ? "" : value.data(),
-                          static_cast<sqlite3_uint64>(value.size()),
-                          SQLITE_STATIC, SQLITE_UTF8));
-}
-
-absl::Status BindBlob(sqlite3_stmt* statement, int index,
-                      std::string_view value) {
-  return BindStatus(
-      statement, sqlite3_bind_blob64(
-                     statement, index, value.empty() ? "" : value.data(),
-                     static_cast<sqlite3_uint64>(value.size()), SQLITE_STATIC));
-}
-
-std::string ColumnText(sqlite3_stmt* statement, int index) {
-  const auto* text = sqlite3_column_text(statement, index);
-  if (text == nullptr) {
-    return {};
-  }
-  return {reinterpret_cast<const char*>(text),
-          static_cast<size_t>(sqlite3_column_bytes(statement, index))};
-}
-
-std::string ColumnBlob(sqlite3_stmt* statement, int index) {
-  const void* blob = sqlite3_column_blob(statement, index);
-  if (blob == nullptr) {
-    return {};
-  }
-  return {static_cast<const char*>(blob),
-          static_cast<size_t>(sqlite3_column_bytes(statement, index))};
-}
-
-bool ColumnIsNull(sqlite3_stmt* statement, int index) {
-  return sqlite3_column_type(statement, index) == SQLITE_NULL;
-}
+constexpr a11::sql::TrustedSql kSelectFragmentColumns =
+    a11::sql::ConcatTrusted<"SELECT ", kFragmentColumnsLiteral>();
 
 /**
  * Read the node row. A missing row is not an error: it means "no writes yet".
@@ -150,57 +93,54 @@ bool ColumnIsNull(sqlite3_stmt* statement, int index) {
 absl::StatusOr<SqliteNodeState> LoadNodeState(SqliteConnection& connection,
                                               std::string_view node_id) {
   ABSL_ASSIGN_OR_RETURN(
-      sqlite3_stmt * statement,
-      connection.Prepare(
+      const a11::sql::Query query,
+      a11::sql::Format(
           "SELECT owner_id, closed, status, final_seq, next_cursor, put_count, "
           "size, data_bytes, max_seq, revision, created_at, updated_at "
-          "FROM nodes WHERE id = ?1"));
-  ABSL_RETURN_IF_ERROR(BindText(statement, 1, node_id));
+          "FROM nodes WHERE id = {}",
+          node_id));
 
   SqliteNodeState state;
-  const int code = sqlite3_step(statement);
-  if (code == SQLITE_DONE) {
-    return state;  // exists == false.
-  }
-  if (code != SQLITE_ROW) {
-    sqlite3* handle = sqlite3_db_handle(statement);
-    return absl::InternalError(
-        absl::StrCat("Cannot read node row: ", sqlite3_errmsg(handle)));
-  }
-  state.exists = true;
-  state.owner_id = ColumnText(statement, 0);
-  state.closed = sqlite3_column_int(statement, 1) != 0;
-  if (!ColumnIsNull(statement, 2)) {
-    const std::string packed = ColumnBlob(statement, 2);
-    absl::StatusOr<absl::Status> unpacked = data::UnpackStatus(packed);
-    if (!unpacked.ok()) {
-      return absl::DataLossError(
-          absl::StrCat("Chunk store terminal status is unreadable: ",
-                       unpacked.status().message()));
-    }
-    state.status = *std::move(unpacked);
-  } else if (state.closed) {
-    state.status = absl::OkStatus();
-  }
-  if (!ColumnIsNull(statement, 3)) {
-    state.final_seq =
-        static_cast<std::uint32_t>(sqlite3_column_int64(statement, 3));
-  }
-  state.next_cursor =
-      static_cast<std::uint64_t>(sqlite3_column_int64(statement, 4));
-  state.put_count =
-      static_cast<std::uint64_t>(sqlite3_column_int64(statement, 5));
-  state.size = static_cast<size_t>(sqlite3_column_int64(statement, 6));
-  state.data_bytes =
-      static_cast<std::uint64_t>(sqlite3_column_int64(statement, 7));
-  if (!ColumnIsNull(statement, 8)) {
-    state.max_seq =
-        static_cast<std::uint32_t>(sqlite3_column_int64(statement, 8));
-  }
-  state.revision =
-      static_cast<std::uint64_t>(sqlite3_column_int64(statement, 9));
-  state.created_at = absl::FromUnixMicros(sqlite3_column_int64(statement, 10));
-  state.updated_at = absl::FromUnixMicros(sqlite3_column_int64(statement, 11));
+  ABSL_RETURN_IF_ERROR(connection.sql().QueryRows(
+      query, [&state](const a11::sql::RowView& row) -> absl::Status {
+        state.exists = true;
+        ABSL_ASSIGN_OR_RETURN(std::optional<std::string> owner_id,
+                              row.Get<std::optional<std::string>>(0));
+        state.owner_id = std::move(owner_id).value_or(std::string{});
+        ABSL_ASSIGN_OR_RETURN(const std::int64_t closed,
+                              row.Get<std::int64_t>(1));
+        state.closed = closed != 0;
+        if (!row.IsNull(2)) {
+          ABSL_ASSIGN_OR_RETURN(const a11::sql::BorrowedBlob packed,
+                                row.Get<a11::sql::BorrowedBlob>(2));
+          absl::StatusOr<absl::Status> unpacked =
+              data::UnpackStatus(packed.as_string_view());
+          if (!unpacked.ok()) {
+            return absl::DataLossError(
+                absl::StrCat("Chunk store terminal status is unreadable: ",
+                             unpacked.status().message()));
+          }
+          state.status = *std::move(unpacked);
+        } else if (state.closed) {
+          state.status = absl::OkStatus();
+        }
+        ABSL_ASSIGN_OR_RETURN(state.final_seq,
+                              row.Get<std::optional<std::uint32_t>>(3));
+        ABSL_ASSIGN_OR_RETURN(state.next_cursor, row.Get<std::uint64_t>(4));
+        ABSL_ASSIGN_OR_RETURN(state.put_count, row.Get<std::uint64_t>(5));
+        ABSL_ASSIGN_OR_RETURN(state.size, row.Get<size_t>(6));
+        ABSL_ASSIGN_OR_RETURN(state.data_bytes, row.Get<std::uint64_t>(7));
+        ABSL_ASSIGN_OR_RETURN(state.max_seq,
+                              row.Get<std::optional<std::uint32_t>>(8));
+        ABSL_ASSIGN_OR_RETURN(state.revision, row.Get<std::uint64_t>(9));
+        ABSL_ASSIGN_OR_RETURN(const a11::sql::UnixMicros created_at,
+                              row.Get<a11::sql::UnixMicros>(10));
+        ABSL_ASSIGN_OR_RETURN(const a11::sql::UnixMicros updated_at,
+                              row.Get<a11::sql::UnixMicros>(11));
+        state.created_at = created_at.value;
+        state.updated_at = updated_at.value;
+        return a11::sql::StopStreaming();
+      }));
   return state;
 }
 
@@ -220,32 +160,49 @@ struct FragmentRow {
   std::optional<std::uint64_t> node_ref_length;
 };
 
-FragmentRow ReadFragmentRow(sqlite3_stmt* statement) {
+absl::StatusOr<FragmentRow> ReadFragmentRow(const a11::sql::RowView& view,
+                                            size_t offset = 0) {
   FragmentRow row;
-  row.seq = static_cast<std::uint32_t>(sqlite3_column_int64(statement, 0));
-  row.arrival_order =
-      static_cast<std::uint64_t>(sqlite3_column_int64(statement, 1));
-  row.tombstone = sqlite3_column_int(statement, 2) != 0;
-  row.storage = sqlite3_column_int(statement, 3);
+  ABSL_ASSIGN_OR_RETURN(row.seq, view.Get<std::uint32_t>(offset + 0));
+  ABSL_ASSIGN_OR_RETURN(row.arrival_order,
+                        view.Get<std::uint64_t>(offset + 1));
+  ABSL_ASSIGN_OR_RETURN(const std::int64_t tombstone,
+                        view.Get<std::int64_t>(offset + 2));
+  row.tombstone = tombstone != 0;
+  ABSL_ASSIGN_OR_RETURN(row.storage, view.Get<int>(offset + 3));
   // The timestamp column is always populated so it can be indexed; only report
   // it back when the source metadata actually carried one.
-  if (sqlite3_column_int(statement, 5) != 0) {
-    row.timestamp = absl::FromUnixMicros(sqlite3_column_int64(statement, 4));
+  ABSL_ASSIGN_OR_RETURN(const std::int64_t timestamp_explicit,
+                        view.Get<std::int64_t>(offset + 5));
+  if (timestamp_explicit != 0) {
+    ABSL_ASSIGN_OR_RETURN(const a11::sql::UnixMicros timestamp,
+                          view.Get<a11::sql::UnixMicros>(offset + 4));
+    row.timestamp = timestamp.value;
   }
-  row.mimetype = ColumnText(statement, 6);
-  row.data = ColumnBlob(statement, 7);
-  row.ref = ColumnText(statement, 8);
-  if (!ColumnIsNull(statement, 9)) {
-    row.metadata = ColumnBlob(statement, 9);
+  ABSL_ASSIGN_OR_RETURN(std::optional<std::string> mimetype,
+                        view.Get<std::optional<std::string>>(offset + 6));
+  row.mimetype = std::move(mimetype).value_or(std::string{});
+  if (!view.IsNull(offset + 7)) {
+    ABSL_ASSIGN_OR_RETURN(const a11::sql::BorrowedBlob data_blob,
+                          view.Get<a11::sql::BorrowedBlob>(offset + 7));
+    const std::string_view sv = data_blob.as_string_view();
+    row.data.assign(sv.data(), sv.size());
   }
-  if (!ColumnIsNull(statement, 10)) {
-    row.node_ref_id = ColumnText(statement, 10);
-    row.node_ref_offset =
-        static_cast<std::uint32_t>(sqlite3_column_int64(statement, 11));
-    if (!ColumnIsNull(statement, 12)) {
-      row.node_ref_length =
-          static_cast<std::uint64_t>(sqlite3_column_int64(statement, 12));
-    }
+  ABSL_ASSIGN_OR_RETURN(std::optional<std::string> ref,
+                        view.Get<std::optional<std::string>>(offset + 8));
+  row.ref = std::move(ref).value_or(std::string{});
+  if (!view.IsNull(offset + 9)) {
+    ABSL_ASSIGN_OR_RETURN(const a11::sql::BorrowedBlob meta_blob,
+                          view.Get<a11::sql::BorrowedBlob>(offset + 9));
+    const std::string_view sv = meta_blob.as_string_view();
+    row.metadata.emplace(sv.data(), sv.size());
+  }
+  if (!view.IsNull(offset + 10)) {
+    ABSL_ASSIGN_OR_RETURN(row.node_ref_id, view.Get<std::string>(offset + 10));
+    ABSL_ASSIGN_OR_RETURN(row.node_ref_offset,
+                          view.Get<std::uint32_t>(offset + 11));
+    ABSL_ASSIGN_OR_RETURN(row.node_ref_length,
+                          view.Get<std::optional<std::uint64_t>>(offset + 12));
   }
   return row;
 }
@@ -315,7 +272,7 @@ struct EncodedFragment {
   std::int64_t timestamp_micros = 0;
   bool timestamp_explicit = false;
   std::optional<std::string> mimetype;
-  std::string data;
+  std::shared_ptr<const std::string> data;
   std::string ref;
   std::optional<std::string> metadata;
   std::optional<std::string> node_ref_id;
@@ -337,7 +294,8 @@ absl::StatusOr<EncodedFragment> EncodeFragment(
 
   if (const auto* node_ref = std::get_if<data::NodeRef>(&fragment.data)) {
     // Keep the full reference in the payload; separate columns index referrers.
-    ABSL_ASSIGN_OR_RETURN(encoded.data, node_ref->ToMsgpack());
+    ABSL_ASSIGN_OR_RETURN(std::string packed, node_ref->ToMsgpack());
+    encoded.data = std::make_shared<const std::string>(std::move(packed));
     encoded.storage = kStorageNodeRef;
     encoded.node_ref_id = node_ref->id;
     encoded.node_ref_offset = node_ref->offset;
@@ -370,96 +328,119 @@ absl::StatusOr<EncodedFragment> EncodeFragment(
     encoded.owned_blob = name;
   } else {
     encoded.storage = kStorageInline;
-    encoded.data = chunk.data;
+    encoded.data = std::make_shared<const std::string>(chunk.data);
   }
   return encoded;
 }
 
-absl::Status InsertFragment(SqliteConnection& connection,
-                            std::string_view node_id,
-                            const EncodedFragment& encoded, absl::Time now) {
+absl::StatusOr<std::unique_ptr<a11::sql::PreparedStatement>>
+PrepareInsertFragment(SqliteConnection& connection) {
   ABSL_ASSIGN_OR_RETURN(
-      sqlite3_stmt * statement,
-      connection.Prepare(
+      const a11::sql::Query tmpl,
+      a11::sql::Format(
           "INSERT INTO fragments (node_id, seq, arrival_order, final_marker, "
           "tombstone, storage, created_at, timestamp, timestamp_explicit, "
           "mimetype, data, ref, metadata, node_ref_id, node_ref_offset, "
-          "node_ref_length) VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?8, ?9, "
-          "?10, ?11, ?12, ?13, ?14, ?15)"));
-  ABSL_RETURN_IF_ERROR(BindText(statement, 1, node_id));
-  sqlite3_bind_int64(statement, 2, static_cast<std::int64_t>(encoded.seq));
-  sqlite3_bind_int64(statement, 3,
-                     static_cast<std::int64_t>(encoded.arrival_order));
-  sqlite3_bind_int(statement, 4, encoded.final_marker ? 1 : 0);
-  sqlite3_bind_int(statement, 5, encoded.storage);
-  sqlite3_bind_int64(statement, 6, absl::ToUnixMicros(now));
-  sqlite3_bind_int64(statement, 7, encoded.timestamp_micros);
-  sqlite3_bind_int(statement, 8, encoded.timestamp_explicit ? 1 : 0);
-  if (encoded.mimetype.has_value()) {
-    ABSL_RETURN_IF_ERROR(BindText(statement, 9, *encoded.mimetype));
-  } else {
-    sqlite3_bind_null(statement, 9);
-  }
+          "node_ref_length) VALUES ({}, {}, {}, {}, 0, {}, {}, {}, {}, {}, "
+          "{}, {}, {}, {}, {}, {})",
+          std::string_view{}, std::int64_t{0}, std::int64_t{0}, std::int64_t{0},
+          std::int64_t{0}, std::int64_t{0}, std::int64_t{0}, std::int64_t{0},
+          std::nullopt, std::nullopt, std::string_view{}, std::nullopt,
+          std::nullopt, std::nullopt, std::nullopt));
+  return connection.sql().Prepare(tmpl);
+}
+
+absl::Status InsertFragment(a11::sql::PreparedStatement& statement,
+                            std::string_view node_id,
+                            const EncodedFragment& encoded, absl::Time now) {
+  a11::sql::SqlValue data_value = a11::sql::SqlValue::Null();
   if (encoded.storage == kStorageInline || encoded.storage == kStorageNodeRef) {
-    ABSL_RETURN_IF_ERROR(BindBlob(statement, 10, encoded.data));
-  } else {
-    sqlite3_bind_null(statement, 10);
+    data_value = encoded.data != nullptr
+                     ? a11::sql::SqlValue::SharedBlob(encoded.data)
+                     : a11::sql::SqlValue::Blob(std::string{});
   }
-  ABSL_RETURN_IF_ERROR(BindText(statement, 11, encoded.ref));
-  if (encoded.metadata.has_value()) {
-    ABSL_RETURN_IF_ERROR(BindBlob(statement, 12, *encoded.metadata));
-  } else {
-    sqlite3_bind_null(statement, 12);
-  }
-  if (encoded.node_ref_id.has_value()) {
-    ABSL_RETURN_IF_ERROR(BindText(statement, 13, *encoded.node_ref_id));
-    sqlite3_bind_int64(statement, 14,
-                       static_cast<std::int64_t>(encoded.node_ref_offset));
-    if (encoded.node_ref_length.has_value()) {
-      sqlite3_bind_int64(statement, 15,
-                         static_cast<std::int64_t>(*encoded.node_ref_length));
-    } else {
-      sqlite3_bind_null(statement, 15);
+  a11::sql::SqlValue node_ref_length_value = a11::sql::SqlValue::Null();
+  if (encoded.node_ref_id.has_value() && encoded.node_ref_length.has_value()) {
+    if (*encoded.node_ref_length >
+        static_cast<std::uint64_t>(kMaxSqliteInteger)) {
+      return absl::OutOfRangeError(
+          "Node reference length exceeds SQLite integer range");
     }
-  } else {
-    sqlite3_bind_null(statement, 13);
-    sqlite3_bind_null(statement, 14);
-    sqlite3_bind_null(statement, 15);
+    node_ref_length_value = a11::sql::SqlValue::Int64(
+        static_cast<std::int64_t>(*encoded.node_ref_length));
   }
-  return StepDone(statement, "Cannot insert fragment");
+
+  const std::array<a11::sql::SqlValue, 15> params = {
+      a11::sql::SqlValue::Text(std::string(node_id)),
+      a11::sql::SqlValue::Int64(static_cast<std::int64_t>(encoded.seq)),
+      a11::sql::SqlValue::Int64(
+          static_cast<std::int64_t>(encoded.arrival_order)),
+      a11::sql::SqlValue::Int64(encoded.final_marker ? 1 : 0),
+      a11::sql::SqlValue::Int64(encoded.storage),
+      a11::sql::SqlValue::TimestampMicros(absl::ToUnixMicros(now)),
+      a11::sql::SqlValue::TimestampMicros(encoded.timestamp_micros),
+      a11::sql::SqlValue::Int64(encoded.timestamp_explicit ? 1 : 0),
+      encoded.mimetype.has_value() ? a11::sql::SqlValue::Text(*encoded.mimetype)
+                                   : a11::sql::SqlValue::Null(),
+      std::move(data_value),
+      a11::sql::SqlValue::Text(encoded.ref),
+      encoded.metadata.has_value() ? a11::sql::SqlValue::Blob(*encoded.metadata)
+                                   : a11::sql::SqlValue::Null(),
+      encoded.node_ref_id.has_value()
+          ? a11::sql::SqlValue::Text(*encoded.node_ref_id)
+          : a11::sql::SqlValue::Null(),
+      encoded.node_ref_id.has_value()
+          ? a11::sql::SqlValue::Int64(
+                static_cast<std::int64_t>(encoded.node_ref_offset))
+          : a11::sql::SqlValue::Null(),
+      std::move(node_ref_length_value),
+  };
+  return statement.Execute(params).status();
 }
 
 /** Create the node row on first write, or refresh `updated_at`. */
 absl::Status EnsureNodeRow(SqliteConnection& connection,
                            std::string_view node_id, std::string_view owner_id,
                            absl::Time now) {
+  const std::optional<std::string_view> owner =
+      owner_id.empty() ? std::nullopt
+                       : std::optional<std::string_view>(owner_id);
+  const a11::sql::UnixMicros now_micros(now);
   ABSL_ASSIGN_OR_RETURN(
-      sqlite3_stmt * statement,
-      connection.Prepare(
+      const a11::sql::Query query,
+      a11::sql::Format(
           "INSERT INTO nodes (id, owner_id, created_at, updated_at) "
-          "VALUES (?1, ?2, ?3, ?3) "
-          "ON CONFLICT(id) DO UPDATE SET updated_at = ?3"));
-  ABSL_RETURN_IF_ERROR(BindText(statement, 1, node_id));
-  if (owner_id.empty()) {
-    sqlite3_bind_null(statement, 2);
-  } else {
-    ABSL_RETURN_IF_ERROR(BindText(statement, 2, owner_id));
-  }
-  sqlite3_bind_int64(statement, 3, absl::ToUnixMicros(now));
-  return StepDone(statement, "Cannot create node row");
+          "VALUES ({}, {}, {}, {}) "
+          "ON CONFLICT(id) DO UPDATE SET updated_at = excluded.updated_at",
+          node_id, owner, now_micros, now_micros));
+  return connection.sql().Execute(query).status();
+}
+
+absl::StatusOr<std::unique_ptr<a11::sql::PreparedStatement>>
+PrepareFragmentExists(SqliteConnection& connection) {
+  ABSL_ASSIGN_OR_RETURN(
+      const a11::sql::Query tmpl,
+      a11::sql::Format(
+          "SELECT 1 FROM fragments WHERE node_id = {} AND seq = {}",
+          std::string_view{}, std::int64_t{0}));
+  return connection.sql().Prepare(tmpl);
 }
 
 /** True when the node already holds a fragment at @p seq. */
-absl::StatusOr<bool> FragmentExists(SqliteConnection& connection,
+absl::StatusOr<bool> FragmentExists(a11::sql::PreparedStatement& statement,
                                     std::string_view node_id,
                                     std::uint32_t seq) {
-  ABSL_ASSIGN_OR_RETURN(
-      sqlite3_stmt * statement,
-      connection.Prepare(
-          "SELECT 1 FROM fragments WHERE node_id = ?1 AND seq = ?2"));
-  ABSL_RETURN_IF_ERROR(BindText(statement, 1, node_id));
-  sqlite3_bind_int64(statement, 2, static_cast<std::int64_t>(seq));
-  return sqlite3_step(statement) == SQLITE_ROW;
+  bool exists = false;
+  const std::array<a11::sql::SqlValue, 2> params = {
+      a11::sql::SqlValue::Text(std::string(node_id)),
+      a11::sql::SqlValue::Int64(static_cast<std::int64_t>(seq)),
+  };
+  ABSL_RETURN_IF_ERROR(statement.QueryRows(
+      params, [&exists](const a11::sql::RowView&) -> absl::Status {
+        exists = true;
+        return a11::sql::StopStreaming();
+      }));
+  return exists;
 }
 
 std::string HomeDirectory() {
@@ -743,31 +724,24 @@ a11::Future<data::NodeFragment> SQLiteChunkStore::Read(ReadKind kind,
                                       LoadNodeState(connection, node_id));
 
                 std::optional<FragmentRow> row;
-                if (kind == ReadKind::kSequence) {
-                  ABSL_ASSIGN_OR_RETURN(
-                      sqlite3_stmt * statement,
-                      connection.Prepare(absl::StrCat(
-                          "SELECT ", kFragmentColumns,
-                          " FROM fragments WHERE node_id = ?1 AND seq = ?2")));
-                  ABSL_RETURN_IF_ERROR(BindText(statement, 1, node_id));
-                  sqlite3_bind_int64(statement, 2,
-                                     static_cast<std::int64_t>(value));
-                  if (sqlite3_step(statement) == SQLITE_ROW) {
-                    row = ReadFragmentRow(statement);
-                  }
-                } else {
-                  ABSL_ASSIGN_OR_RETURN(
-                      sqlite3_stmt * statement,
-                      connection.Prepare(
-                          absl::StrCat("SELECT ", kFragmentColumns,
-                                       " FROM fragments WHERE node_id = ?1 AND "
-                                       "arrival_order = ?2")));
-                  ABSL_RETURN_IF_ERROR(BindText(statement, 1, node_id));
-                  sqlite3_bind_int64(statement, 2,
-                                     static_cast<std::int64_t>(value));
-                  if (sqlite3_step(statement) == SQLITE_ROW) {
-                    row = ReadFragmentRow(statement);
-                  }
+                if (value <= static_cast<std::uint64_t>(kMaxSqliteInteger)) {
+                  absl::StatusOr<a11::sql::Query> query =
+                      kind == ReadKind::kSequence
+                          ? a11::sql::Format(
+                                "{:sql} FROM fragments WHERE node_id = {} "
+                                "AND seq = {}",
+                                kSelectFragmentColumns, node_id, value)
+                          : a11::sql::Format(
+                                "{:sql} FROM fragments WHERE node_id = {} "
+                                "AND arrival_order = {}",
+                                kSelectFragmentColumns, node_id, value);
+                  ABSL_RETURN_IF_ERROR(query.status());
+                  ABSL_RETURN_IF_ERROR(connection.sql().QueryRows(
+                      *query,
+                      [&row](const a11::sql::RowView& view) -> absl::Status {
+                        ABSL_ASSIGN_OR_RETURN(row, ReadFragmentRow(view));
+                        return a11::sql::StopStreaming();
+                      }));
                 }
 
                 if (row.has_value()) {
@@ -830,6 +804,16 @@ SQLiteChunkStore::Next(absl::Time deadline, size_t limit) {
                 std::uint64_t cursor = state.next_cursor;
                 const std::uint64_t started_at = cursor;
 
+                ABSL_ASSIGN_OR_RETURN(
+                    const a11::sql::Query select_tmpl,
+                    a11::sql::Format(
+                        "{:sql} FROM fragments WHERE node_id = {} AND seq = {}",
+                        kSelectFragmentColumns, std::string_view{},
+                        std::int64_t{0}));
+                ABSL_ASSIGN_OR_RETURN(
+                    std::unique_ptr<a11::sql::PreparedStatement> select_stmt,
+                    connection.sql().Prepare(select_tmpl));
+
                 while (true) {
                   if (cursor > kMaxSeq) {
                     fragments.emplace_back(std::nullopt);
@@ -851,20 +835,19 @@ SQLiteChunkStore::Next(absl::Time deadline, size_t limit) {
                   }
 
                   const auto expected = static_cast<std::uint32_t>(cursor);
-                  ABSL_ASSIGN_OR_RETURN(
-                      sqlite3_stmt * statement,
-                      connection.Prepare(absl::StrCat(
-                          "SELECT ", kFragmentColumns,
-                          " FROM fragments WHERE node_id = ?1 AND seq = ?2")));
-                  ABSL_RETURN_IF_ERROR(BindText(statement, 1, node_id));
-                  sqlite3_bind_int64(statement, 2,
-                                     static_cast<std::int64_t>(expected));
-                  const bool present = sqlite3_step(statement) == SQLITE_ROW;
                   std::optional<FragmentRow> row;
-                  if (present) {
-                    row = ReadFragmentRow(statement);
-                  }
-                  sqlite3_reset(statement);
+                  const std::array<a11::sql::SqlValue, 2> params = {
+                      a11::sql::SqlValue::Text(node_id),
+                      a11::sql::SqlValue::Int64(
+                          static_cast<std::int64_t>(expected)),
+                  };
+                  ABSL_RETURN_IF_ERROR(select_stmt->QueryRows(
+                      params,
+                      [&row](const a11::sql::RowView& view) -> absl::Status {
+                        ABSL_ASSIGN_OR_RETURN(row, ReadFragmentRow(view));
+                        return a11::sql::StopStreaming();
+                      }));
+                  const bool present = row.has_value();
 
                   if (!present && state.closed) {
                     if (state.status.has_value() && !state.status->ok()) {
@@ -896,17 +879,13 @@ SQLiteChunkStore::Next(absl::Time deadline, size_t limit) {
 
                 if (cursor != started_at) {
                   ABSL_ASSIGN_OR_RETURN(
-                      sqlite3_stmt * update,
-                      connection.Prepare(
-                          "UPDATE nodes SET next_cursor = ?2, updated_at = ?3 "
-                          "WHERE id = ?1"));
-                  ABSL_RETURN_IF_ERROR(BindText(update, 1, node_id));
-                  sqlite3_bind_int64(update, 2,
-                                     static_cast<std::int64_t>(cursor));
-                  sqlite3_bind_int64(update, 3,
-                                     absl::ToUnixMicros(absl::Now()));
+                      const a11::sql::Query update,
+                      a11::sql::Format(
+                          "UPDATE nodes SET next_cursor = {}, updated_at = {} "
+                          "WHERE id = {}",
+                          cursor, a11::sql::UnixMicros(absl::Now()), node_id));
                   ABSL_RETURN_IF_ERROR(
-                      StepDone(update, "Cannot advance Next() cursor"));
+                      connection.sql().Execute(update).status());
                 }
                 // Advancing the cursor publishes no new data, so nobody is
                 // woken: an empty list means no notification.
@@ -1022,6 +1001,10 @@ a11::Future<std::vector<std::uint32_t>> SQLiteChunkStore::PutMany(
                 return std::vector<std::string>{};
               }
 
+              ABSL_ASSIGN_OR_RETURN(
+                  std::unique_ptr<a11::sql::PreparedStatement> exists_stmt,
+                  PrepareFragmentExists(connection));
+
               assigned.reserve(fragments.size());
               if (all_explicit) {
                 for (const data::NodeFragment& fragment : fragments) {
@@ -1035,7 +1018,7 @@ a11::Future<std::vector<std::uint32_t>> SQLiteChunkStore::PutMany(
                   while (candidate <= kMaxSeq) {
                     ABSL_ASSIGN_OR_RETURN(
                         const bool taken,
-                        FragmentExists(connection, node_id,
+                        FragmentExists(*exists_stmt, node_id,
                                        static_cast<std::uint32_t>(candidate)));
                     if (!taken) {
                       break;
@@ -1050,8 +1033,9 @@ a11::Future<std::vector<std::uint32_t>> SQLiteChunkStore::PutMany(
                 }
               }
               for (const std::uint32_t seq : assigned) {
-                ABSL_ASSIGN_OR_RETURN(const bool taken,
-                                      FragmentExists(connection, node_id, seq));
+                ABSL_ASSIGN_OR_RETURN(
+                    const bool taken,
+                    FragmentExists(*exists_stmt, node_id, seq));
                 if (taken) {
                   return absl::AlreadyExistsError(absl::StrCat(
                       "A fragment with seq ", seq, " already exists"));
@@ -1107,9 +1091,12 @@ a11::Future<std::vector<std::uint32_t>> SQLiteChunkStore::PutMany(
 
               ABSL_RETURN_IF_ERROR(
                   EnsureNodeRow(connection, node_id, options.owner_id, now));
+              ABSL_ASSIGN_OR_RETURN(
+                  std::unique_ptr<a11::sql::PreparedStatement> insert_stmt,
+                  PrepareInsertFragment(connection));
               for (const EncodedFragment& row : encoded) {
                 ABSL_RETURN_IF_ERROR(
-                    InsertFragment(connection, node_id, row, now));
+                    InsertFragment(*insert_stmt, node_id, row, now));
               }
 
               const std::uint32_t highest =
@@ -1118,32 +1105,16 @@ a11::Future<std::vector<std::uint32_t>> SQLiteChunkStore::PutMany(
                   state.max_seq.has_value() ? std::max(*state.max_seq, highest)
                                             : highest;
               ABSL_ASSIGN_OR_RETURN(
-                  sqlite3_stmt * update,
-                  connection.Prepare(
-                      "UPDATE nodes SET put_count = ?2, size = ?3, "
-                      "data_bytes = ?4, max_seq = ?5, final_seq = ?6, "
-                      "revision = revision + 1, updated_at = ?7 "
-                      "WHERE id = ?1"));
-              ABSL_RETURN_IF_ERROR(BindText(update, 1, node_id));
-              sqlite3_bind_int64(update, 2,
-                                 static_cast<std::int64_t>(state.put_count +
-                                                           fragments.size()));
-              sqlite3_bind_int64(
-                  update, 3,
-                  static_cast<std::int64_t>(state.size + fragments.size()));
-              sqlite3_bind_int64(
-                  update, 4,
-                  static_cast<std::int64_t>(state.data_bytes + added_bytes));
-              sqlite3_bind_int64(update, 5, static_cast<std::int64_t>(new_max));
-              if (pending_final.has_value()) {
-                sqlite3_bind_int64(update, 6,
-                                   static_cast<std::int64_t>(*pending_final));
-              } else {
-                sqlite3_bind_null(update, 6);
-              }
-              sqlite3_bind_int64(update, 7, absl::ToUnixMicros(now));
-              ABSL_RETURN_IF_ERROR(
-                  StepDone(update, "Cannot update node counters"));
+                  const a11::sql::Query update,
+                  a11::sql::Format(
+                      "UPDATE nodes SET put_count = {}, size = {}, "
+                      "data_bytes = {}, max_seq = {}, final_seq = {}, "
+                      "revision = revision + 1, updated_at = {} WHERE id = {}",
+                      state.put_count + fragments.size(),
+                      state.size + fragments.size(),
+                      state.data_bytes + added_bytes, new_max, pending_final,
+                      a11::sql::UnixMicros(now), node_id));
+              ABSL_RETURN_IF_ERROR(connection.sql().Execute(update).status());
 
               return std::vector<std::string>{node_id};
             });
@@ -1177,18 +1148,22 @@ a11::Future<data::NodeFragment> SQLiteChunkStore::ClearData(std::uint32_t seq) {
           ABSL_ASSIGN_OR_RETURN(const SqliteNodeState state,
                                 LoadNodeState(connection, node_id));
           ABSL_ASSIGN_OR_RETURN(
-              sqlite3_stmt * statement,
-              connection.Prepare(absl::StrCat(
-                  "SELECT ", kFragmentColumns,
-                  " FROM fragments WHERE node_id = ?1 AND seq = ?2")));
-          ABSL_RETURN_IF_ERROR(BindText(statement, 1, node_id));
-          sqlite3_bind_int64(statement, 2, static_cast<std::int64_t>(seq));
-          if (sqlite3_step(statement) != SQLITE_ROW) {
+              const a11::sql::Query select_query,
+              a11::sql::Format(
+                  "{:sql} FROM fragments WHERE node_id = {} AND seq = {}",
+                  kSelectFragmentColumns, node_id, seq));
+          std::optional<FragmentRow> maybe_row;
+          ABSL_RETURN_IF_ERROR(connection.sql().QueryRows(
+              select_query,
+              [&maybe_row](const a11::sql::RowView& view) -> absl::Status {
+                ABSL_ASSIGN_OR_RETURN(maybe_row, ReadFragmentRow(view));
+                return a11::sql::StopStreaming();
+              }));
+          if (!maybe_row.has_value()) {
             return absl::NotFoundError(
                 absl::StrCat("No fragment with seq ", seq, " exists"));
           }
-          const FragmentRow row = ReadFragmentRow(statement);
-          sqlite3_reset(statement);
+          FragmentRow row = *std::move(maybe_row);
 
           if (row.storage == kStorageNodeRef) {
             // A tombstone is Chunk-shaped in every backend, so handing one
@@ -1212,28 +1187,23 @@ a11::Future<data::NodeFragment> SQLiteChunkStore::ClearData(std::uint32_t seq) {
           }
 
           ABSL_ASSIGN_OR_RETURN(
-              sqlite3_stmt * update,
-              connection.Prepare("UPDATE fragments SET data = NULL, ref = '', "
-                                 "storage = ?3, tombstone = 1 "
-                                 "WHERE node_id = ?1 AND seq = ?2"));
-          ABSL_RETURN_IF_ERROR(BindText(update, 1, node_id));
-          sqlite3_bind_int64(update, 2, static_cast<std::int64_t>(seq));
-          sqlite3_bind_int(update, 3, kStorageTombstone);
-          ABSL_RETURN_IF_ERROR(StepDone(update, "Cannot clear fragment"));
+              const a11::sql::Query update_fragment,
+              a11::sql::Format(
+                  "UPDATE fragments SET data = NULL, ref = '', storage = {}, "
+                  "tombstone = 1 WHERE node_id = {} AND seq = {}",
+                  static_cast<int>(kStorageTombstone), node_id, seq));
+          ABSL_RETURN_IF_ERROR(
+              connection.sql().Execute(update_fragment).status());
 
           // The slot survives, so `size` is unchanged; only the cached byte
           // total shrinks.
           ABSL_ASSIGN_OR_RETURN(
-              sqlite3_stmt * node_update,
-              connection.Prepare(
-                  "UPDATE nodes SET data_bytes = MAX(0, data_bytes - ?2), "
-                  "revision = revision + 1, updated_at = ?3 WHERE id = ?1"));
-          ABSL_RETURN_IF_ERROR(BindText(node_update, 1, node_id));
-          sqlite3_bind_int64(node_update, 2,
-                             static_cast<std::int64_t>(cleared_bytes));
-          sqlite3_bind_int64(node_update, 3, absl::ToUnixMicros(absl::Now()));
-          ABSL_RETURN_IF_ERROR(
-              StepDone(node_update, "Cannot update node counters"));
+              const a11::sql::Query node_update,
+              a11::sql::Format(
+                  "UPDATE nodes SET data_bytes = MAX(0, data_bytes - {}), "
+                  "revision = revision + 1, updated_at = {} WHERE id = {}",
+                  cleared_bytes, a11::sql::UnixMicros(absl::Now()), node_id));
+          ABSL_RETURN_IF_ERROR(connection.sql().Execute(node_update).status());
 
           return std::vector<std::string>{node_id};
         }));
@@ -1278,14 +1248,13 @@ a11::Future<absl::Status> SQLiteChunkStore::CloseWritesWithStatus(
           ABSL_ASSIGN_OR_RETURN(const std::string packed,
                                 data::PackStatus(status));
           ABSL_ASSIGN_OR_RETURN(
-              sqlite3_stmt * update,
-              connection.Prepare(
-                  "UPDATE nodes SET closed = 1, status = ?2, "
-                  "revision = revision + 1, updated_at = ?3 WHERE id = ?1"));
-          ABSL_RETURN_IF_ERROR(BindText(update, 1, node_id));
-          ABSL_RETURN_IF_ERROR(BindBlob(update, 2, packed));
-          sqlite3_bind_int64(update, 3, absl::ToUnixMicros(now));
-          ABSL_RETURN_IF_ERROR(StepDone(update, "Cannot close writes"));
+              const a11::sql::Query update,
+              a11::sql::Format(
+                  "UPDATE nodes SET closed = 1, status = {}, "
+                  "revision = revision + 1, updated_at = {} WHERE id = {}",
+                  a11::sql::BlobView(packed), a11::sql::UnixMicros(now),
+                  node_id));
+          ABSL_RETURN_IF_ERROR(connection.sql().Execute(update).status());
 
           published = status;
           // Closing is what releases readers parked at a permanent gap.
@@ -1326,17 +1295,17 @@ a11::Future<std::uint32_t> SQLiteChunkStore::GetSeqForArrivalOrder(
           ABSL_RETURN_IF_ERROR(database->RunRead(
               [&](SqliteConnection& connection) -> absl::Status {
                 ABSL_ASSIGN_OR_RETURN(
-                    sqlite3_stmt * statement,
-                    connection.Prepare("SELECT seq FROM fragments WHERE "
-                                       "node_id = ?1 AND arrival_order = ?2"));
-                ABSL_RETURN_IF_ERROR(BindText(statement, 1, node_id));
-                sqlite3_bind_int64(statement, 2,
-                                   static_cast<std::int64_t>(arrival_order));
-                if (sqlite3_step(statement) == SQLITE_ROW) {
-                  seq = static_cast<std::uint32_t>(
-                      sqlite3_column_int64(statement, 0));
-                }
-                return absl::OkStatus();
+                    const a11::sql::Query query,
+                    a11::sql::Format(
+                        "SELECT seq FROM fragments WHERE "
+                        "node_id = {} AND arrival_order = {}",
+                        node_id, arrival_order));
+                return connection.sql().QueryRows(
+                    query,
+                    [&seq](const a11::sql::RowView& view) -> absl::Status {
+                      ABSL_ASSIGN_OR_RETURN(seq, view.Get<std::uint32_t>(0));
+                      return a11::sql::StopStreaming();
+                    });
               }));
         }
         if (!seq.has_value()) {
@@ -1432,45 +1401,28 @@ a11::Future<std::vector<data::NodeFragment>> SQLiteChunkStore::FindReferrers(
                                                    -> absl::Status {
           // Served by the partial index on node_ref_id, so the cost tracks
           // the number of referrers, not the size of the database.
-          ABSL_ASSIGN_OR_RETURN(sqlite3_stmt * statement,
-                                connection.Prepare(absl::StrCat(
-                                    "SELECT node_id, ", kFragmentColumns,
-                                    " FROM fragments WHERE node_ref_id = ?1 "
-                                    "ORDER BY node_id, seq LIMIT ?2")));
-          ABSL_RETURN_IF_ERROR(BindText(statement, 1, node_id));
-          sqlite3_bind_int64(statement, 2, static_cast<std::int64_t>(limit));
-          while (sqlite3_step(statement) == SQLITE_ROW) {
-            const std::string referrer_id = ColumnText(statement, 0);
-            // The row decoder expects the fragment columns at offset zero.
-            FragmentRow row;
-            {
-              // Shift by one to account for the leading node_id column.
-              row.seq = static_cast<std::uint32_t>(
-                  sqlite3_column_int64(statement, 1));
-              row.arrival_order = static_cast<std::uint64_t>(
-                  sqlite3_column_int64(statement, 2));
-              row.tombstone = sqlite3_column_int(statement, 3) != 0;
-              row.storage = sqlite3_column_int(statement, 4);
-              if (sqlite3_column_int(statement, 6) != 0) {
-                row.timestamp =
-                    absl::FromUnixMicros(sqlite3_column_int64(statement, 5));
-              }
-              row.mimetype = ColumnText(statement, 7);
-              row.data = ColumnBlob(statement, 8);
-              row.ref = ColumnText(statement, 9);
-              if (!ColumnIsNull(statement, 10)) {
-                row.metadata = ColumnBlob(statement, 10);
-              }
-              if (!ColumnIsNull(statement, 11)) {
-                row.node_ref_id = ColumnText(statement, 11);
-                row.node_ref_offset = static_cast<std::uint32_t>(
-                    sqlite3_column_int64(statement, 12));
-                if (!ColumnIsNull(statement, 13)) {
-                  row.node_ref_length = static_cast<std::uint64_t>(
-                      sqlite3_column_int64(statement, 13));
-                }
-              }
-            }
+          const std::int64_t clamped_limit =
+              limit > static_cast<size_t>(kMaxSqliteInteger)
+                  ? kMaxSqliteInteger
+                  : static_cast<std::int64_t>(limit);
+          ABSL_ASSIGN_OR_RETURN(
+              const a11::sql::Query query,
+              a11::sql::Format(
+                  "SELECT node_id, {:sql} FROM fragments "
+                  "WHERE node_ref_id = {} ORDER BY node_id, seq LIMIT {}",
+                  kFragmentColumns, node_id, clamped_limit));
+          std::vector<std::pair<std::string, FragmentRow>> rows;
+          ABSL_RETURN_IF_ERROR(connection.sql().QueryRows(
+              query, [&rows](const a11::sql::RowView& view) -> absl::Status {
+                ABSL_ASSIGN_OR_RETURN(std::string referrer_id,
+                                      view.Get<std::string>(0));
+                ABSL_ASSIGN_OR_RETURN(FragmentRow row,
+                                      ReadFragmentRow(view, /*offset=*/1));
+                rows.emplace_back(std::move(referrer_id), std::move(row));
+                return absl::OkStatus();
+              }));
+          referrers.reserve(rows.size());
+          for (auto& [referrer_id, row] : rows) {
             ABSL_ASSIGN_OR_RETURN(const SqliteNodeState referrer_state,
                                   LoadNodeState(connection, referrer_id));
             ABSL_ASSIGN_OR_RETURN(

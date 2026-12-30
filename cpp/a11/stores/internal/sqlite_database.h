@@ -43,12 +43,14 @@
 #include "thread/boost_primitives.h"
 #include "thread/executor.h"
 
-struct sqlite3;
-struct sqlite3_stmt;
+namespace a11::sql {
+class SqliteConnection;
+class SqliteTransaction;
+}  // namespace a11::sql
 
 namespace a11::stores::internal {
 
-/** State shared with the `extern "C"` SQLite change hooks. */
+/** State shared with the SQLite change hooks. */
 struct SqliteHookState;
 
 /** How much durability the database trades for write throughput. */
@@ -107,8 +109,9 @@ struct SqliteNodeState {
 
 class SqliteDatabase;
 
-/** A SQLite connection and prepared-statement cache owned by one worker.
- * Reset statements after transactions to release pinned WAL snapshots. */
+/** A SQLite connection owned by one worker thread, backed by
+ * `a11::sql::SqliteConnection` (including its persistent statement cache).
+ * Reset statements after tasks to release pinned WAL snapshots. */
 class SqliteConnection final : public a11::Factory<SqliteConnection> {
   friend class a11::Factory<SqliteConnection>;
   friend class SqliteDatabase;
@@ -118,28 +121,11 @@ class SqliteConnection final : public a11::Factory<SqliteConnection> {
   SqliteConnection& operator=(const SqliteConnection&) = delete;
   ~SqliteConnection();
 
-  /**
-   * @brief Prepare (or fetch from the cache) a statement, reset and unbound.
-   *
-   * @param sql
-   *   Statement text, also the cache key; pass a stable literal.
-   * @return
-   *   A statement borrowed from this connection's cache.
-   */
-  absl::StatusOr<sqlite3_stmt*> Prepare(std::string_view sql);
-
-  /**
-   * @brief Run a statement that returns no rows.
-   *
-   * @param sql
-   *   The statement text.
-   * @return
-   *   OK, or the translated SQLite error.
-   */
-  absl::Status Execute(std::string_view sql);
-
-  /** The raw handle, for pragmas and hook installation. */
-  [[nodiscard]] sqlite3* handle() const { return handle_; }
+  /** The underlying trusted `a11::sql::SqliteConnection`. */
+  [[nodiscard]] a11::sql::SqliteConnection& sql() { return *connection_; }
+  [[nodiscard]] const a11::sql::SqliteConnection& sql() const {
+    return *connection_;
+  }
 
  private:
   SqliteConnection(std::filesystem::path file, SqliteSynchronous synchronous,
@@ -152,8 +138,7 @@ class SqliteConnection final : public a11::Factory<SqliteConnection> {
   std::filesystem::path file_;
   SqliteSynchronous synchronous_ = SqliteSynchronous::kNormal;
   bool read_only_ = false;
-  sqlite3* handle_ = nullptr;
-  absl::flat_hash_map<std::string, sqlite3_stmt*> statements_;
+  std::unique_ptr<a11::sql::SqliteConnection> connection_;
 };
 
 /** SQLite resources shared per canonicalized storage root.
@@ -330,7 +315,7 @@ class SqliteDatabase : public std::enable_shared_from_this<SqliteDatabase>,
   };
 
   absl::Status Initialize();
-  static absl::Status ApplySchema(SqliteConnection& connection);
+  static absl::Status ApplySchema(a11::sql::SqliteTransaction& tx);
   absl::StatusOr<std::unique_ptr<SqliteConnection>> OpenConnection(
       bool read_only) const;
   std::shared_ptr<NodeWaitState> WaitStateFor(std::string_view node_id);

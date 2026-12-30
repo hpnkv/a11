@@ -85,6 +85,24 @@
 #include "a11/service/service.h"
 #include "a11/service/session.h"
 #include "a11/status.h"
+#include "a11/sql/adapters/json.h"
+#include "a11/sql/adapters/time.h"
+#include "a11/sql/adapters/uuid.h"
+#include "a11/sql/bind.h"
+#include "a11/sql/database.h"
+#include "a11/sql/identifier.h"
+#include "a11/sql/query.h"
+#include "a11/sql/read.h"
+#include "a11/sql/relational.h"
+#include "a11/sql/sql.h"
+#include "a11/sql/trusted_sql.h"
+#include "a11/sql/value.h"
+#if defined(A11_CANARY_SQL_SQLITE)
+#include "a11/sql/sqlite.h"
+#endif
+#if defined(A11_CANARY_SQL_POSTGRES)
+#include "a11/sql/postgres.h"
+#endif
 #include "a11/stores/chunk_store.h"
 #include "a11/stores/local_chunk_store.h"
 #include "a11/time.h"

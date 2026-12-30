@@ -30,6 +30,7 @@ set(A11_PYTHON_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/obs_bindings.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/process_bindings.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/service_bindings.cc
+    ${CMAKE_CURRENT_SOURCE_DIR}/sql_bindings.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/stores_bindings.cc)
 if (A11_BUILD_WEBRTC)
     list(APPEND A11_PYTHON_SOURCES

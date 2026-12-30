@@ -199,6 +199,16 @@ if (A11_BUILD_REDIS)
   add_test(NAME a11_redis_test COMMAND a11_redis_test)
 endif ()
 
+add_executable(a11_sql_core_test
+  sql_core_test.cc)
+target_link_libraries(
+  a11_sql_core_test PRIVATE a11::sql GTest::gtest_main a11::warnings)
+if (A11_BUILD_SQLITE)
+  target_compile_definitions(a11_sql_core_test PRIVATE A11_TEST_SQLITE=1)
+  target_link_libraries(a11_sql_core_test PRIVATE a11::sql_sqlite)
+endif ()
+add_test(NAME a11_sql_core_test COMMAND a11_sql_core_test)
+
 if (A11_BUILD_SQLITE)
   add_executable(a11_sqlite_test
     sqlite_chunk_store_test.cc)
@@ -285,6 +295,29 @@ if(Python3_Interpreter_FOUND)
     COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/../../scripts/tests/test_dependency_fetch.py")
   set_tests_properties(a11_dependency_fetch PROPERTIES TIMEOUT 30)
+  add_test(NAME a11_sql_compile_fail_test
+    COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/sql_compile_fail_test.py"
+      "--cxx" "${CMAKE_CXX_COMPILER}"
+      "--include" "${CMAKE_CURRENT_SOURCE_DIR}/.."
+      "--include" "$<TARGET_PROPERTY:absl::base,INTERFACE_INCLUDE_DIRECTORIES>")
+  set_tests_properties(a11_sql_compile_fail_test PROPERTIES TIMEOUT 120)
+endif()
+
+if(A11_BUILD_SQLITE AND A11_BUILD_POSTGRES)
+  add_executable(a11_sql_driver_parity_test sql_driver_parity_test.cc)
+  target_link_libraries(
+    a11_sql_driver_parity_test
+    PRIVATE a11::sql a11::sql_sqlite a11::sql_postgres
+            GTest::gtest_main a11::warnings)
+  add_test(NAME a11_sql_driver_parity_test COMMAND a11_sql_driver_parity_test)
+  set_tests_properties(a11_sql_driver_parity_test PROPERTIES TIMEOUT 60)
+
+  add_executable(a11_sql_cross_lang_helper sql_cross_lang_helper.cc)
+  target_link_libraries(
+    a11_sql_cross_lang_helper
+    PRIVATE a11::sql a11::sql_sqlite a11::sql_postgres
+            nlohmann_json::nlohmann_json a11::warnings)
 endif()
 
 if(TARGET a11_process AND UNIX AND NOT A11_TARGET_MOBILE)

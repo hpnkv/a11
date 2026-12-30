@@ -15,6 +15,7 @@
 #include "a11/stores/internal/sqlite_database.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -41,7 +42,6 @@
 #include <absl/status/statusor.h>
 #include <absl/strings/str_cat.h>
 #include <absl/time/clock.h>
-#include <sqlite3.h>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -53,6 +53,8 @@
 #include "a11/concurrency/future.h"
 #include "a11/io/file.h"
 #include "a11/io/read_all.h"
+#include "a11/sql/sql.h"
+#include "a11/sql/sqlite.h"
 #include "a11/uuid.h"
 #include "thread/boost_primitives.h"
 #include "thread/executor.h"
@@ -77,55 +79,24 @@ std::string PathUtf8(const std::filesystem::path& path) {
   return {bytes.begin(), bytes.end()};
 }
 
-/** Translate a SQLite result code into the closest absl::Status. */
-absl::Status SqliteStatus(sqlite3* handle, int code, std::string_view what) {
-  if (code == SQLITE_OK || code == SQLITE_ROW || code == SQLITE_DONE) {
-    return absl::OkStatus();
-  }
-  const char* detail =
-      handle != nullptr ? sqlite3_errmsg(handle) : sqlite3_errstr(code);
-  const std::string message =
-      absl::StrCat(what, ": ", detail == nullptr ? "unknown error" : detail,
-                   " (sqlite ", code, ")");
-  switch (code & 0xff) {
-    case SQLITE_BUSY:
-    case SQLITE_LOCKED:
-      return absl::UnavailableError(message);
-    case SQLITE_CONSTRAINT:
-      return absl::AlreadyExistsError(message);
-    case SQLITE_READONLY:
-    case SQLITE_AUTH:
-    case SQLITE_PERM:
-      return absl::PermissionDeniedError(message);
-    case SQLITE_NOTFOUND:
-      return absl::NotFoundError(message);
-    case SQLITE_FULL:
-    case SQLITE_NOMEM:
-      return absl::ResourceExhaustedError(message);
-    case SQLITE_CORRUPT:
-    case SQLITE_NOTADB:
-      return absl::DataLossError(message);
-    case SQLITE_INTERRUPT:
-      return absl::CancelledError(message);
-    case SQLITE_MISUSE:
-      return absl::InternalError(message);
-    default:
-      return absl::UnknownError(message);
-  }
-}
-
 /** True when a failure means "someone else holds the write lock, try again". */
 bool IsBusy(const absl::Status& status) {
-  return absl::IsUnavailable(status);
+  return a11::sql::GetSqlErrorCategory(status) ==
+             a11::sql::SqlErrorCategoryName(
+                 a11::sql::SqlErrorCategory::kBusyOrLocked) ||
+         absl::IsUnavailable(status);
 }
 
-/** SQLite's global init is explicit because SQLITE_OMIT_AUTOINIT is set. */
-absl::Status EnsureSqliteInitialized() {
-  static const absl::NoDestructor<absl::Status> once([] {
-    const int code = sqlite3_initialize();
-    return SqliteStatus(nullptr, code, "sqlite3_initialize");
-  }());
-  return *once;
+a11::sql::SqliteSynchronous ToSqlSynchronous(SqliteSynchronous mode) {
+  switch (mode) {
+    case SqliteSynchronous::kOff:
+      return a11::sql::SqliteSynchronous::kOff;
+    case SqliteSynchronous::kNormal:
+      return a11::sql::SqliteSynchronous::kNormal;
+    case SqliteSynchronous::kFull:
+      return a11::sql::SqliteSynchronous::kFull;
+  }
+  return a11::sql::SqliteSynchronous::kNormal;
 }
 
 /** fsync a directory so a rename into it survives a crash. */
@@ -174,86 +145,27 @@ SqliteConnection::SqliteConnection(std::filesystem::path file,
       read_only_(read_only) {}
 
 absl::Status SqliteConnection::Initialize() {
-  ABSL_RETURN_IF_ERROR(EnsureSqliteInitialized());
-  // NOMUTEX: each connection is confined to one thread, so SQLite's own
-  // serialization would be pure overhead.
-  int flags = SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_URI;
-  flags |= read_only_ ? SQLITE_OPEN_READONLY
-                      : (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
-  const std::string encoded_file = PathUtf8(file_);
-  const int code =
-      sqlite3_open_v2(encoded_file.c_str(), &handle_, flags, nullptr);
-  if (code != SQLITE_OK) {
-    return SqliteStatus(handle_, code,
-                        absl::StrCat("Cannot open ", PathUtf8(file_)));
-  }
-
-  // No sqlite3_busy_timeout: it sleeps the calling thread inside sqlite3_step.
-  // Contention is retried at the C++ level instead, where the backoff is
-  // visible and bounded.
-  ABSL_RETURN_IF_ERROR(Execute("PRAGMA busy_timeout=0"));
-  ABSL_RETURN_IF_ERROR(Execute("PRAGMA journal_mode=WAL"));
-  ABSL_RETURN_IF_ERROR(Execute("PRAGMA foreign_keys=ON"));
-  switch (synchronous_) {
-    case SqliteSynchronous::kOff:
-      ABSL_RETURN_IF_ERROR(Execute("PRAGMA synchronous=OFF"));
-      break;
-    case SqliteSynchronous::kNormal:
-      ABSL_RETURN_IF_ERROR(Execute("PRAGMA synchronous=NORMAL"));
-      break;
-    case SqliteSynchronous::kFull:
-      ABSL_RETURN_IF_ERROR(Execute("PRAGMA synchronous=FULL"));
-      break;
-  }
+  a11::sql::SqliteOptions options;
+  options.path = PathUtf8(file_);
+  options.read_only = read_only_;
+  options.create_if_missing = !read_only_;
+  options.uri = true;
+  options.wal_mode = true;
+  options.foreign_keys = true;
+  options.synchronous = ToSqlSynchronous(synchronous_);
+  options.busy_retry_budget = kBusyRetryBudget;
+  options.policy = a11::sql::ExecutionPolicy::kCompileTimeOnly;
+  ABSL_ASSIGN_OR_RETURN(
+      connection_,
+      a11::sql::SqliteConnection::Factory::CreateUnique(std::move(options)));
   return absl::OkStatus();
 }
 
-SqliteConnection::~SqliteConnection() {
-  for (auto& [sql, statement] : statements_) {
-    sqlite3_finalize(statement);
-  }
-  statements_.clear();
-  if (handle_ != nullptr) {
-    sqlite3_close_v2(handle_);
-    handle_ = nullptr;
-  }
-}
-
-absl::StatusOr<sqlite3_stmt*> SqliteConnection::Prepare(std::string_view sql) {
-  const auto found = statements_.find(sql);
-  if (found != statements_.end()) {
-    sqlite3_reset(found->second);
-    sqlite3_clear_bindings(found->second);
-    return found->second;
-  }
-  sqlite3_stmt* statement = nullptr;
-  const int code =
-      sqlite3_prepare_v3(handle_, sql.data(), static_cast<int>(sql.size()),
-                         SQLITE_PREPARE_PERSISTENT, &statement, nullptr);
-  if (code != SQLITE_OK) {
-    return SqliteStatus(handle_, code, absl::StrCat("Cannot prepare: ", sql));
-  }
-  statements_.emplace(std::string(sql), statement);
-  return statement;
-}
-
-absl::Status SqliteConnection::Execute(std::string_view sql) {
-  char* error = nullptr;
-  const int code =
-      sqlite3_exec(handle_, std::string(sql).c_str(), nullptr, nullptr, &error);
-  if (code != SQLITE_OK) {
-    const std::string detail = error != nullptr ? error : "unknown error";
-    sqlite3_free(error);
-    return SqliteStatus(handle_, code,
-                        absl::StrCat("Cannot execute '", sql, "': ", detail));
-  }
-  return absl::OkStatus();
-}
+SqliteConnection::~SqliteConnection() = default;
 
 void SqliteConnection::ResetAll() {
-  for (auto& [sql, statement] : statements_) {
-    sqlite3_reset(statement);
-    sqlite3_clear_bindings(statement);
+  if (connection_ != nullptr) {
+    connection_->Extension().ResetAllCachedStatements();
   }
 }
 
@@ -263,11 +175,9 @@ void SqliteConnection::ResetAll() {
 /**
  * State the SQLite change hooks write to.
  *
- * The hooks run in a C frame compiled without unwind tables, so nothing that
- * allocates or can throw is permitted inside them. They therefore touch only
- * preallocated scalars. Their job is to be the authoritative answer to "did
- * this transaction commit or roll back"; the *identity* of the affected nodes
- * comes from the write path, which issued the statements and already knows.
+ * Their job is to be the authoritative answer to "did this transaction commit
+ * or roll back"; the *identity* of the affected nodes comes from the write
+ * path, which issued the statements and already knows.
  */
 struct SqliteHookState {
   /** Set by the commit hook, which fires as the transaction is committing. */
@@ -283,30 +193,6 @@ struct SqliteHookState {
     row_changes.store(0, std::memory_order_release);
   }
 };
-
-namespace {
-
-extern "C" int SqliteCommitHook(void* context) {
-  auto* hooks = static_cast<SqliteHookState*>(context);
-  hooks->committed.store(true, std::memory_order_release);
-  // Returning non-zero here would turn this commit into a rollback.
-  return 0;
-}
-
-extern "C" void SqliteRollbackHook(void* context) {
-  auto* hooks = static_cast<SqliteHookState*>(context);
-  hooks->rolled_back.store(true, std::memory_order_release);
-}
-
-extern "C" void SqliteUpdateHook(void* context, int /*operation*/,
-                                 const char* /*database*/,
-                                 const char* /*table*/,
-                                 sqlite3_int64 /*rowid*/) {
-  auto* hooks = static_cast<SqliteHookState*>(context);
-  hooks->row_changes.fetch_add(1, std::memory_order_acq_rel);
-}
-
-}  // namespace
 
 // -------------------------------------------------------------------------
 // Workers
@@ -444,8 +330,6 @@ SqliteDatabase::~SqliteDatabase() {
 
 absl::StatusOr<std::shared_ptr<SqliteDatabase>> SqliteDatabase::Open(
     const std::filesystem::path& root, const SqliteDatabaseOptions& options) {
-  ABSL_RETURN_IF_ERROR(EnsureSqliteInitialized());
-
   std::error_code error;
   std::filesystem::create_directories(root, error);
   if (error) {
@@ -490,78 +374,106 @@ SqliteDatabase::OpenConnection(bool read_only) const {
                                         options_.synchronous, read_only);
 }
 
-absl::Status SqliteDatabase::ApplySchema(SqliteConnection& connection) {
+absl::Status SqliteDatabase::ApplySchema(a11::sql::SqliteTransaction& tx) {
   // `nodes` carries everything answerable without touching a fragment: the
   // cursors, the closure state and the cached size, so Size() and GetFinalSeq()
   // are single-row reads.
-  return connection.Execute(R"sql(
-    CREATE TABLE IF NOT EXISTS nodes (
-      id          TEXT    PRIMARY KEY,
-      owner_id    TEXT,
-      closed      INTEGER NOT NULL DEFAULT 0,
-      status      BLOB,
-      final_seq   INTEGER,
-      next_cursor INTEGER NOT NULL DEFAULT 0,
-      put_count   INTEGER NOT NULL DEFAULT 0,
-      size        INTEGER NOT NULL DEFAULT 0,
-      data_bytes  INTEGER NOT NULL DEFAULT 0,
-      max_seq     INTEGER,
-      revision    INTEGER NOT NULL DEFAULT 0,
-      created_at  INTEGER NOT NULL,
-      updated_at  INTEGER NOT NULL
-    );
+  static constexpr std::array<a11::sql::TrustedSql, 8> kSchemaStatements = {
+      a11::sql::TrustedSql::From<R"sql(
+        CREATE TABLE IF NOT EXISTS nodes (
+          id          TEXT    PRIMARY KEY,
+          owner_id    TEXT,
+          closed      INTEGER NOT NULL DEFAULT 0,
+          status      BLOB,
+          final_seq   INTEGER,
+          next_cursor INTEGER NOT NULL DEFAULT 0,
+          put_count   INTEGER NOT NULL DEFAULT 0,
+          size        INTEGER NOT NULL DEFAULT 0,
+          data_bytes  INTEGER NOT NULL DEFAULT 0,
+          max_seq     INTEGER,
+          revision    INTEGER NOT NULL DEFAULT 0,
+          created_at  INTEGER NOT NULL,
+          updated_at  INTEGER NOT NULL
+        )
+      )sql">(),
+      a11::sql::TrustedSql::From<R"sql(
+        CREATE TABLE IF NOT EXISTS fragments (
+          node_id            TEXT    NOT NULL REFERENCES nodes(id),
+          seq                INTEGER NOT NULL,
+          arrival_order      INTEGER NOT NULL,
+          final_marker       INTEGER NOT NULL DEFAULT 0,
+          tombstone          INTEGER NOT NULL DEFAULT 0,
+          storage            INTEGER NOT NULL,
+          created_at         INTEGER NOT NULL,
+          timestamp          INTEGER NOT NULL,
+          timestamp_explicit INTEGER NOT NULL DEFAULT 0,
+          mimetype           TEXT,
+          data               BLOB,
+          ref                TEXT    NOT NULL DEFAULT '',
+          metadata           BLOB,
+          node_ref_id        TEXT,
+          node_ref_offset    INTEGER,
+          node_ref_length    INTEGER
+        )
+      )sql">(),
+      a11::sql::TrustedSql::From<
+          "CREATE UNIQUE INDEX IF NOT EXISTS fragments_seq "
+          "ON fragments(node_id, seq)">(),
+      a11::sql::TrustedSql::From<
+          "CREATE UNIQUE INDEX IF NOT EXISTS fragments_arrival "
+          "ON fragments(node_id, arrival_order)">(),
+      a11::sql::TrustedSql::From<
+          "CREATE INDEX IF NOT EXISTS nodes_owner "
+          "ON nodes(owner_id) WHERE owner_id IS NOT NULL">(),
+      a11::sql::TrustedSql::From<
+          "CREATE INDEX IF NOT EXISTS fragments_node_ref "
+          "ON fragments(node_ref_id) WHERE node_ref_id IS NOT NULL">(),
+      a11::sql::TrustedSql::From<
+          "CREATE INDEX IF NOT EXISTS fragments_blob "
+          "ON fragments(ref) WHERE ref <> ''">(),
+      a11::sql::TrustedSql::From<
+          "CREATE INDEX IF NOT EXISTS fragments_timestamp "
+          "ON fragments(node_id, timestamp)">(),
+  };
 
-    CREATE TABLE IF NOT EXISTS fragments (
-      node_id            TEXT    NOT NULL REFERENCES nodes(id),
-      seq                INTEGER NOT NULL,
-      arrival_order      INTEGER NOT NULL,
-      final_marker       INTEGER NOT NULL DEFAULT 0,
-      tombstone          INTEGER NOT NULL DEFAULT 0,
-      storage            INTEGER NOT NULL,
-      created_at         INTEGER NOT NULL,
-      timestamp          INTEGER NOT NULL,
-      timestamp_explicit INTEGER NOT NULL DEFAULT 0,
-      mimetype           TEXT,
-      data               BLOB,
-      ref                TEXT    NOT NULL DEFAULT '',
-      metadata           BLOB,
-      node_ref_id        TEXT,
-      node_ref_offset    INTEGER,
-      node_ref_length    INTEGER
-    );
-
-    CREATE UNIQUE INDEX IF NOT EXISTS fragments_seq
-      ON fragments(node_id, seq);
-    CREATE UNIQUE INDEX IF NOT EXISTS fragments_arrival
-      ON fragments(node_id, arrival_order);
-    CREATE INDEX IF NOT EXISTS nodes_owner
-      ON nodes(owner_id) WHERE owner_id IS NOT NULL;
-    CREATE INDEX IF NOT EXISTS fragments_node_ref
-      ON fragments(node_ref_id) WHERE node_ref_id IS NOT NULL;
-    CREATE INDEX IF NOT EXISTS fragments_blob
-      ON fragments(ref) WHERE ref <> '';
-    CREATE INDEX IF NOT EXISTS fragments_timestamp
-      ON fragments(node_id, timestamp);
-  )sql");
+  for (const a11::sql::TrustedSql statement : kSchemaStatements) {
+    ABSL_RETURN_IF_ERROR(tx.Execute(statement).status());
+  }
+  return absl::OkStatus();
 }
 
 absl::Status SqliteDatabase::Initialize() {
   ABSL_ASSIGN_OR_RETURN(std::unique_ptr<SqliteConnection> writer,
                         OpenConnection(/*read_only=*/false));
 
-  ABSL_RETURN_IF_ERROR(writer->Execute("BEGIN IMMEDIATE"));
-  absl::Status schema = ApplySchema(*writer);
-  if (!schema.ok()) {
-    writer->Execute("ROLLBACK").IgnoreError();
-    return schema;
+  {
+    a11::sql::TxOptions tx_options;
+    tx_options.sqlite_mode = a11::sql::TxOptions::SqliteMode::kImmediate;
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<a11::sql::SqliteTransaction> tx,
+                          writer->sql().BeginSqlite(tx_options));
+    ABSL_RETURN_IF_ERROR(ApplySchema(*tx));
+    ABSL_RETURN_IF_ERROR(tx->Extension().SetUserVersion(kSchemaVersion));
+    ABSL_RETURN_IF_ERROR(tx->Commit());
   }
-  ABSL_RETURN_IF_ERROR(
-      writer->Execute(absl::StrCat("PRAGMA user_version=", kSchemaVersion)));
-  ABSL_RETURN_IF_ERROR(writer->Execute("COMMIT"));
 
-  sqlite3_commit_hook(writer->handle(), &SqliteCommitHook, hooks_.get());
-  sqlite3_rollback_hook(writer->handle(), &SqliteRollbackHook, hooks_.get());
-  sqlite3_update_hook(writer->handle(), &SqliteUpdateHook, hooks_.get());
+  SqliteHookState* hooks = hooks_.get();
+  ABSL_RETURN_IF_ERROR(
+      writer->sql().Extension().SetChangeHooks(a11::sql::SqliteChangeHooks{
+          .on_commit =
+              [hooks]() -> absl::Status {
+                hooks->committed.store(true, std::memory_order_release);
+                return absl::OkStatus();
+              },
+          .on_rollback =
+              [hooks]() {
+                hooks->rolled_back.store(true, std::memory_order_release);
+              },
+          .on_update =
+              [hooks](int /*operation*/, std::string_view /*table*/,
+                      int64_t /*rowid*/) {
+                hooks->row_changes.fetch_add(1, std::memory_order_acq_rel);
+              },
+      }));
 
   size_t readers = options_.reader_threads;
   if (readers == 0) {
@@ -613,13 +525,21 @@ absl::Status SqliteDatabase::RunWrite(
         absl::StatusOr<std::vector<std::string>> result;
         absl::Duration backoff = kBusyRetryInitialBackoff;
         const absl::Time give_up = absl::Now() + kBusyRetryBudget;
+        a11::sql::TxOptions tx_options;
+        tx_options.sqlite_mode = a11::sql::TxOptions::SqliteMode::kImmediate;
         while (true) {
           hooks->BeginTransaction();
-          absl::Status status = connection.Execute("BEGIN IMMEDIATE");
-          if (status.ok()) {
+          absl::Status status;
+          absl::StatusOr<std::unique_ptr<a11::sql::SqliteTransaction>> tx_or =
+              connection.sql().BeginSqlite(tx_options);
+          if (!tx_or.ok()) {
+            status = tx_or.status();
+          } else {
+            std::unique_ptr<a11::sql::SqliteTransaction> tx =
+                *std::move(tx_or);
             absl::StatusOr<std::vector<std::string>> touched = body(connection);
             if (touched.ok()) {
-              status = connection.Execute("COMMIT");
+              status = tx->Commit();
               if (status.ok()) {
                 // The commit hook is the authoritative confirmation.
                 if (!hooks->committed.load(std::memory_order_acquire)) {
@@ -634,7 +554,7 @@ absl::Status SqliteDatabase::RunWrite(
             }
             if (!status.ok()) {
               connection.ResetAll();
-              connection.Execute("ROLLBACK").IgnoreError();
+              tx->Rollback().IgnoreError();
             }
           }
           if (!IsBusy(status) || absl::Now() >= give_up) {
@@ -775,11 +695,8 @@ void SqliteDatabase::PollCrossProcess() {
               ->RunRead(
                   [&version](SqliteConnection& connection) -> absl::Status {
                     ABSL_ASSIGN_OR_RETURN(
-                        sqlite3_stmt * statement,
-                        connection.Prepare("PRAGMA data_version"));
-                    if (sqlite3_step(statement) == SQLITE_ROW) {
-                      version = sqlite3_column_int64(statement, 0);
-                    }
+                        version,
+                        connection.sql().Extension().QueryDataVersion());
                     return absl::OkStatus();
                   })
               .IgnoreError();
@@ -910,24 +827,31 @@ absl::StatusOr<size_t> SqliteDatabase::SweepOrphanBlobs() {
   ABSL_RETURN_IF_ERROR(
       RunWrite([&candidates, &doomed](SqliteConnection& connection)
                    -> absl::StatusOr<std::vector<std::string>> {
+        doomed.clear();
         ABSL_ASSIGN_OR_RETURN(
-            sqlite3_stmt * statement,
-            connection.Prepare(
-                "SELECT 1 FROM fragments WHERE ref = ?1 LIMIT 1"));
+            const a11::sql::Query ref_template,
+            a11::sql::Format("SELECT 1 FROM fragments WHERE ref = {} LIMIT 1",
+                             std::string_view{}));
+        ABSL_ASSIGN_OR_RETURN(
+            std::unique_ptr<a11::sql::PreparedStatement> statement,
+            connection.sql().Prepare(ref_template));
         for (const std::string& name : candidates) {
           if (name.rfind(".tmp-", 0) == 0) {
             doomed.push_back(name);  // An abandoned partial write.
             continue;
           }
-          sqlite3_reset(statement);
-          sqlite3_clear_bindings(statement);
-          sqlite3_bind_text(statement, 1, name.data(),
-                            static_cast<int>(name.size()), SQLITE_TRANSIENT);
-          if (sqlite3_step(statement) != SQLITE_ROW) {
+          bool referenced = false;
+          const std::array<a11::sql::SqlValue, 1> params{
+              a11::sql::SqlValue::Text(name)};
+          ABSL_RETURN_IF_ERROR(statement->QueryRows(
+              params, [&referenced](const a11::sql::RowView&) -> absl::Status {
+                referenced = true;
+                return a11::sql::StopStreaming();
+              }));
+          if (!referenced) {
             doomed.push_back(name);
           }
         }
-        sqlite3_reset(statement);
         return std::vector<std::string>{};  // No node state changed.
       }));
 

@@ -141,7 +141,8 @@ if(A11_BUILD_PYTHON AND NOT A11_BUILD_FLOW_ACTIONS)
 endif()
 option(A11_BUILD_WEBRTC "Build WebRTC wire streams and signalling" ON)
 option(A11_BUILD_REDIS "Build the Redis client and Redis ChunkStore" ON)
-option(A11_BUILD_SQLITE "Build the SQLite ChunkStore" ON)
+option(A11_BUILD_SQLITE "Build the SQLite driver and SQLite ChunkStore" ON)
+option(A11_BUILD_POSTGRES "Build the native PostgreSQL driver" ON)
 option(A11_BUILD_AUDIO
         "Build PortAudio capture and whisper.cpp speech recognition" ON)
 option(A11_FETCH_MISSING_DEPS "Fetch required dependencies not installed" ON)
@@ -337,6 +338,7 @@ add_subdirectory(a11/net)
 add_subdirectory(a11/obs)
 add_subdirectory(a11/nodes)
 add_subdirectory(a11/service)
+add_subdirectory(a11/sql)
 add_subdirectory(a11/stores)
 if (A11_BUILD_REDIS)
     add_subdirectory(redis)
@@ -791,6 +793,43 @@ if (A11_BUILD_AUDIO)
     endif ()
 endif ()
 
+# Reusable low-level trusted SQL core (zero driver SDKs, zero scheduler,
+# zero Python/a11x/Whim dependency).
+add_library(a11_sql STATIC ${A11_SQL_SOURCES})
+add_library(a11::sql ALIAS a11_sql)
+set_target_properties(a11_sql PROPERTIES EXPORT_NAME sql)
+target_include_directories(
+        a11_sql PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_link_libraries(
+        a11_sql
+        PUBLIC $<BUILD_INTERFACE:absl::status> $<INSTALL_INTERFACE:absl::status>
+               $<BUILD_INTERFACE:absl::status_macros> $<INSTALL_INTERFACE:absl::status_macros>
+               $<BUILD_INTERFACE:absl::statusor> $<INSTALL_INTERFACE:absl::statusor>
+               $<BUILD_INTERFACE:absl::strings> $<INSTALL_INTERFACE:absl::strings>
+               $<BUILD_INTERFACE:absl::time> $<INSTALL_INTERFACE:absl::time>
+               $<BUILD_INTERFACE:absl::flat_hash_map> $<INSTALL_INTERFACE:absl::flat_hash_map>
+               $<BUILD_INTERFACE:absl::inlined_vector> $<INSTALL_INTERFACE:absl::inlined_vector>
+               $<BUILD_INTERFACE:absl::cord> $<INSTALL_INTERFACE:absl::cord>
+        PRIVATE a11::warnings)
+a11_disallow_exceptions(a11_sql)
+
+if (A11_BUILD_SQLITE)
+    add_library(a11_sql_sqlite STATIC ${A11_SQL_SQLITE_SOURCES})
+    add_library(a11::sql_sqlite ALIAS a11_sql_sqlite)
+    set_target_properties(a11_sql_sqlite PROPERTIES EXPORT_NAME sql_sqlite)
+    target_include_directories(
+            a11_sql_sqlite PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+    target_link_libraries(
+            a11_sql_sqlite
+            PUBLIC a11::sql
+            PRIVATE a11::sqlite3 absl::cleanup a11::warnings)
+    a11_disallow_exceptions(a11_sql_sqlite)
+endif ()
+
 add_library(a11_stores STATIC ${A11_STORES_SOURCES})
 add_library(a11::stores ALIAS a11_stores)
 set_target_properties(a11_stores PROPERTIES EXPORT_NAME stores)
@@ -808,7 +847,7 @@ endif ()
 if (A11_BUILD_SQLITE)
     # PRIVATE: sqlite3.h never appears in a public A11 header, so consumers of
     # a11::stores do not inherit it.
-    target_link_libraries(a11_stores PRIVATE a11::sqlite3)
+    target_link_libraries(a11_stores PRIVATE a11::sql_sqlite)
 endif ()
 
 # A11's one libuv loop. Header-only, and its own target because an event loop is
@@ -835,6 +874,24 @@ target_link_libraries(
         $<BUILD_INTERFACE:absl::statusor> $<INSTALL_INTERFACE:absl::statusor>
         $<BUILD_INTERFACE:absl::strings> $<INSTALL_INTERFACE:absl::strings>
         $<BUILD_INTERFACE:absl::time> $<INSTALL_INTERFACE:absl::time>)
+
+if (A11_BUILD_POSTGRES)
+    add_library(a11_sql_postgres STATIC ${A11_SQL_POSTGRES_SOURCES})
+    add_library(a11::sql_postgres ALIAS a11_sql_postgres)
+    set_target_properties(a11_sql_postgres PROPERTIES EXPORT_NAME sql_postgres)
+    target_include_directories(
+            a11_sql_postgres PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+    target_link_libraries(
+            a11_sql_postgres
+            PUBLIC a11::sql a11::concurrency a11::uv
+            PRIVATE OpenSSL::SSL OpenSSL::Crypto
+                    $<BUILD_INTERFACE:absl::log> $<INSTALL_INTERFACE:absl::log>
+                    $<BUILD_INTERFACE:absl::random_random> $<INSTALL_INTERFACE:absl::random_random>
+                    a11::warnings)
+    a11_disallow_exceptions(a11_sql_postgres)
+endif ()
 
 add_library(a11_net STATIC ${A11_NET_SOURCES})
 if (A11_BUILD_HTTP)
@@ -1417,6 +1474,9 @@ if (A11_BUILD_PYTHON)
     if (A11_BUILD_SQLITE)
         target_compile_definitions(a11_python PRIVATE A11_BUILD_SQLITE=1)
     endif ()
+    if (A11_BUILD_POSTGRES)
+        target_compile_definitions(a11_python PRIVATE A11_BUILD_POSTGRES_SQL=1)
+    endif ()
     if (A11_BUILD_AUDIO)
         target_compile_definitions(a11_python PRIVATE A11_BUILD_AUDIO=1)
     endif ()
@@ -1444,9 +1504,15 @@ if (A11_BUILD_PYTHON)
             a11_python
             PRIVATE a11::llm_context a11::actions a11::concurrency a11::core a11::data
             a11::flow_lang a11::flow_runtime a11::net a11::process
-            a11::nodes a11::obs a11::service a11::stores
+            a11::nodes a11::obs a11::service a11::sql a11::stores
             pybind11_abseil::status_casters a11::warnings
             absl::failure_signal_handler absl::symbolize)
+    if (A11_BUILD_SQLITE)
+        target_link_libraries(a11_python PRIVATE a11::sql_sqlite)
+    endif ()
+    if (A11_BUILD_POSTGRES)
+        target_link_libraries(a11_python PRIVATE a11::sql_postgres)
+    endif ()
     if (A11_BUILD_AUDIO)
         target_link_libraries(a11_python PRIVATE a11::audio a11::audio_actions)
     endif ()
@@ -1610,7 +1676,7 @@ if (A11_BUILD_FLOW_TOOL)
 endif ()
 
 set(A11_INSTALL_TARGETS
-        a11_warnings a11_regex a11_exception_guard a11_blocking a11_io_bytes a11_io_read a11_io_buffer a11_search_headers a11_io a11_core a11_data a11_concurrency a11_obs a11_flow_lang a11_flow_module_codec a11_stores
+        a11_warnings a11_regex a11_exception_guard a11_blocking a11_io_bytes a11_io_read a11_io_buffer a11_search_headers a11_io a11_core a11_data a11_concurrency a11_obs a11_flow_lang a11_flow_module_codec a11_sql a11_stores
         a11_net a11_nodes a11_actions a11_service a11_flow_runtime Thread)
 if (A11_BUILD_REDIS)
     list(APPEND A11_INSTALL_TARGETS a11_redis)
@@ -1618,7 +1684,10 @@ endif ()
 if (A11_BUILD_SQLITE)
     # a11_stores links this, so the exported a11Targets set must contain it or
     # the installed config references a missing target.
-    list(APPEND A11_INSTALL_TARGETS a11_sqlite3)
+    list(APPEND A11_INSTALL_TARGETS a11_sqlite3 a11_sql_sqlite)
+endif ()
+if (A11_BUILD_POSTGRES)
+    list(APPEND A11_INSTALL_TARGETS a11_sql_postgres)
 endif ()
 if (A11_BUILD_AUDIO)
     list(APPEND A11_INSTALL_TARGETS a11_audio a11_audio_actions)
@@ -1735,7 +1804,15 @@ endif()
 target_link_libraries(
         a11_header_canary PRIVATE
         a11::actions a11::concurrency a11::core a11::data a11::net a11::nodes
-        a11::obs a11::service a11::stores a11::regex a11::io a11::warnings)
+        a11::obs a11::service a11::sql a11::stores a11::regex a11::io a11::warnings)
+if(A11_BUILD_SQLITE)
+    target_link_libraries(a11_header_canary PRIVATE a11::sql_sqlite)
+    target_compile_definitions(a11_header_canary PRIVATE A11_CANARY_SQL_SQLITE=1)
+endif()
+if(A11_BUILD_POSTGRES)
+    target_link_libraries(a11_header_canary PRIVATE a11::sql_postgres)
+    target_compile_definitions(a11_header_canary PRIVATE A11_CANARY_SQL_POSTGRES=1)
+endif()
 if(A11_BUILD_SEARCH)
     target_link_libraries(a11_header_canary PRIVATE a11::search)
 else()

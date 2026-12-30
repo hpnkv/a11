@@ -596,6 +596,7 @@ if(A11_BUILD_SQLITE)
             SQLITE_OMIT_SHARED_CACHE
             SQLITE_OMIT_AUTOINIT
             SQLITE_USE_ALLOCA
+            SQLITE_ENABLE_FTS5
             # Bounds the recursive-descent expression parser's C-stack use. The
             # store issues only fixed, shallow, hand-written statements.
             SQLITE_MAX_EXPR_DEPTH=50)

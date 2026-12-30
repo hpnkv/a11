@@ -3752,7 +3752,8 @@ struct alignas(64) Client::Impl::IoShard {
     }
     IoShard* shard = token->shard;
     if (shard->closing || shard->terminal_status.has_value()) return;
-    ConnTag probe{.shard = shard,
+    ConnTag probe{.impl = nullptr,
+                  .shard = shard,
                   .generation = token->generation,
                   .endpoint_key = token->endpoint_key,
                   .pool_index = token->pool_index};

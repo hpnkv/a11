@@ -570,8 +570,14 @@ absl::Status SqliteExtension::SetChangeHooks(SqliteChangeHooks hooks) {
       conn_->hooks_.on_rollback ? conn_ : nullptr);
   sqlite3_update_hook(
       conn_->db_,
-      conn_->hooks_.on_update ? &SqliteConnection::UpdateHookTrampoline
-                              : nullptr,
+      conn_->hooks_.on_update
+          ? +[](void* absl_nullable arg, int op,
+                const char* absl_nullable db_name,
+                const char* absl_nullable table_name, sqlite3_int64 rowid) {
+              SqliteConnection::UpdateHookTrampoline(
+                  arg, op, db_name, table_name, static_cast<int64_t>(rowid));
+            }
+          : nullptr,
       conn_->hooks_.on_update ? conn_ : nullptr);
   return absl::OkStatus();
 }
